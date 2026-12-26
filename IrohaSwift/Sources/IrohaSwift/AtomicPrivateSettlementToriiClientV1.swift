@@ -965,9 +965,10 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
                   body["network_id"] as? String == expectedNetworkId,
                   body["payload_digest"] as? String == expectedIdentifier.jsonLiteral,
                   let responder = body["responder"] as? String,
-                  ToriiCanonicalWire.isCanonicalBlsNormalPeerId(responder),
-                  let signature = attestation["signature"] as? String,
-                  Self.isCanonicalBLSNormalSignature(signature) else {
+                  Self.isCanonicalMemberSignature(
+                      attestation["signature"],
+                      responder: responder
+                  ) else {
                 throw AtomicPrivateSettlementClientErrorV1.invalidResponse
             }
             for field in ["network_id", "payload_digest", "view_digest", "authority_digest"] {
@@ -1034,9 +1035,10 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
                   exactLifecycleCode == expectedLifecycleCode,
                   (collected < required ? lifecycleStatus == "collecting" : lifecycleStatus == "audited"),
                   let responder = body["responder"] as? String,
-                  ToriiCanonicalWire.isCanonicalBlsNormalPeerId(responder),
-                  let signature = attestation["signature"] as? String,
-                  Self.isCanonicalBLSNormalSignature(signature) else {
+                  Self.isCanonicalMemberSignature(
+                      attestation["signature"],
+                      responder: responder
+                  ) else {
                 throw AtomicPrivateSettlementClientErrorV1.invalidResponse
             }
             for field in [
@@ -1099,13 +1101,42 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
         }
     }
 
-    private static func isCanonicalBLSNormalSignature(_ value: String) -> Bool {
-        guard value == value.trimmingCharacters(in: .whitespacesAndNewlines),
-              let decoded = Data(base64Encoded: value),
-              decoded.count == 96 else {
+    /// Syntax preflight of one suite-tagged `PrivateSettlementMemberSignatureV1`:
+    /// exact keys, a known committee suite, canonical standard base64 of exactly that
+    /// suite's signature width, and a responder key of the same suite (a canonical
+    /// BLS-Normal subgroup point, or a canonical ML-DSA-65 key literal).
+    ///
+    /// This is allocation-bounded only. The mandatory native verifier then reconstructs
+    /// the typed Norito preimage and verifies the responder's BLS-Normal (with its
+    /// roster PoP) or ML-DSA-65 signature before the client returns the response.
+    private static func isCanonicalMemberSignature(_ value: Any?, responder: String) -> Bool {
+        guard let object = value as? [String: Any],
+              Set(object.keys) == ["suite", "signature"],
+              let suite = object["suite"] as? String,
+              let inner = object["signature"] as? [String: Any],
+              Set(inner.keys) == ["bytes"],
+              let encoded = inner["bytes"] as? String else {
             return false
         }
-        return decoded.base64EncodedString() == value
+        let signatureBytes: Int
+        let isResponderOfSuite: (String) -> Bool
+        switch suite {
+        case "bls_normal":
+            signatureBytes = 96
+            isResponderOfSuite = ToriiCanonicalWire.isCanonicalBlsNormalPeerId
+        case "ml_dsa65":
+            signatureBytes = 3_309
+            isResponderOfSuite = ToriiCanonicalWire.isCanonicalMlDsa65PeerId
+        default:
+            return false
+        }
+        guard encoded.utf8.count == 4 * ((signatureBytes + 2) / 3),
+              let decoded = Data(base64Encoded: encoded),
+              decoded.count == signatureBytes,
+              decoded.base64EncodedString() == encoded else {
+            return false
+        }
+        return isResponderOfSuite(responder)
     }
 
     private struct SettlementRouteV1: Equatable {

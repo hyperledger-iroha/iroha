@@ -3,7 +3,8 @@ import Iroha.Isi.Governance.Movement
 /-!
 # SCCP routes, messages and escrow positions
 
-Amounts are Taira units; one unit is `unit` ledger units of XOR (`SCCP_XOR_SCALE`). Proof
+Amounts are Taira units; one unit is `unit` ledger units of the route's own asset
+(`SCCP_ASSET_SCALE`, `escrow::route_asset`). Proof
 verification against the light clients is the opaque `event` of the state: the normalized event a
 source proof authenticates now, or nothing. The model assumes consistent materialized
 pending counts and face totals, monotone liability time, selected risk accounting and
@@ -119,7 +120,8 @@ structure ProgressClient where
   frozen : Option Bool
   activationHeight : Nat
 
-/-- `light_clients::progress_revision`. The subject advances at enactment, but the
+/-- `light_clients::progress_revision` of the route's source chain. The subject advances at
+enactment, but the
 old verifier cannot establish progress for the new profile until activation. -/
 def ProgressClient.progressRevision (c : ProgressClient) (height : Nat) : Option Nat :=
   if c.frozen = some false ∧ c.activationHeight ≤ height ∧ 0 < c.revision then
@@ -166,7 +168,8 @@ structure State (P : Type) where
   cutoff : Nat × Nat → Option Nat
   finality : (network proof : Nat) → SourcePoint
   pinned : Nat × Nat → Option SourcePoint
-  /-- Project the verified overlay, including bundled advances. -/
+  /-- Project the verified overlay of the route's source chain, including bundled advances.
+  Routes that share a source chain read the same client, sets and checkpoints. -/
   sourceHead : (network proof : Nat) → Option SourcePoint
   checkpoint : (network proof height : Nat) → Option SourcePoint
   /-- `risk::check_new_exposure` projects executable completion paths, a fresh client
@@ -181,7 +184,8 @@ structure State (P : Type) where
   unlock : Nat → Option Nat
   released : Nat × Nat → Nat
   pendingFace : Nat × Nat → Nat
-  client : Nat → ProgressClient
+  /-- The light client of the route's source chain (`SccpNetworkV1::source_chain`). -/
+  client : (route : Nat) → ProgressClient
   frozenAt : Nat × Nat → Nat
   recon : Nat × Nat → Option Recon
   forgedMints : Nat × Nat × Nat → Bool
@@ -190,7 +194,7 @@ structure State (P : Type) where
   /-- Active fast pauses at the block time. -/
   fastTaira : Nat → Bool
   fastDestination : Nat × Nat → Bool
-  /-- `verify_source_proof` against the accepted light clients. -/
+  /-- `verify_source_proof` of a route against its source chain's accepted light client. -/
   event : (network proof : Nat) → Option Event
   /-- The light-client tables, and what they become when a proof's checkpoints are recorded. -/
   lc : Nat
@@ -215,7 +219,9 @@ inductive Class where
 
 structure Env (P : Type) where
   kernel : Kernel P
-  xor : AssetDefId
+  /-- `sccp_route_asset_definition_id`: the asset a route escrows and pays. Two routes may share
+  one or use different ones; nothing below assumes either. -/
+  asset : (network : Nat) → AssetDefId
   /-- `SCCP_MESSAGES_MAX_PER_BLOCK_V1`. -/
   maxLeaves : Nat
   /-- Canonical payload and message identifier of an outbound record. -/
@@ -291,21 +297,22 @@ def reserveResidual (s : State P) (n r : Nat) : State P :=
 
 /-! ## Escrow positions and the value guard -/
 
-def escrowKey (e : Env P) (t : Route) : AssetKey := ⟨t.escrow, e.xor, .global⟩
+/-- The balance of route `n`'s own asset held by its escrow. -/
+def escrowKey (e : Env P) (n : Nat) (t : Route) : AssetKey := ⟨t.escrow, e.asset n, .global⟩
 
 def liabilities (t : Route) : Nat := t.revs.sum (fun _ r => r.liability)
 
 /-- `Σ liability + stranded`. -/
 def backing (t : Route) : Nat := liabilities t + t.stranded
 
-/-- `escrow_units`: whole Taira units in the `u128` domain. -/
-def units (e : Env P) (l : Ledger) (t : Route) : Option Nat :=
-  let b := l.amount (escrowKey e t)
+/-- `escrow_units`: whole Taira units of the route's asset in the `u128` domain. -/
+def units (e : Env P) (l : Ledger) (n : Nat) (t : Route) : Option Nat :=
+  let b := l.amount (escrowKey e n t)
   if b % unit = 0 ∧ b / unit ≤ u128Max then some (b / unit) else none
 
 /-- `ValueGuard::capture`. -/
 def captured (e : Env P) (l : Ledger) (s : State P) : Bool :=
-  s.routes.all fun x => (units e l x.2).isSome && decide (backing x.2 ≤ u128Max)
+  s.routes.all fun x => (units e l x.1 x.2).isSome && decide (backing x.2 ≤ u128Max)
 
 /-- `ValueGuard::verify`: each route's escrow moved exactly with its backing, and no liability
 grew past its cap. -/
@@ -313,27 +320,27 @@ def balanced (e : Env P) (l : Ledger) (s : State P) (l' : Ledger) (s' : State P)
   captured e l' s' && s.routes.all (fun x => (s'.routes.get x.1).isSome) &&
   s'.routes.all fun x =>
     let b := s.routes.get x.1
-    let esc := (b.bind (units e l)).getD 0
+    let esc := (b.bind (units e l x.1)).getD 0
     let back := (b.map backing).getD 0
-    decide ((units e l' x.2).getD 0 + back = esc + backing x.2) &&
+    decide ((units e l' x.1 x.2).getD 0 + back = esc + backing x.2) &&
     x.2.revs.all fun y =>
       let old := ((b.bind (·.revs.get y.1)).map Rev.liability).getD 0
       decide (y.2.liability ≤ old ∨ y.2.liability ≤ y.2.cap)
 
-/-- A route whose escrow holds exactly its backing. -/
-def covered (e : Env P) (l : Ledger) (t : Route) : Prop := l.amount (escrowKey e t) = backing t * unit
+/-- A route whose escrow holds exactly its backing, in the route's own asset. -/
+def covered (e : Env P) (l : Ledger) (n : Nat) (t : Route) : Prop := l.amount (escrowKey e n t) = backing t * unit
 
 def Solvent (e : Env P) (w : World (State P)) : Prop :=
-  ∀ n t, w.fam.routes.get n = some t → covered e w.ledger t
+  ∀ n t, w.fam.routes.get n = some t → covered e w.ledger n t
 
-theorem units_covered {e : Env P} {l : Ledger} {t : Route} {q : Nat} (h : units e l t = some q) :
-    l.amount (escrowKey e t) = q * unit := by
+theorem units_covered {e : Env P} {l : Ledger} {n : Nat} {t : Route} {q : Nat} (h : units e l n t = some q) :
+    l.amount (escrowKey e n t) = q * unit := by
   unfold units at h
   simp only at h
   split at h
   · rename_i hc
     cases h
-    have := Nat.div_add_mod (l.amount (escrowKey e t)) unit
+    have := Nat.div_add_mod (l.amount (escrowKey e n t)) unit
     rw [hc.1, Nat.add_zero, Nat.mul_comm] at this
     exact this.symm
   · cases h

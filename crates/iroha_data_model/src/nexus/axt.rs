@@ -6,7 +6,7 @@
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     NetworkId, asset::id::AssetDefinitionId, block::BlockHeader, nexus::UniversalAccountId,
-    transaction::signed::TransactionEntrypoint,
+    sumeragi_finality::KeyedStateRoot, transaction::signed::TransactionEntrypoint,
 };
 use iroha_crypto::{Hash, HashOf, PrivateKey, PublicKey, Signature};
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
@@ -1050,10 +1050,10 @@ pub struct AxtFinalizedSpendAnchorV1 {
     pub quorum_certificate_digest: Hash,
     /// Digest of the exact ordered `3f + 1` committee and key lineages.
     pub committee_digest: Hash,
-    /// State root before the anchored transaction set executed.
-    pub pre_state_root: Hash,
-    /// State root after the anchored transaction set executed.
-    pub post_state_root: Hash,
+    /// All 256 certified State bits before the anchored transaction set executed.
+    pub pre_state_root: KeyedStateRoot,
+    /// All 256 certified State bits after the anchored transaction set executed.
+    pub post_state_root: KeyedStateRoot,
     /// Digest of the exact ordered canonical transaction-wire set, computed by
     /// [`axt_ordered_transaction_set_digest_v1`].
     pub transaction_set_digest: Hash,
@@ -1110,7 +1110,16 @@ impl AxtFinalizedSpendAnchorV1 {
             ),
         ];
         for (field, bytes) in bindings {
-            if axt_logical_hash_is_zero(bytes) {
+            // Complete-State roots have no reserved marker bit. Only the exact
+            // all-zero value is absent, including under a keyed commitment profile.
+            let missing = match field {
+                AxtFinalizedSpendAnchorFieldV1::PreStateRoot
+                | AxtFinalizedSpendAnchorFieldV1::PostStateRoot => {
+                    *bytes == [0; KeyedStateRoot::BYTES]
+                }
+                _ => axt_logical_hash_is_zero(bytes),
+            };
+            if missing {
                 return Err(AxtFinalizedSpendAnchorValidationErrorV1::ZeroBinding { field });
             }
         }

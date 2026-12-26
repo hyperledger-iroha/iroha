@@ -943,60 +943,36 @@ impl SettlementInstructionBox {
     /// Stable Norito wire identifier for boxed settlement instructions.
     pub const WIRE_ID: &'static str = "iroha.settlement";
 }
-fn settlement_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_settlement_decode_from_slice {
-    ($ty:ty { $($field:ident : $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = settlement_decode_flags();
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_settlement_decode_from_slice!(DvpIsi {
+super::impl_aos_decode_from_slice!(DvpIsi {
     settlement_id: SettlementId,
     delivery_leg: SettlementLeg,
     payment_leg: SettlementLeg,
     plan: SettlementPlan,
     metadata: Metadata,
 });
-impl_settlement_decode_from_slice!(PvpIsi {
+super::impl_aos_decode_from_slice!(PvpIsi {
     settlement_id: SettlementId,
     primary_leg: SettlementLeg,
     counter_leg: SettlementLeg,
     plan: SettlementPlan,
     metadata: Metadata,
 });
-impl_settlement_decode_from_slice!(SetFxCorridorPolicy {
+super::impl_aos_decode_from_slice!(SetFxCorridorPolicy {
     policy: FxCorridorPolicy,
 });
-impl_settlement_decode_from_slice!(FundFxCorridorEscrow {
+super::impl_aos_decode_from_slice!(FundFxCorridorEscrow {
     policy_id: Name,
     expected_policy_revision: u64,
     destination_asset_definition_id: AssetDefinitionId,
     amount: Quantity,
 });
-impl_settlement_decode_from_slice!(RefundFxCorridorEscrow {
+super::impl_aos_decode_from_slice!(RefundFxCorridorEscrow {
     policy_id: Name,
     expected_policy_revision: u64,
     destination_asset_definition_id: AssetDefinitionId,
     amount: Quantity,
 });
-impl_settlement_decode_from_slice!(SettleFxCorridor {
+super::impl_aos_decode_from_slice!(SettleFxCorridor {
     policy_id: Name,
     expected_policy_revision: u64,
     source_asset_definition_id: AssetDefinitionId,
@@ -1007,55 +983,15 @@ impl_settlement_decode_from_slice!(SettleFxCorridor {
     expected_destination_amount: Quantity,
     oracle_evidence: FxCorridorOracleEvidence,
 });
-impl<'a> norito::core::DecodeFromSlice<'a> for SettlementInstructionBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = settlement_decode_flags();
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Dvp(super::decode_aos_slice_field::<DvpIsi>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::Pvp(super::decode_aos_slice_field::<PvpIsi>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            2 => Self::SetFxCorridorPolicy(super::decode_aos_slice_field::<SetFxCorridorPolicy>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            3 => Self::FundFxCorridorEscrow(super::decode_aos_slice_field::<FundFxCorridorEscrow>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            4 => Self::RefundFxCorridorEscrow(super::decode_aos_slice_field::<
-                RefundFxCorridorEscrow,
-            >(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            5 => Self::SettleFxCorridor(super::decode_aos_slice_field::<SettleFxCorridor>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            6 => Self::Atomic(super::decode_aos_slice_field::<SettleAtomic>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid SettlementInstructionBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
+super::impl_box_decode_from_slice!(SettlementInstructionBox {
+    0 => Dvp(DvpIsi),
+    1 => Pvp(PvpIsi),
+    2 => SetFxCorridorPolicy(SetFxCorridorPolicy),
+    3 => FundFxCorridorEscrow(FundFxCorridorEscrow),
+    4 => RefundFxCorridorEscrow(RefundFxCorridorEscrow),
+    5 => SettleFxCorridor(SettleFxCorridor),
+    6 => Atomic(SettleAtomic),
+});
 #[cfg(test)]
 mod tests {
     use super::*;

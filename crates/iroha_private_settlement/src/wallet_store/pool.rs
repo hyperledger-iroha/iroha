@@ -5,8 +5,8 @@ use iroha_core_privacy::privacy_engines::{
         AtomicPrivateSettlementReceivedNoteV1 as Note, atomic_private_settlement_program_id_v1,
     },
     ivm_private_note::{
-        derive_ivm_private_recipient_id_v1, derive_note_authority_v1,
-        ivm_private_recipient_public_key_v1,
+        IVM_PRIVATE_HYBRID_VIEW_SECRET_BYTES_V1, derive_ivm_private_hybrid_recipient_id_v1,
+        derive_note_authority_v1, ivm_private_hybrid_recipient_public_key_v1,
     },
     proof_managed_accumulator::{
         append_proof_managed_commitments_v1, build_proof_managed_frontier_v1,
@@ -34,8 +34,8 @@ use std::{cmp::Ordering, collections::BTreeMap};
 /// One authorized one-time address. Both secrets must match the same encrypted output.
 /// The caller retains its own backup until the scan or settlement is durable.
 pub struct PrivateSettlementReceiveKey<'a> {
-    /// X25519 viewing secret.
-    pub view: &'a [u8; 32],
+    /// Hybrid viewing secret: the X25519 secret followed by the ML-KEM-768 key-pair seed.
+    pub view: &'a [u8; IVM_PRIVATE_HYBRID_VIEW_SECRET_BYTES_V1],
     /// Private credential matching the output's spending authority.
     pub spending: &'a [u8; 32],
 }
@@ -118,17 +118,32 @@ fn check_tip(
     Ok(())
 }
 
-type Keys = BTreeMap<PrivacyRecipientIdV1, Zeroizing<[[u8; 32]; 2]>>;
+/// Stored receive-key width: the hybrid view secret followed by the spending secret.
+const KEY_PAIR_BYTES: usize = IVM_PRIVATE_HYBRID_VIEW_SECRET_BYTES_V1 + 32;
+
+type KeyPairBytes = [u8; KEY_PAIR_BYTES];
+type Keys = BTreeMap<PrivacyRecipientIdV1, Zeroizing<KeyPairBytes>>;
+
+fn view_of(pair: &KeyPairBytes) -> &[u8; IVM_PRIVATE_HYBRID_VIEW_SECRET_BYTES_V1] {
+    pair.first_chunk()
+        .expect("stored pair starts with the view secret")
+}
+
+fn spending_of(pair: &KeyPairBytes) -> &[u8; 32] {
+    pair.last_chunk()
+        .expect("stored pair ends with the spending secret")
+}
 
 fn receive_keys(keys: &[PrivateSettlementReceiveKey<'_>]) -> Result<Keys, Error> {
     let mut found = Keys::new();
     for key in keys {
-        let view = ivm_private_recipient_public_key_v1(key.view).map_err(|_| Error::Binding)?;
-        let id = derive_ivm_private_recipient_id_v1(view).map_err(|_| Error::Binding)?;
-        if found
-            .insert(id, Zeroizing::new([*key.view, *key.spending]))
-            .is_some()
-        {
+        let view =
+            ivm_private_hybrid_recipient_public_key_v1(key.view).map_err(|_| Error::Binding)?;
+        let id = derive_ivm_private_hybrid_recipient_id_v1(&view).map_err(|_| Error::Binding)?;
+        let mut pair = Zeroizing::new([0; KEY_PAIR_BYTES]);
+        pair[..IVM_PRIVATE_HYBRID_VIEW_SECRET_BYTES_V1].copy_from_slice(key.view);
+        pair[IVM_PRIVATE_HYBRID_VIEW_SECRET_BYTES_V1..].copy_from_slice(key.spending);
+        if found.insert(id, pair).is_some() {
             return Err(Error::Binding);
         }
     }
@@ -306,8 +321,8 @@ impl Pool {
                     self.network,
                     pool.pool_id,
                     output,
-                    &pair[0],
-                    &pair[1],
+                    view_of(&pair),
+                    spending_of(&pair),
                     &path,
                 )?
             {
@@ -613,9 +628,10 @@ impl FilePrivateSettlementWallet {
         }
         let keys = receive_keys(keys)?;
         for (recipient, pair) in &keys {
-            let authority = derive_note_authority_v1(&pair[1]).map_err(|_| Error::Binding)?;
+            let authority =
+                derive_note_authority_v1(spending_of(pair)).map_err(|_| Error::Binding)?;
             if !plain.outputs.iter().any(|out| {
-                derive_ivm_private_recipient_id_v1(out.recipient_view_key)
+                derive_ivm_private_hybrid_recipient_id_v1(&out.recipient_view_key)
                     .ok()
                     .as_ref()
                     == Some(recipient)
@@ -647,7 +663,7 @@ impl FilePrivateSettlementWallet {
 
     fn watched(&self, row: &Reservation, watch: &Watch) -> Result<Keys, Error> {
         let bytes = self.decrypt(row, "outputs", &watch.ciphertext)?;
-        let pairs: Zeroizing<Vec<[[u8; 32]; 2]>> =
+        let pairs: Zeroizing<Vec<KeyPairBytes>> =
             Zeroizing::new(norito::decode_canonical_with_limits(
                 &bytes,
                 norito::canonical_decode_limits(bytes.len()),
@@ -658,8 +674,8 @@ impl FilePrivateSettlementWallet {
         let keys = pairs
             .iter()
             .map(|pair| PrivateSettlementReceiveKey {
-                view: &pair[0],
-                spending: &pair[1],
+                view: view_of(pair),
+                spending: spending_of(pair),
             })
             .collect::<Vec<_>>();
         receive_keys(&keys)

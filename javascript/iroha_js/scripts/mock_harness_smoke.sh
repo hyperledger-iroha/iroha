@@ -13,10 +13,10 @@ SDK="js"
 start_ns=$(date +%s%N)
 pushd "$JS_DIR" >/dev/null
 npm ci --no-audit --prefer-offline
-node --test \
-  test/noritoRpcClient.test.js \
-  test/toriiClient.test.js \
-  test/integrationTorii.test.js
+# One file for each call: Node exits 0 when only some of several files exist.
+node --test test/noritoRpcClient.test.js
+node --test test/toriiClient.test.js
+node --test test/integrationTorii.test.js
 popd >/dev/null
 end_ns=$(date +%s%N)
 

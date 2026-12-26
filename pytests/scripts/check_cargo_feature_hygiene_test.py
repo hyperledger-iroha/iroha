@@ -1545,6 +1545,72 @@ def test_unit_mutation_dependency_is_nonshipping_even_through_an_alias(
             ), (section, errors)
 
 
+RELAY_MANIFEST = ROOT / "tools" / "soranet-relay" / "Cargo.toml"
+
+
+@pytest.mark.parametrize("aggregate", ["default", "runtime"])
+def test_relay_loopback_listener_is_excluded_from_defaults(aggregate: str) -> None:
+    """The relay's test listener opens circuits that its daemon does not serve yet."""
+    document = FEATURE_HYGIENE._load_toml(RELAY_MANIFEST)
+    errors = FEATURE_HYGIENE._check_expected_features(document, RELAY_MANIFEST)
+    assert errors == []
+    document["features"][aggregate].append("loopback-testing")
+    errors = FEATURE_HYGIENE._check_expected_features(document, RELAY_MANIFEST)
+    assert any(
+        "explicit opt-in feature `loopback-testing` is reachable from `default`" in error
+        for error in errors
+    ), errors
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "dependencies",
+        "build-dependencies",
+        "target.'cfg(unix)'.dependencies",
+        "dev-dependencies",
+    ],
+)
+def test_relay_loopback_listener_is_selected_only_by_tests(
+    tmp_path: Path, table: str
+) -> None:
+    _write_fixture(tmp_path)
+    selection = (
+        'relay = { package = "soranet-relay", version = "0.0.0", '
+        'features = ["loopback-testing"] }'
+    )
+    if table == "dependencies":
+        _write_consumer(tmp_path, "", normal_rows=[*_member_rows(), selection])
+    else:
+        _write_consumer(tmp_path, f"[{table}]\n{selection}")
+
+    errors = FEATURE_HYGIENE.check_repository(tmp_path)
+
+    if table == "dev-dependencies":
+        assert errors == []
+        return
+    assert errors == [
+        f"{tmp_path / 'crates' / 'consumer' / 'Cargo.toml'}: package `consumer` "
+        f"[{table.replace(chr(39), '')}] dependency `relay` (package `soranet-relay`) "
+        "selects explicit opt-in feature `loopback-testing` from a non-dev dependency "
+        "declaration"
+    ]
+
+
+def test_rejects_a_forward_of_the_relay_loopback_listener(tmp_path: Path) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        '[features]\ndefault = ["soranet-relay/loopback-testing"]',
+        normal_rows=[*_member_rows(), 'soranet-relay = { version = "0.0.0" }'],
+    )
+
+    errors = _forward_errors(FEATURE_HYGIENE.check_repository(tmp_path))
+
+    assert len(errors) == 1
+    assert "forwards `soranet-relay/loopback-testing`, explicit opt-in feature" in errors[0]
+
+
 def test_model_governance_feature_cannot_return_as_an_alias_or_gate() -> None:
     """Canonical governance is unconditional and has no retired feature alias."""
     document = _guarded_document("iroha_data_model")

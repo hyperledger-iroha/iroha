@@ -314,8 +314,8 @@ class RegisterPipelineTriggerInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RegisterPipelineTriggerInstruction {
-            val triggerId = requireArg(arguments, "trigger")
-            val authority = requireArg(arguments, "authority")
+            val triggerId = arguments.requiredArgument("trigger")
+            val authority = arguments.requiredArgument("authority")
             val filter = PipelineFilter.fromArguments(arguments)
             val instructions = TriggerInstructionUtils.parseInstructions(arguments)
             val metadata = TriggerInstructionUtils.extractMetadata(arguments)
@@ -329,12 +329,6 @@ class RegisterPipelineTriggerInstruction private constructor(
                 metadata = metadata,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

@@ -1143,8 +1143,8 @@ fn activation_evidence_refuses_substituted_coordinates_entries_and_carriers() {
 /// tip: its proof as the harness retains it, and the challenge-bound validator attestation
 /// that `build_attestation` signs over the same tip (both `norito::json` values, compact).
 /// The attestation's driver status is the one a running validator reports at an idle applied
-/// tip; the test chain runs no driver. `scripts/tests/fixtures/native_finality/capture.json`
-/// records the command; script tests read the resulting fixtures, never invented proof bytes.
+/// tip. The test chain runs no driver. Run this ignored test with `--ignored --nocapture`
+/// to collect the JSON. The release test inventory excludes this fixture generator.
 #[test]
 #[ignore = "explicit deterministic fixture capture, not a qualification gate"]
 fn capture_merged_lane_finality_proof_fixture() {

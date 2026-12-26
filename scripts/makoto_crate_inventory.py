@@ -2,6 +2,7 @@
 """Map Iroha Cargo package identities to Kamotsu library work items.
 
 Requires Python 3.11+, the repository's Cargo toolchain and its fetched dependencies.
+No environment variables are required.
 Run with --write to regenerate specs/makoto_crate_inventory.tsv. The default checks
 the checked-in table. Uses locked, offline metadata across all features and targets,
 without compiling. Experimental lock graphs come directly from their committed locks;
@@ -24,6 +25,8 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter, defaultdict, deque
+from functools import cache
+from operator import itemgetter
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -35,6 +38,7 @@ FIELDS = (
     "workspace", "scope", "cargo_target_kinds", "direct_kinds", "direct_workspace_users",
     "declared_requirements", "kamotsu_package", "evidence", "status",
 )
+row_identity = itemgetter("crate", "version", "source")
 
 
 def cargo_metadata(root):
@@ -112,7 +116,7 @@ def coverage_index(overrides):
             raise ValueError(f"unknown coverage status: {row['status']}")
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", row["package"]):
             raise ValueError(f"invalid Kamotsu package: {row['package']}")
-        key = (row["crate"], row["version"], row["source"])
+        key = row_identity(row)
         if key in result:
             raise ValueError(f"duplicate coverage for {key}")
         result[key] = row
@@ -182,7 +186,7 @@ def render_rows(rows, overrides):
     seen = set()
     claimed = {}
     for row in rows:
-        identity = row["crate"], row["version"], row["source"]
+        identity = row_identity(row)
         seen.add(identity)
         if row["scope"] == "excluded":
             reason = ("Retained upstream Vega sources and fixtures used for conformance"
@@ -206,7 +210,7 @@ def render_rows(rows, overrides):
     output = io.StringIO()
     writer = csv.DictWriter(output, FIELDS, delimiter="\t", lineterminator="\n")
     writer.writeheader()
-    writer.writerows(sorted(rows, key=lambda r: (r["cargo_root"], r["crate"], r["version"], r["source"])))
+    writer.writerows(sorted(rows, key=lambda r: (r["cargo_root"], row_identity(r))))
     return output.getvalue()
 
 
@@ -259,14 +263,15 @@ def local_package(path, manifest, workspace_version):
                 targets=[{"kind": sorted(targets)}])
 
 
-def historical_metadata(directory, lock, locals_by_key):
+def historical_metadata(directory, lock, locals_by_key, read_manifest=read_toml):
     # Experimental locks can name a graph older than today's manifests. The lock
     # gives exact direct edges but does not distinguish dev, build or target kinds.
-    manifest = read_toml(directory / "Cargo.toml")
+    manifest = read_manifest(directory / "Cargo.toml")
     if manifest.get("workspace", {}).get("members") or "package" not in manifest:
         raise ValueError(f"experimental workspace membership must be mapped explicitly: {directory}")
     packages = []
     by_name = defaultdict(list)
+    members = []
     for record in lock["package"]:
         name, version, source = record["name"], record["version"], record.get("source")
         if source is None:
@@ -277,13 +282,13 @@ def historical_metadata(directory, lock, locals_by_key):
         else:
             p = dict(name=name, version=version, source=source, targets=[])
         p["id"] = (name, version, source)
+        if source is None and Path(p["manifest_path"]).parent == directory:
+            members.append((p["id"], record))
         packages.append(p)
         by_name[name].append(p)
-    members = [p for p in packages if p["source"] is None and Path(p["manifest_path"]).parent == directory]
     if len(members) != 1:
         raise ValueError(f"experimental lock must contain its package at {directory}")
-    member_id = members[0]["id"]
-    member_record = next(p for p in lock["package"] if (p["name"], p["version"], p.get("source")) == member_id)
+    member_id, member_record = members[0]
     edges = [dict(pkg=lock_dependency(dep, by_name), dep_kinds=[dict(kind="locked-unspecified")])
              for dep in member_record.get("dependencies", [])]
     return dict(packages=packages, workspace_members=[member_id], resolve={"nodes": [dict(id=member_id, deps=edges)]})
@@ -317,7 +322,10 @@ def manifest_context(relative, manifest):
 
 
 def repository_rows(root, tracked, root_meta=None):
-    root_manifest = read_toml(root / "Cargo.toml")
+    # Reuse manifests while resolving locks, but never across inventory runs.
+    read_manifest = cache(read_toml)
+    root_manifest = read_manifest(root / "Cargo.toml")
+    workspace_version = root_manifest.get("workspace", {}).get("package", {}).get("version")
     if root_meta is None:
         root_meta = cargo_metadata(root)
     local_index = defaultdict(dict)
@@ -325,11 +333,11 @@ def repository_rows(root, tracked, root_meta=None):
     for path in sorted(tracked):
         if path.name != "Cargo.toml":
             continue
-        manifest = read_toml(path)
+        manifest = read_manifest(path)
         if "package" not in manifest:
             continue
-        manifests[path] = manifest
-        pkg = local_package(path, manifest, root_manifest.get("workspace", {}).get("package", {}).get("version"))
+        pkg = local_package(path, manifest, workspace_version)
+        manifests[path] = manifest, pkg
         local_index[pkg["name"], pkg["version"]][path] = pkg
     for pkg in root_meta["packages"]:
         if pkg["source"] is None:
@@ -340,11 +348,12 @@ def repository_rows(root, tracked, root_meta=None):
         directory = lock_path.parent
         relative = directory.relative_to(root)
         lock = read_toml(lock_path)
+        manifest_path = directory / "Cargo.toml"
         if directory == root:
             context, resolution, metadata = "root", "cargo-metadata", root_meta
         elif relative.parts[0] == "experiments":
             context, resolution = "experiment", "committed-lock"
-            metadata = historical_metadata(directory, lock, local_index)
+            metadata = historical_metadata(directory, lock, local_index, read_manifest)
         else:
             context = "standalone-tool" if relative.parts[0] in {"scripts", "tools"} else "standalone-workspace"
             resolution = "cargo-metadata"
@@ -352,16 +361,15 @@ def repository_rows(root, tracked, root_meta=None):
         if metadata.get("workspace_root") and Path(metadata["workspace_root"]) != directory:
             raise ValueError(f"Cargo resolved {directory} to another workspace")
         rows.extend(package_rows(root, directory, context, resolution, metadata, lock,
-                                 read_toml(directory / "Cargo.toml")))
+                                 read_manifest(manifest_path)))
     covered_paths = {root / r["source"].removeprefix("path:") / "Cargo.toml"
                      for r in rows if r["source"].startswith("path:")}
-    for path, manifest in manifests.items():
+    for path, (manifest, package) in manifests.items():
         if path in covered_paths:
             continue
         directory = path.parent
         relative = directory.relative_to(root)
         context = manifest_context(relative, manifest)
-        package = local_package(path, manifest, root_manifest.get("workspace", {}).get("package", {}).get("version"))
         source = path_source(directory, root)
         excluded = context in {"vendored-example", "vendored-reference"}
         rows.append(dict(
@@ -396,9 +404,7 @@ def consumer_report(root, metadata, rows, consumer):
         p["id"]: (p["name"], p["version"], local_or_remote_source(p, root))
         for p in metadata["packages"]
     }
-    records = {
-        (r["crate"], r["version"], r["source"]): r for r in rows if r["cargo_root"] == "."
-    }
+    records = {row_identity(row): row for row in rows if row["cargo_root"] == "."}
     roots = [i for i in metadata["workspace_members"] if identities[i][0] == consumer]
     if len(roots) != 1:
         raise ValueError(f"expected one root workspace member named {consumer!r}")
@@ -409,7 +415,14 @@ def consumer_report(root, metadata, rows, consumer):
         }, key=identities.get)
         for node in metadata["resolve"]["nodes"]
     }
-    paths = {roots[0]: [roots[0]]}
+
+    def label(package_id):
+        name, version, source = identities[package_id]
+        return f"{name}@{version} ({source})"
+
+    # Breadth-first discovery fixes the shortest path. Reuse its rendered prefix
+    # for each child instead of rebuilding every ancestor's label.
+    paths = {roots[0]: label(roots[0])}
     queue = deque(roots)
     report = []
     while queue:
@@ -420,11 +433,9 @@ def consumer_report(root, metadata, rows, consumer):
         for child in edges[current]:
             unfinished += records[identities[child]]["status"] != "implemented"
             if child not in paths:
-                paths[child] = paths[current] + [child]
+                paths[child] = f"{paths[current]} -> {label(child)}"
                 queue.append(child)
-        path = " -> ".join(f"{name}@{version} ({source})" for name, version, source in
-                           (identities[node] for node in paths[current]))
-        report.append((unfinished, *identity, row["status"], row["kamotsu_package"], path))
+        report.append((unfinished, *identity, row["status"], row["kamotsu_package"], paths[current]))
     output = io.StringIO()
     writer = csv.writer(output, delimiter="\t", lineterminator="\n")
     writer.writerow(("unfinished_direct", "crate", "version", "source", "status", "kamotsu_package", "path"))
@@ -434,7 +445,7 @@ def consumer_report(root, metadata, rows, consumer):
 
 def coverage_summary(rows):
     """Count each crate/version/source once even when several lockfiles use it."""
-    identities = {(r["crate"], r["version"], r["source"]): r["status"] for r in rows}
+    identities = {row_identity(row): row["status"] for row in rows}
     counts = Counter(identities.values())
     packages = {r["kamotsu_package"] for r in rows if r["status"] in {"partial", "implemented"}}
     return (
@@ -471,8 +482,10 @@ def main(argv=None):
         if args.needed_by:
             sys.stdout.write(consumer_report(ROOT, metadata, rows, args.needed_by))
             return 0
-        for directory in sorted({r["cargo_root"] for r in rows if r["resolution"] != "manifest-only"}):
-            print(f"{directory}/Cargo.lock: {sum(r['cargo_root'] == directory for r in rows)} packages")
+        counts = Counter(row["cargo_root"] for row in rows)
+        locked = {row["cargo_root"] for row in rows if row["resolution"] != "manifest-only"}
+        for directory in sorted(locked):
+            print(f"{directory}/Cargo.lock: {counts[directory]} packages")
         print(f"{INVENTORY}: {len(rows)} package/context records")
         print(coverage_summary(rows))
         return 0

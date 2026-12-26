@@ -6,7 +6,7 @@ use crate::smartcontracts::isi::sccp::{
     light_clients::{WorldLightClientView, is_usable},
     read::{coalition, views},
 };
-use iroha_data_model::sccp::{light_client::SccpLightClientV1, registry::SCCP_ROUTE_NETWORKS_V1};
+use iroha_data_model::sccp::{light_client::SccpLightClientV1, registry::SCCP_SOURCE_CHAINS_V1};
 use iroha_sccp::{
     api,
     light_client::{profile::SccpLcProfileCatalogV1, state::is_permanent_checkpoint},
@@ -22,13 +22,13 @@ pub fn clients(
 ) -> Result<SccpNativeDataV1<Vec<SccpLightClientV1>>> {
     deadline_check(control)?;
     let charge =
-        budget.try_reserve_bytes(SCCP_ROUTE_NETWORKS_V1.len() * size_of::<SccpLightClientV1>())?;
+        budget.try_reserve_bytes(SCCP_SOURCE_CHAINS_V1.len() * size_of::<SccpLightClientV1>())?;
     let mut data = Vec::new();
-    data.try_reserve_exact(SCCP_ROUTE_NETWORKS_V1.len())
+    data.try_reserve_exact(SCCP_SOURCE_CHAINS_V1.len())
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
     for (_, client) in store::light_clients::iter(view.world()) {
         deadline_check(control)?;
-        if data.len() == SCCP_ROUTE_NETWORKS_V1.len() {
+        if data.len() == SCCP_SOURCE_CHAINS_V1.len() {
             return Err(SccpNativeReadError::Invalid(
                 "external light-client cardinality",
             ));

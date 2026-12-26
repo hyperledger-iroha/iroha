@@ -1970,7 +1970,7 @@ mod tests {
     impl rand::TryCryptoRng for TestRng {}
     fn valid_config() -> BootleLanternIssuanceRuntimeConfigV1 {
         BootleLanternIssuanceRuntimeConfigV1 {
-            state_dir: PathBuf::from("/var/lib/iroha/privacy-bootle-lantern"),
+            state_dir: std::env::temp_dir().join("privacy-bootle-lantern"),
             max_inflight: 2,
             issuer_id: PrivacyIssuerIdV1::new(raw(1)),
             policy_id: PrivacyPolicyIdV1::new(raw(2)),

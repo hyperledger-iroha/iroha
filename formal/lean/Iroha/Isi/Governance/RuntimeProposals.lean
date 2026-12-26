@@ -264,7 +264,7 @@ inductive Action where
   | registerRoute (word payload : Nat)
   | releaseStranded (payload : Nat)
   | changeClient (network payload : Nat)
-  | attestProgress (network payload : Nat)
+  | attestProgress (route payload : Nat)
   | updateTables (payload : Nat)
   deriving DecidableEq
 
@@ -298,6 +298,8 @@ structure Env where
   /-- Action-specific static field checks and canonical integer bounds within their payloads. -/
   validPayload : Input → Bool
   subject : Action → Nat
+  /-- `SccpNetworkV1::source_chain`: the network whose light client authenticates a route. -/
+  sourceChain : (route : Nat) → Nat
   fingerprint : Input → Nat
   operatorCertificate : AccountId → Nat → Nat → Nat
   timestampMs : Nat
@@ -314,11 +316,12 @@ def words (i : Input) : List Nat := i.actions.filterMap fun
   | _ => none
 
 /-- `mixed_client_progress`: revisions advance after the entire batch, so either
-ordering of an attestation and a change to its own client is inadmissible. -/
-def mixedClientProgress (i : Input) : Bool :=
+ordering of an attestation and a change to the client of its route's source chain is
+inadmissible. Several routes can share that client. -/
+def mixedClientProgress (e : Env) (i : Input) : Bool :=
   i.actions.any fun
     | .attestProgress n _ => i.actions.any fun
-      | .changeClient m _ => m == n
+      | .changeClient m _ => m == e.sourceChain n
       | _ => false
     | _ => false
 
@@ -350,7 +353,7 @@ def runActions (e : Env) (b : Binding) :
     return (last, finalLedger, ops ++ later)
 
 /-- Preflight compares every base head and rejects any previously used destination word
-and any attestation batched with changes to the verifier for the same network.
+and any attestation batched with changes to the verifier for the same source chain.
 Enactment checks the native cause and escrow balance, applies actions in order and increments
 each distinct subject exactly once. Static validation binds the canonical base keys to the
 action subjects before preflight reads the live revision of each key. -/
@@ -359,7 +362,7 @@ def prepare (e : Env) (a : AccountId) (i : Input) (w : World (State R)) :
   let s := w.fam.sccp
   unless staticValid e i w.fam.network do throw .malformed
   unless i.bases.all (fun p => s.revision p.1 == p.2) && !(words i).any s.wordUsed &&
-      !mixedClientProgress i do throw .policy
+      !mixedClientProgress e i do throw .policy
   let proposal := e.fingerprint i
   let cert := e.operatorCertificate a w.fam.height proposal
   if cert == 0 || proposal == 0 then throw .verification
@@ -429,9 +432,9 @@ theorem authority {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok
   simpa [selected] using ((ok_iff ..).1 h).1
 
 theorem separate_progress {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok ((), w')) :
-    mixedClientProgress i = false := by
+    mixedClientProgress e i = false := by
   obtain ⟨_, _, _, _, hp, _⟩ := (ok_iff ..).1 h
-  cases hm : mixedClientProgress i with
+  cases hm : mixedClientProgress e i with
   | false => rfl
   | true =>
     cases hs : staticValid e i w.fam.network <;> simp [prepare, hs, hm] at hp <;> cases hp
@@ -485,6 +488,7 @@ isi "iroha.instruction.v1::governance::ProposeSccpRouteGovernance" where
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn enact_as_operator(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(super) fn preflight_rejection_in(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn mixed_client_progress(",
+    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn source_chain(self)",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn enact_as(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn apply_action(",
     "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::fn verify(",

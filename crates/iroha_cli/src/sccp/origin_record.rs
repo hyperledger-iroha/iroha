@@ -40,7 +40,7 @@ impl AuthenticatedOrigin {
         let risk = self.verify_risk(network, revision, risk)?;
         self.verify_light_client(network, light_client)?;
         ensure!(!light_client.is_frozen(), "rotation light client is frozen");
-        let subject = SccpGovernanceSubjectV1::LightClient(network);
+        let subject = SccpGovernanceSubjectV1::LightClient(network.source_chain());
         let mut matches = revisions.iter().filter(|row| row.subject == subject);
         let candidate = matches
             .next()
@@ -101,6 +101,11 @@ impl AuthenticatedOrigin {
         )
     }
 
+    /// Block time of the certified cut.
+    pub(crate) fn cut_time_ms(&self) -> u64 {
+        self.world.block_time_ms()
+    }
+
     pub(crate) fn source_verification_time_ms(&self, wall_time_ms: u64) -> u64 {
         self.world.block_time_ms().max(wall_time_ms)
     }
@@ -110,6 +115,7 @@ impl AuthenticatedOrigin {
         network: SccpNetworkV1,
         set: &iroha::data_model::sccp::light_client::SccpLcConsensusSetV1,
     ) -> Result<()> {
+        let network = network.source_chain();
         self.world.verify_table_value(
             "world.sccp_light_client_sets",
             &(network, set.set_id),
@@ -123,6 +129,7 @@ impl AuthenticatedOrigin {
         network: SccpNetworkV1,
         client: &iroha::data_model::sccp::light_client::SccpLightClientV1,
     ) -> Result<()> {
+        let network = network.source_chain();
         ensure!(
             client.params.network == network,
             "light client names a different network"
@@ -137,6 +144,7 @@ impl AuthenticatedOrigin {
         network: SccpNetworkV1,
         checkpoint: &iroha::data_model::sccp::light_client::SccpLcCheckpointV1,
     ) -> Result<()> {
+        let network = network.source_chain();
         self.world.verify_table_value(
             "world.sccp_light_client_checkpoints",
             &(network, checkpoint.data.source_height),
@@ -151,6 +159,7 @@ impl AuthenticatedOrigin {
         client: &iroha::data_model::sccp::light_client::SccpLightClientV1,
         newest_set: &iroha::data_model::sccp::light_client::SccpLcConsensusSetV1,
     ) -> Result<u64> {
+        let network = network.source_chain();
         ensure!(
             client.params.network == network && client.head.latest_set_id == newest_set.set_id,
             "burn light client and signing set name different original identities"

@@ -126,7 +126,7 @@ fn dynamic_interface_cannot_claim_a_native_registry_wire() {
     else {
         unreachable!()
     };
-    implementation.entrypoint = EntrypointV1::Instructions(vec![interface_id]);
+    implementation.entrypoint = EntrypointV1::Instructions(vec![interface_id].into());
     let implementation_id = install(
         &mut original,
         DefinitionDescriptorV1::Implementation(implementation),

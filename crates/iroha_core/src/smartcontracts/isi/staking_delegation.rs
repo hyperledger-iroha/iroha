@@ -1,7 +1,7 @@
 //! Nomination admission, liability and owner-directed refunds.
 
 use super::*;
-use iroha_data_model::nexus::DelegationTerms;
+use iroha_data_model::nexus::DelegationContract;
 
 fn invalid(message: &'static str) -> Error {
     Error::InvariantViolation(message.into())
@@ -43,8 +43,8 @@ pub(super) fn check_new_share_capacity(
 
 pub(super) fn registered_terms(
     validator: &PublicLaneValidatorRecord,
-) -> Result<DelegationTerms, Error> {
-    DelegationTerms::read(&validator.metadata)
+) -> Result<DelegationContract, Error> {
+    DelegationContract::read(&validator.metadata)
         .map_err(invalid)?
         .ok_or_else(|| invalid("validator has not opted into delegation"))
 }
@@ -57,7 +57,7 @@ pub(super) fn admit(
     consent: &Metadata,
 ) -> Result<(), Attempt<Error>> {
     let terms = registered_terms(validator)?;
-    if DelegationTerms::read(consent).map_err(invalid)? != Some(terms) {
+    if DelegationContract::read(consent).map_err(invalid)? != Some(terms) {
         return Err(invalid("nomination must sign the validator's exact delegation terms").into());
     }
     check_capacity(world, validator, amount, terms)
@@ -68,8 +68,13 @@ pub(super) fn check_capacity(
     world: &impl WorldReadOnly,
     validator: &PublicLaneValidatorRecord,
     amount: &Quantity,
-    terms: DelegationTerms,
+    terms: DelegationContract,
 ) -> Result<(), Attempt<Error>> {
+    // The retained contract, not the current registration policy, determines
+    // whether a top-up needs the validator's custody and pending self stake.
+    if terms.limit_xor_minor.is_none() {
+        return Ok(());
+    }
     let key = (validator.lane_id, validator.validator.clone());
     let (_, custody) = world
         .public_lane_stake_custody()

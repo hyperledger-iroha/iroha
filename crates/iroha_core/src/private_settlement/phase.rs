@@ -42,7 +42,7 @@ use crate::{
         private_swap_execution::{PricedCommitteeViewV1, ViewPrivateSwapLedgerV1},
     },
 };
-use iroha_crypto::{Algorithm, Hash, KeyPair};
+use iroha_crypto::{Hash, KeyPair};
 use iroha_data_model::nexus::{
     AtomicPrivateSettlementV1, PricedBundleIdV1, PricedBundleStateV1, PricedPhaseVoteV1,
     PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1,
@@ -77,13 +77,17 @@ impl fmt::Debug for PrivateSettlementPhaseSignerV1 {
 }
 
 impl PrivateSettlementPhaseSignerV1 {
-    /// Retain one node-owned BLS-normal key behind the bounded capability.
+    /// Retain one node-owned committee key behind the bounded capability.
+    ///
+    /// The key votes in its own suite: BLS-normal, or deterministic ML-DSA-65.
     ///
     /// # Errors
     ///
-    /// Rejects a non-BLS-normal key.
+    /// Rejects a key outside the committee suites.
     pub fn new(key_pair: KeyPair) -> Result<Self, PrivateSettlementPhaseErrorV1> {
-        if key_pair.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal) {
+        if iroha_data_model::nexus::PrivateSettlementCommitteeSuiteV1::of_key(key_pair.public_key())
+            .is_none()
+        {
             return Err(PrivateSettlementPhaseErrorV1);
         }
         let peer_id = PeerId::from(key_pair.public_key().clone());
@@ -552,21 +556,29 @@ impl PrivateSettlementPhaseSignerV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_crypto::Algorithm;
 
     #[test]
-    fn bounded_phase_signer_accepts_only_bls_and_redacts_key_material() {
-        let non_bls = KeyPair::from_seed(vec![0x41; 32], Algorithm::Ed25519);
-        assert!(matches!(
-            PrivateSettlementPhaseSignerV1::new(non_bls),
-            Err(PrivateSettlementPhaseErrorV1)
-        ));
+    fn bounded_phase_signer_accepts_committee_suites_and_redacts_key_material() {
+        for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa87] {
+            let other = KeyPair::from_seed(vec![0x41; 32], algorithm);
+            assert!(
+                matches!(
+                    PrivateSettlementPhaseSignerV1::new(other),
+                    Err(PrivateSettlementPhaseErrorV1)
+                ),
+                "{algorithm:?}"
+            );
+        }
 
-        let bls = KeyPair::from_seed(vec![0x42; 32], Algorithm::BlsNormal);
-        let peer_id = PeerId::from(bls.public_key().clone());
-        let signer = PrivateSettlementPhaseSignerV1::new(bls).expect("BLS signer");
-        assert_eq!(signer.peer_id(), &peer_id);
-        let debug = format!("{signer:?}");
-        assert!(debug.contains("peer_id"));
-        assert!(!debug.contains("private_key"));
+        for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+            let key = KeyPair::from_seed(vec![0x42; 32], algorithm);
+            let peer_id = PeerId::from(key.public_key().clone());
+            let signer = PrivateSettlementPhaseSignerV1::new(key).expect("committee signer");
+            assert_eq!(signer.peer_id(), &peer_id);
+            let debug = format!("{signer:?}");
+            assert!(debug.contains("peer_id"));
+            assert!(!debug.contains("private_key"));
+        }
     }
 }

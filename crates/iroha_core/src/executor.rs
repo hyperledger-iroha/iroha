@@ -92,6 +92,7 @@ use norito::{
     json::{self, JsonDeserialize as JsonDeserializeTrait, JsonSerialize as JsonSerializeTrait},
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
@@ -106,12 +107,16 @@ mod executable_source;
 mod execution_fee;
 mod fee_sponsor_multisig;
 mod generic_carrier;
+pub mod kotodama_settlement;
+#[cfg(test)]
+mod private_sponsor_tests;
 mod settlement_replay;
 /// Test-only observations of the original signed executor input.
 #[cfg(test)]
 pub(crate) mod signed_source_observation;
 pub(crate) use settlement_replay::reject_committed_direct_payment;
 pub(crate) mod root_fees;
+pub use root_fees::private_sponsorship_enabled;
 /// Authenticated root scope for native and contract-generated instruction effects.
 pub(crate) mod root_scope;
 pub(crate) use execution_fee::{
@@ -2032,26 +2037,27 @@ fn ensure_contract_code_management_permission_lifecycle(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
     permission: &Permission,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let is_genesis = is_initial_genesis_context(state_transaction);
     match permission.name() {
         "CanGrantSmartContractCodeManagement" => {
             executor_permission::smart_contract::CanGrantSmartContractCodeManagement::try_from(
                 permission,
             )
-            .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if is_genesis {
                 Ok(())
             } else {
                 Err(ValidationFail::NotPermitted(
                     "CanGrantSmartContractCodeManagement is only granted or revoked in genesis"
                         .to_owned(),
-                ))
+                )
+                .into())
             }
         }
         "CanManageSmartContractCode" => {
             executor_permission::smart_contract::CanManageSmartContractCode::try_from(permission)
-                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+                .map_err(|error| permission_payload_attempt_error(permission, error))?;
             let manager: Permission =
                 executor_permission::smart_contract::CanGrantSmartContractCodeManagement.into();
             if is_genesis
@@ -2061,7 +2067,7 @@ fn ensure_contract_code_management_permission_lifecycle(
             } else {
                 Err(ValidationFail::NotPermitted(
                     "granting or revoking CanManageSmartContractCode requires CanGrantSmartContractCodeManagement".to_owned(),
-                ))
+                ).into())
             }
         }
         _ => Ok(()),
@@ -2071,7 +2077,7 @@ fn ensure_contract_deployment_permission_mutation_allowed(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
     instruction: &InstructionBox,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let validate = |permission: &Permission| {
         ensure_contract_code_management_permission_lifecycle(
             state_transaction,
@@ -2109,7 +2115,7 @@ fn ensure_contract_entrypoint_authorization_mutation_allowed(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
     instruction: &InstructionBox,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let validate = |permission: &Permission| {
         if permission.name() == "CanUseContractPermission" {
             return if contract_permission_delegation_allowed(
@@ -2119,7 +2125,7 @@ fn ensure_contract_entrypoint_authorization_mutation_allowed(
             )? {
                 Ok(())
             } else {
-                Err(ValidationFail::NotPermitted("only an exact holder or the current account lifecycle owner may grant or revoke a declared instance permission".to_owned()))
+                Err(ValidationFail::NotPermitted("only an exact holder or the current account lifecycle owner may grant or revoke a declared instance permission".to_owned()).into())
             };
         }
         if permission.name() != "CanInvokeContractEntrypoint" {
@@ -2134,7 +2140,7 @@ fn ensure_contract_entrypoint_authorization_mutation_allowed(
         }
         Err(ValidationFail::NotPermitted(
             "only genesis, an exact holder, a smart-contract code manager, or the current account lifecycle owner may grant or revoke an exact contract entrypoint permission".to_owned(),
-        ))
+        ).into())
     };
     if let Some(register) = extract_register_role(instruction) {
         for permission in register.object().inner().permissions() {
@@ -2163,7 +2169,7 @@ fn ensure_contract_runtime_permission_mutation_allowed(
     authority: &AccountId,
     instruction: &InstructionBox,
     contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let Some(context) = contract_runtime_context else {
         return Ok(());
     };
@@ -2181,7 +2187,7 @@ fn ensure_contract_runtime_permission_mutation_allowed(
         return Err(ValidationFail::NotPermitted(
             "deployed contracts may not register, unregister, or mutate role membership or role permissions"
                 .to_owned(),
-        ));
+        ).into());
     }
     let Some(PermissionOrRoleMutation::AccountPermission { permission, .. }) = mutation else {
         return Ok(());
@@ -2192,15 +2198,17 @@ fn ensure_contract_runtime_permission_mutation_allowed(
         return Err(ValidationFail::NotPermitted(
             "deployed contract permission mutation must be bound to its immutable subject and address"
                 .to_owned(),
-        ));
+        ).into());
     }
-    if let Ok(scoped) =
-        executor_permission::smart_contract::CanUseContractPermission::try_from(permission)
+    if let Some(scoped) = permission_token_attempt::<
+        executor_permission::smart_contract::CanUseContractPermission,
+    >(permission)?
     {
         if scoped.contract == context.contract_address {
             return Ok(());
         }
-    } else if let Ok(transfer) = executor_permission::asset::CanTransferAsset::try_from(permission)
+    } else if let Some(transfer) =
+        permission_token_attempt::<executor_permission::asset::CanTransferAsset>(permission)?
     {
         // A contract can delegate custody of one exact balance that it owns.
         // Possessing a caller's transfer token never permits redelegating it.
@@ -2211,13 +2219,17 @@ fn ensure_contract_runtime_permission_mutation_allowed(
             return Ok(());
         }
     }
-    let trigger = executor_permission::trigger::CanModifyTriggerMetadata::try_from(permission)
-        .map(|token| token.trigger)
-        .or_else(|_| {
-            executor_permission::trigger::CanExecuteTrigger::try_from(permission)
+    let trigger = match permission_token_attempt::<
+        executor_permission::trigger::CanModifyTriggerMetadata,
+    >(permission)?
+    {
+        Some(token) => Some(token.trigger),
+        None => {
+            permission_token_attempt::<executor_permission::trigger::CanExecuteTrigger>(permission)?
                 .map(|token| token.trigger)
-        });
-    if let Ok(trigger) = trigger {
+        }
+    };
+    if let Some(trigger) = trigger {
         if valid_contract_runtime_subject(world, authority, Some(context))
             && crate::smartcontracts::isi::triggers::isi::trigger_belongs_to(
                 world, &trigger, authority,
@@ -2229,7 +2241,7 @@ fn ensure_contract_runtime_permission_mutation_allowed(
     Err(ValidationFail::NotPermitted(
         "deployed contracts may grant or revoke only exact own-instance CanUseContractPermission, own-source CanTransferAsset, or own-trigger CanModifyTriggerMetadata/CanExecuteTrigger tokens"
             .to_owned(),
-    ))
+    ).into())
 }
 fn parse_account_id_literal(
     world: &impl WorldReadOnly,
@@ -2772,6 +2784,47 @@ mod ironwood_classifier_tests {
     }
 }
 
+/// The settlement wire is a family. Only a sole, payer-owned atomic payment
+/// can match a private asset-specific allow. Escrows and multi-leg settlement
+/// have independent obligations and never inherit this permission.
+fn private_payment_sponsor_asset(
+    world: &impl WorldReadOnly,
+    payload: &TransactionPayload,
+) -> Option<AssetDefinitionId> {
+    use iroha_data_model::{
+        isi::{SettleAtomic, SettlementInstructionBox},
+        transaction::TransactionDomain,
+    };
+    let Executable::Instructions(body) = &payload.instructions else {
+        return None;
+    };
+    let [instruction] = body.as_ref() else {
+        return None;
+    };
+    let any = instruction.as_any();
+    let payment = if let Some(SettlementInstructionBox::Atomic(payment)) =
+        any.downcast_ref::<SettlementInstructionBox>()
+    {
+        payment
+    } else {
+        any.downcast_ref::<SettleAtomic>()?
+    };
+    let [movement] = payment.movements().as_slice() else {
+        return None;
+    };
+    let root = &world.runtime_child_admin_state().as_ref()?.root;
+    if !payment.escrows().as_slice().is_empty()
+        || payment.network_id() != &root.network
+        || payload.domain != TransactionDomain::Network(root.network)
+        || payment.settlement_id().owner() != &payload.authority
+        || movement.source.account() != &payload.authority
+        || movement.source.scope() != &AssetBalanceScope::Dataspace(root.dataspace)
+    {
+        return None;
+    }
+    Some(movement.source.definition().clone())
+}
+
 fn validate_fee_sponsor_rules(
     world: &impl WorldReadOnly,
     revision: &FeeSponsorProgramRevision,
@@ -2779,7 +2832,67 @@ fn validate_fee_sponsor_rules(
     payload: &TransactionPayload,
     context: fee_sponsor_multisig::RuleContext,
 ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>> {
-    let operations = fee_sponsor_operations(&payload.instructions, world.runtime_selection())?;
+    let mut operations = fee_sponsor_operations(&payload.instructions, world.runtime_selection())?;
+    if private_sponsorship_enabled(world) {
+        let deny = || {
+            NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::OperationNotAllowed,
+                "private sponsorship requires a current local payment asset and direct payer",
+            )
+        };
+        let root = &world
+            .runtime_child_admin_state()
+            .as_ref()
+            .ok_or_else(deny)?
+            .root;
+        if let [
+            FeeSponsorOperation::NativeInstruction {
+                wire_id,
+                asset_definition_id,
+            },
+        ] = operations.as_mut_slice()
+            && wire_id.as_str() == iroha_data_model::isi::SettlementInstructionBox::WIRE_ID
+        {
+            *asset_definition_id = private_payment_sponsor_asset(world, payload);
+        }
+        for (index, op) in operations.iter().enumerate() {
+            let FeeSponsorOperation::NativeInstruction {
+                wire_id,
+                asset_definition_id: Some(id),
+            } = op
+            else {
+                continue;
+            };
+            if !crate::runtime::catalog::private_sponsorship::local_asset(world, id, root.dataspace)
+            {
+                return Err(deny().into());
+            }
+            if wire_id.as_str() == TransferBox::WIRE_ID {
+                let instruction = match &payload.instructions {
+                    Executable::Instructions(body) => body.get(index),
+                    Executable::Batch(body) => match body.get(index) {
+                        Some(ExecutableBatchItem::Instruction(isi)) => Some(isi),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+                .ok_or_else(deny)?;
+                let any = instruction.as_any();
+                let transfer =
+                    if let Some(TransferBox::Asset(t)) = any.downcast_ref::<TransferBox>() {
+                        t
+                    } else {
+                        any.downcast_ref::<Transfer<Asset, Quantity, Account>>()
+                            .ok_or_else(deny)?
+                    };
+                if transfer.source.account() != beneficiary
+                    || transfer.source.scope() != &AssetBalanceScope::Dataspace(root.dataspace)
+                {
+                    return Err(deny().into());
+                }
+            }
+        }
+    }
     if operations.is_empty() {
         return Err(NexusFeeAdmissionError::sponsor(
             FeeRejectionCode::OperationNotAllowed,
@@ -2843,6 +2956,49 @@ fn resolve_fee_sponsor_program(
     ResolvedSponsorProgram,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
+    let default =
+        route_dataspace_id.and_then(|id| nexus.dataspace_fee_sponsor_program_ids.get(&id));
+    resolve_fee_sponsor_at_height(
+        world,
+        default,
+        (program_id, signed_revision),
+        beneficiary,
+        payload,
+        block_height,
+        context,
+    )
+}
+
+fn resolve_fee_sponsor_at_height(
+    world: &impl WorldReadOnly,
+    route_default: Option<&FeeSponsorProgramId>,
+    (program_id, signed_revision): (&FeeSponsorProgramId, u64),
+    beneficiary: &AccountId,
+    payload: &TransactionPayload,
+    block_height: u64,
+    context: fee_sponsor_multisig::RuleContext,
+) -> Result<
+    ResolvedSponsorProgram,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let private = private_sponsorship_enabled(world);
+    let enrollment_key = FeeSponsorEnrollmentKey {
+        program_id: program_id.clone(),
+        beneficiary: beneficiary.clone(),
+    };
+    let enrolled = world
+        .fee_sponsor_enrollments()
+        .get(&enrollment_key)
+        .is_some();
+    // Do not expose private program existence, lifecycle or current revision
+    // to a signer outside the enrollment registry.
+    if private && !enrolled {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::BeneficiaryNotEligible,
+            "private sponsorship requires enrollment",
+        )
+        .into());
+    }
     let program = world
         .fee_sponsor_programs()
         .get(program_id)
@@ -2913,26 +3069,20 @@ fn resolve_fee_sponsor_program(
         )
         .into());
     }
-    let enrollment_key = FeeSponsorEnrollmentKey {
-        program_id: program_id.clone(),
-        beneficiary: beneficiary.clone(),
-    };
-    let enrolled = world
-        .fee_sponsor_enrollments()
-        .get(&enrollment_key)
-        .is_some();
-    let exact_route_default = route_dataspace_id.is_some_and(|dataspace| {
-        nexus.dataspace_fee_sponsor_program_ids.get(&dataspace) == Some(program_id)
-    });
-    let eligible = enrolled
-        || (revision.eligibility == FeeSponsorEligibility::EnrolledOrRouteDefault
-            && exact_route_default);
-    if !eligible {
+    if private && revision.eligibility != FeeSponsorEligibility::EnrolledOnly {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::InvalidProgramConfiguration,
+            "private sponsorship requires an enrolled-only revision",
+        )
+        .into());
+    }
+    if !enrolled
+        && !(revision.eligibility == FeeSponsorEligibility::EnrolledOrRouteDefault
+            && route_default == Some(program_id))
+    {
         return Err(NexusFeeAdmissionError::sponsor(
             FeeRejectionCode::BeneficiaryNotEligible,
-            format!(
-                "beneficiary `{beneficiary}` is not enrolled and `{program_id}` is not the eligible exact route default"
-            ),
+            format!("beneficiary `{beneficiary}` is not enrolled and `{program_id}` is not the eligible exact route default"),
         ).into());
     }
     validate_fee_sponsor_rules(world, &revision, beneficiary, payload, context)?;
@@ -2953,6 +3103,47 @@ fn checked_quantity_add(
         )
     })
 }
+/// One immutable child World owns each (program, definition). Sorted windows
+/// put the single block and program counters first, then beneficiaries ordered
+/// by epoch. Retire at most one of each per charge, before creating at most one
+/// of each. Space is bounded by peak distinct beneficiaries in a single epoch
+/// plus two. Unenrollment never clears spend and epoch lengths cannot change.
+fn expired_private_sponsor_counters(
+    world: &impl WorldReadOnly,
+    program: &FeeSponsorProgramId,
+    asset: &AssetDefinitionId,
+    height: u64,
+    epoch: u64,
+) -> arrayvec::ArrayVec<FeeSponsorBudgetCounterKey, 3> {
+    let start = FeeSponsorBudgetCounterKey {
+        program_id: program.clone(),
+        asset_definition_id: asset.clone(),
+        window: FeeSponsorBudgetWindow::Block(FeeSponsorBlockBudgetWindow { height: 0 }),
+    };
+    let mut expired = arrayvec::ArrayVec::new();
+    for (key, _) in world.fee_sponsor_budget_counters().range(start..).take(3) {
+        if &key.program_id != program || &key.asset_definition_id != asset {
+            break;
+        }
+        match &key.window {
+            FeeSponsorBudgetWindow::Block(block) if block.height < height => {
+                expired.push(key.clone())
+            }
+            FeeSponsorBudgetWindow::ProgramEpoch(window) if window.epoch < epoch => {
+                expired.push(key.clone())
+            }
+            FeeSponsorBudgetWindow::BeneficiaryEpoch(window) => {
+                if window.epoch < epoch {
+                    expired.push(key.clone());
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    expired
+}
+
 fn counter_spent(world: &impl WorldReadOnly, key: &FeeSponsorBudgetCounterKey) -> Quantity {
     world
         .fee_sponsor_budget_counters()
@@ -2990,7 +3181,25 @@ fn evaluate_fee_sponsor_capacity(
                 format!("fee sponsor asset `{asset_definition_id}` is not registered"),
             )
         })?;
-        if definition.balance_scope_policy() != AssetBalancePolicy::Global {
+        if private_sponsorship_enabled(world) {
+            let policy = world.parameters().root_fees().ok_or_else(|| {
+                NexusFeeAdmissionError::ConfigInvalid(
+                    "private sponsor requires the committed currency".into(),
+                )
+            })?;
+            if definition.balance_scope_policy() != AssetBalancePolicy::DataspaceRestricted
+                || asset_definition_id != policy.fee_asset_id
+                || charges.len() != 1
+                || charges[0].kind != FeeChargeKind::Nexus
+                || resolved.revision.asset_budgets.len() != 1
+                || resolved.revision.eligibility != FeeSponsorEligibility::EnrolledOnly
+            {
+                return Err(NexusFeeAdmissionError::sponsor(
+                    FeeRejectionCode::InvalidProgramConfiguration,
+                    "private sponsorship requires one restricted root currency and explicit enrollment",
+                ));
+            }
+        } else if definition.balance_scope_policy() != AssetBalancePolicy::Global {
             return Err(NexusFeeAdmissionError::sponsor(
                 FeeRejectionCode::InvalidProgramConfiguration,
                 format!("fee sponsor asset `{asset_definition_id}` must use Global balance scope"),
@@ -3082,7 +3291,30 @@ fn evaluate_fee_sponsor_capacity(
             .get(&vault_key)
             .map_or_else(Quantity::zero, |vault| vault.balance.clone());
         let required = checked_quantity_add(&amount, &budget.reserve_floor, "vault reserve")?;
-        if vault_balance < required {
+        if private_sponsorship_enabled(world) {
+            let root = world.runtime_child_admin_state().as_ref().ok_or_else(|| {
+                NexusFeeAdmissionError::ConfigInvalid("missing private root authority".into())
+            })?;
+            let policy = world.parameters().root_fees().ok_or_else(|| {
+                NexusFeeAdmissionError::ConfigInvalid("missing private fee policy".into())
+            })?;
+            let custody = AssetId::with_scope(
+                asset_definition_id.clone(),
+                policy.sponsor_vault_custody_account_id.clone(),
+                AssetBalanceScope::Dataspace(root.root.dataspace),
+            );
+            if vault_balance < required
+                || world
+                    .assets()
+                    .get(&custody)
+                    .is_none_or(|balance| balance.as_ref() < &vault_balance)
+            {
+                return Err(NexusFeeAdmissionError::sponsor(
+                    FeeRejectionCode::VaultInsufficient,
+                    "private sponsor has insufficient capacity",
+                ));
+            }
+        } else if vault_balance < required {
             return Err(NexusFeeAdmissionError::sponsor(
                 FeeRejectionCode::VaultInsufficient,
                 format!(
@@ -3111,7 +3343,7 @@ fn evaluate_fee_sponsor_capacity(
 }
 /// Compare unrounded fee quantities at a common decimal scale. Failure to
 /// align a wide mantissa only selects the full-width quantity comparison.
-fn fee_exceeds_signed_limit(amount: &Quantity, maximum: &Quantity) -> bool {
+fn fee_exceeds_limit(amount: &Quantity, maximum: &Quantity) -> bool {
     if amount.scale() == maximum.scale() {
         return amount.mantissa() > maximum.mantissa();
     }
@@ -3130,37 +3362,50 @@ fn validate_signed_charge_limits(
     charges: &[FeeChargeBound],
 ) -> Result<(), NexusFeeAdmissionError> {
     for charge in charges {
-        let limit = intent
-            .charge_limits()
-            .iter()
-            .find(|limit| limit.kind == charge.kind)
-            .ok_or_else(|| {
-                NexusFeeAdmissionError::sponsor(
-                    FeeRejectionCode::InvalidFeeIntent,
-                    format!(
-                        "signed fee intent is missing {:?} charge limit",
-                        charge.kind
-                    ),
-                )
-            })?;
-        if limit.asset_definition_id != charge.asset_definition_id {
-            return Err(NexusFeeAdmissionError::sponsor(
-                FeeRejectionCode::FeeAssetNotCovered,
-                format!(
-                    "signed {:?} fee asset `{}` does not match required `{}`",
-                    charge.kind, limit.asset_definition_id, charge.asset_definition_id
-                ),
-            ));
-        }
-        if fee_exceeds_signed_limit(&charge.max_bound, &limit.max_amount) {
-            return Err(NexusFeeAdmissionError::sponsor(
-                FeeRejectionCode::SignedLimitExceeded,
-                format!(
-                    "computed {:?} fee {} exceeds signed maximum {}",
-                    charge.kind, charge.max_bound, limit.max_amount
-                ),
-            ));
-        }
+        validate_signed_charge_limit(
+            intent,
+            charge.kind,
+            &charge.asset_definition_id,
+            &charge.max_bound,
+        )?;
+    }
+    Ok(())
+}
+
+/// Check a quote or the actual debit against the original signed intent.
+fn validate_signed_charge_limit(
+    intent: &FeePaymentIntent,
+    kind: FeeChargeKind,
+    asset: &AssetDefinitionId,
+    amount: &Quantity,
+) -> Result<(), NexusFeeAdmissionError> {
+    let limit = intent
+        .charge_limits()
+        .iter()
+        .find(|limit| limit.kind == kind)
+        .ok_or_else(|| {
+            NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::InvalidFeeIntent,
+                format!("signed fee intent is missing {kind:?} charge limit"),
+            )
+        })?;
+    if &limit.asset_definition_id != asset {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::FeeAssetNotCovered,
+            format!(
+                "signed {kind:?} fee asset `{}` does not match required `{asset}`",
+                limit.asset_definition_id
+            ),
+        ));
+    }
+    if fee_exceeds_limit(amount, &limit.max_amount) {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::SignedLimitExceeded,
+            format!(
+                "computed {kind:?} fee {amount} exceeds signed maximum {}",
+                limit.max_amount
+            ),
+        ));
     }
     Ok(())
 }
@@ -5081,26 +5326,26 @@ fn authority_fee_asset_id(
 // exact balance buckets can coincide, so there are at most two of those too.
 type FeeComponents<T> = arrayvec::ArrayVec<T, 2>;
 
-struct AuthorityFeeBucket {
+struct AuthorityFeeBucket<'a> {
     asset: AssetId,
     kinds: FeeComponents<FeeChargeKind>,
-    // The aggregate requirement during resolution, then the spendable balance
-    // after deducting reserves and checking in canonical AssetId order.
-    amount: Quantity,
+    // Borrow the charge during resolution and the live balance after validation.
+    // Only combining charges or subtracting a reserve needs a new decimal.
+    amount: Cow<'a, Quantity>,
 }
 
 /// Keep the funding check independent of the queue's reservation indexes.
 /// Execution checks the same limits and balances twice, but normally needs
 /// neither the exported quote nor any of its maps.
-struct ValidatedFeeAdmission {
+struct ValidatedFeeAdmission<'world> {
     charges: FeeComponents<FeeChargeBound>,
     debit_source: FeeDebitSource,
     program_revision: Option<u64>,
     capacities: BTreeMap<AssetDefinitionId, FeeSponsorCapacity>,
-    authority_buckets: FeeComponents<AuthorityFeeBucket>,
+    authority_buckets: FeeComponents<AuthorityFeeBucket<'world>>,
 }
 
-impl ValidatedFeeAdmission {
+impl ValidatedFeeAdmission<'_> {
     fn into_quote(self) -> FeeAdmissionQuote {
         let mut authority_balances = BTreeMap::new();
         let mut authority_charge_assets = BTreeMap::new();
@@ -5108,7 +5353,7 @@ impl ValidatedFeeAdmission {
             for kind in bucket.kinds {
                 authority_charge_assets.insert(kind, bucket.asset.clone());
             }
-            authority_balances.insert(bucket.asset, bucket.amount);
+            authority_balances.insert(bucket.asset, bucket.amount.into_owned());
         }
         FeeAdmissionQuote {
             charges: self.charges.into_iter().collect(),
@@ -5131,9 +5376,46 @@ impl ValidatedFeeAdmission {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_nexus_fee_admission_payload(
+/// Called after validating the signed child scope and exact local currency.
+/// Custody can spend only through the selected program, never as a direct payer.
+fn check_private_fee_payer(
     world: &impl WorldReadOnly,
+    policy: &RootFeePolicy,
+    authority: &AccountId,
+    intent: &FeePaymentIntent,
+    height: u64,
+) -> Result<(), NexusFeeAdmissionError> {
+    let sponsored = intent.sponsor_program().is_some();
+    if sponsored
+        && !crate::runtime::catalog::private_sponsorship::admits(world.runtime_selection(), height)
+    {
+        return Err(NexusFeeAdmissionError::rejected(
+            FeeRejectionCode::InvalidFeeIntent,
+            "private fee sponsorship is not active on this root",
+        ));
+    }
+    // Drafts may omit the cap. The signed path independently requires it.
+    if sponsored
+        && !intent.charge_limits().is_empty()
+        && !matches!(intent.charge_limits(),[limit] if limit.kind == FeeChargeKind::Nexus && limit.asset_definition_id == policy.fee_asset_id)
+    {
+        return Err(NexusFeeAdmissionError::rejected(
+            FeeRejectionCode::InvalidFeeIntent,
+            "private sponsorship accepts only a Nexus limit in the signed root currency",
+        ));
+    }
+    if authority == &policy.sponsor_vault_custody_account_id && private_sponsorship_enabled(world) {
+        return Err(NexusFeeAdmissionError::rejected(
+            FeeRejectionCode::InvalidFeeIntent,
+            "private sponsor custody cannot authorize an ordinary fee payment",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_nexus_fee_admission_payload<'world>(
+    world: &'world impl WorldReadOnly,
     nexus: &iroha_config::parameters::actual::Nexus,
     captured_fees: &RootFeePolicy,
     pipeline: &Pipeline,
@@ -5144,7 +5426,7 @@ fn evaluate_nexus_fee_admission_payload(
     route_dataspace_id: Option<DataSpaceId>,
     validate_charge_limits: bool,
 ) -> Result<
-    ValidatedFeeAdmission,
+    ValidatedFeeAdmission<'world>,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
     let payload = subject.payload();
@@ -5157,13 +5439,14 @@ fn evaluate_nexus_fee_admission_payload(
         },
     )?;
     let private_fee_scope = fees.private_scope(route_dataspace_id)?;
-    // TODO: Private sponsorship needs vaults with exact dataspace custody. Public
-    // sponsor-program identifiers alone cannot authorize a private monetary debit.
-    if private_fee_scope.is_some() && payload.fee_payment.sponsor_program().is_some() {
-        return Err(NexusFeeAdmissionError::ConfigInvalid(
-            "private-root fee sponsors require a scoped vault owner".into(),
-        )
-        .into());
+    if private_fee_scope.is_some() {
+        check_private_fee_payer(
+            world,
+            captured_fees,
+            &payload.authority,
+            &payload.fee_payment,
+            next_block_height,
+        )?;
     }
     let (tx_bytes_len, instruction_count, gas_used) =
         generic_carrier::fee_bound(world, subject, zk_gas)?;
@@ -5207,7 +5490,7 @@ fn evaluate_nexus_fee_admission_payload(
     }
     match intent.sponsor_program() {
         None => {
-            let mut authority_buckets = FeeComponents::<AuthorityFeeBucket>::new();
+            let mut requirements = FeeComponents::<AuthorityFeeBucket>::new();
             for charge in &charges {
                 let payer_asset = authority_fee_asset_id(
                     world,
@@ -5216,30 +5499,31 @@ fn evaluate_nexus_fee_admission_payload(
                     private_fee_scope,
                     charge,
                 )?;
-                if let Some(bucket) = authority_buckets
+                if let Some(bucket) = requirements
                     .iter_mut()
                     .find(|bucket| bucket.asset == payer_asset)
                 {
-                    bucket.amount = checked_quantity_add(
+                    bucket.amount = Cow::Owned(checked_quantity_add(
                         &bucket.amount,
                         &charge.max_bound,
                         "authority charge",
-                    )?;
+                    )?);
                     bucket.kinds.push(charge.kind);
                 } else {
-                    authority_buckets.push(AuthorityFeeBucket {
+                    requirements.push(AuthorityFeeBucket {
                         asset: payer_asset,
                         kinds: FeeComponents::from_iter([charge.kind]),
-                        amount: charge.max_bound.clone(),
+                        amount: Cow::Borrowed(&charge.max_bound),
                     });
                 }
             }
             // Resolve every charge before reporting the least insufficient asset.
             // Components sharing a balance also share one custody reserve.
-            authority_buckets.sort_unstable_by(|a, b| a.asset.cmp(&b.asset));
-            for bucket in &mut authority_buckets {
+            requirements.sort_unstable_by(|a, b| a.asset.cmp(&b.asset));
+            let mut authority_buckets = FeeComponents::new();
+            for bucket in requirements {
                 let payer_asset = &bucket.asset;
-                let required = &bucket.amount;
+                let required = bucket.amount.as_ref();
                 let reserved = crate::smartcontracts::isi::staking::public_lane_reserve_floor(
                     world,
                     payer_asset,
@@ -5249,20 +5533,20 @@ fn evaluate_nexus_fee_admission_payload(
                         NexusFeeAdmissionError::ConfigInvalid(reason.to_string())
                     })
                 })?;
-                let balance = world
-                    .assets()
-                    .get(payer_asset)
-                    .map_or_else(Quantity::zero, |balance| balance.as_ref().clone());
+                let balance = world.assets().get(payer_asset).map_or_else(
+                    || Cow::Owned(Quantity::zero()),
+                    |balance| Cow::Borrowed(balance.as_ref()),
+                );
                 let available = if reserved.is_zero() {
                     balance
                 } else {
-                    balance.checked_sub(&reserved).map_err(|_| {
+                    Cow::Owned(balance.checked_sub(&reserved).map_err(|_| {
                         NexusFeeAdmissionError::ConfigInvalid(format!(
                             "fee balance `{payer_asset}` cannot cover its custody reserves"
                         ))
-                    })?
+                    })?)
                 };
-                if &available < required {
+                if fee_exceeds_limit(required, &available) {
                     return Err(NexusFeeAdmissionError::rejected(
                         FeeRejectionCode::AuthorityPayerInsufficient,
                         format!(
@@ -5271,7 +5555,11 @@ fn evaluate_nexus_fee_admission_payload(
                         ),
                     ).into());
                 }
-                bucket.amount = available;
+                authority_buckets.push(AuthorityFeeBucket {
+                    asset: bucket.asset,
+                    kinds: bucket.kinds,
+                    amount: available,
+                });
             }
             Ok(ValidatedFeeAdmission {
                 charges,
@@ -5693,12 +5981,12 @@ pub(crate) fn validate_transaction_fee_admission(
         state_transaction.current_dataspace_id,
         true,
     )
+    .map(|_| ())
     .map_err(|error| {
         state_transaction.attempt_error_to_validation_fail(
             error.map_rejection(nexus_fee_admission_error_to_validation_fail),
         )
-    })?;
-    Ok(())
+    })
 }
 #[cfg(test)]
 fn applied_overlay_base_gas(
@@ -6156,6 +6444,21 @@ impl Executor {
             .insert(vault_key, vault);
         let epoch =
             state_transaction.block_height().saturating_sub(1) / budget.epoch_length_blocks.get();
+        if private_sponsorship_enabled(&state_transaction.world) {
+            let expired = expired_private_sponsor_counters(
+                &state_transaction.world,
+                program_id,
+                asset_definition_id,
+                state_transaction.block_height(),
+                epoch,
+            );
+            for key in expired {
+                state_transaction
+                    .world
+                    .fee_sponsor_budget_counters
+                    .remove(key);
+            }
+        }
         for window in [
             FeeSponsorBudgetWindow::Block(FeeSponsorBlockBudgetWindow {
                 height: state_transaction.block_height(),
@@ -6229,14 +6532,11 @@ impl Executor {
             return Ok(());
         }
         let qty = Quantity::from(fee_u128);
-        let actual_charge = FeeChargeBound {
-            kind: FeeChargeKind::PipelineGas,
-            asset_definition_id: asset_definition_id.clone(),
-            max_bound: qty.clone(),
-        };
-        validate_signed_charge_limits(
+        validate_signed_charge_limit(
             transaction.fee_payment_intent(),
-            core::slice::from_ref(&actual_charge),
+            FeeChargeKind::PipelineGas,
+            &asset_definition_id,
+            &qty,
         )
         .map_err(nexus_fee_admission_error_to_validation_fail)?;
         let payer = if let Some(program_id) = fee_sponsor {
@@ -6369,10 +6669,25 @@ impl Executor {
         let private_scope = fees
             .private_scope(state_transaction.current_dataspace_id)
             .map_err(nexus_fee_admission_error_to_validation_fail)?;
-        if private_scope.is_some() && sponsor.is_some() {
-            return Err(ValidationFail::NotPermitted(
-                "private-root fee sponsors require a scoped vault owner".into(),
-            ));
+        if private_scope.is_some() {
+            if sponsor
+                != transaction
+                    .fee_payment_intent()
+                    .sponsor_program()
+                    .map(|(id, _)| id)
+            {
+                return Err(ValidationFail::NotPermitted(
+                    "private fee payer differs from the signed intent".into(),
+                ));
+            }
+            check_private_fee_payer(
+                &state_transaction.world,
+                cfg,
+                authority,
+                transaction.fee_payment_intent(),
+                state_transaction.block_height(),
+            )
+            .map_err(nexus_fee_admission_error_to_validation_fail)?;
         }
         let fee = fees.amount(tx_bytes_len, instruction_count, gas_used)?;
         if fee.is_zero() {
@@ -6396,14 +6711,11 @@ impl Executor {
                 });
             }
         };
-        let actual_charge = FeeChargeBound {
-            kind: FeeChargeKind::Nexus,
-            asset_definition_id: asset_def.clone(),
-            max_bound: fee.clone(),
-        };
-        validate_signed_charge_limits(
+        validate_signed_charge_limit(
             transaction.fee_payment_intent(),
-            core::slice::from_ref(&actual_charge),
+            FeeChargeKind::Nexus,
+            &asset_def,
+            &fee,
         )
         .map_err(nexus_fee_admission_error_to_validation_fail)?;
         let receipt = state_transaction.prepare_actual_nexus_fee_receipt(
@@ -7969,12 +8281,12 @@ impl Executor {
                 state_transaction.current_dataspace_id,
                 true,
             )
+            .map(ValidatedFeeAdmission::into_rejection_tail_quote)
             .map_err(|error| {
                 state_transaction.attempt_error_to_validation_fail(
                     error.map_rejection(nexus_fee_admission_error_to_validation_fail),
                 )
             })?
-            .into_rejection_tail_quote()
         };
         fastpq_rejection_tail::preflight(
             state_transaction,
@@ -9079,12 +9391,14 @@ impl Executor {
             state_transaction,
             authority,
             instruction,
-        )?;
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
         ensure_contract_entrypoint_authorization_mutation_allowed(
             state_transaction,
             authority,
             instruction,
-        )?;
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
         ensure_lifecycle_hook_cannot_mutate_contract_binding(
             contract_runtime_context,
             instruction,
@@ -9094,7 +9408,8 @@ impl Executor {
             authority,
             instruction,
             contract_runtime_context,
-        )?;
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
         if let Some(registration) = instruction.as_any().downcast_ref::<
             iroha_data_model::isi::runtime_obligation::RegisterContractRuntimeObligationV1>()
         {
@@ -9156,37 +9471,6 @@ impl Executor {
         contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
         attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
     ) -> Result<(), ValidationFail> {
-        fn has_modify_nft_metadata_permission(
-            state_transaction: &mut StateTransaction<'_, '_>,
-            authority: &AccountId,
-            nft_id: &iroha_data_model::nft::NftId,
-        ) -> Result<bool, ValidationFail> {
-            let is_target_permission = |permission: &Permission| -> bool {
-                permission
-                    .payload()
-                    .try_into_any_norito::<executor_permission::nft::CanModifyNftMetadata>()
-                    .is_ok_and(|token| token.nft == *nft_id)
-            };
-            {
-                let permissions = state_transaction
-                    .world
-                    .account_permissions_iter(authority)
-                    .map_err(|err| {
-                        ValidationFail::InstructionFailed(InstructionExecutionError::Find(err))
-                    })?;
-                if permissions.into_iter().any(is_target_permission) {
-                    return Ok(true);
-                }
-            }
-            for role_id in state_transaction.world.account_roles_iter(authority) {
-                if let Some(role) = state_transaction.world.roles.get(role_id)
-                    && role.permissions.iter().any(is_target_permission)
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
         if matches!(profile, InstructionExecutionProfile::Runtime) {
             iroha_logger::trace!(
                 instr = %instruction.id(),
@@ -9269,8 +9553,11 @@ impl Executor {
             let role = register_role.object();
             let mut normalized_role = Role::new(role.id().clone(), role.grant_to().clone());
             for permission in role.inner().permissions() {
-                let normalized =
-                    normalize_role_permission_for_initial_executor(state_transaction, permission)?;
+                let normalized = normalize_role_permission_for_initial_executor(
+                    state_transaction,
+                    permission,
+                )
+                .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
                 if !is_genesis
                     && !selected_permission_mutation_allowed(
                         state_transaction,
@@ -9425,7 +9712,8 @@ impl Executor {
                         ValidationFail::InstructionFailed(InstructionExecutionError::Find(err))
                     })?;
                 if &domain_owner != authority
-                    && !has_modify_nft_metadata_permission(state_transaction, authority, &nft_id)?
+                    && !has_modify_nft_metadata_permission(state_transaction, authority, &nft_id)
+                        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
                 {
                     return Err(ValidationFail::NotPermitted(
                         "Can't modify NFT from domain owned by another account".to_owned(),
@@ -9795,10 +10083,7 @@ where
         gas_used,
     })
 }
-/// A migrate entrypoint answers with the same standard `Result` framing as a
-/// validation verdict: `Result<ExecutorDataModel, ValidationFail>` installs a
-/// data model and `Result<(), ValidationFail>` keeps the current one, so the
-/// canonical default executor's single `Ok(())` verdict serves every entrypoint.
+/// Execute the guest and read one V1 migration result from its output buffer.
 fn run_executor_migration(
     executor: &LoadedExecutor,
     context: &ExecutorContext,
@@ -9833,40 +10118,46 @@ fn run_executor_migration(
     })?;
     let ret_ptr = ivm.register(10);
     let payload = executor_output_payload(&ivm, ret_ptr, "migration result")?;
-    if let Some(model) = decode_migration_data_model(payload) {
-        return Ok(Some(model));
-    }
-    // An `Ok` without a data model cannot decode above; both shapes share `Err`.
-    let mut slice_unit = payload;
-    if let Ok(verdict) = <Result<(), ValidationFail>>::decode(&mut slice_unit)
-        && slice_unit.is_empty()
-    {
-        return match verdict {
-            Ok(()) => Ok(None),
-            Err(fail) => Err(validate_executor_rejection_origin(fail).into()),
-        };
-    }
-    Err(ValidationFail::InternalError(
-        "executor migrate entrypoint returned an undecodable or non-canonical result".to_owned(),
-    )
-    .into())
+    decode_migration_result(payload).map_err(Into::into)
 }
-/// Decode exactly one `Ok(ExecutorDataModel)` in standard `Result` framing: the
-/// `Ok` tag byte, then one length-prefixed data model and nothing after it.
-///
-/// Norito's generic `Result` reader needs a slice decoder that
-/// `ExecutorDataModel` does not provide, so this reads the same framing directly.
-fn decode_migration_data_model(payload: &[u8]) -> Option<ExecutorDataModel> {
-    let (&0, framed) = payload.split_first()? else {
-        return None;
-    };
-    let (len, header) = norito::core::read_len_dyn_slice(framed).ok()?;
-    let mut field = framed.get(header..)?;
-    if field.len() != len {
-        return None;
+/// The V1 success field has no inner tag. Zero bytes keep the current model,
+/// as in the bundled executor. A nonempty field must contain exactly one model.
+struct MigrationSuccess(Option<ExecutorDataModel>);
+
+impl<'a> norito::core::DecodeFromSlice<'a> for MigrationSuccess {
+    fn decode_from_slice(field: &'a [u8]) -> Result<(Self, usize), norito::Error> {
+        if field.is_empty() {
+            return Ok((Self(None), 0));
+        }
+        let (model, used) = norito::core::decode_field_canonical(field)?;
+        Ok((Self(Some(model)), used))
     }
-    let model = ExecutorDataModel::decode(&mut field).ok()?;
-    field.is_empty().then_some(model)
+}
+
+/// The Norito `Result` decoder checks the tag, compact length and exact field
+/// consumption. The complete result must also fill the guest's declared output.
+fn decode_migration_result(payload: &[u8]) -> Result<Option<ExecutorDataModel>, ValidationFail> {
+    use norito::core::DecodeFromSlice as _;
+
+    let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let verdict =
+        norito::with_decode_limits(norito::canonical_decode_limits(payload.len()), || {
+            let (verdict, used) =
+                Result::<MigrationSuccess, ValidationFail>::decode_from_slice(payload)?;
+            if used != payload.len() {
+                return Err(norito::Error::LengthMismatch);
+            }
+            Ok(verdict)
+        })
+        .map_err(|_| {
+            ValidationFail::InternalError(
+                "executor migrate entrypoint returned an undecodable or non-canonical result"
+                    .to_owned(),
+            )
+        })?;
+    verdict
+        .map(|success| success.0)
+        .map_err(validate_executor_rejection_origin)
 }
 /// Only the native execution boundary may certify a runtime fault origin.
 fn validate_executor_rejection_origin(fail: ValidationFail) -> ValidationFail {
@@ -10082,19 +10373,28 @@ fn extract_unregister_role(instruction: &InstructionBox) -> Option<Unregister<Ro
     }
     None
 }
+/// Account whose ordinary metadata requires ownership or an exact permission.
 fn extract_account_metadata_target(instruction: &InstructionBox) -> Option<AccountId> {
+    // The native handler authorizes retail enrollment through the wallet's account
+    // issuer, who is never the wallet itself. Removal stays an ordinary target.
+    fn ordinary_metadata_target(
+        set: &iroha_data_model::isi::SetKeyValue<iroha_data_model::account::Account>,
+    ) -> Option<AccountId> {
+        (set.key.as_ref() != iroha_data_model::validation_fee::RETAIL_FEE_ENROLLMENT_METADATA_KEY)
+            .then(|| set.object.clone())
+    }
     instruction
         .as_any()
         .downcast_ref::<SetKeyValueBox>()
         .and_then(|set| match set {
-            SetKeyValueBox::Account(set) => Some(set.object.clone()),
+            SetKeyValueBox::Account(set) => ordinary_metadata_target(set),
             _ => None,
         })
         .or_else(|| {
             instruction
                 .as_any()
                 .downcast_ref::<iroha_data_model::isi::SetKeyValue<iroha_data_model::account::Account>>()
-                .map(|set| set.object.clone())
+                .and_then(ordinary_metadata_target)
         })
         .or_else(|| {
             instruction
@@ -11168,6 +11468,10 @@ mod runtime_fault_origin_tests {
                 position: IvmFaultPositionV1::Execute { pc_offset: 16 },
             },
         });
+        let migration = Err::<ExecutorDataModel, _>(forged.clone()).encode();
+        assert!(
+            matches!(decode_migration_result(&migration), Err(ValidationFail::InternalError(message)) if message.contains("cannot supply a runtime fault origin"))
+        );
         assert!(
             matches!(validate_executor_rejection_origin(forged), ValidationFail::InternalError(message) if message.contains("cannot supply a runtime fault origin"))
         );
@@ -11266,5 +11570,42 @@ mod reputation_exemption_tests {
             stray.verify_signature(),
             Err(TransactionSignatureError::UnexpectedMultisigSignatures)
         );
+    }
+}
+
+#[cfg(test)]
+mod migration_display_tests {
+    use super::{ExecutorMigrationError, VMError, VmTrap};
+
+    // These texts can be committed (specs/stable_rejection_text.md) and are frozen.
+    #[test]
+    fn executor_migration_display_texts_are_frozen() {
+        let cases = [
+            (
+                ExecutorMigrationError::Rejected(VMError::Trap(VmTrap::OutOfGas)),
+                "executor migration rejected: out of gas",
+            ),
+            (
+                ExecutorMigrationError::LiveCustody,
+                "executor migration would strand live obligations",
+            ),
+            (
+                ExecutorMigrationError::LocalRefusalRetained,
+                "local executor migration did not complete; original refusal retained in State",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    // A new variant fails to compile here until its text is pinned above.
+    #[expect(dead_code, reason = "the match is checked for exhaustiveness only")]
+    fn pinned(error: &ExecutorMigrationError) {
+        match error {
+            ExecutorMigrationError::Rejected(_)
+            | ExecutorMigrationError::LiveCustody
+            | ExecutorMigrationError::LocalRefusalRetained => {}
+        }
     }
 }

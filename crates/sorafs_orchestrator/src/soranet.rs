@@ -10,7 +10,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use blake3::Hasher as Blake3Hasher;
 use ed25519_dalek::VerifyingKey as Ed25519VerifyingKey;
 use iroha_crypto::soranet::{
-    certificate::{CertificateError, RelayCertificateBundleV2, SRC_V2_MAX_BUNDLE_BYTES},
+    certificate::{
+        CertificateError, PRIVATE_READ_ENDPOINT_TAG, RelayCertificateBundleV2,
+        SRC_V2_MAX_BUNDLE_BYTES,
+    },
     directory::{GuardDirectoryIssuerV1, GuardDirectorySnapshotV2, compute_issuer_fingerprint},
     handshake::HandshakeSuite,
 };
@@ -34,17 +37,18 @@ use thiserror::Error;
 pub mod circuit;
 mod governance;
 pub use governance::{
-    DirectoryChain, DirectoryError, DirectoryHead, DirectoryPolicy, DirectoryProof, DirectoryStore,
+    ArchiveVersion, DirectoryArchive, DirectoryChain, DirectoryError, DirectoryEvidence,
+    DirectoryHead, DirectoryPolicy, DirectoryProof, DirectoryStore, MAX_DIRECTORY_EVIDENCE_BYTES,
     RelayTopology,
 };
-const GUARD_SET_VERSION: u8 = 8;
+mod reader;
+pub use reader::PrivateReader;
+const GUARD_SET_VERSION: u8 = 9;
 /// Maximum encoded size of one first-release authenticated guard cache.
 pub const GUARD_CACHE_MAX_BYTES_V1: usize = 2 * 1024 * 1024;
 /// Maximum number of sticky guards retained by a first-release cache.
 pub const GUARD_CACHE_MAX_GUARDS_V1: usize = 16;
 const GUARD_CACHE_MAX_ENDPOINT_BYTES_V1: usize = 4 * 1024;
-const GUARD_CACHE_MAX_ENDPOINT_TAGS_V1: usize = 16;
-const GUARD_CACHE_MAX_ENDPOINT_TAG_BYTES_V1: usize = 64;
 const GUARD_CACHE_MAX_REGION_BYTES_V1: usize = 256;
 const GUARD_CACHE_OUTER_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
     GUARD_CACHE_MAX_BYTES_V1,
@@ -56,7 +60,7 @@ const GUARD_CACHE_OUTER_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
 const GUARD_CACHE_INNER_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
     GUARD_CACHE_MAX_GUARDS_V1,
     GUARD_CACHE_MAX_BYTES_V1,
-    GUARD_CACHE_MAX_GUARDS_V1 * (GUARD_CACHE_MAX_ENDPOINT_TAGS_V1 + 1),
+    2 * GUARD_CACHE_MAX_GUARDS_V1,
     2 * GUARD_CACHE_MAX_BYTES_V1,
     16,
 );
@@ -120,8 +124,6 @@ pub struct Endpoint {
     pub url: String,
     /// Lower values indicate higher priority. Ties fall back to lexical URL order.
     pub priority: u8,
-    /// Stream tags advertised by this endpoint.
-    pub tags: Vec<EndpointTag>,
 }
 impl Endpoint {
     /// Creates a new endpoint descriptor.
@@ -130,70 +132,11 @@ impl Endpoint {
         Self {
             url: url.into(),
             priority,
-            tags: Vec::new(),
-        }
-    }
-    /// Creates a new endpoint descriptor with explicit tags.
-    #[must_use]
-    pub fn with_tags(
-        url: impl Into<String>,
-        priority: u8,
-        tags: impl Into<Vec<EndpointTag>>,
-    ) -> Self {
-        Self {
-            url: url.into(),
-            priority,
-            tags: tags.into(),
         }
     }
     fn ordering_key(&self) -> (u8, &str) {
         (self.priority, self.url.as_str())
     }
-    /// Returns the stream tags attached to this endpoint.
-    #[must_use]
-    pub fn tags(&self) -> &[EndpointTag] {
-        &self.tags
-    }
-    /// Returns `true` when the endpoint advertises the provided tag.
-    #[must_use]
-    pub fn has_tag(&self, tag: EndpointTag) -> bool {
-        self.tags.contains(&tag)
-    }
-}
-/// Tags advertised by relay endpoints describing supported streaming overlays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EndpointTag {
-    /// Endpoint accepts Norito streaming over SoraNet.
-    NoritoStream,
-}
-impl EndpointTag {
-    const NORITO_STREAM_LABEL: &'static str = "norito-stream";
-    /// Convert a textual label into an endpoint tag.
-    pub fn from_label(label: &str) -> Result<Self, EndpointTagError> {
-        match label.trim().to_ascii_lowercase().as_str() {
-            Self::NORITO_STREAM_LABEL => Ok(Self::NoritoStream),
-            other => Err(EndpointTagError::UnknownTag(other.to_string())),
-        }
-    }
-    /// Returns the canonical label for this tag.
-    #[must_use]
-    pub const fn as_label(&self) -> &'static str {
-        match self {
-            Self::NoritoStream => Self::NORITO_STREAM_LABEL,
-        }
-    }
-}
-impl fmt::Display for EndpointTag {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_label())
-    }
-}
-/// Errors produced while parsing endpoint tags.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum EndpointTagError {
-    /// Tag label was not recognised.
-    #[error("unknown endpoint tag `{0}`")]
-    UnknownTag(String),
 }
 /// Relay roles advertised in the SoraNet directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +181,7 @@ pub struct RelayDescriptor {
     pub reputation_weight: u32,
     /// Roles advertised by the relay.
     pub roles: RelayRoles,
-    /// Transport endpoints suitable for establishing circuits.
+    /// Private-read endpoints. Endpoints of other services are ignored.
     pub endpoints: Vec<Endpoint>,
     /// Relay certificate bundle (SRCv2) if supplied by the directory.
     pub certificate: Option<RelayCertificateBundleV2>,
@@ -343,15 +286,6 @@ impl RelayDescriptor {
             .iter()
             .min_by(|left, right| left.ordering_key().cmp(&right.ordering_key()))
     }
-    /// Returns the endpoint matching the provided tag, falling back to primary if unavailable.
-    pub fn preferred_endpoint(&self, preferred_tag: Option<EndpointTag>) -> Option<&Endpoint> {
-        let Some(tag) = preferred_tag else {
-            return self.primary_endpoint();
-        };
-        self.endpoints
-            .iter()
-            .min_by_key(|&endpoint| (!endpoint.has_tag(tag), endpoint.ordering_key()))
-    }
     /// Returns true when the descriptor advertises PQ-capable handshakes.
     ///
     /// This method does not validate certificate lifetimes; use
@@ -369,12 +303,6 @@ impl RelayDescriptor {
         self.certificate.as_ref().is_some_and(|bundle| {
             is_certificate_valid_at(bundle, now_unix) && bundle.certificate.supports_pq_handshake()
         })
-    }
-    /// Iterate over endpoints that advertise the provided tag.
-    pub fn endpoints_with_tag(&self, tag: EndpointTag) -> impl Iterator<Item = &Endpoint> {
-        self.endpoints
-            .iter()
-            .filter(move |endpoint| endpoint.has_tag(tag))
     }
     /// Returns the relay certificate bundle, if supplied.
     #[must_use]
@@ -403,6 +331,7 @@ impl RelayDescriptor {
 #[derive(Debug, Clone)]
 pub struct RelayDirectory {
     entries: Vec<RelayDescriptor>,
+    issuers: HashSet<[u8; 32]>,
     authenticated_snapshot: bool,
     governed: Option<governance::Publication>,
     directory_hash: Option<[u8; 32]>,
@@ -569,16 +498,6 @@ pub enum GuardDirectoryError {
         /// Validation failure reason.
         reason: &'static str,
     },
-    /// Certificate endpoint tags contained an unknown label.
-    #[error("relay {relay} referenced unknown endpoint tag `{label}` ({reason})")]
-    InvalidEndpointTag {
-        /// Relay identifier (hex encoded).
-        relay: String,
-        /// Tag label that failed validation.
-        label: String,
-        /// Validation failure description.
-        reason: String,
-    },
 }
 struct VerifiedGuardDirectoryIssuer {
     issuer: GuardDirectoryIssuerV1,
@@ -622,6 +541,7 @@ impl RelayDirectory {
     pub(crate) fn new(entries: Vec<RelayDescriptor>) -> Self {
         Self {
             entries,
+            issuers: HashSet::new(),
             authenticated_snapshot: true,
             governed: None,
             directory_hash: None,
@@ -634,6 +554,10 @@ impl RelayDirectory {
     #[must_use]
     pub fn entries(&self) -> &[RelayDescriptor] {
         &self.entries
+    }
+    /// Whether the snapshot still lists this certificate issuer.
+    pub(crate) fn lists_issuer(&self, fingerprint: &[u8; 32]) -> bool {
+        self.issuers.contains(fingerprint)
     }
     /// Returns the directory hash advertised by the snapshot.
     #[must_use]
@@ -835,33 +759,25 @@ impl RelayDirectory {
                     fingerprint: hex::encode(issuer_fingerprint),
                 }
             })?;
-            let verified = if let Some(at_unix) = at_unix {
-                bundle.verify_at(&issuer.ed25519_key, &issuer.issuer.mldsa65_public, at_unix)
-            } else {
-                bundle.verify_signatures(&issuer.ed25519_key, &issuer.issuer.mldsa65_public)
-            };
-            verified.map_err(|source| GuardDirectoryError::CertificateDecode { source })?;
-            let mut endpoints = Vec::with_capacity(bundle.certificate.endpoints.len());
-            for endpoint in &bundle.certificate.endpoints {
-                let mut tags = Vec::with_capacity(endpoint.tags.len());
-                for label in &endpoint.tags {
-                    match EndpointTag::from_label(label) {
-                        Ok(tag) => tags.push(tag),
-                        Err(err) => {
-                            return Err(GuardDirectoryError::InvalidEndpointTag {
-                                relay: hex::encode(bundle.certificate.relay_id),
-                                label: label.clone(),
-                                reason: err.to_string(),
-                            });
-                        }
-                    }
-                }
-                endpoints.push(Endpoint {
-                    url: endpoint.quic_multiaddr.clone(),
-                    priority: endpoint.priority,
-                    tags,
-                });
-            }
+            // Path selection and every use check the certificate's own window.
+            // One inactive relay must not withhold the rest of the directory.
+            bundle
+                .verify_signatures(&issuer.ed25519_key, &issuer.issuer.mldsa65_public)
+                .map_err(|source| GuardDirectoryError::CertificateDecode { source })?;
+            // The decoder has checked every endpoint. Tags name the service behind
+            // each one, so the VPN, streaming or future services are not ours to use.
+            let endpoints = bundle
+                .certificate
+                .endpoints
+                .iter()
+                .filter(|endpoint| {
+                    endpoint
+                        .tags
+                        .iter()
+                        .any(|tag| tag == PRIVATE_READ_ENDPOINT_TAG)
+                })
+                .map(|endpoint| Endpoint::new(&endpoint.quic_multiaddr, endpoint.priority))
+                .collect();
             entries.push(RelayDescriptor {
                 relay_id: bundle.certificate.relay_id,
                 guard_weight: bundle.certificate.guard_weight,
@@ -879,6 +795,7 @@ impl RelayDirectory {
         }
         Ok(Self {
             entries,
+            issuers: issuers.into_keys().collect(),
             authenticated_snapshot: at_unix.is_some(),
             governed: None,
             directory_hash: Some(snapshot.directory_hash),
@@ -1225,7 +1142,7 @@ impl GuardSet {
                 return Err(GuardSetPersistenceError::DuplicateRelay);
             }
         }
-        let payload = GuardSetPayloadV8 { guards: records };
+        let payload = GuardSetPayloadV9 { guards: records };
         let payload_bytes = to_bytes(&payload).map_err(GuardSetPersistenceError::Encode)?;
         if payload_bytes.len() > GUARD_CACHE_MAX_BYTES_V1 {
             return Err(GuardSetPersistenceError::Oversized {
@@ -1234,7 +1151,7 @@ impl GuardSet {
             });
         }
         let tag = GuardCacheTag::generate(key, &payload_bytes)?;
-        let envelope = GuardSetEnvelopeV8 {
+        let envelope = GuardSetEnvelopeV9 {
             version: GUARD_SET_VERSION,
             payload: payload_bytes,
             cache_tag_hex: tag.to_hex(),
@@ -1268,7 +1185,7 @@ impl GuardSet {
                 maximum: GUARD_CACHE_MAX_BYTES_V1,
             });
         }
-        let envelope: GuardSetEnvelopeV8 =
+        let envelope: GuardSetEnvelopeV9 =
             decode_from_bytes_with_limits(bytes, GUARD_CACHE_OUTER_DECODE_LIMITS_V1)
                 .map_err(GuardSetPersistenceError::Decode)?;
         if envelope.version != GUARD_SET_VERSION {
@@ -1290,7 +1207,7 @@ impl GuardSet {
         if !tag.verify(key, &envelope.payload) {
             return Err(GuardSetPersistenceError::InvalidCacheTag);
         }
-        let payload: GuardSetPayloadV8 =
+        let payload: GuardSetPayloadV9 =
             decode_from_bytes_with_limits(&envelope.payload, GUARD_CACHE_INNER_DECODE_LIMITS_V1)
                 .map_err(GuardSetPersistenceError::Decode)?;
         let canonical_payload = to_bytes(&payload).map_err(GuardSetPersistenceError::Encode)?;
@@ -1405,11 +1322,10 @@ impl GuardSelector {
                 if selected.len() >= max_count {
                     break;
                 }
-                if record.pinned_at_unix > now_unix {
-                    continue;
-                }
-                let age = now_unix.saturating_sub(record.pinned_at_unix);
-                if age > retention_secs {
+                // After the clock was set back a pin can lie in the future. It counts as
+                // new, because another guard would learn this client's address.
+                let pinned_at_unix = record.pinned_at_unix.min(now_unix);
+                if now_unix - pinned_at_unix > retention_secs {
                     continue;
                 }
                 let descriptor = match directory_map.get(&record.relay_id) {
@@ -1445,7 +1361,7 @@ impl GuardSelector {
                 record_path_usage(&path_metadata, &mut used_asn, &mut used_regions);
                 selected.push(GuardRecord {
                     relay_id: record.relay_id,
-                    pinned_at_unix: record.pinned_at_unix,
+                    pinned_at_unix,
                     endpoint: endpoint.clone(),
                     guard_weight: descriptor.guard_weight,
                     bandwidth_bytes_per_sec: descriptor.bandwidth_bytes_per_sec,
@@ -1679,15 +1595,15 @@ pub enum GuardSetPersistenceError {
     },
 }
 #[derive(Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
-#[norito_schema(name = "sorafs_orchestrator::soranet::GuardSetEnvelopeV8")]
-struct GuardSetEnvelopeV8 {
+#[norito_schema(name = "sorafs_orchestrator::soranet::GuardSetEnvelopeV9")]
+struct GuardSetEnvelopeV9 {
     version: u8,
     payload: Vec<u8>,
     cache_tag_hex: String,
 }
 #[derive(Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
-#[norito_schema(name = "sorafs_orchestrator::soranet::GuardSetPayloadV8")]
-struct GuardSetPayloadV8 {
+#[norito_schema(name = "sorafs_orchestrator::soranet::GuardSetPayloadV9")]
+struct GuardSetPayloadV9 {
     guards: Vec<GuardRecordPersist>,
 }
 #[derive(Clone, NoritoSerialize, NoritoDeserialize)]
@@ -1716,8 +1632,6 @@ struct GuardRecordPersist {
 struct GuardEndpointPersistV1 {
     url: String,
     priority: u8,
-    #[norito(default)]
-    tags: Vec<String>,
 }
 impl TryFrom<&GuardRecord> for GuardRecordPersist {
     type Error = GuardSetPersistenceError;
@@ -1741,13 +1655,6 @@ impl TryFrom<&GuardRecord> for GuardRecordPersist {
             endpoint: GuardEndpointPersistV1 {
                 url: record.endpoint.url.clone(),
                 priority: record.endpoint.priority,
-                tags: record
-                    .endpoint
-                    .tags
-                    .iter()
-                    .map(EndpointTag::as_label)
-                    .map(str::to_owned)
-                    .collect(),
             },
             guard_weight: record.guard_weight,
             bandwidth_bytes_per_sec: record.bandwidth_bytes_per_sec,
@@ -1794,37 +1701,6 @@ impl TryFrom<GuardRecordPersist> for GuardRecord {
                     "must be non-empty, canonical, control-free, and at most {GUARD_CACHE_MAX_ENDPOINT_BYTES_V1} bytes"
                 ),
             ));
-        }
-        if endpoint.tags.len() > GUARD_CACHE_MAX_ENDPOINT_TAGS_V1 {
-            return Err(invalid(
-                "endpoint.tags",
-                format!("must contain at most {GUARD_CACHE_MAX_ENDPOINT_TAGS_V1} entries"),
-            ));
-        }
-        let mut tags = Vec::with_capacity(endpoint.tags.len());
-        for label in endpoint.tags {
-            if label.is_empty()
-                || label.len() > GUARD_CACHE_MAX_ENDPOINT_TAG_BYTES_V1
-                || label.trim() != label
-            {
-                return Err(invalid(
-                    "endpoint.tags",
-                    "labels must be non-empty, canonical, and within the first-release bound"
-                        .to_string(),
-                ));
-            }
-            let tag = EndpointTag::from_label(&label)
-                .map_err(|_| invalid("endpoint.tags", "invalid tag".into()))?;
-            if tag.as_label() != label {
-                return Err(invalid(
-                    "endpoint.tags",
-                    "tag is not canonically encoded".into(),
-                ));
-            }
-            if tags.contains(&tag) {
-                return Err(invalid("endpoint.tags", "duplicate tag".into()));
-            }
-            tags.push(tag);
         }
         let certificate = match certificate_base64 {
             Some(encoded) => {
@@ -1903,7 +1779,6 @@ impl TryFrom<GuardRecordPersist> for GuardRecord {
             endpoint: Endpoint {
                 url: endpoint.url,
                 priority: endpoint.priority,
-                tags,
             },
             guard_weight,
             bandwidth_bytes_per_sec,
@@ -2474,9 +2349,8 @@ impl CircuitManager {
             endpoint,
             pq_capable: guard.is_pq_capable(),
         };
-        let middle = descriptor_to_circuit_relay(middle_descriptor, None, now_unix);
-        let exit =
-            descriptor_to_circuit_relay(exit_descriptor, Some(EndpointTag::NoritoStream), now_unix);
+        let middle = descriptor_to_circuit_relay(middle_descriptor, now_unix);
+        let exit = descriptor_to_circuit_relay(exit_descriptor, now_unix);
         let next_circuit_id = self
             .next_circuit_id
             .checked_add(1)
@@ -2590,10 +2464,10 @@ fn circuit_is_authorised_by_directory(
     let Some(entry_endpoint) = entry.primary_endpoint() else {
         return false;
     };
-    let Some(middle_endpoint) = middle.preferred_endpoint(None) else {
+    let Some(middle_endpoint) = middle.primary_endpoint() else {
         return false;
     };
-    let Some(exit_endpoint) = exit.preferred_endpoint(Some(EndpointTag::NoritoStream)) else {
+    let Some(exit_endpoint) = exit.primary_endpoint() else {
         return false;
     };
     if entry_endpoint != &circuit.entry.endpoint
@@ -2608,15 +2482,11 @@ fn circuit_is_authorised_by_directory(
     !matches!(circuit.policy, AnonymityPolicy::StrictPq)
         || (circuit.entry.pq_capable && circuit.middle.pq_capable && circuit.exit.pq_capable)
 }
-fn descriptor_to_circuit_relay(
-    descriptor: &RelayDescriptor,
-    preferred_tag: Option<EndpointTag>,
-    now_unix: u64,
-) -> CircuitRelay {
+fn descriptor_to_circuit_relay(descriptor: &RelayDescriptor, now_unix: u64) -> CircuitRelay {
     CircuitRelay {
         relay_id: descriptor.relay_id,
         endpoint: descriptor
-            .preferred_endpoint(preferred_tag)
+            .primary_endpoint()
             .cloned()
             .expect("descriptor should expose primary endpoint"),
         pq_capable: descriptor.is_pq_capable_at(now_unix),
@@ -2732,7 +2602,7 @@ mod tests {
                 tls_server_name: "relay.v2.example".to_string(),
                 tls_spki_sha256: [0xA5; 32],
                 priority: 0,
-                tags: vec![EndpointTag::NoritoStream.as_label().to_string()],
+                tags: vec![PRIVATE_READ_ENDPOINT_TAG.to_owned()],
             }],
             capability_flags: RelayCapabilityFlagsV1::new(
                 CapabilityToggle::Enabled,
@@ -2996,8 +2866,6 @@ mod tests {
             minimum_exit_bond: Quantity::from_str(minimum).expect("quantity"),
             bond_asset_id: asset.clone(),
             uptime_floor_per_mille: 900,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 0,
         }
     }
     fn bond_entry(
@@ -3063,12 +2931,12 @@ mod tests {
             GuardSetPersistenceError::DuplicateRelay
         ));
         let mut record = GuardRecordPersist::try_from(&guard).unwrap();
-        record.endpoint.tags.push("private-cache-label".into());
+        record.endpoint.url = " private-cache-label".into();
         let invalid = GuardRecord::try_from(record).unwrap_err();
         assert!(matches!(
             invalid,
             GuardSetPersistenceError::InvalidRecord {
-                field: "endpoint.tags",
+                field: "endpoint.url",
                 ..
             }
         ));
@@ -3114,24 +2982,24 @@ mod tests {
         assert_eq!(decoded.guards()[0].bandwidth_bytes_per_sec, 4 * 1024 * 1024);
         assert_eq!(decoded.guards()[0].reputation_weight, 77);
         assert_eq!(
-            <GuardSetEnvelopeV8 as norito::NoritoSchema>::nominal_name(),
-            "sorafs_orchestrator::soranet::GuardSetEnvelopeV8"
+            <GuardSetEnvelopeV9 as norito::NoritoSchema>::nominal_name(),
+            "sorafs_orchestrator::soranet::GuardSetEnvelopeV9"
         );
         assert_eq!(
-            <GuardSetPayloadV8 as norito::NoritoSchema>::nominal_name(),
-            "sorafs_orchestrator::soranet::GuardSetPayloadV8"
+            <GuardSetPayloadV9 as norito::NoritoSchema>::nominal_name(),
+            "sorafs_orchestrator::soranet::GuardSetPayloadV9"
         );
-        let mut envelope: GuardSetEnvelopeV8 =
+        let mut envelope: GuardSetEnvelopeV9 =
             norito::decode_from_bytes(&encoded).expect("outer owner");
         assert_eq!(
             encoded[6..22],
-            norito::schema::identity::frame_hash::<GuardSetEnvelopeV8>()
+            norito::schema::identity::frame_hash::<GuardSetEnvelopeV9>()
         );
         assert_eq!(
             envelope.payload[6..22],
-            norito::schema::identity::frame_hash::<GuardSetPayloadV8>()
+            norito::schema::identity::frame_hash::<GuardSetPayloadV9>()
         );
-        let payload: GuardSetPayloadV8 =
+        let payload: GuardSetPayloadV9 =
             norito::decode_from_bytes(&envelope.payload).expect("inner owner");
         assert_eq!(
             to_bytes(&payload).expect("inner roundtrip"),
@@ -3139,7 +3007,7 @@ mod tests {
         );
         let mut wrong_outer = encoded.clone();
         wrong_outer[6..22]
-            .copy_from_slice(&norito::schema::identity::frame_hash::<GuardSetPayloadV8>());
+            .copy_from_slice(&norito::schema::identity::frame_hash::<GuardSetPayloadV9>());
         assert!(matches!(
             GuardSet::decode_authenticated(&wrong_outer, &key),
             Err(GuardSetPersistenceError::Decode(
@@ -3149,7 +3017,7 @@ mod tests {
         assert!(GuardSet::decode_authenticated(&encoded[..encoded.len() - 1], &key).is_err());
         // A valid MAC must not authorize an inner frame belonging to the outer owner.
         envelope.payload[6..22]
-            .copy_from_slice(&norito::schema::identity::frame_hash::<GuardSetEnvelopeV8>());
+            .copy_from_slice(&norito::schema::identity::frame_hash::<GuardSetEnvelopeV9>());
         envelope.cache_tag_hex = GuardCacheTag::generate(&key, &envelope.payload)
             .expect("authenticate wrong inner owner")
             .to_hex();
@@ -3180,7 +3048,7 @@ mod tests {
             Err(GuardSetPersistenceError::TooManyGuards { .. })
         ));
 
-        let too_many_payload = to_bytes(&GuardSetPayloadV8 {
+        let too_many_payload = to_bytes(&GuardSetPayloadV9 {
             guards: (0..=GUARD_CACHE_MAX_GUARDS_V1)
                 .map(|index| {
                     GuardRecordPersist::try_from(&guard_record(
@@ -3195,7 +3063,7 @@ mod tests {
         .expect("encode oversized guard vector without decode limits");
         let too_many_tag =
             GuardCacheTag::generate(&key, &too_many_payload).expect("authenticate guard vector");
-        let too_many_envelope = to_bytes(&GuardSetEnvelopeV8 {
+        let too_many_envelope = to_bytes(&GuardSetEnvelopeV9 {
             version: GUARD_SET_VERSION,
             payload: too_many_payload,
             cache_tag_hex: too_many_tag.to_hex(),
@@ -3210,12 +3078,12 @@ mod tests {
             GuardRecordPersist::try_from(&guard_record(0x44, 0, "soranet://malformed-guard"))
                 .expect("test guard record should persist");
         malformed.endpoint.url.clear();
-        let payload = to_bytes(&GuardSetPayloadV8 {
+        let payload = to_bytes(&GuardSetPayloadV9 {
             guards: vec![malformed],
         })
         .expect("encode malformed inner payload");
         let tag = GuardCacheTag::generate(&key, &payload).expect("authenticate malformed payload");
-        let envelope = to_bytes(&GuardSetEnvelopeV8 {
+        let envelope = to_bytes(&GuardSetEnvelopeV9 {
             version: GUARD_SET_VERSION,
             payload,
             cache_tag_hex: tag.to_hex(),
@@ -4053,6 +3921,37 @@ mod tests {
         assert_eq!(guards.guards()[1].pinned_at_unix, 50);
     }
     #[test]
+    fn a_clock_that_was_set_back_keeps_the_guards() {
+        let relays: Vec<_> = (1..=20)
+            .map(|id| entry_descriptor(id, 10, vec![Endpoint::new(format!("soranet://{id}"), 0)]))
+            .collect();
+        let directory = RelayDirectory::new(relays);
+        let selector = GuardSelector::new(NonZeroUsize::new(2).unwrap())
+            .with_retention(GuardRetention::new(NonZeroU64::new(100).unwrap()));
+        let select = |existing: Option<&GuardSet>, now| {
+            selector
+                .select(&directory, existing, now, AnonymityPolicy::GuardPq)
+                .unwrap()
+        };
+        let pins = |guards: &GuardSet| -> Vec<_> {
+            guards
+                .iter()
+                .map(|guard| (guard.relay_id, guard.pinned_at_unix))
+                .collect()
+        };
+        let ahead = select(None, 5_000);
+        let corrected = select(Some(&ahead), 1_000);
+        let expected: Vec<_> = pins(&ahead).iter().map(|(id, _)| (*id, 1_000)).collect();
+        assert_eq!(pins(&corrected), expected);
+        // The retention counts from the correction.
+        assert_eq!(pins(&select(Some(&corrected), 1_100)), expected);
+        assert!(
+            select(Some(&corrected), 1_101)
+                .iter()
+                .all(|guard| guard.pinned_at_unix == 1_101)
+        );
+    }
+    #[test]
     fn selector_drops_expired_or_missing_guards() {
         let directory = RelayDirectory::new(vec![
             entry_descriptor(0x10, 70, vec![Endpoint::new("soranet://fresh-1", 0)]),
@@ -4197,27 +4096,27 @@ mod tests {
         let bytes = guards.encode_authenticated(&key).expect("encode guard set");
         let decoded = GuardSet::decode_authenticated(&bytes, &key).expect("decode guard set");
         assert_eq!(decoded, guards);
-        let envelope: GuardSetEnvelopeV8 =
+        let envelope: GuardSetEnvelopeV9 =
             decode_from_bytes_with_limits(&bytes, GUARD_CACHE_OUTER_DECODE_LIMITS_V1)
                 .expect("bounded outer frame");
         let outer_header = norito::core::Header::read(bytes.as_slice()).unwrap();
         let inner_header = norito::core::Header::read(envelope.payload.as_slice()).unwrap();
         assert_eq!(
             outer_header.schema,
-            norito::core::schema_hash_for_name("sorafs_orchestrator::soranet::GuardSetEnvelopeV8")
+            norito::core::schema_hash_for_name("sorafs_orchestrator::soranet::GuardSetEnvelopeV9")
         );
         assert_eq!(
             inner_header.schema,
-            norito::core::schema_hash_for_name("sorafs_orchestrator::soranet::GuardSetPayloadV8")
+            norito::core::schema_hash_for_name("sorafs_orchestrator::soranet::GuardSetPayloadV9")
         );
         assert_ne!(outer_header.schema, inner_header.schema);
-        let payload: GuardSetPayloadV8 =
+        let payload: GuardSetPayloadV9 =
             decode_from_bytes_with_limits(&envelope.payload, GUARD_CACHE_INNER_DECODE_LIMITS_V1)
                 .expect("bounded inner frame");
         assert_eq!(to_bytes(&payload).unwrap(), envelope.payload);
         assert_eq!(to_bytes(&envelope).unwrap(), bytes);
         assert!(matches!(
-            decode_from_bytes_with_limits::<GuardSetPayloadV8>(
+            decode_from_bytes_with_limits::<GuardSetPayloadV9>(
                 &bytes,
                 GUARD_CACHE_INNER_DECODE_LIMITS_V1
             ),
@@ -4512,13 +4411,6 @@ mod tests {
         assert!(!crate::provider_supports_pq(&classical_provider));
     }
     #[test]
-    fn endpoint_tag_roundtrip() {
-        let tag = EndpointTag::from_label("norito-stream").expect("parse norito-stream tag");
-        assert_eq!(tag, EndpointTag::NoritoStream);
-        assert_eq!(tag.as_label(), "norito-stream");
-        assert!(EndpointTag::from_label("unknown-tag").is_err());
-    }
-    #[test]
     fn circuit_hop_selection_preserves_eligibility() {
         let avoided_asn = 64512;
 
@@ -4581,48 +4473,50 @@ mod tests {
         }
     }
     #[test]
-    fn descriptor_prefers_tagged_endpoint_for_exit() {
-        let descriptor = RelayDescriptor {
-            relay_id: relay_id(0xA1),
-            guard_weight: 5,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(false, false, true),
-            endpoints: vec![
-                Endpoint::new("soranet://exit-default", 0),
-                Endpoint::with_tags("soranet://exit-norito", 1, vec![EndpointTag::NoritoStream]),
-            ],
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let relay = descriptor_to_circuit_relay(&descriptor, Some(EndpointTag::NoritoStream), 0);
-        assert_eq!(relay.endpoint.url, "soranet://exit-norito");
-        let fallback = descriptor_to_circuit_relay(&descriptor, None, 0);
-        assert_eq!(fallback.endpoint.url, "soranet://exit-default");
+    fn primary_endpoint_uses_the_lowest_priority_then_the_address() {
+        let mut relay = entry_descriptor(1, 0, Vec::new());
+        assert_eq!(relay.primary_endpoint(), None);
+        relay.endpoints = vec![
+            Endpoint::new("soranet://a", 1),
+            Endpoint::new("soranet://z", 0),
+            Endpoint::new("soranet://b", 0),
+        ];
+        assert_eq!(relay.primary_endpoint(), Some(&relay.endpoints[2]));
     }
     #[test]
-    fn preferred_endpoint_uses_first_minimum_and_primary_fallback() {
-        let mut relay = entry_descriptor(1, 0, Vec::new());
-        let tag = EndpointTag::NoritoStream;
-        assert_eq!(relay.preferred_endpoint(Some(tag)), None);
-        relay.endpoints = vec![
-            Endpoint::new("soranet://z", 0),
-            Endpoint::new("soranet://a", 0),
-        ];
+    fn endpoints_of_other_services_are_ignored_but_must_be_well_formed() {
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let ed25519_public = Ed25519VerifyingKey::from(&issuer).to_bytes();
+        let pq = generate_mldsa_keypair(MlDsaSuite::MlDsa65).unwrap();
+        let fingerprint = compute_issuer_fingerprint(&ed25519_public, pq.public_key()).unwrap();
+        let (mut snapshot, template) = build_directory_snapshot([0x44; 32]);
+        snapshot.issuers = vec![GuardDirectoryIssuerV1 {
+            fingerprint,
+            ed25519_public,
+            mldsa65_public: pq.public_key().to_vec(),
+        }];
+        let mut load = |tags: [&str; 2], address: &str| {
+            let mut certificate = template.certificate.clone();
+            certificate.issuer_fingerprint = fingerprint;
+            let mut other = certificate.endpoints[0].clone();
+            certificate.endpoints[0].priority = 1;
+            certificate.endpoints[0].tags = vec![tags[0].to_owned()];
+            other.quic_multiaddr = address.to_owned();
+            other.tags = vec![tags[1].to_owned()];
+            certificate.endpoints.push(other);
+            let bundle = certificate.issue(&issuer, pq.secret_key())?;
+            snapshot.relays[0].certificate = bundle.try_to_cbor()?;
+            let bytes = snapshot.to_bytes().unwrap();
+            let directory = RelayDirectory::inspect_guard_directory_bytes(&bytes).unwrap();
+            Ok::<_, CertificateError>(directory.entries[0].endpoints.clone())
+        };
+        let vpn = "/dns/vpn.example.test/udp/8443/quic";
         assert_eq!(
-            relay.preferred_endpoint(Some(tag)),
-            Some(&relay.endpoints[1])
+            load([PRIVATE_READ_ENDPOINT_TAG, "vpn"], vpn).unwrap(),
+            [Endpoint::new("/dns/relay.v2.example/udp/443/quic", 1)]
         );
-        relay.endpoints.extend([
-            Endpoint::with_tags("soranet://a", 2, vec![tag]),
-            Endpoint::with_tags("soranet://z", 1, vec![tag]),
-            Endpoint::with_tags("soranet://b", 1, vec![tag]),
-            Endpoint::with_tags("soranet://b", 1, vec![tag, tag]),
-        ]);
-        assert_eq!(
-            relay.preferred_endpoint(Some(tag)),
-            Some(&relay.endpoints[4])
-        );
+        assert_eq!(load(["norito-stream", "vpn"], vpn).unwrap(), []);
+        assert!(load([PRIVATE_READ_ENDPOINT_TAG, "vpn"], "/dns/vpn.example.test").is_err());
     }
     #[test]
     fn path_hints_enrich_directory_metadata() {

@@ -1,4 +1,4 @@
-import Iroha.Core.Catalog
+import Iroha.Isi.Asset.StakingCustody
 
 /-! Native UID state. Rows represent canonical decoder outcomes at typed, hashed paths.
 Payload identities remain independent of the lookup key and are checked on read. -/
@@ -99,6 +99,7 @@ structure State where
   readers : AssetDefId × AccountId → Cell Reader
   enrollments : AssetDefId → Cell Enrollment
   escrows : List Escrow
+  staking : StakingCustody
   /-- Keys from the actual ordered asset_entries_by_definition_iter, before its quantity filter. -/
   assetKeys : AssetDefId → List AssetKey
   contractInstances : Address → Bool

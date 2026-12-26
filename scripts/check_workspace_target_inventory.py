@@ -46,7 +46,7 @@ EXPECTED_DEFAULT_BINS = frozenset(
         ("soranet-relay", "soranet-relay"),
     }
 )
-# Non-default generators, probes, and evidence tools retain explicit ownership.
+# Operator commands, generators, probes and evidence tools retain explicit ownership.
 EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
     {
         ("build-support", "clippy-inventory"),
@@ -90,6 +90,7 @@ EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
         ("iroha_genesis", "genesis_inspect"),
         ("iroha_genesis", "genesis_resign"),
         ("iroha_kagami", "iroha_authenticated_tool_controller"),
+        ("iroha_kaigi_route", "kaigi-hub"),
         ("iroha_native_source_delivery", "iroha_native_source_delivery"),
         ("iroha_release_bundle", "iroha_release_bundle"),
         ("iroha_test_network", "taira_beacon_bootstrap"),

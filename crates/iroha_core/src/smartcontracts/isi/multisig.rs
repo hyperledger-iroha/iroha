@@ -2,10 +2,13 @@
 #[path = "multisig_fee_proposal.rs"]
 mod fee_proposal;
 mod parliament_rekey;
+mod reservations;
 pub(crate) use fee_proposal::{
     fee_proposal_key_is_unused, read_pending_fee_proposal, read_registered_account_state,
     read_settled_fee_proposal,
 };
+pub(crate) use reservations::validate_reservation_history;
+pub use reservations::{taira_reservation_rows, verify_taira_reservations};
 
 #[cfg(test)]
 pub(crate) use fee_proposal::install_executed_fee_proposal_fixture;
@@ -144,6 +147,48 @@ pub(crate) fn live_proposal_instructions_for_approval(
     }
     Ok(Some((proposal.multisig_account_id, proposal.instructions)))
 }
+/// Read only the proposal currently being dispatched for this authority. At this
+/// point execute_approve has finalized it and pruned the pending row, but the
+/// execution outcome is deliberately not published until all instructions succeed.
+pub(crate) fn executing_proposal_instructions(
+    state: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+) -> Result<Option<Vec<InstructionBox>>, Attempt<ValidationFail>> {
+    let Some((account, id)) = state.multisig_deferred_execution_stack.last() else {
+        return Ok(None);
+    };
+    if account != authority {
+        return Ok(None);
+    }
+    let key = multisig_proposal_terminal_state_key(account, id);
+    let Some(bytes) = state.world.smart_contract_state.get(&key) else {
+        return Err(invalid_proposal_binding().into());
+    };
+    let terminal = norito::core::classify_decode_attempt(|| {
+        norito::decode_from_bytes::<MultisigProposalTerminalState>(bytes).map_err(|error| {
+            match error {
+                norito::Error::Json(original) => original.into_core_error(),
+                original => original,
+            }
+        })
+    })
+    .map_err(multisig_decode_attempt)?;
+    validate_terminal_occurrence(&terminal)?;
+    if terminal.multisig_account_id != *account
+        || terminal.proposal_id != *id
+        || terminal.proposal.network_id != state.network_id
+        || terminal.status != MultisigProposalTerminalStatus::Finalized
+        || state
+            .world
+            .smart_contract_state
+            .get(&multisig_proposal_state_key(account, id))
+            .is_some()
+    {
+        return Err(invalid_proposal_binding().into());
+    }
+    Ok(Some(terminal.proposal.instructions))
+}
+
 pub(crate) fn is_reserved_multisig_metadata_key(key: &Name) -> bool {
     let literal = key.as_ref();
     literal == spec_key().as_ref()
@@ -689,7 +734,7 @@ fn rekey_account_id(
     ) {
         return Err(InstructionExecutionError::InvariantViolation(
             format!(
-                "cannot rekey account {old_account}: it is retained native escrow or VPN lease custody"
+                "cannot rekey account {old_account}: it is retained Kaigi, native escrow or VPN lease custody"
             )
             .into(),
         ));
@@ -727,6 +772,10 @@ fn rekey_account_id(
         state_transaction,
         new_account,
     )?;
+    crate::smartcontracts::isi::kaigi::ensure_rekeyed_id_was_not_given_up(
+        state_transaction,
+        old_account,
+    )?;
     let account_value = state_transaction
         .world
         .accounts
@@ -739,7 +788,12 @@ fn rekey_account_id(
     // record would strand member actions or release the retained bond under the replacement
     // identity. Reject before any rekey write.
     parliament_rekey::ensure_account_rekey_preserves_bindings(state_transaction, old_account)?;
+    ensure_rekey_keeps_one_open_referendum(state_transaction, old_account, new_account)?;
     super::staking::ensure_rekey_preserves_liability(state_transaction, old_account)?;
+    super::domain::isi::ensure_account_rekey_preserves_monetary_policy(
+        state_transaction,
+        old_account,
+    )?;
     // Rewriting historical participants would invalidate the complete intent hash.
     // Pin every receipt variant before any account, permission or index mutation.
     ensure_settlement_receipts_allow_rekey(state_transaction, old_account)?;
@@ -819,7 +873,7 @@ fn rekey_account_id(
     for label in &labels_to_repoint {
         let Some((_, record)) = alias_lease_updates.get(label) else {
             return Err(InstructionExecutionError::InvariantViolation(
-                format!("cannot rekey account alias `{label:?}`: authoritative SNS lease is missing or owned by another account").into(),
+                format!("cannot rekey account alias `{label:?}`: authoritative SNS lease is missing or owned by another account", label = crate::stable_debug::Ascii(&label)).into(),
             ));
         };
         if !matches!(
@@ -828,7 +882,8 @@ fn rekey_account_id(
         ) {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
-                    "cannot rekey account alias `{label:?}`: authoritative SNS lease is not active"
+                    "cannot rekey account alias `{label:?}`: authoritative SNS lease is not active",
+                    label = crate::stable_debug::Ascii(&label),
                 )
                 .into(),
             ));
@@ -847,7 +902,8 @@ fn rekey_account_id(
             .ok_or_else(|| {
                 InstructionExecutionError::InvariantViolation(
                     format!(
-                        "cannot rekey account alias `{label:?}` without its canonical continuity record"
+                        "cannot rekey account alias `{label:?}` without its canonical continuity record",
+                        label = crate::stable_debug::Ascii(&label),
                     )
                     .into(),
                 )
@@ -855,7 +911,8 @@ fn rekey_account_id(
         if &record.label != label || &record.active_account_id != old_account {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
-                    "cannot rekey account alias `{label:?}` whose continuity record does not target `{old_account}`"
+                    "cannot rekey account alias `{label:?}` whose continuity record does not target `{old_account}`",
+                    label = crate::stable_debug::Ascii(&label),
                 )
                 .into(),
             ));
@@ -1143,6 +1200,7 @@ fn rekey_account_id(
         new_account,
     )?;
     replace_account_id_in_citizens(state_transaction, old_account, new_account);
+    replace_account_id_in_citizen_referenda(state_transaction, old_account, new_account);
     replace_account_id_in_governance(state_transaction, old_account, new_account);
     replace_account_id_in_oracle(state_transaction, old_account, new_account);
     replace_account_id_in_content_bundles(state_transaction, old_account, new_account);
@@ -1610,6 +1668,55 @@ fn replace_account_id_in_citizens(
     for citizen_id in citizen_ids {
         if let Some(record) = state_transaction.world.citizens.get_mut(&citizen_id) {
             replace_account_id(&mut record.owner, old, new);
+        }
+    }
+}
+/// A proposer has one row, so an ID that still has an open referendum of its own cannot take
+/// over another account's.
+fn ensure_rekey_keeps_one_open_referendum(
+    state_transaction: &StateTransaction<'_, '_>,
+    old: &AccountId,
+    new: &AccountId,
+) -> Result<(), InstructionExecutionError> {
+    if let Some(referendum_id) = super::citizen_referendum::open_referendum_of(
+        &state_transaction.world,
+        new,
+        state_transaction._curr_block.height().get(),
+    ) {
+        return Err(InstructionExecutionError::InvariantViolation(
+            format!(
+                "cannot rekey account {old} to {new}: the replacement's referendum `{referendum_id}` has not closed"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+/// Move the authorship of citizen referenda, so that the replacement stays bound by the one
+/// that is open. Nothing is written for an account that created none.
+fn replace_account_id_in_citizen_referenda(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    old: &AccountId,
+    new: &AccountId,
+) {
+    let world = &mut state_transaction.world;
+    // Every author has a row here, for the latest referendum.
+    let Some(latest) = world.citizen_referendum_proposers.get(old).cloned() else {
+        return;
+    };
+    world.citizen_referendum_proposers.remove(old.clone());
+    world
+        .citizen_referendum_proposers
+        .insert(new.clone(), latest);
+    let created: Vec<_> = world
+        .citizen_referenda
+        .iter()
+        .filter(|(_, row)| row.proposer == *old)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in created {
+        if let Some(row) = world.citizen_referenda.get_mut(&id) {
+            row.proposer = new.clone();
         }
     }
 }
@@ -2838,6 +2945,7 @@ fn store_multisig_proposal_state(
     state_transaction: &mut StateTransaction<'_, '_>,
     proposal_state: &MultisigProposalState,
 ) -> Result<(), ValidationFail> {
+    reservations::ensure_unused(&state_transaction.world, &proposal_state.proposal_id)?;
     let key = multisig_proposal_state_key(
         &proposal_state.multisig_account_id,
         &proposal_state.proposal_id,
@@ -2863,6 +2971,7 @@ fn store_multisig_proposal_terminal_state(
     state_transaction: &mut StateTransaction<'_, '_>,
     terminal_state: &MultisigProposalTerminalState,
 ) -> Result<(), ValidationFail> {
+    reservations::ensure_unused(&state_transaction.world, &terminal_state.proposal_id)?;
     validate_terminal_occurrence(terminal_state)
         .map_err(|error| retain_multisig_read_attempt(state_transaction, error))?;
     let bytes =
@@ -2890,6 +2999,7 @@ fn store_multisig_proposal_terminal_execution_state(
     terminal_state: &MultisigProposalTerminalState,
     entrypoint_account: &AccountId,
 ) -> Result<(), ValidationFail> {
+    reservations::ensure_unused(&state_transaction.world, &terminal_state.proposal_id)?;
     let Some(terminal_entrypoint_hash) = state_transaction
         .tx_call_hash
         .as_ref()
@@ -2938,6 +3048,7 @@ fn store_multisig_approval_outcome(
     instructions_hash: &HashOf<Vec<InstructionBox>>,
     status: MultisigApprovalOutcomeStatusV1,
 ) -> Result<(), ValidationFail> {
+    reservations::ensure_unused(&state_transaction.world, proposal_id)?;
     let Some(entrypoint_hash) = state_transaction
         .tx_call_hash
         .as_ref()
@@ -3039,6 +3150,7 @@ pub(crate) fn read_sized_proposal_state<W: WorldReadOnly>(
     account: &AccountId,
     proposal_id: &MultisigProposalId,
 ) -> Result<Option<(MultisigProposalState, usize)>, Attempt<ValidationFail>> {
+    reservations::ensure_unused(world, proposal_id)?;
     let key = multisig_proposal_state_key(account, proposal_id);
     let Some(bytes) = world.smart_contract_state().get(&key) else {
         return Ok(None);
@@ -6122,6 +6234,59 @@ mod tests {
                     .total_quantity(),
                 &total
             );
+        }
+    }
+
+    #[test]
+    fn rekey_rejects_every_account_that_a_monetary_policy_names() {
+        use crate::smartcontracts::isi::domain::monetary_test_support;
+        use iroha_data_model::parameter::Parameter;
+
+        for (role, expected) in [
+            "committed root fee sink",
+            "committed sponsor vault custody",
+            "committed staking escrow account",
+            "committed staking slash sink account",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bound = new_account_id(&checked_keypair());
+            let other = new_account_id(&checked_keypair());
+            let mut world = World::with(
+                [],
+                [&bound, &other].map(|id| Account::new(id.clone()).build(&bound)),
+                [],
+            );
+            let mut fees = monetary_test_support::fees();
+            let mut staking = monetary_test_support::staking();
+            match role {
+                0 => fees.fee_sink_account_id = bound.clone(),
+                1 => fees.sponsor_vault_custody_account_id = bound.clone(),
+                2 => staking.stake_escrow_account_id = bound.clone(),
+                _ => staking.slash_sink_account_id = bound.clone(),
+            }
+            for policy in [
+                fees.into_custom_parameter().unwrap(),
+                staking.into_custom_parameter().unwrap(),
+            ] {
+                world
+                    .set_parameter_for_testing(Parameter::Custom(policy))
+                    .expect("explicit original monetary policy");
+            }
+            tx!(state, block, tx, world, "multisig-monetary-policy-rekey");
+            let next = new_account_id(&checked_keypair());
+            let error = rekey_account_id(&mut tx, &bound, &next, None)
+                .expect_err("a policy account must outlive the policy that names it");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{expected} in the original")),
+                "{error}"
+            );
+            assert!(tx.world.account(&bound).is_ok());
+            assert!(tx.world.account(&next).is_err());
+            rekey_account_id(&mut tx, &other, &next, None).expect("an unrelated account may rekey");
         }
     }
 

@@ -1216,20 +1216,15 @@ fn canonical_transaction_anchor(
     hash: &HashOf<SignedTransaction>,
 ) -> Result<Option<CanonicalTransactionAnchor>, Error> {
     let entrypoint_hash = iroha_core::tx::external_entrypoint_hash_from_signed_hash(*hash);
-    let state_view = state.view();
-    let Some(height) = state_view.transactions.get(&entrypoint_hash) else {
+    let Some((height, block_hash)) = state.committed_entrypoint_binding(&entrypoint_hash) else {
         return Ok(None);
     };
-    let block_hash = state_view
-        .block_hashes()
-        .get(height.get().saturating_sub(1))
-        .copied()
-        .ok_or_else(|| {
-            pipeline_status_projection_error(format!(
-                "transaction {hash} is indexed beyond the committed block-hash journal at height {}",
-                height.get()
-            ))
-        })?;
+    let block_hash = block_hash.ok_or_else(|| {
+        pipeline_status_projection_error(format!(
+            "transaction {hash} is indexed beyond the committed block-hash journal at height {}",
+            height.get()
+        ))
+    })?;
     Ok(Some(CanonicalTransactionAnchor {
         entrypoint_hash,
         height,
@@ -1659,8 +1654,8 @@ impl PipelineStatusCache {
             *transaction,
             PipelineStatusEntry::at_time(kind, Some(height), rejection, observed_at),
         );
-        pending.remove();
         Self::decrement_live_count(&self.pending_count);
+        pending.remove();
         // Do not prune while holding the pending-map entry: pruning acquires that same map.
     }
 }
@@ -1719,10 +1714,37 @@ fn pipeline_status_cached_entry_without_canonical(
     }
     Ok(cached)
 }
+// A live Queue hit already rules out committed membership of this exact
+// entrypoint. Avoid another index lookup for this nonterminal hint.
+// Re-read the hint after waiting on the Queue so an intervening transition
+// or cache invalidation still takes the authenticated path.
+fn live_queued_pipeline_hint(
+    app: &SharedAppState,
+    hash: &HashOf<SignedTransaction>,
+) -> Option<PipelineStatusEntry> {
+    let queued = || {
+        app.pipeline_status_cache.lookup(hash).filter(|entry| {
+            entry.kind == PipelineStatusKind::Queued
+                && entry.block_height.is_none()
+                && entry.rejection.is_none()
+        })
+    };
+    queued()?;
+    if !app.queue.contains_pending_hash(
+        iroha_core::tx::external_entrypoint_hash_from_signed_hash(*hash),
+        &app.state,
+    ) {
+        return None;
+    }
+    queued()
+}
 pub(crate) fn pipeline_status_local_entry_checked(
     app: &SharedAppState,
     hash: &HashOf<SignedTransaction>,
 ) -> Result<Option<(PipelineStatusEntry, &'static str)>, Error> {
+    if let Some(entry) = live_queued_pipeline_hint(app, hash) {
+        return Ok(Some((entry, "cache")));
+    }
     if let Some(entry) = pipeline_status_terminal_or_state_entry(app, hash)? {
         return Ok(Some(entry));
     }

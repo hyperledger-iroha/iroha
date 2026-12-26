@@ -116,8 +116,10 @@ pub struct SccpLightClientKeeper {
     /// Whether the keeper advances stale light clients; effective only while [`SccpKeeper`] is
     /// enabled.
     pub enabled: bool,
-    /// Staleness after which a light client is advanced; `None` means `ws_bound_ms / 4` of
-    /// each light client. Use [`Self::advance_after_for`].
+    /// Age after which an Ethereum or BSC light client is advanced; `None` means
+    /// `ws_bound_ms / 4` of each light client ([`Self::advance_after_for`]), and on BSC at most
+    /// one hour, which the keeper applies. The keeper looks for a new TON key block every hour
+    /// whatever this says.
     pub advance_after: Option<Duration>,
     /// Cadence at which each network's local light-client state is checked (nonzero). The
     /// keeper adds up to a quarter of jitter, and doubles the wait after each consecutive failed

@@ -14,54 +14,39 @@ pub struct ConstantRateProfileSpec {
     pub tick_millis: f64,
     /// Maximum simultaneous lanes.
     pub lane_cap: u16,
-    /// Minimum dummy lanes kept alive even when idle.
-    pub dummy_lane_floor: u16,
     /// Fraction of the uplink that may be consumed by constant-rate payloads.
     pub ceiling_fraction: f64,
     /// Recommended uplink budget in megabits per second.
     pub recommended_uplink_mbps: f64,
     /// Maximum constant-rate neighbors permitted.
     pub neighbor_cap: u16,
-    /// Saturation percentage that should trigger auto-disable of excess lanes.
-    pub auto_disable_threshold_percent: f64,
-    /// Saturation percentage that should allow auto re-enabling of full capacity.
-    pub auto_reenable_threshold_percent: f64,
 }
 const CORE_PROFILE: ConstantRateProfileSpec = ConstantRateProfileSpec {
     name: "core",
     description: "Data-centre grade nodes or operators with ≥30 Mbps uplink; keep PQ guard coverage fully constant-rate.",
     tick_millis: 5.0,
     lane_cap: 12,
-    dummy_lane_floor: 4,
     ceiling_fraction: 0.65,
     recommended_uplink_mbps: 30.0,
     neighbor_cap: 8,
-    auto_disable_threshold_percent: 85.0,
-    auto_reenable_threshold_percent: 75.0,
 };
 const HOME_PROFILE: ConstantRateProfileSpec = ConstantRateProfileSpec {
     name: "home",
     description: "Residential or low-uplink operators that still need cover links for privacy-critical circuits.",
     tick_millis: 10.0,
     lane_cap: 4,
-    dummy_lane_floor: 2,
     ceiling_fraction: 0.40,
     recommended_uplink_mbps: 10.0,
     neighbor_cap: 2,
-    auto_disable_threshold_percent: 70.0,
-    auto_reenable_threshold_percent: 60.0,
 };
 const NULL_PROFILE: ConstantRateProfileSpec = ConstantRateProfileSpec {
     name: "null",
     description: "Dogfood preset that exercises the constant-rate envelope with relaxed duty-cycle limits.",
     tick_millis: 20.0,
     lane_cap: 2,
-    dummy_lane_floor: 1,
     ceiling_fraction: 0.15,
     recommended_uplink_mbps: 5.0,
     neighbor_cap: 1,
-    auto_disable_threshold_percent: 55.0,
-    auto_reenable_threshold_percent: 45.0,
 };
 const ALL_PROFILES: [ConstantRateProfileSpec; 3] = [CORE_PROFILE, HOME_PROFILE, NULL_PROFILE];
 /// Named preset stored in configuration files.

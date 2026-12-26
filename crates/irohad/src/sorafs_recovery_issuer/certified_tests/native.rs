@@ -223,7 +223,10 @@ pub(super) fn complete_replacement(
 
 #[test]
 fn expired_native_admission_of_only_survivor_or_spare_prevents_signing() {
-    for expired in [provider(3), provider(4)] {
+    for (expired, cause) in [
+        (provider(3), "no eligible completed recovery source remains"),
+        (provider(4), "no eligible independent recovery spare"),
+    ] {
         let Fixture {
             mut chain,
             mut worker,
@@ -244,7 +247,14 @@ fn expired_native_admission_of_only_survivor_or_spare_prevents_signing() {
         let (_, at_ms) = certified_tip(&view).unwrap();
         assert!(read_finalized_provider_admission_v1(&view, expired, at_ms / 1_000).is_err());
         drop(view);
-        assert_eq!(worker.tick().unwrap(), Outcome::Waiting);
+        let Outcome::Refused {
+            after: None,
+            reason,
+        } = worker.tick().unwrap()
+        else {
+            panic!("a lost copy waits without a report");
+        };
+        assert!(reason.contains(cause), "{reason}");
         assert_eq!(worker.queue.queued_len(), 0);
         assert!(
             Slot::open_under(&worker.root, &scope)

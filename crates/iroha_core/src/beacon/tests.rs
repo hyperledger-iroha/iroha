@@ -1637,6 +1637,83 @@ fn parliament_seed_reverifies_valid_and_rejects_tampered_persisted_pulse() {
     );
 }
 
+/// Design §13: a pulse a Parliament draw reads after the beacon rotated is verified against
+/// the key session retained for the pulse's own height, whatever session is active now, and
+/// no other session stands in for it.
+#[test]
+fn parliament_seed_survives_a_rotation_and_refuses_a_substituted_key_session() {
+    let (fixture, pulse, _origin, _anchor) = signed_pulse_fixture();
+    let successor_id = [0xE7; 32];
+    let seed = |retired_at_height: u64, stored: FinalizedGlobalThresholdBeaconPulseV1| {
+        let budget = super::fixtures::fixture_budget();
+        let mut record = FinalizedGlobalThresholdBeaconKeySessionRecordV1::new(
+            fixture.session.record().clone(),
+            &budget,
+        )
+        .expect("valid finalized key");
+        record
+            .activate(record.session.adaptive_dkg.finalized_at_height, &budget)
+            .map_err(invalid_session)
+            .expect("activate finalized key");
+        record
+            .retire(retired_at_height, &budget)
+            .map_err(invalid_session)
+            .expect("retire the rotated key");
+        let world = World::new();
+        {
+            let mut block = world.block();
+            // The retained session is also kept under the successor's identifier, which is
+            // the active one: only its own binding tells the two apart.
+            for id in [pulse.session_id, successor_id] {
+                block.global_beacon_key_sessions.insert(
+                    id,
+                    RetainedFinalizedGlobalThresholdBeaconSessionV1::admit(&record, &budget)
+                        .unwrap(),
+                );
+            }
+            block
+                .global_beacon_active_session
+                .insert(GLOBAL_THRESHOLD_BEACON_SINGLETON_KEY, successor_id);
+            block.global_beacon_pulses.insert(stored.pulse_id, stored);
+            block.global_beacon_pulse_slots.insert(
+                (
+                    BeaconSessionId::for_network_v1(&stored.network_id),
+                    stored.height,
+                ),
+                stored.pulse_id,
+            );
+            block.commit();
+        }
+        verified_persisted_global_threshold_beacon_governance_seed_v1(
+            &world.view(),
+            &pulse.network_id,
+            &stored,
+            pulse.height,
+        )
+    };
+
+    // Rotated right after the pulse: its own session still verifies it.
+    assert_eq!(
+        seed(pulse.height + 1, pulse),
+        Ok(global_threshold_beacon_governance_seed_v1(
+            &pulse,
+            pulse.height
+        ))
+    );
+    // A session that ended before the pulse's height never signed for it.
+    assert_eq!(
+        seed(pulse.height, pulse),
+        Err(GlobalThresholdBeaconError::ActiveKeyMismatch)
+    );
+    // The pulse attributed to the successor session does not verify under that name.
+    let mut substituted = pulse;
+    substituted.session_id = successor_id;
+    assert_eq!(
+        seed(pulse.height + 1, substituted),
+        Err(GlobalThresholdBeaconError::SessionMismatch)
+    );
+}
+
 #[test]
 fn threshold_beacon_partial_reducer_is_bound_fail_closed_and_subset_invariant() {
     let fixture = adaptive_beacon_fixture();

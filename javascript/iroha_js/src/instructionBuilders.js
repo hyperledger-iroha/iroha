@@ -23,7 +23,7 @@ import {
 import { canonicalizeDomainId, canonicalizeDomainIdLabel } from "./domainId.js";
 
 import { parseCanonicalContractAddress } from "./contractAddress.js";
-import { stringifyStrictLosslessIntegerJson } from "./strictLosslessJson.js";
+import { isStandardBase64Text, stringifyStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 export {
   buildActivateRetailDailyLimitV1InstructionJson,
   buildBindRetailIdentityV1InstructionJson,
@@ -183,23 +183,6 @@ const SORAFS_REPLICATION_ORDER_MAX_PAYLOAD_BASE64_CHARS_V1 =
   4 * Math.ceil(SORAFS_REPLICATION_ORDER_MAX_PAYLOAD_BYTES_V1 / 3);
 function fail(code, message, path) {
   throw createValidationError(code, message, path);
-}
-
-
-
-function readSingleAlias(source, aliases, name, description) {
-  const present = aliases.filter((key) => Object.prototype.hasOwnProperty.call(source, key));
-  if (present.length > 1) {
-    fail(
-      V_CODE_INVALID_OBJECT,
-      `${name} must not include multiple ${description} aliases: ${present.join(", ")}`,
-      name,
-    );
-  }
-  if (present.length === 0) {
-    return { key: null, value: undefined };
-  }
-  return { key: present[0], value: source[present[0]] };
 }
 
 function asQuantity(value, name) {
@@ -838,7 +821,7 @@ function normalizeOptionalExactBase64String(value, name) {
   if (literal.length === 0 || literal.trim() !== literal || /\s/u.test(literal)) {
     fail(V_CODE_INVALID_STRING, `${name}${TEXT_MUST_BE_EXACT_STANDARD_BASE64}`, name);
   }
-  if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(literal) || literal.length % 4 !== 0) {
+  if (!isStandardBase64Text(literal) || literal.length % 4 !== 0) {
     fail(V_CODE_INVALID_STRING, `${name}${TEXT_MUST_BE_EXACT_STANDARD_BASE64}`, name);
   }
   try {
@@ -1242,9 +1225,6 @@ function asGovernanceU64JsonValue(value, name) {
 }
 
 function normalizeVerifyingKeyId(value, name) {
-  if (value === undefined || value === null) {
-    return null;
-  }
   if (typeof value === "string") {
     const raw = value;
     if (raw.trim().length === 0) {
@@ -1278,46 +1258,19 @@ function normalizeVerifyingKeyId(value, name) {
     };
   }
   const object = assertPlainObject(value, name);
-  const allowedFields = new Set(["backend", "backendId", "name", "id", "key"]);
-  for (const field of Object.keys(object)) {
-    if (!allowedFields.has(field)) {
-      fail(
-        V_CODE_INVALID_OBJECT,
-        `${name}.${field} is not supported`,
-        `${name}.${field}`,
-      );
-    }
-  }
-  const backendAlias = readSingleAlias(
-    object,
-    ["backend", "backendId"],
-    `${name}.backend`,
-    "backend",
-  );
-  const nameAlias = readSingleAlias(
-    object,
-    ["name", "id", "key"],
-    `${name}.name`,
-    "name",
-  );
-  const backend = assertExactNonBlankString(backendAlias.value, `${name}.backend`);
-  const keyName = assertExactNonBlankString(nameAlias.value, `${name}.name`);
-  return { backend, name: keyName };
+  assertExactFields(object, ["backend", "name"], name);
+  return {
+    backend: assertExactNonBlankString(object.backend, `${name}.backend`),
+    name: assertExactNonBlankString(object.name, `${name}.name`),
+  };
 }
 
 function normalizeConfidentialPolicyMode(value, name) {
-  const raw = value ?? "Convertible";
-  const normalized = String(raw)
-    .trim()
-    .toLowerCase()
-    .replace(/[-_]/g, "");
-  switch (normalized) {
-    case "transparentonly":
-      return "TransparentOnly";
-    case "shieldedonly":
-      return "ShieldedOnly";
-    case "convertible":
-      return "Convertible";
+  switch (value) {
+    case "TransparentOnly":
+    case "ShieldedOnly":
+    case "Convertible":
+      return value;
     default:
       fail(
         V_CODE_INVALID_STRING,
@@ -4852,6 +4805,123 @@ export function buildUpdatePlainConvictionInstruction(options) {
   };
 }
 
+const CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1 = 160;
+const CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1 = 2_000;
+// The ledger refuses the same code points: controls, line and paragraph separators, and every
+// character that changes the direction of the text around it.
+const REFERENDUM_HIDDEN_CHARACTER =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
+
+function referendumText(value, name, maximumBytes, multiline) {
+  const text = assertString(value, name);
+  assertWellFormedUtf16(text, name);
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes === 0 || bytes > maximumBytes) {
+    fail(V_CODE_INVALID_STRING, `${name} must have 1 to ${maximumBytes} UTF-8 bytes`, name);
+  }
+  if (/^[ \n]|[ \n]$/u.test(text)) {
+    fail(V_CODE_INVALID_STRING, `${name} must not start or end with a space or line break`, name);
+  }
+  if (REFERENDUM_HIDDEN_CHARACTER.test(multiline ? text.replaceAll("\n", "") : text)) {
+    fail(
+      V_CODE_INVALID_STRING,
+      `${name} must not hold control or text-direction characters`,
+      name,
+    );
+  }
+  return text;
+}
+
+/**
+ * Build a `RegisterCitizen` instruction. `amount` is the total bond, not an increase.
+ * @param {{ owner: string, amount: KotodamaQuantity|string|bigint }} options
+ * @returns {{RegisterCitizen: object}}
+ */
+export function buildRegisterCitizenInstruction(options) {
+  const context = "registerCitizen";
+  const source = assertPlainObject(options, context);
+  assertExactFields(source, ["owner", "amount"], context);
+  return {
+    RegisterCitizen: {
+      owner: normalizeAccountId(source.owner, `${context}.owner`),
+      amount: asPositiveQuantity(source.amount, `${context}.amount`),
+    },
+  };
+}
+
+/**
+ * Build an `UnregisterCitizen` instruction, which releases the signer's bond.
+ * @param {{ owner: string }} options
+ * @returns {{UnregisterCitizen: object}}
+ */
+export function buildUnregisterCitizenInstruction(options) {
+  const context = "unregisterCitizen";
+  const source = assertPlainObject(options, context);
+  assertExactFields(source, ["owner"], context);
+  return {
+    UnregisterCitizen: { owner: normalizeAccountId(source.owner, `${context}.owner`) },
+  };
+}
+
+/**
+ * Build a `CreateCitizenReferendumV1` instruction: a public question from one citizen that every
+ * citizen can vote on. The voting window counts both heights.
+ * @param {object} options
+ * @returns {{CreateCitizenReferendumV1: object}}
+ */
+export function buildCreateCitizenReferendumInstruction(options) {
+  const context = "createCitizenReferendum";
+  const source = assertPlainObject(options, context);
+  const required = ["referendumId", "title", "question", "startHeight", "endHeight"];
+  assertAllowedFields(source, new Set([...required, "detailsDigest"]), context);
+  for (const field of required) {
+    if (source[field] === undefined) {
+      fail(V_CODE_INVALID_OBJECT, `${context}.${field} is required`, `${context}.${field}`);
+    }
+  }
+  const referendumId = normalizeGovernanceSelectorV1(
+    source.referendumId,
+    `${context}.referendumId`,
+  );
+  if (/^(?:0[xX])?[0-9a-fA-F]{64}$/u.test(referendumId)) {
+    fail(
+      V_CODE_INVALID_STRING,
+      `${context}.referendumId must not have the shape of a proposal identifier`,
+      `${context}.referendumId`,
+    );
+  }
+  const startHeight = asGovernanceU64JsonValue(source.startHeight, `${context}.startHeight`);
+  const endHeight = asGovernanceU64JsonValue(source.endHeight, `${context}.endHeight`);
+  if (startHeight > endHeight) {
+    fail(
+      V_CODE_VALUE_OUT_OF_RANGE,
+      `${context}.endHeight must not be before startHeight`,
+      `${context}.endHeight`,
+    );
+  }
+  return {
+    CreateCitizenReferendumV1: {
+      referendum_id: referendumId,
+      title: referendumText(
+        source.title,
+        `${context}.title`,
+        CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1,
+        false,
+      ),
+      question: referendumText(
+        source.question,
+        `${context}.question`,
+        CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1,
+        true,
+      ),
+      details_digest: optionalHashLiteral(source.detailsDigest, `${context}.detailsDigest`),
+      start_height: startHeight,
+      end_height: endHeight,
+    },
+  };
+}
+
 /**
  * Build a `ClaimTwitterFollowReward` instruction payload.
  * @param {{ bindingHash: object }} options
@@ -5247,29 +5317,14 @@ export function buildRegisterZkAssetInstruction(options) {
   const source = assertPlainObject(options, "registerZkAsset");
   assertAllowedFields(
     source,
-    new Set([
-      TEXT_ASSET_DEFINITION_ID,
-      "asset_definition_id",
-      "asset",
-      "definitionId",
-      "unshieldVerifyingKey",
-      "vkUnshield",
-      "vk_unshield",
-    ]),
+    new Set([TEXT_ASSET_DEFINITION_ID, "unshieldVerifyingKey"]),
     "registerZkAsset",
   );
-  const asset =
-    source.assetDefinitionId ??
-    source.asset_definition_id ??
-    source.asset ??
-    source.definitionId;
-  const vkUnshield = normalizeVerifyingKeyId(
-    source.unshieldVerifyingKey ?? source.vkUnshield ?? source.vk_unshield,
-    "registerZkAsset.vkUnshield",
-  );
   const payload = {
-    asset: assertString(asset, "registerZkAsset.asset"),
-    vk_unshield: vkUnshield,
+    asset: assertString(source.assetDefinitionId, "registerZkAsset.assetDefinitionId"),
+    vk_unshield: source.unshieldVerifyingKey == null
+      ? null
+      : normalizeVerifyingKeyId(source.unshieldVerifyingKey, "registerZkAsset.unshieldVerifyingKey"),
   };
   return {
     zk: {
@@ -5285,25 +5340,24 @@ export function buildRegisterZkAssetInstruction(options) {
  */
 export function buildScheduleConfidentialPolicyTransitionInstruction(options) {
   const source = assertPlainObject(options, "scheduleConfidentialPolicyTransition");
-  const asset =
-    source.assetDefinitionId ??
-    source.asset_definition_id ??
-    source.asset ??
-    source.definitionId;
-  const conversionWindow =
-    source.conversionWindow ?? source.conversion_window ?? source.window;
+  assertAllowedFields(
+    source,
+    new Set([TEXT_ASSET_DEFINITION_ID, "newMode", "effectiveHeight", "transitionId", "conversionWindow"]),
+    "scheduleConfidentialPolicyTransition",
+  );
+  const { conversionWindow } = source;
   const payload = {
-    asset: assertString(asset, (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "asset")),
+    asset: assertString(source.assetDefinitionId, (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "assetDefinitionId")),
     new_mode: normalizeConfidentialPolicyMode(
-      source.newMode ?? source.mode ?? source.new_mode,
+      source.newMode,
       (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "newMode"),
     ),
     effective_height: asNonNegativeInteger(
-      source.effectiveHeight ?? source.effective_height,
+      source.effectiveHeight,
       (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "effectiveHeight"),
     ),
     transition_id: normalizeHash(
-      source.transitionId ?? source.transition_id,
+      source.transitionId,
       (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "transitionId"),
     ),
     conversion_window:
@@ -5328,17 +5382,13 @@ export function buildScheduleConfidentialPolicyTransitionInstruction(options) {
  */
 export function buildCancelConfidentialPolicyTransitionInstruction(options) {
   const source = assertPlainObject(options, "cancelConfidentialPolicyTransition");
-  const asset =
-    source.assetDefinitionId ??
-    source.asset_definition_id ??
-    source.asset ??
-    source.definitionId;
+  assertExactFields(source, [TEXT_ASSET_DEFINITION_ID, "transitionId"], "cancelConfidentialPolicyTransition");
   return {
     zk: {
       CancelConfidentialPolicyTransition: {
-        asset: assertString(asset, "cancelConfidentialPolicyTransition.asset"),
+        asset: assertString(source.assetDefinitionId, "cancelConfidentialPolicyTransition.assetDefinitionId"),
         transition_id: normalizeHash(
-          source.transitionId ?? source.transition_id,
+          source.transitionId,
           "cancelConfidentialPolicyTransition.transitionId",
         ),
       },
@@ -5353,8 +5403,16 @@ export function buildCancelConfidentialPolicyTransitionInstruction(options) {
  */
 export function buildCreateElectionInstruction(options) {
   const source = assertPlainObject(options, "createElection");
+  assertAllowedFields(
+    source,
+    new Set([
+      "electionId", "options", "eligibleRoot", "startTs", "endTs",
+      "ballotVerifyingKey", "tallyVerifyingKey", "domainTag",
+    ]),
+    "createElection",
+  );
   const electionId = normalizeGovernanceSelectorV1(
-    source.electionId ?? source.election_id,
+    source.electionId,
     (TEXT_CREATE_ELECTION + "electionId"),
   );
   const optionCount = asPositiveInteger(source.options, (TEXT_CREATE_ELECTION + "options"));
@@ -5364,12 +5422,12 @@ export function buildCreateElectionInstruction(options) {
   const payload = {
     election_id: electionId,
     options: optionCount,
-    eligible_root: normalizeFixedBytes(source.eligibleRoot ?? source.eligible_root, (TEXT_CREATE_ELECTION + "eligibleRoot"), 32),
-    start_ts: asNonNegativeInteger(source.startTs ?? source.start_ts ?? source.startTimestampMs, (TEXT_CREATE_ELECTION + "startTs")),
-    end_ts: asNonNegativeInteger(source.endTs ?? source.end_ts ?? source.endTimestampMs, (TEXT_CREATE_ELECTION + "endTs")),
-    vk_ballot: normalizeVerifyingKeyId(source.vkBallot ?? source.ballotVerifyingKey, (TEXT_CREATE_ELECTION + "vkBallot")),
-    vk_tally: normalizeVerifyingKeyId(source.vkTally ?? source.tallyVerifyingKey, (TEXT_CREATE_ELECTION + "vkTally")),
-    domain_tag: assertString(source.domainTag ?? source.domain_tag ?? "zk", (TEXT_CREATE_ELECTION + "domainTag")),
+    eligible_root: normalizeFixedBytes(source.eligibleRoot, (TEXT_CREATE_ELECTION + "eligibleRoot"), 32),
+    start_ts: asNonNegativeInteger(source.startTs, (TEXT_CREATE_ELECTION + "startTs")),
+    end_ts: asNonNegativeInteger(source.endTs, (TEXT_CREATE_ELECTION + "endTs")),
+    vk_ballot: normalizeVerifyingKeyId(source.ballotVerifyingKey, (TEXT_CREATE_ELECTION + "ballotVerifyingKey")),
+    vk_tally: normalizeVerifyingKeyId(source.tallyVerifyingKey, (TEXT_CREATE_ELECTION + "tallyVerifyingKey")),
+    domain_tag: assertString(source.domainTag ?? "zk", (TEXT_CREATE_ELECTION + "domainTag")),
   };
   return {
     zk: {
@@ -5385,19 +5443,11 @@ export function buildCreateElectionInstruction(options) {
  */
 export function buildSubmitBallotInstruction(options) {
   const source = assertPlainObject(options, "submitBallot");
+  assertExactFields(source, ["electionId", "ciphertext", "ballotProof", "nullifier"], "submitBallot");
   const payload = {
-    election_id: normalizeGovernanceSelectorV1(
-      source.electionId ?? source.election_id,
-      "submitBallot.electionId",
-    ),
-    ciphertext: normalizeByteArray(
-      source.ciphertext ?? source.ciphertextBytes ?? source.ciphertext_b64 ?? source.ciphertextB64,
-      "submitBallot.ciphertext",
-    ),
-    ballot_proof: normalizeProofAttachment(
-      source.ballotProof ?? source.proof ?? source.ballot_proof,
-      "submitBallot.ballotProof",
-    ),
+    election_id: normalizeGovernanceSelectorV1(source.electionId, "submitBallot.electionId"),
+    ciphertext: normalizeByteArray(source.ciphertext, "submitBallot.ciphertext"),
+    ballot_proof: normalizeProofAttachment(source.ballotProof, "submitBallot.ballotProof"),
     nullifier: normalizeFixedBytes(source.nullifier, "submitBallot.nullifier", 32),
   };
   return {
@@ -5415,6 +5465,7 @@ export function buildSubmitBallotInstruction(options) {
  */
 export function buildFinalizeElectionInstruction(options) {
   const source = assertPlainObject(options, "finalizeElection");
+  assertExactFields(source, ["electionId", "tally", "tallyProof"], "finalizeElection");
   const tallyInput = Array.isArray(source.tally) ? source.tally : [];
   if (tallyInput.length < MIN_ELECTION_OPTIONS_V1 || tallyInput.length > MAX_ELECTION_OPTIONS_V1) {
     fail(
@@ -5430,12 +5481,9 @@ export function buildFinalizeElectionInstruction(options) {
     fail(V_CODE_VALUE_OUT_OF_RANGE, "finalizeElection.tally total must fit in unsigned 128 bits", "finalizeElection.tally");
   }
   const payload = {
-    election_id: normalizeGovernanceSelectorV1(
-      source.electionId ?? source.election_id,
-      "finalizeElection.electionId",
-    ),
+    election_id: normalizeGovernanceSelectorV1(source.electionId, "finalizeElection.electionId"),
     tally,
-    tally_proof: normalizeProofAttachment(source.tallyProof ?? source.proof ?? source.tally_proof, "finalizeElection.tallyProof"),
+    tally_proof: normalizeProofAttachment(source.tallyProof, "finalizeElection.tallyProof"),
   };
   return {
     zk: {
@@ -5766,6 +5814,110 @@ export function buildExpireConditionalEscrowInstruction(options) {
   return {
     ExpireConditionalEscrow: {
       escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+    },
+  };
+}
+
+// Marketplace escrow: a seller's offer, a buyer's payment and a court decision on a dispute.
+
+function assetEscrowIdOnly(options, context) {
+  const source = assertPlainObject(options, context);
+  assertExactFields(source, ["escrowId"], context);
+  return exactHashLiteral(source.escrowId, `${context}.escrowId`);
+}
+
+/**
+ * Build an `OpenAssetEscrow` instruction, which moves the seller's asset into custody.
+ * @param {{ escrowId: string, assetDefinitionId: string, amount: KotodamaQuantity|string|bigint, evidenceHashes?: string[] }} options
+ */
+export function buildOpenAssetEscrowInstruction(options) {
+  const context = "openAssetEscrow";
+  const source = assertPlainObject(options, context);
+  assertAllowedFields(
+    source,
+    new Set(["escrowId", "assetDefinitionId", "amount", "evidenceHashes"]),
+    context,
+  );
+  return {
+    OpenAssetEscrow: {
+      escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+      asset_definition: normalizeAssetDefinitionId(
+        source.assetDefinitionId,
+        `${context}.assetDefinitionId`,
+      ),
+      amount: asPositiveQuantity(source.amount, `${context}.amount`),
+      evidence_hashes: evidenceHashList(source.evidenceHashes, `${context}.evidenceHashes`),
+    },
+  };
+}
+
+/**
+ * Build an `AcceptAssetEscrow` instruction: the signer becomes the buyer.
+ * @param {{ escrowId: string }} options
+ */
+export function buildAcceptAssetEscrowInstruction(options) {
+  return { AcceptAssetEscrow: { escrow_id: assetEscrowIdOnly(options, "acceptAssetEscrow") } };
+}
+
+/**
+ * Build a `MarkEscrowPaymentSent` instruction: the buyer says the payment was sent.
+ * @param {{ escrowId: string }} options
+ */
+export function buildMarkEscrowPaymentSentInstruction(options) {
+  return { MarkEscrowPaymentSent: { escrow_id: assetEscrowIdOnly(options, "markEscrowPaymentSent") } };
+}
+
+/**
+ * Build a `ReleaseAssetEscrow` instruction: the seller gives the asset to the buyer.
+ * @param {{ escrowId: string }} options
+ */
+export function buildReleaseAssetEscrowInstruction(options) {
+  return { ReleaseAssetEscrow: { escrow_id: assetEscrowIdOnly(options, "releaseAssetEscrow") } };
+}
+
+/**
+ * Build a `CancelAssetEscrow` instruction: the asset goes back to the seller.
+ * @param {{ escrowId: string }} options
+ */
+export function buildCancelAssetEscrowInstruction(options) {
+  return { CancelAssetEscrow: { escrow_id: assetEscrowIdOnly(options, "cancelAssetEscrow") } };
+}
+
+/**
+ * Build an `OpenEscrowDispute` instruction, which gives the escrow to the court.
+ * @param {{ escrowId: string, evidenceHashes?: string[] }} options
+ */
+export function buildOpenEscrowDisputeInstruction(options) {
+  const context = "openEscrowDispute";
+  const source = assertPlainObject(options, context);
+  assertAllowedFields(source, new Set(["escrowId", "evidenceHashes"]), context);
+  return {
+    OpenEscrowDispute: {
+      escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+      evidence_hashes: evidenceHashList(source.evidenceHashes, `${context}.evidenceHashes`),
+    },
+  };
+}
+
+/**
+ * Build a `ResolveEscrowDispute` instruction. The ledger requires both amounts to add up to
+ * exactly the escrow amount.
+ * @param {{ escrowId: string, buyerAmount: KotodamaQuantity|string|bigint, sellerAmount: KotodamaQuantity|string|bigint, evidenceHashes?: string[] }} options
+ */
+export function buildResolveEscrowDisputeInstruction(options) {
+  const context = "resolveEscrowDispute";
+  const source = assertPlainObject(options, context);
+  assertAllowedFields(
+    source,
+    new Set(["escrowId", "buyerAmount", "sellerAmount", "evidenceHashes"]),
+    context,
+  );
+  return {
+    ResolveEscrowDispute: {
+      escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+      buyer_amount: asQuantity(source.buyerAmount, `${context}.buyerAmount`),
+      seller_amount: asQuantity(source.sellerAmount, `${context}.sellerAmount`),
+      evidence_hashes: evidenceHashList(source.evidenceHashes, `${context}.evidenceHashes`),
     },
   };
 }

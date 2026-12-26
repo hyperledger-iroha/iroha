@@ -150,7 +150,7 @@ class StakingRewardClaimPlanV1(_Value):
 
 @dataclass(frozen=True)
 class StakingValidatorGenerationV1(_Value):
-    """Ordered BLS roster under one generation; not an authority proof."""
+    """Strictly ordered BLS-normal or ML-DSA-65 roster; not an authority proof."""
 
     network_id: NetworkId
     generation: int
@@ -166,8 +166,17 @@ class StakingInstalledBeaconV1(_Value):
 
 
 @dataclass(frozen=True)
+class StakingPqBeaconV1:
+    """Complete ML-DSA commitments and reveals; no installed threshold credential."""
+
+
+@dataclass(frozen=True)
 class StakingEpochAuthorizationV1(_Value):
-    """Exact epoch bounds and decision under one explicit signing generation."""
+    """Exact epoch bounds and decision under one explicit signing generation.
+
+    ``beacon`` is None for the signed-genesis bootstrap. Version 2 marks the one
+    scheduled change from BLS-normal to ML-DSA-65 voting.
+    """
 
     version: int
     network_id: NetworkId
@@ -176,7 +185,7 @@ class StakingEpochAuthorizationV1(_Value):
     last_height: int
     authority_generation: int
     authority_id: bytes
-    beacon: StakingInstalledBeaconV1 | None
+    beacon: StakingInstalledBeaconV1 | StakingPqBeaconV1 | None
     previous_authorization_id: bytes
     transition_id: bytes
     decision: str
@@ -275,6 +284,9 @@ _PRECONDITIONS = (
     StakingMonetarySlashV1,
 )
 _DECISIONS = ("genesis", "activate", "retain", "retain_and_cancel")
+# Exact public key widths of the two validator voting suites.
+_GENERATION_KEY_BYTES = {"bls_normal": 48, "ml-dsa": 1952}
+_VOTING_UPGRADE_VERSION = 2
 # A position here is the `iroha_crypto::Algorithm` wire tag
 # (crates/iroha_crypto/src/algorithm.rs): `_key_encode` writes it and `_key_decode`
 # reads it, so new algorithms are appended. Accounts are written, read and ordered
@@ -443,8 +455,8 @@ def _normalize(kind, value):
         if type(value) not in _PRECONDITIONS:
             raise TypeError("expected typed monetary precondition")
     elif kind == "beacon":
-        if value is not None and type(value) is not StakingInstalledBeaconV1:
-            raise TypeError("expected exact installed beacon or None")
+        if value is not None and type(value) not in (StakingInstalledBeaconV1, StakingPqBeaconV1):
+            raise TypeError("expected exact installed beacon, PQ beacon or None")
     elif kind == "decision":
         if value not in _DECISIONS:
             raise ValueError("unknown epoch decision")
@@ -517,14 +529,57 @@ def _validate(value):
         previous_key = None
         for peer in value.validators:
             algorithm, key = parse_public_key_multihash(peer.public_key)
-            if algorithm != "bls_normal" or len(key) != 48:
-                raise ValueError("validator generation requires BLS-normal keys")
+            if len(key) != _GENERATION_KEY_BYTES.get(algorithm):
+                raise ValueError("validator generation requires BLS-normal or ML-DSA-65 keys")
+            if previous_key is not None and len(previous_key) != len(key):
+                raise ValueError("validator generation requires one signing suite")
             if previous_key is not None and previous_key >= key:
                 raise ValueError("validator generation requires strictly ordered keys")
             previous_key = key
     elif type(value) is StakingEpochAuthorizationV1:
-        if value.version != 1 or value.first_height == 0 or value.last_height < value.first_height:
-            raise ValueError("invalid epoch authorization")
+        _validate_epoch_authorization(value)
+
+
+def _validate_epoch_authorization(value) -> None:
+    """Mirror ``ValidatorEpochAuthorizationV1::validate``."""
+
+    def fail(field: str) -> NoReturn:
+        raise ValueError("invalid epoch authorization: " + field)
+
+    beacon, decision = value.beacon, value.decision
+    if value.version != 1 and not (
+        value.version == _VOTING_UPGRADE_VERSION
+        and decision == "activate"
+        and type(beacon) is not StakingPqBeaconV1
+        and value.epoch >= 3
+    ):
+        fail("version")
+    if not any(value.authority_id):
+        fail("authority_id")
+    if value.first_height == 0 or value.last_height < value.first_height:
+        fail("height interval")
+    if type(beacon) is StakingInstalledBeaconV1 and not (
+        any(beacon.session_id) and any(beacon.transcript_hash)
+    ):
+        fail("beacon")
+    if decision == "genesis":
+        if type(beacon) is StakingInstalledBeaconV1:
+            fail("beacon")
+        if (
+            value.epoch != 0
+            or value.authority_generation != 0
+            or value.first_height != 1
+            or any(value.previous_authorization_id)
+            or any(value.transition_id)
+        ):
+            fail("genesis")
+        return
+    if beacon is None:
+        fail("beacon")
+    if value.epoch == 0 or value.first_height == 1 or not any(value.previous_authorization_id):
+        fail("predecessor")
+    if (decision == "retain") == any(value.transition_id):
+        fail("transition_id")
 
 
 def _uint(value, bits):
@@ -650,7 +705,11 @@ def _encode(kind, value):
     if kind == "precondition":
         return _uint(_PRECONDITIONS.index(type(value)), 32) + _record([value.to_norito()])
     if kind == "beacon":
-        return _uint(0, 32) if value is None else _uint(1, 32) + _record([value.to_norito()])
+        if value is None:
+            return _uint(0, 32)
+        if type(value) is StakingPqBeaconV1:
+            return _uint(2, 32)
+        return _uint(1, 32) + _record([value.to_norito()])
     if kind == "decision":
         return _uint(_DECISIONS.index(value), 32)
     raise TypeError("unknown staking value")
@@ -746,6 +805,8 @@ def _decode(kind, payload):
         tag, body = _variant(payload)
         if tag == 0 and not body:
             return None
+        if tag == 2 and not body:
+            return StakingPqBeaconV1()
         if tag != 1:
             raise ValueError("unknown or noncanonical beacon binding")
         (part,) = _parts(body, 1)
@@ -758,7 +819,10 @@ def _decode(kind, payload):
     raise TypeError("unknown staking value")
 
 
-__all__ = [kind.__name__ for kind in _SCHEMAS] + ["StakingMonetaryPreconditionV1"]
+__all__ = [kind.__name__ for kind in _SCHEMAS] + [
+    "StakingMonetaryPreconditionV1",
+    "StakingPqBeaconV1",
+]
 
 
 _PREPARATION_FRAMES = {

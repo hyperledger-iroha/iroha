@@ -18,7 +18,7 @@ IMPORTS = "github.com/docker/docker/pkg/namesgenerator\ngithub.com/docker/buildx
 BUILD = "docker-buildx: go1.27.3\n" + "".join(
     f"\tdep\t{name}\t{version}\th1:fixture\n" for name, version in (
         ("github.com/docker/docker", "v28.5.2+incompatible"),
-        ("golang.org/x/net", "v0.60.0"),
+        ("golang.org/x/net", "v0.64.0"),
         ("github.com/moby/go-archive", "v0.3.0"),
     )
 )
@@ -60,7 +60,7 @@ def test_document_is_limited_to_exact_candidate_and_components():
     (2, IMPORTS + "github.com/docker/docker/pkg/authorization\n"),
     (2, IMPORTS + "github.com/moby/moby/v2/daemon/server\n"),
     (2, ""),
-    (3, BUILD.replace("v0.60.0", "v0.59.0")),
+    (3, BUILD.replace("v0.64.0", "v0.60.0")),
     (3, BUILD.replace("v0.3.0", "v0.2.0")),
     (3, BUILD.replace("v28.5.2+incompatible", "v28.5.1+incompatible")),
     (3, BUILD.replace("go1.27.3", "go1.27.1")),

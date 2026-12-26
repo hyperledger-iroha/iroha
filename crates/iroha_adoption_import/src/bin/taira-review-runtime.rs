@@ -17,21 +17,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let [source, height, destination, options @ ..] = args.as_slice() else {
         return Err(
-            "usage: taira-review-runtime INVENTORY_DIR PROSPECTIVE_HEIGHT NEW_DIR [DONOR_DIR]"
+            "usage: taira-review-runtime INVENTORY_DIR PROSPECTIVE_HEIGHT NEW_DIR [DONOR_DIR [--full-catalog]]"
                 .into(),
         );
     };
-    if options.len() > 1 {
-        return Err("unexpected arguments".into());
-    }
+    let complete = match options {
+        [] | [_] => false,
+        [_, flag] if flag == "--full-catalog" => true,
+        _ => return Err("unexpected arguments".into()),
+    };
     let input = PrivateDirectory::open(Path::new(source))?;
     let raw = input.read("runtime-review.json", 1 << 20)?;
     let height = height.parse::<u64>()?;
-    let (draft, change) = if let [donor] = options {
+    let (draft, change) = if let Some(donor) = options.first() {
         let dir = PrivateDirectory::open(Path::new(donor))?;
         let selection = dir.read("runtime-selection.json", 4 << 20)?;
         let definitions = dir.read("runtime-definitions.json", 64 << 20)?;
-        let (draft, _, change) = plan::Draft::project(
+        let (draft, published, change) = plan::Draft::project(
             std::str::from_utf8(&selection)?,
             std::str::from_utf8(&definitions)?,
             height,
@@ -39,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|code| format!("donor projection refused ({code})"))?;
         draft.check_inventory(&raw)?;
         dir.revalidate()?;
-        (draft, Some(change))
+        (draft, Some((change, published)))
     } else {
         (plan::Draft::prepare(&raw, height)?, None)
     };
@@ -54,11 +56,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             norito::encode_canonical(&draft.additions)?,
         ),
     ];
-    if let Some(change) = change {
+    if let Some((change, published)) = change {
         output.push((
             "unqualified-change-set.norito",
             norito::encode_canonical(&change)?,
         ));
+        if complete {
+            // Preserve inactive definitions, too. These are inputs for
+            // independent release review, without an image or approval.
+            output.push((
+                "proposed-definitions.norito",
+                norito::encode_canonical(&published)?,
+            ));
+        }
     }
     let destination = Path::new(destination);
     let parent = PrivateDirectory::open(destination.parent().ok_or("no private parent")?)?;

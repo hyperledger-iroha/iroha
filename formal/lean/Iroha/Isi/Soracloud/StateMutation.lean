@@ -105,8 +105,8 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require (b.encryption == x.encryption) .policy
   require (x.prefixOk b.keyPrefix) .policy
   let es ← expect (apply w.fam x d b n) .policy
-  require (d.event .stateMutation n w.fam.env.height).valid .malformed
-  setFam (after w.fam es (d.event .stateMutation n w.fam.env.height))
+  require (d.event .stateMutation n w.fam.env).valid .malformed
+  setFam (after w.fam es (d.event .stateMutation n w.fam.env))
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   serviceOp w a x.service .state = true ∧ shapeOk w.fam.svc.taira x = true ∧ x.signed a = true ∧ proofOk w.fam.svc x = true ∧
@@ -114,8 +114,8 @@ def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   ∃ bundle, w.fam.activeBundle d = some bundle ∧
   ∃ b, bundle.bindings.find? (·.name == x.binding) = some b ∧ b.encryption = x.encryption ∧
   x.prefixOk b.keyPrefix = true ∧ ∃ es, apply w.fam x d b n = some es ∧
-  (d.event .stateMutation n w.fam.env.height).valid = true ∧
-  w' = { w with fam := after w.fam es (d.event .stateMutation n w.fam.env.height) }
+  (d.event .stateMutation n w.fam.env).valid = true ∧
+  w' = { w with fam := after w.fam es (d.event .stateMutation n w.fam.env) }
 
 theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' := by
   isi_ok [exec, Step]

@@ -41,6 +41,7 @@ pub(super) fn fund_test_conversion(
         sbd_minor: 100,
         min_xor_minor: amount,
         sequence: state.next_allocation,
+        reference_observations: reference_observations(stx, binding).unwrap(),
     };
     save_state(stx, binding, &state).unwrap();
     reserve_conversion(stx, binding, &offer, amount).unwrap();

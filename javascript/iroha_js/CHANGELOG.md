@@ -4,6 +4,19 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- `getBlock` returns `createdAt: null` for a block whose time Torii does not know (an empty
+  `created_at`) instead of failing, and refuses any other text that is not an RFC 3339 UTC time.
+
+- The ballot and contract alias methods return an unsigned draft, and their names now say so.
+  `governanceSubmitPlainBallot`, `governanceSubmitZkBallotV1`, `governanceSubmitZkBallotProofV1`
+  and `setContractAlias` are `draftGovernancePlainBallot`, `draftGovernanceZkBallotV1`,
+  `draftGovernanceZkBallotProofV1` and `draftContractAlias`. The old names are gone.
+
+- `encodeValidatorStakingValueV1` and `decodeValidatorStakingValueV1` accept the generations
+  and epoch authorizations of ML-DSA-65 committees: ML-DSA-65 rosters, the `pq_v1` beacon and
+  the version 2 activation of a voting upgrade. They now refuse every authorization that the
+  Rust `ValidatorEpochAuthorizationV1::validate` refuses.
+
 - Support hashing and submitting signed standalone `Executable::ContractCall`
   transactions in the browser. Validate the contract invocation, gas limit
   and authority witness using the same rules as signed contract batches.

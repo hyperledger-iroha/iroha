@@ -21,10 +21,7 @@
 
 use super::{Error, store};
 use crate::state::WorldReadOnly;
-use iroha_data_model::{
-    account::AccountId, asset::AssetId, bridge::SccpNetworkV1,
-    sccp::escrow::sccp_taira_xor_asset_definition_id,
-};
+use iroha_data_model::{account::AccountId, asset::AssetId, bridge::SccpNetworkV1};
 use mv::storage::StorageReadOnly;
 
 fn refuse(reason: impl core::fmt::Display) -> Error {
@@ -59,7 +56,7 @@ impl CloseGuard {
         Ok(Self {
             key,
             escrow: route.escrow.clone(),
-            balance: escrow_units(world, &route.escrow)?,
+            balance: escrow_units(world, key.0, &route.escrow)?,
             stranded: route.stranded,
             liability: revision.liability,
         })
@@ -230,7 +227,7 @@ fn positions(world: &(impl WorldReadOnly + ?Sized)) -> Result<Vec<RoutePosition>
                 })?;
             Ok(RoutePosition {
                 network: *network,
-                escrow: escrow_units(world, &route.escrow)?,
+                escrow: escrow_units(world, *network, &route.escrow)?,
                 backing,
                 liabilities,
             })
@@ -238,10 +235,15 @@ fn positions(world: &(impl WorldReadOnly + ?Sized)) -> Result<Vec<RoutePosition>
         .collect()
 }
 
-/// The XOR balance of `escrow` in Taira units; an absent or zero balance is 0.
-fn escrow_units(world: &(impl WorldReadOnly + ?Sized), escrow: &AccountId) -> Result<u128, Error> {
+/// The balance of `network`'s `escrow` in Taira units of the route's asset; an absent or zero
+/// balance is 0.
+fn escrow_units(
+    world: &(impl WorldReadOnly + ?Sized),
+    network: SccpNetworkV1,
+    escrow: &AccountId,
+) -> Result<u128, Error> {
     let Some(value) = world.assets().get(&AssetId::of(
-        sccp_taira_xor_asset_definition_id(),
+        super::escrow::route_asset(network)?,
         escrow.clone(),
     )) else {
         return Ok(0);

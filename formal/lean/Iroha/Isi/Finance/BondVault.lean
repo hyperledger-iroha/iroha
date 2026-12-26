@@ -52,8 +52,11 @@ theorem principal_wallets {p : Numeric.Plan} {w v} (hs : Unenrolled w p.source.a
 
 private theorem control_ledger {w v : Numeric.W} {k r} (hu : Unenrolled w k.account)
     (h : (Numeric.updateControl k r).run w = .ok ((),v)) : v.ledger = w.ledger := by
-  obtain ⟨_,m,settle,write⟩ := bind_ok_iff.mp h
-  have eq := settle_eq (k := ⟨k.account,r.definition,.global⟩) hu settle
+  obtain ⟨_,_,hw,rest⟩ := bind_ok_iff.mp h
+  rw [view_ok_iff] at hw
+  rw [hw.1, hw.2] at rest
+  obtain ⟨_,m,settle,write⟩ := bind_ok_iff.mp rest
+  have eq := settle_eq (k := w.fam.maintenance.amx.paymentAsset k.account r.definition) hu settle
   subst m
   obtain ⟨_,_,rfl⟩ := Numeric.mutate_ok.mp write
   rfl

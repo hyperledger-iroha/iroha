@@ -1689,6 +1689,13 @@ PARLIAMENT_PUBLIC_ROUTES = (
     ("ATTEMPT_PLAN", "attempt_plan", "app_signed_get", "attempts/{governance_attempt_id}/plan", "attempt.plan"),
     ("TRANSITION_DRAFT", "transition_draft", "app_signed_post", "transitions/draft", "transition.draft"),
 )
+# The account's own list. Its handler takes the caller from the verified request, never from input.
+PARLIAMENT_ACCOUNT_LIST = (
+    "ATTEMPTS_LIST", "gov::account_reads::handle_parliament_attempts", "app_signed_get", "attempts",
+    "attempt.list",
+)
+PARLIAMENT_ACCOUNT_LIST_PATH = "crates/iroha_torii/src/gov/account_reads.rs"
+PARLIAMENT_ACCOUNT_LIST_DIGEST = "b8a7fbca026bb43003ee444997d603fa40f5552ec62c8218289f91449f9ccb8d"
 
 
 ANONYMOUS_BALLOT_PUBLIC_ROUTES = (
@@ -1872,13 +1879,14 @@ def require_retired_parliament_release_exposure() -> None:
     if gov.count(lint) != 1:
         raise RuntimeError(f"{gov_path}: current Parliament module lint changed")
     located_gov = gov.replace(lint, "", 1)
-    expected_ids = tuple("GOV_PARLIAMENT_" + row[0] for row in PARLIAMENT_PUBLIC_ROUTES)
+    public_rows = (*PARLIAMENT_PUBLIC_ROUTES, PARLIAMENT_ACCOUNT_LIST)
+    expected_ids = tuple("GOV_PARLIAMENT_" + row[0] for row in public_rows)
     found_ids = tuple(re.findall(r"\bGOV_PARLIAMENT_[A-Z_]+\b", mask_rust(catalog)))
     if found_ids != expected_ids + expected_ids:
         raise RuntimeError(f"{catalog_path}: current Parliament route definition/registry set changed")
     if tuple(re.findall(r"\bGOV_PARLIAMENT_[A-Z_]+\b", mask_rust(torii))) != expected_ids:
         raise RuntimeError(f"{torii_path}: current Parliament route registration set changed")
-    expected_paths = tuple('/v1/gov/parliament/' + row[3] for row in PARLIAMENT_PUBLIC_ROUTES)
+    expected_paths = tuple('/v1/gov/parliament/' + row[3] for row in public_rows)
     actual_paths = tuple(re.findall(r'"(/v1/gov/parliament/[^"\n]*)"', strip_rust_comments(catalog)))
     if actual_paths != expected_paths:
         raise RuntimeError(f"{catalog_path}: current Parliament route path set changed")
@@ -1888,7 +1896,7 @@ def require_retired_parliament_release_exposure() -> None:
         ("53304c10dfd3ac9fb3defe2b9a26cbfd64ad11b447c47eaa9aa5a280f144c594", "4cf9d6c3c2b0116783c9699dcad8aea8e607903576b02cd6b718a58c7b0182e9"),
         ("27c316273576b5c4bcd15fa8c9b9c89cb06b81caa02080b01a9e4e39e497f0e7", "39c01c9a6e45176df47b719159988730ce368e9f69cc3e0ac156a19658c9f172"),
     )
-    for row, pins in zip(PARLIAMENT_PUBLIC_ROUTES, handler_pins):
+    for row, pins in zip(public_rows, (*handler_pins, None)):
         tag, name, method, suffix, operation = row
         # A descriptor is a semicolon-terminated value, not a brace-owned item.
         # Locate its exact value and check its original enclosing owner using an
@@ -1912,9 +1920,16 @@ def require_retired_parliament_release_exposure() -> None:
             raise RuntimeError(f"{catalog_path}: Parliament route descriptor changed: {tag}")
         verb = "post" if method.endswith("post") else "get"
         limit = "runtime_governance_body_limit" if verb == "post" else "0"
-        route = (f"GOV_PARLIAMENT_{tag}=>canonical_account_{verb}("
-                 f"handler_gov_parliament_{name},app_state,{limit});")
+        handler = name if pins is None else f"handler_gov_parliament_{name}"
+        route = f"GOV_PARLIAMENT_{tag}=>canonical_account_{verb}({handler},app_state,{limit});"
         require_ordered_once(torii_path, "Parliament route registration", compact_rust(mask_rust(torii)), (route,))
+        if pins is None:
+            item = construction_rust_item(
+                read(PARLIAMENT_ACCOUNT_LIST_PATH), "pub async fn handle_parliament_attempts(",
+                PARLIAMENT_ACCOUNT_LIST_PATH)
+            if rust_token_digest(item) != PARLIAMENT_ACCOUNT_LIST_DIGEST:
+                raise RuntimeError(f"{PARLIAMENT_ACCOUNT_LIST_PATH}: Parliament list handler changed")
+            continue
         for path, source, prefix, attrs, pin in (
             (torii_path, located_torii, "async fn handler_gov_parliament_", ('#[cfg(feature = "app_api")]',), pins[0]),
             (gov_path, located_gov, "pub async fn handle_gov_parliament_", (), pins[1]),
@@ -1924,10 +1939,10 @@ def require_retired_parliament_release_exposure() -> None:
                 raise RuntimeError(f"{path}: current Parliament handler body changed: {name}")
     startup = rust_item(daemon, "async fn activate_with_runtime_deps(", daemon_path)
     builder = rust_item(startup, "let runtime_deps = (|| {", daemon_path)
-    # ML-DSA nodes omit the BLS-only sidecar signers. Neither branch installs
-    # a Parliament share provider.
+    # BLS-normal and ML-DSA-65 nodes use their own key for both private
+    # settlement signers. The builder installs no Parliament share provider.
     if (compact_rust(mask_rust(startup)).count("letruntime_deps=(||{") != 1
-            or rust_token_digest(builder) != "4e97c821e9369a81ff6644b8d7764eaa28d18363f5ec9da2cee6ccff21e83ff6"
+            or rust_token_digest(builder) != "4b2d9d93cab975f812570a11edf7485432adb219992a4f91b49f64d8f83cebd9"
             or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(")();letqueue_backpressure=")):
         raise RuntimeError(f"{daemon_path}: current Torii dependency construction changed")
 
@@ -6552,20 +6567,32 @@ def main() -> int:
         raise RuntimeError(
             f"{reducer_path}: unverifiable caller-triggered aggregate-opening failure remains"
         )
+    absence_check = section(
+        reducer,
+        "pub(crate) fn check_attempt_absence(",
+        "pub fn record_attempt_absence(",
+        reducer_path,
+    )
+    require_all(
+        reducer_path,
+        absence_check,
+        (
+            "public_finding_deadline_height",
+            ".is_some_and(|deadline| current_height > deadline)",
+            "ParliamentReducerErrorV1::PublicFindingWindowClosed",
+        ),
+    )
     absence_reducer = section(
         reducer,
         "pub fn record_attempt_absence(",
         "fn build_ballot_binding(",
         reducer_path,
     )
-    require_all(
+    require_ordered_once(
         reducer_path,
+        "record_attempt_absence",
         absence_reducer,
-        (
-            "public_finding_deadline_height",
-            ".is_some_and(|deadline| current_height > deadline)",
-            "ParliamentReducerErrorV1::PublicFindingWindowClosed",
-        ),
+        ("self.check_attempt_absence(", ".get_mut(&body_instance_id)"),
     )
 
     instruction_path = "crates/iroha_data_model/src/isi/governance/parliament.rs"

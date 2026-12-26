@@ -1,4 +1,4 @@
-//! Strict JSON coverage for native conditional escrow instructions.
+//! Strict JSON coverage for native asset escrow instructions.
 
 use core::num::NonZeroU32;
 
@@ -37,7 +37,42 @@ fn fixtures() -> Vec<(&'static str, InstructionBox)> {
         DomainId::try_new("bonds", "universal").expect("escrow test domain"),
         "cash".parse().expect("escrow test asset"),
     );
+    let evidence = vec![Hash::new(b"photo"), Hash::new(b"chat")];
     vec![
+        (
+            "OpenAssetEscrow",
+            OpenAssetEscrow::with_evidence_hashes(
+                escrow_id,
+                definition.clone(),
+                100_u32,
+                evidence.clone(),
+            )
+            .into(),
+        ),
+        (
+            "AcceptAssetEscrow",
+            AcceptAssetEscrow::new(escrow_id).into(),
+        ),
+        (
+            "MarkEscrowPaymentSent",
+            MarkEscrowPaymentSent::new(escrow_id).into(),
+        ),
+        (
+            "ReleaseAssetEscrow",
+            ReleaseAssetEscrow::new(escrow_id).into(),
+        ),
+        (
+            "CancelAssetEscrow",
+            CancelAssetEscrow::new(escrow_id).into(),
+        ),
+        (
+            "OpenEscrowDispute",
+            OpenEscrowDispute::with_evidence_hashes(escrow_id, evidence.clone()).into(),
+        ),
+        (
+            "ResolveEscrowDispute",
+            ResolveEscrowDispute::with_evidence_hashes(escrow_id, 60_u32, 40_u32, evidence).into(),
+        ),
         (
             "OpenConditionalEscrow",
             OpenConditionalEscrow::with_evidence_hashes(
@@ -82,9 +117,9 @@ fn source(value: &Value) -> String {
 }
 
 #[test]
-fn conditional_escrow_envelopes_roundtrip_through_json_and_frames() {
+fn escrow_envelopes_roundtrip_through_json_and_frames() {
     for (name, native) in fixtures() {
-        assert!(is_conditional_escrow_instruction(&native), "{name}");
+        assert!(is_escrow_instruction(&native), "{name}");
         assert!(instruction_wire_id(&native).is_some(), "{name} wire ID");
         let value = instruction_to_json_value(&native).expect("canonical escrow JSON");
         assert!(value.get(name).is_some(), "{name} envelope");
@@ -99,7 +134,7 @@ fn conditional_escrow_envelopes_roundtrip_through_json_and_frames() {
 }
 
 #[test]
-fn conditional_escrow_json_rejects_missing_extra_and_alias_fields() {
+fn escrow_json_rejects_missing_extra_and_alias_fields() {
     for (name, native) in fixtures() {
         let valid = instruction_to_json_value(&native).expect("render");
         let mut extra = valid.clone();

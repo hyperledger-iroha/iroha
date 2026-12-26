@@ -371,6 +371,13 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
  "privacy-release-evidence": ("iroha_data_model/privacy-exact12-conformance",),
  "test-utils": ("dep:rand_chacha",)},
     "iroha_core_timed_ovn": {"test-utils": ("dep:rand",), "default": ()},
+    "soranet-relay": {
+        "default": ("runtime",),
+        "runtime": ("dep:sorafs_orchestrator",),
+        # Serves members on 127.0.0.1 without the transport qualification that the
+        # daemon waits for, so only a dev-dependency may select it.
+        "loopback-testing": ("runtime", "sorafs_orchestrator/loopback-testing"),
+    },
 }
 
 
@@ -404,6 +411,7 @@ CONTEXTUAL_SHIPPING_FEATURES: dict[str, tuple[str, ...]] = {
     "iroha_cli": (),
     "iroha_core_privacy": (),
     "iroha_core_timed_ovn": (),
+    "soranet-relay": (),
 }
 
 
@@ -500,6 +508,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "test-network-private-settlement-route-control"),
     "iroha_cli_lib": ("cli_integration_harness",),
     "iroha": (
+        "kaigi-soranet",
         "mutation-testing",
         "test-fixtures",
         "test-network-private-settlement-evidence",
@@ -530,6 +539,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
     "iroha_cli": ("cli_integration_harness", "dev-tools", "stock-operator-bin"),
     "iroha_core_privacy": ("fastpq-replay-measurement", "privacy-release-evidence", "test-utils"),
     "iroha_core_timed_ovn": ("test-utils",),
+    "soranet-relay": ("dev-tools", "loopback-testing"),
 }
 
 

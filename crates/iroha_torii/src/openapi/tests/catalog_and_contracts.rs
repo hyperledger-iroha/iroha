@@ -117,6 +117,10 @@ fn wallet_call_and_original_reads_survive_compiled_openapi_projection() {
             Some(u64::try_from(maximum).unwrap())
         );
         assert_eq!(
+            compiled["paths"][route.path()]["get"]["x-iroha-max-response-bytes"].as_u64(),
+            Some(u64::try_from(maximum).unwrap())
+        );
+        assert_eq!(
             response["headers"]["Cache-Control"]["schema"]["const"].as_str(),
             Some("private, no-store")
         );
@@ -2121,6 +2125,18 @@ fn generated_operations_declare_tool_effects() {
             .get(TOOL_EFFECT_EXTENSION)
             .and_then(Value::as_str),
         Some("operator")
+    );
+    assert_eq!(
+        protected_namespaces
+            .get("responses")
+            .and_then(|responses| responses.get("200"))
+            .and_then(|response| response.get("content"))
+            .and_then(|content| content.get("application/json"))
+            .and_then(|media| media.get("schema"))
+            .and_then(|schema| schema.get("$ref"))
+            .and_then(Value::as_str),
+        Some("#/components/schemas/GovernanceProtectedNamespacesDraftResponseV1"),
+        "the route must document its unsubmitted draft"
     );
     for route in RouteCatalog::new(CATALOGED_ROUTES)
         .project(

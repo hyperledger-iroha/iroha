@@ -106,6 +106,19 @@ configuration fields are rejected; council keys and quorum belong in the enacted
 policy. Existing development chains need the current governed policy and admission
 effects; file-based fixtures do not seed production authority.
 
+## Ledger use
+
+The [governed reliability rules](pin_registry_plan.md#governed-reliability-rules)
+give a paid copy only to a provider whose admission is current in the executing
+World, and accept a completion only from such a provider. Block execution cannot
+consult Kura or finality evidence, so this check does not repeat the
+authentication described above. It relies on the transition that stored each
+head and evaluates what can change afterwards: revocation, the admission's
+window against the block time, the registered owner, and council rotations since
+the admission. A rotation that only pauses or resumes admissions preserves
+earlier ones. Off-chain readers must keep using the authenticated lookups.
+The predecessor rules place copies without consulting admission.
+
 ## Validation scope
 
 Focused model tests cover canonical action frames, bounded rejection, substituted

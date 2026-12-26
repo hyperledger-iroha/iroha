@@ -395,8 +395,10 @@ run_sdk_test() {
   local start
   start=$(date +%s)
   echo "[sorafs-sdk][${sdk}] running ${label}..."
+  # Record the suite's status without disabling errexit inside it: the subshell
+  # stops at the first failing command, so a later command cannot hide it.
   set +e
-  "$@"
+  ( set -e; "$@" )
   local exit_code=$?
   set -e
   local duration status command_str
@@ -498,8 +500,10 @@ run_javascript_parity() {
     # The shared Apple job envelope is not the stock JavaScript compiler envelope.
     unset RUSTC_BOOTSTRAP
     cd "${sdk_root}"
+    # One test file for each Node call: Node exits 0 when only some of several files exist.
     npm ci
-    "${node_binary}" --test "${REPO_ROOT}/scripts/tests/sorafs_javascript_child_contract_test.mjs" "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"
+    "${node_binary}" --test "${REPO_ROOT}/scripts/tests/sorafs_javascript_child_contract_test.mjs"
+    "${node_binary}" --test "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"
     CARGO_BUILD_JOBS=1 \
       CARGO_INCREMENTAL=0 \
       CARGO_NET_OFFLINE=true \

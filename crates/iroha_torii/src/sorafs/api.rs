@@ -24839,8 +24839,7 @@ pub(crate) fn request_host_selects_sorafs_site(
     {
         return true;
     }
-    let state_view = state.state.view();
-    super::site::has_authoritative_public_site_host(state_view.world(), &host)
+    super::site::has_authoritative_public_site_host(&state.state, &host)
 }
 fn decode_canonical_content_cid(cid: &str) -> Option<Vec<u8>> {
     let decoded = decode_content_cid(cid)?;
@@ -30517,6 +30516,19 @@ fn storage_backend_error(err: StorageBackendError) -> Response {
                 "storage capacity exceeded (required {required} bytes, available {available} bytes)"
             ),
         ),
+        StorageBackendError::DiskSpaceExhausted {
+            required,
+            available,
+        } => {
+            error!(
+                required,
+                available, "SoraFS storage refused a payload because its filesystem is full"
+            );
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage filesystem has no room for the payload",
+            )
+        }
         StorageBackendError::PinLimitReached { limit } => json_error(
             StatusCode::BAD_REQUEST,
             format!("storage pin limit of {limit} manifests reached"),
@@ -30835,6 +30847,12 @@ mod storage_backend_error_tests {
             reason: "tampered".to_owned(),
         });
         assert_eq!(corrupt.status(), super::StatusCode::INTERNAL_SERVER_ERROR);
+        let full = storage_backend_error(StorageBackendError::DiskSpaceExhausted {
+            required: 2,
+            available: 1,
+        });
+        assert_eq!(full.status(), super::StatusCode::SERVICE_UNAVAILABLE);
+
         let in_use = storage_backend_error(StorageBackendError::StorageDirectoryInUse {
             path: "/secret/storage/.storage.lock".to_owned(),
         });
@@ -39746,6 +39764,14 @@ mod advert_tests {
         inner.sorafs_node = node;
         inner.sorafs_site_bindings = Some(site_bindings);
         let state = Arc::new(inner);
+        assert!(crate::sorafs::site::has_authoritative_public_site_host(
+            &state.state,
+            "taira.sora.org",
+        ));
+        assert!(!crate::sorafs::site::has_authoritative_public_site_host(
+            &state.state,
+            "unbound.example",
+        ));
         let mut root_headers = HeaderMap::new();
         root_headers.insert(header::HOST, HeaderValue::from_static("taira.sora.org"));
         let root_response = api_test_route!(get_site_root; State(state.clone()); root_headers);

@@ -7423,6 +7423,47 @@ fn code_syscalls(code: &[u8]) -> Vec<u32> {
         .collect()
 }
 #[test]
+fn specialist_query_keys_normalize_only_byte_arguments() {
+    use syscalls::{
+        SYSCALL_INPUT_PUBLISH_TLV as PUBLISH, SYSCALL_NORMALIZE_NORITO_BYTES as NORMALIZE,
+        SYSCALL_QUERY_GET_CONTRACT_INSTANCE as INSTANCE,
+        SYSCALL_QUERY_GET_CONTRACT_MANIFEST as MANIFEST, SYSCALL_QUERY_GET_PARAMETER as PARAMETER,
+    };
+    let source = r#"seiyaku QueryKeys {
+        view fn read(Name key, bytes address, bytes artifact) authorize(anyone) -> bytes {
+            let _parameter = ledger::query::parameter(key);
+            let _alias = ledger::query::seiyaku_instance(key);
+            let _instance = ledger::query::seiyaku_instance(address);
+            return ledger::query::seiyaku_manifest(artifact);
+        }
+    }"#;
+    for host_policy in [SyscallPolicy::AbiV1, SyscallPolicy::AbiV1RuntimeLifecycle] {
+        let artifact = Compiler::new_with_options(CompilerOptions {
+            host_policy,
+            ..CompilerOptions::default()
+        })
+        .compile_source(source)
+        .expect("compile typed specialist queries");
+        let calls = emitted_syscalls_for(&artifact, host_policy);
+        let queries = calls
+            .windows(2)
+            .filter(|pair| matches!(pair[1], PARAMETER | INSTANCE | MANIFEST))
+            .map(|pair| (pair[0], pair[1]))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            queries,
+            [
+                (PUBLISH, PARAMETER),
+                (PUBLISH, INSTANCE),
+                (NORMALIZE, INSTANCE),
+                (NORMALIZE, MANIFEST)
+            ]
+        );
+        assert_eq!(calls.iter().filter(|&&call| call == NORMALIZE).count(), 2);
+        assert!(syscalls::is_syscall_allowed(host_policy, NORMALIZE));
+    }
+}
+#[test]
 fn json_string_and_bool_getters_emit_their_registry_syscalls() {
     let source = r#"
 seiyaku JsonFields {

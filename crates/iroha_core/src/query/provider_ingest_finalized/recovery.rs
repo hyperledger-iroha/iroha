@@ -9,7 +9,7 @@ use crate::{
     state::State,
     sumeragi::{
         certified_chain::AuthenticatedExecutionBlock,
-        node::{IsolatedNativeReplay, NativeReplaySeed},
+        node::{IsolatedNativeReplay, IsolatedReplayError, NativeReplaySeed},
     },
 };
 use std::{
@@ -123,7 +123,7 @@ impl ProviderIngestFinalizedArchiveErrorV1 {
 #[derive(Default)]
 pub struct ProviderIngestArchiveRecoveryV1 {
     seed: Option<NativeReplaySeed>,
-    replay: Option<Box<(IsolatedNativeReplay, AuthenticatedExecutionBlock)>>,
+    pub(super) replay: Option<Box<(IsolatedNativeReplay, AuthenticatedExecutionBlock)>>,
 }
 
 impl ProviderIngestArchiveRecoveryV1 {
@@ -183,7 +183,8 @@ impl ProviderIngestArchiveRecoveryV1 {
         if let Some(last) = last
             && last.saturating_add(1) < through
         {
-            self.restore_suffix(archive, state, last, through)?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            self.restore_suffix(archive, state, last, through, deadline)?;
             if archive.read_index()?.tip_height(state.network_id_ref()) != through.checked_sub(1) {
                 return Ok(());
             }
@@ -210,12 +211,15 @@ impl ProviderIngestArchiveRecoveryV1 {
         Ok(())
     }
 
-    fn restore_suffix(
+    /// Continue the retained replay until `deadline`. A spent budget is an ordinary unfinished
+    /// call: the replay keeps its exact position, so the next call never repeats a finished step.
+    pub(super) fn restore_suffix(
         &mut self,
         archive: &ProviderIngestFinalizedArchiveV1,
         state: &State,
         last: u64,
         through: u64,
+        deadline: Instant,
     ) -> Result<(), Error> {
         let seed = self
             .seed
@@ -224,7 +228,6 @@ impl ProviderIngestArchiveRecoveryV1 {
             .ok_or(Error::ArchiveUnavailable {
                 reason: "missing original provider archive replay source",
             })?;
-        let deadline = Instant::now() + Duration::from_secs(3);
         if self
             .replay
             .as_ref()
@@ -252,9 +255,7 @@ impl ProviderIngestArchiveRecoveryV1 {
                     .map_err(replay_error)?;
                 *previous = target;
             } else {
-                let replay = seed
-                    .begin_provider_archive(&target, deadline)
-                    .map_err(replay_error)?;
+                let replay = seed.begin_provider_archive(&target).map_err(replay_error)?;
                 self.replay = Some(Box::new((replay, target)));
             }
         }
@@ -265,9 +266,6 @@ impl ProviderIngestArchiveRecoveryV1 {
         };
         let mut cursor = last;
         for _ in 0..64 {
-            if Instant::now() >= deadline {
-                return Ok(());
-            }
             let replayed = replay.provider_archive_view();
             let height =
                 u64::try_from(replayed.height()).map_err(|_| Error::ArchiveUnavailable {
@@ -317,13 +315,17 @@ impl ProviderIngestArchiveRecoveryV1 {
             if cursor.saturating_add(1) >= through {
                 return Ok(());
             }
-            let _ = replay.advance(target, deadline, 1).map_err(replay_error)?;
+            match replay.advance(target, deadline, 1) {
+                Ok(_) => {}
+                Err(IsolatedReplayError::Deadline) => return Ok(()),
+                Err(error) => return Err(replay_error(error)),
+            }
         }
         Ok(())
     }
 }
 
-fn replay_error(error: crate::sumeragi::node::IsolatedReplayError) -> Error {
+fn replay_error(error: IsolatedReplayError) -> Error {
     Error::KuraAuthentication {
         operation: "restore provider archive from isolated certified replay",
         detail: error.to_string(),

@@ -183,7 +183,11 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 718)
+        self.assertEqual(len(names), 719)
+        self.assertIn(
+            "sumeragi::executor::amx_retry_tests::original_paid_amx_delivery_precheck_refusal_retains_leg_without_a_no_vote",
+            names,
+        )
         self.assertIn(
             "sumeragi::epoch_beacon::producer::tests::every_partial_requires_the_exact_sender_in_the_original_epoch",
             names,
@@ -213,7 +217,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_amx_worker_retry_owner_binds_all_original_and_partial_controls(self):
         row = next(row for row in inventory.NATIVE_CORE_TEST_OWNERS
                    if row[0] == 'native original AMX Worker partial and completed retry custody')
-        expected = ('native original AMX Worker partial and completed retry custody', 'sumeragi/executor.rs', 'sumeragi/executor_amx_retry_tests.rs', 'amx_retry_tests', 'sumeragi::executor::amx_retry_tests', ('original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry', 'completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool', 'completed_amx_worker_bank_preserves_equal_occurrences_and_metadata_refusal', 'original_paid_amx_worker_retry_reauthenticates_changed_native_parent', 'partial_amx_worker_leg_refusal_retains_original_controls_and_release_wait', 'partial_amx_worker_leg_refusal_retains_completed_source_prefix_without_reallocation', 'rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later_partial_occurrence'))
+        expected = ('native original AMX Worker partial and completed retry custody', 'sumeragi/executor.rs', 'sumeragi/executor_amx_retry_tests.rs', 'amx_retry_tests', 'sumeragi::executor::amx_retry_tests', ('original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry', 'original_paid_amx_delivery_precheck_refusal_retains_leg_without_a_no_vote', 'completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool', 'completed_amx_worker_bank_preserves_equal_occurrences_and_metadata_refusal', 'original_paid_amx_worker_retry_reauthenticates_changed_native_parent', 'partial_amx_worker_leg_refusal_retains_original_controls_and_release_wait', 'partial_amx_worker_leg_refusal_retains_completed_source_prefix_without_reallocation', 'rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later_partial_occurrence'))
         self.assertEqual(row, expected)
         self.assertEqual(inventory.validate_native_source_inventory(ROOT, owners=(row,)),
                          {expected[4] + '::' + leaf for leaf in expected[5]})

@@ -1,4 +1,4 @@
-// SccpTairaXorWallet: TEP-74 Jetton wallet of Taira XOR on TON (§5.3).
+// SccpTairaXorWallet: TEP-74 Jetton wallet of a Taira asset on TON (§5.3).
 //
 // Standard transfers and receipts. A burn MUST carry the SCCP custom payload
 // `sccp_burn_to_taira` (§5.3.4 "Burn"), so no value can be burned without a
@@ -20,7 +20,7 @@ import "sccp-storage"
 contract SccpTairaXorWallet {
     author: "Hyperledger Iroha"
     version: "1.0.0"
-    description: "SCCP v1 Taira XOR Jetton wallet (TEP-74); burns require the SCCP payload"
+    description: "SCCP v1 Taira XOR or KUSD Jetton wallet (TEP-74); burns require the SCCP payload"
     storage: WalletStorage
     incomingMessages: WalletMessage
 }

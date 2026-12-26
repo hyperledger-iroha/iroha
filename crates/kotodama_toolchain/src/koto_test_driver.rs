@@ -603,16 +603,14 @@ impl SourceFiles {
 }
 /// Display a path relative to the working directory when it lies inside it.
 fn display_path(path: &Path) -> String {
-    std::env::current_dir()
+    let relative = std::env::current_dir()
         .ok()
         .and_then(|cwd| {
             let cwd = cwd.canonicalize().unwrap_or(cwd);
-            path.strip_prefix(&cwd).ok().map(Path::to_path_buf)
+            path.strip_prefix(&cwd).ok()
         })
-        .filter(|relative| !relative.as_os_str().is_empty())
-        .unwrap_or_else(|| path.to_path_buf())
-        .display()
-        .to_string()
+        .filter(|relative| !relative.as_os_str().is_empty());
+    crate::diagnostics::source_path_text(relative.unwrap_or(path))
 }
 /// One deterministic request for the non-printing Kotodama V1 test runner.
 ///

@@ -776,6 +776,10 @@ fn prepared_service_configs(runtime: &PreparedRuntimeConfig) -> Vec<Value> {
         .collect()
 }
 fn compose_path_literal(content: &str) -> String {
+    // Host paths come from Path::display. Compose uses slash separators.
+    // On Unix a backslash can be part of the filename itself.
+    #[cfg(windows)]
+    let content = content.replace('\\', "/");
     // Compose interpolates every scalar, including file and bind source paths.
     // Doubling the sigil preserves a literal path component.
     content.replace('$', "$$")
@@ -1273,6 +1277,18 @@ impl<'a> DockerCompose<'a> {
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, HashMap};
+    #[test]
+    fn compose_paths_preserve_literal_names_and_use_portable_separators() {
+        let source = std::path::Path::new("..")
+            .join("$bundle")
+            .join("peer0.private");
+        assert_eq!(
+            compose_path_literal(&source.display().to_string()),
+            "../$$bundle/peer0.private"
+        );
+        #[cfg(unix)]
+        assert_eq!(compose_path_literal(r"./a\b"), r"./a\b");
+    }
     impl<'a> From<PeerEnv<'a>> for iroha_config::base::env::MockEnv {
         fn from(env: PeerEnv<'a>) -> Self {
             mock_env_from_value(peer_env_to_value(&env))

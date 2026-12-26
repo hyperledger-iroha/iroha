@@ -260,7 +260,11 @@ impl RetiredRead {
         if authority.lane() != lane {
             return Err(invalid("retired authority names another lane").into());
         }
-        admit_lane_authority(&self.target.crypto, authority)?;
+        admit_lane_authority(
+            &self.target.crypto,
+            authority,
+            &state.ivm_execution_budget(),
+        )?;
         let authority = self
             .scan
             .take()

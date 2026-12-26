@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 
 class JsonParserStringTypeTest {
 
@@ -125,6 +126,42 @@ class JsonParserStringTypeTest {
             RamLfeJsonParser.parseReceiptVerifyResponse(
                 optionalNull.replace("\"output_hash_matches\":null", "\"output_hash_matches\":0").bytes()
             )
+        }
+    }
+
+    @Test
+    fun everyParserAppliesTheRustNameRuleToProgramIds() {
+        val surfaces = listOf<Triple<String, String, (ByteArray) -> String>>(
+            Triple("identifier policy list.items[0].program_id", identifierPolicyJson()) {
+                IdentifierJsonParser.parsePolicyList(it).items.single().programId
+            },
+            Triple("ram-lfe program policy list.items[0].program_id", ramLfePolicyJson()) {
+                RamLfeJsonParser.parsePolicyList(it).items.single().programId
+            },
+            Triple("ram-lfe receipt verify response.program_id", ramLfeVerifyJson(error = "null")) {
+                RamLfeJsonParser.parseReceiptVerifyResponse(it).programId
+            },
+            Triple("ram-lfe execute response.program_id", ramLfeExecuteResponseJson().replace("\"program_id\": ", "\"program_id\":")
+                .replace("\"program_id\":\"identifier_lookup_retail\"", "\"program_id\":\"lookup\"")) {
+                RamLfeJsonParser.parseExecuteResponse(it).programId
+            },
+        )
+        val refused = listOf(
+            "", " lookup", "look up", "look\\tup", "look\\u0000up", "look\\u0080up", "look\u00a0up", "look\u202fup",
+            "look\u200eup", "look\u2066up", "look@up", "look#up", "look\$up", "looke\u0301", "a".repeat(256),
+        )
+        for ((path, canonical, parse) in surfaces) {
+            fun with(programId: String) =
+                canonical.replace("\"program_id\":\"lookup\"", "\"program_id\":\"$programId\"").bytes()
+            assertFalse(canonical.bytes().contentEquals(with("other")), path)
+            for (programId in refused) assertRejects(path) { parse(with(programId)) }
+        }
+        // Execute responses bind the id to its canonical frame, so other spellings are tried on the other three.
+        for ((path, canonical, parse) in surfaces.dropLast(1)) {
+            for (programId in listOf("lookup", "look/up", "look\u00e9", "\ud83d\ude00", "a".repeat(255))) {
+                val body = canonical.replace("\"program_id\":\"lookup\"", "\"program_id\":\"$programId\"")
+                assertEquals(programId, parse(body.bytes()), path)
+            }
         }
     }
 

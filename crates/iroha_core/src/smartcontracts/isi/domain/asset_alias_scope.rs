@@ -280,8 +280,7 @@ pub(crate) fn repair_account_alias_setup_state(
     if matches!(intent.role, AccountAliasRoleV1::Primary) && current_primary.is_none() {
         state_transaction
             .world
-            .account_mut(&intent.target_account)?
-            .set_label(Some(alias));
+            .set_account_primary_label(&intent.target_account, Some(alias))?;
     }
     Ok(())
 }
@@ -348,8 +347,11 @@ pub(crate) fn ensure_alias_can_change_recovery_binding(
         .is_some_and(iroha_data_model::account::AccountRecoveryRequest::is_pending)
     {
         return Err(InstructionExecutionError::InvariantViolation(
-            format!("cannot change primary account alias {label:?}: a recovery request is pending")
-                .into(),
+            format!(
+                "cannot change primary account alias {label:?}: a recovery request is pending",
+                label = crate::stable_debug::Ascii(&label)
+            )
+            .into(),
         ));
     }
     if state_transaction
@@ -360,7 +362,8 @@ pub(crate) fn ensure_alias_can_change_recovery_binding(
     {
         return Err(InstructionExecutionError::InvariantViolation(
                 format!(
-                    "cannot change primary account alias {label:?}: clear the account recovery policy first"
+                    "cannot change primary account alias {label:?}: clear the account recovery policy first",
+                    label = crate::stable_debug::Ascii(&label),
                 )
                 .into(),
             ));
@@ -1151,6 +1154,64 @@ fn ensure_account_not_retained_by_monetary_policy(
     Ok(())
 }
 
+/// Keep the sponsor's immutable return account reachable until permanent close.
+fn ensure_account_not_retained_by_private_sponsorship(
+    transaction: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> Result<(), Error> {
+    if crate::executor::root_fees::private_sponsorship_enabled(&transaction.world)
+        && transaction
+            .world
+            .fee_sponsor_programs
+            .iter()
+            .any(|(id, program)| {
+                program.lifecycle != iroha_data_model::nexus::FeeSponsorProgramLifecycle::Closed
+                    && &id.sponsor == account
+            })
+    {
+        return Err(InstructionExecutionError::InvariantViolation(
+            "cannot rekey a private fee sponsor before program closure".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A rekey retires the old account ID, but committed policies keep naming it. A due consensus
+/// slash whose sink is gone fails on every proposer, and no fee can reach a missing sink, so the
+/// policy must name another account before this one is rekeyed. Both cuts are bound: a pending
+/// replacement does not release the account that this block still pays.
+pub(crate) fn ensure_account_rekey_preserves_monetary_policy(
+    transaction: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> Result<(), Error> {
+    ensure_account_not_retained_by_private_sponsorship(transaction, account)?;
+    let cuts = &transaction.world.parameters;
+    for (cut, parameters) in [
+        ("original", cuts.get_before_block()),
+        ("pending/current", cuts.get()),
+    ] {
+        let fees = parameters.root_fees();
+        let staking = parameters.staking_policy();
+        let reference = if fees.is_some_and(|fees| &fees.fee_sink_account_id == account) {
+            Some("committed root fee sink")
+        } else if fees.is_some_and(|fees| &fees.sponsor_vault_custody_account_id == account) {
+            Some("committed sponsor vault custody")
+        } else if staking.is_some_and(|staking| &staking.stake_escrow_account_id == account) {
+            Some("committed staking escrow account")
+        } else if staking.is_some_and(|staking| &staking.slash_sink_account_id == account) {
+            Some("committed staking slash sink account")
+        } else {
+            None
+        };
+        if let Some(reference) = reference {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!("cannot rekey account {account}: it is the {reference} in the {cut} parameter cut").into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Preserve original and pending monetary currencies before individual or domain retirement.
 /// This borrowed preflight performs no alias resolution, JSON decode or policy cloning.
 pub(crate) fn ensure_asset_definition_not_retained_by_monetary_policy(
@@ -1661,7 +1722,7 @@ impl Execute for Unregister<Account> {
         ) {
             return Err(InstructionExecutionError::InvariantViolation(
                     format!(
-                        "cannot unregister account {account_id}: it is retained native escrow or VPN lease custody"
+                        "cannot unregister account {account_id}: it is retained Kaigi, native escrow or VPN lease custody"
                     )
                     .into(),
                 ));
@@ -2038,7 +2099,8 @@ impl Execute for Unregister<Account> {
         {
             return Err(InstructionExecutionError::InvariantViolation(
                     format!(
-                        "cannot unregister account {account_id}: it has active oracle observation window state ({observation_key:?}); clear observation state first"
+                        "cannot unregister account {account_id}: it has active oracle observation window state ({observation_key:?}); clear observation state first",
+                        observation_key = crate::stable_debug::Ascii(&observation_key),
                     )
                     .into(),
                 ));
@@ -2119,6 +2181,18 @@ impl Execute for Unregister<Account> {
                     format!(
                         "cannot unregister account {account_id}: it has active governance proposal state (proposal {}); retain proposer account for governance audit references",
                         hex::encode(*proposal_id)
+                    )
+                    .into(),
+                ));
+        }
+        if let Some(referendum_id) = state_transaction
+            .world
+            .citizen_referendum_proposers
+            .get(&account_id)
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                    format!(
+                        "cannot unregister account {account_id}: it created citizen referendum `{referendum_id}`; retain proposer account for governance audit references"
                     )
                     .into(),
                 ));

@@ -104,18 +104,27 @@ batch respectively. Timing excludes application input preparation. Both
 warm-up rounds exchange real requests and grants, so timed samples exercise
 the established stream's compression policy. Cold starts can differ.
 Two consecutive Low grant waits of at least 20 ms lower the minimum frame
-size for compression to 4 KiB. Two consecutive waits that are both at most
-1 ms or both at least 20 ms allow requests for up to four repeated public
-gossip frames up to 16 KiB each including framing. With spare receiver capacity,
+size for compression to 4 KiB. Two isolated ordinary requests for equal-size
+public gossip up to 16 KiB including framing qualify the next matching
+request for a run of up to four messages. With spare receiver capacity,
 single batches numbered 0, 4, 8, … can obtain a grant for the next three
 as well. Use a multiple of four for `--samples` to cover whole runs.
 A length change, a heartbeat, a backlog or a smaller grant can interrupt
 this pattern. Only a delayed stream can send an authenticated marker after
 20 ms without another write following a 4–16 KiB run record. Include packet
 count and link bytes when assessing its effect on loss recovery.
-Two waits of at most 4 ms favor faster matching from 64 KiB. Compare both
-verified throughput and link bytes when testing this trade-off. See
+The sender uses level −7 from 128 KiB. From 64 KiB up to that threshold
+it uses level −3 by default, −7 after two waits of at most 4 ms, and
+1 after two waits of at least 20 ms. Negative levels use a 4,096-entry
+match table below 128 KiB and 1,024 entries from 128 KiB.
+Compare both verified throughput and link bytes
+when testing this trade-off. See
 [public transaction gossip](../../../specs/p2p.md#public-transaction-gossip).
+
+In the queued phase, already waiting Low requests above 16 KiB can share
+a write when no other rank is ready. The writer groups at most four
+requests. Count authenticated requests separately from transport writes
+when comparing queued and single-batch results.
 
 The default `--workload transactions` fills each message with distinct
 canonical signed asset transfers up to the gossip batch ceiling. Each has a

@@ -418,8 +418,9 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
         .with_frame_bytes(self.encoded_len)
     }
 
-    /// Verify a proof against its immutable source/overlay with scratch and outputs charged
-    /// to the same original pool that admitted this frame.
+    /// Verify a proof of `route` against its immutable source/overlay with scratch and outputs
+    /// charged to the same original pool that admitted this frame. The light client and the
+    /// proof frame are those of the route's source chain.
     ///
     /// # Errors
     /// Returns a protocol rejection or the original local physical refusal.
@@ -427,9 +428,10 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
         &self,
         profiles: &SccpChainProfilesV1,
         view: &V,
-        network: SccpNetworkV1,
+        route: SccpNetworkV1,
         now: u64,
     ) -> Result<SccpAdmittedProofV1, SccpLcAttemptErrorV1> {
+        let network = route.source_chain();
         super::super::ensure_supported(network)?;
         let lc = super::super::usable_light_client(view, network)?;
         super::super::check_frame_len(
@@ -480,6 +482,7 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
                         .ton_for(network)
                         .ok_or(SccpLcError::UnsupportedNetwork(network))?,
                     view,
+                    route,
                     value,
                     now,
                     &memory,

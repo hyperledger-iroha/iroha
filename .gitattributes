@@ -32,3 +32,22 @@ crates/kotodama_lang/src/ir/test_sources/** -whitespace
 crates/kotodama_lang/src/semantic/fixtures/v1/** -whitespace
 crates/kotodama_lang/src/semantic/test_sources/** -whitespace
 crates/kotodama_lang/src/session/fixtures/** -whitespace
+
+# Native help, OpenAPI and Kagami compare the same bytes on every host.
+Cargo.lock text eol=lf
+release/openapi-cargo-lock-v1.txt text eol=lf
+# SoraCloud embeds these text files and checks the exact ordered asset bytes.
+crates/iroha_cli/src/soracloud/assets/v1/** text eol=lf
+crates/iroha_cli/src/soracloud/templates/v1/** text eol=lf
+crates/iroha_torii/assets/openapi/torii.json text eol=lf
+artifacts/openapi/torii.json text eol=lf
+artifacts/openapi/versions/current/torii.json text eol=lf
+crates/iroha_kagami/CommandLineHelp.md text eol=lf
+configs/soranexus/taira/privacy_rollout_plan_v1.json text eol=lf
+configs/soranexus/taira/privacy_bootstrap_plan.json text eol=lf
+configs/soranexus/taira/config.toml text eol=lf
+configs/soranexus/taira/genesis.template.json text eol=lf
+configs/soranexus/taira/nevo_genesis_overlay.template.json text eol=lf
+crates/iroha_kagami/tests/fixtures/taira_nevo_v2/review.json text eol=lf
+crates/iroha_kagami/tests/fixtures/taira_nevo_v2/unsigned-genesis.template.json text eol=lf
+crates/iroha_kagami/tests/fixtures/taira_nevo_v2/public-inputs.json text eol=lf

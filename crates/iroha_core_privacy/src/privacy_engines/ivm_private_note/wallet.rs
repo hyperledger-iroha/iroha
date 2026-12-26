@@ -1,13 +1,14 @@
-//! Fixed first-release private-note wallet encryption.
+//! Fixed first-release private-note wallet encryption (`IPNE`).
 //!
-//! There is exactly one codec: strict X25519 key agreement, a SHA-256 domain-separated key
-//! derivation, and XChaCha20-Poly1305 over one fixed-width private note. Associated data
-//! authenticates the pool, governed program, recipient, ephemeral key, and public note commitment.
-//! The action digest cannot be included because it already commits the ciphertext.
-use super::relation::{
-    PrivateNotePlaintextV1, PrivateNoteRelationProfileV1, derive_note_commitment_v1,
-    derive_profiled_input_commitment_v1,
-};
+//! Ordinary private-IVM notes use exactly this codec: strict X25519 key agreement, a SHA-256
+//! domain-separated key derivation, and XChaCha20-Poly1305 over one fixed-width private note.
+//! Associated data authenticates the pool, governed program, recipient, ephemeral key, and public
+//! note commitment. The action digest cannot be included because it already commits the
+//! ciphertext. Atomic private settlement outputs use the hybrid `IPH1` codec of
+//! [`super::hybrid_wallet`] instead.
+use super::relation::{PrivateNotePlaintextV1, derive_note_commitment_v1};
+#[cfg(test)]
+use super::relation::{PrivateNoteRelationProfileV1, derive_profiled_input_commitment_v1};
 use crate::privacy_engines::{
     prover_randomness::{HealthCheckedCryptoRngV1, ProverRandomnessErrorV1},
     x25519_wallet::{
@@ -77,7 +78,7 @@ impl From<X25519WalletErrorV1> for IvmPrivateNoteWalletErrorV1 {
         Self::Key
     }
 }
-fn encode_note_material_v1(
+pub(super) fn encode_note_material_v1(
     note: &PrivateNotePlaintextV1,
     commitment: PrivacyCommitmentV1,
 ) -> Zeroizing<[u8; PRIVACY_IVM_PRIVATE_NOTE_PLAINTEXT_BYTES_V1]> {
@@ -99,7 +100,7 @@ fn encode_note_material_v1(
     debug_assert_eq!(cursor + 32, PRIVACY_IVM_PRIVATE_NOTE_PLAINTEXT_BYTES_V1);
     bytes
 }
-fn decode_note_material_v1(
+pub(super) fn decode_note_material_v1(
     bytes: &[u8],
     expected_commitment: PrivacyCommitmentV1,
 ) -> Result<PrivateNotePlaintextV1, IvmPrivateNoteWalletErrorV1> {
@@ -358,38 +359,6 @@ pub fn encrypt_ivm_private_wallet_note_v1(
     )
 }
 
-/// Encrypt a pre-committed profiled note using a capsule-retained ephemeral opening.
-///
-/// The caller must already have derived `commitment` under its governed note
-/// profile. The supplied ephemeral secret is retained only in restricted audit
-/// material; a fresh authenticated nonce is obtained from `rng`.
-pub fn encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1(
-    rng: &mut impl TryCryptoRng,
-    pool_id: PrivacyPoolIdV1,
-    program_id: PrivacyProgramIdV1,
-    note: &PrivateNotePlaintextV1,
-    commitment: PrivacyCommitmentV1,
-    recipient_public_key: [u8; 32],
-    ephemeral_secret: &[u8; EPHEMERAL_SECRET_BYTES_V1],
-) -> Result<PrivacyEncryptedOutputV1, IvmPrivateNoteWalletErrorV1> {
-    derive_ivm_private_recipient_id_v1(recipient_public_key)?;
-    x25519_public_key_v1(ephemeral_secret)?;
-    let mut randomness_session =
-        HealthCheckedCryptoRngV1::new(rng).map_err(map_curve_randomness_error_v1)?;
-    let mut nonce = Zeroizing::new([0_u8; PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_NONCE_BYTES_V1]);
-    randomness_session
-        .try_fill_bytes(nonce.as_mut())
-        .map_err(|_| IvmPrivateNoteWalletErrorV1::RandomnessUnavailable)?;
-    encrypt_note_material_v1(
-        pool_id,
-        program_id,
-        note,
-        commitment,
-        recipient_public_key,
-        ephemeral_secret,
-        &nonce,
-    )
-}
 /// Encrypt one fixed-width private note with operating-system entropy.
 ///
 /// # Errors
@@ -403,6 +372,7 @@ pub fn encrypt_ivm_private_wallet_note_with_os_rng_v1(
 ) -> Result<PrivacyEncryptedOutputV1, IvmPrivateNoteWalletErrorV1> {
     encrypt_ivm_private_wallet_note_v1(&mut SysRng, pool_id, program_id, note, recipient_public_key)
 }
+#[cfg(test)]
 fn decrypt_note_material_v1(
     pool_id: PrivacyPoolIdV1,
     program_id: PrivacyProgramIdV1,
@@ -439,35 +409,6 @@ fn decrypt_note_material_v1(
     decode_note_material_v1(plaintext.as_slice(), expected_commitment)
 }
 
-/// Authenticate a published ciphertext using a capsule-only ephemeral opening.
-///
-/// This path needs neither the role account's signing secret nor the note's
-/// spending secret. The caller first derives `expected_commitment` under its
-/// governed profile, then this function proves the envelope decrypts to the
-/// exact expected note and one-time recipient key.
-pub fn validate_ivm_private_wallet_encryption_opening_v1(
-    pool_id: PrivacyPoolIdV1,
-    program_id: PrivacyProgramIdV1,
-    expected_note: &PrivateNotePlaintextV1,
-    expected_commitment: PrivacyCommitmentV1,
-    encrypted: &PrivacyEncryptedOutputV1,
-    recipient_public_key: [u8; 32],
-    ephemeral_secret: &[u8; EPHEMERAL_SECRET_BYTES_V1],
-) -> Result<(), IvmPrivateNoteWalletErrorV1> {
-    validate_ivm_private_encrypted_output_v1(pool_id, program_id, expected_commitment, encrypted)?;
-    if derive_ivm_private_recipient_id_v1(recipient_public_key)? != encrypted.recipient
-        || x25519_public_key_v1(ephemeral_secret)? != encrypted.ephemeral_public_key.into_bytes()
-    {
-        return Err(IvmPrivateNoteWalletErrorV1::Binding);
-    }
-    let shared = x25519_shared_secret_v1(ephemeral_secret, recipient_public_key)?;
-    let decrypted =
-        decrypt_note_material_v1(pool_id, program_id, expected_commitment, encrypted, &shared)?;
-    if &decrypted != expected_note {
-        return Err(IvmPrivateNoteWalletErrorV1::Note);
-    }
-    Ok(())
-}
 #[cfg(test)]
 /// Decrypt, authenticate, and commitment-check one fixed-width private note.
 ///
@@ -491,8 +432,8 @@ pub fn decrypt_ivm_private_wallet_note_v1(
 }
 
 /// Authenticate an output as a prospective input, preserving its exact encrypted memo.
-/// A settlement cover has a real commitment but can never contribute input value.
-pub(crate) fn decrypt_profiled_wallet_note_v1(
+#[cfg(test)]
+fn decrypt_profiled_wallet_note_v1(
     pool_id: PrivacyPoolIdV1,
     program_id: PrivacyProgramIdV1,
     expected_commitment: PrivacyCommitmentV1,
@@ -990,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_opening_corruption_fails_recipient_and_auditor_validation() {
+    fn authenticated_opening_corruption_fails_recipient_validation() {
         let (pool, program, note, recipient_secret) = fixture();
         let recipient_public = ivm_private_recipient_public_key_v1(&recipient_secret).unwrap();
         let commitment = derive_note_commitment_v1(&note).unwrap();
@@ -1007,17 +948,15 @@ mod tests {
             &nonce,
         )
         .unwrap();
-        assert_eq!(
-            validate_ivm_private_wallet_encryption_opening_v1(
+        assert!(
+            decrypt_ivm_private_wallet_note_v1(
                 pool,
                 program,
-                &note,
                 commitment,
                 &encrypted,
-                recipient_public,
-                &ephemeral_secret,
-            ),
-            Ok(())
+                &recipient_secret,
+            )
+            .is_ok()
         );
         for index in 36..encoded.len() {
             let mut tampered = Zeroizing::new(*encoded);
@@ -1046,19 +985,6 @@ mod tests {
                 ),
                 Err(IvmPrivateNoteWalletErrorV1::Note),
                 "recipient accepted authenticated opening byte {index}"
-            );
-            assert_eq!(
-                validate_ivm_private_wallet_encryption_opening_v1(
-                    pool,
-                    program,
-                    &note,
-                    commitment,
-                    &encrypted,
-                    recipient_public,
-                    &ephemeral_secret,
-                ),
-                Err(IvmPrivateNoteWalletErrorV1::Note),
-                "auditor accepted authenticated opening byte {index}"
             );
         }
     }

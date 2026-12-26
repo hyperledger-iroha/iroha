@@ -308,6 +308,34 @@ impl ProcessCommand {
         reserved.configure(&mut self.inner, mappings)
     }
 
+    /// Launch in a fresh Windows AppContainer without capabilities or child creation.
+    /// Only pipes and the null device are permitted. Clear the environment before
+    /// adding explicit worker settings. The original Job retains the temporary
+    /// profile through termination, including on cancellation. The profile supplies
+    /// the working directory and the Windows-required LOCALAPPDATA setting.
+    /// The Job limits the worker's user-mode CPU seconds and committed memory bytes.
+    ///
+    /// # Errors
+    /// Rejects an explicit working directory, unsuitable streams, environment
+    /// inheritance or failed native isolation.
+    #[cfg(windows)]
+    pub fn spawn_in_app_container(
+        mut self,
+        cpu_seconds: u64,
+        memory_bytes: u64,
+    ) -> io::Result<ProcessChild> {
+        if self.current_directory.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AppContainer owns its working directory",
+            ));
+        }
+        self.inner
+            .require_app_container(cpu_seconds, memory_bytes)?;
+        self.kill_on_drop(true);
+        self.spawn()
+    }
+
     /// Consume the request and retain the original process until terminal observation.
     ///
     /// # Errors
@@ -417,10 +445,13 @@ impl ProcessChild {
     /// # Errors
     /// Returns the original native observation error.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.inner
-            .as_mut()
-            .expect("original lives until Drop")
-            .try_wait()
+        let child = self.inner.as_mut().expect("original lives until Drop");
+        let status = child.try_wait()?;
+        #[cfg(windows)]
+        if status.is_some() {
+            child.release_profile()?;
+        }
+        Ok(status)
     }
     /// Close still-owned stdin and wait for terminal observation.
     ///
@@ -428,10 +459,11 @@ impl ProcessChild {
     /// Returns the original observation error without releasing its ownership.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         drop(self.stdin.take());
-        self.inner
-            .as_mut()
-            .expect("original lives until Drop")
-            .wait()
+        let child = self.inner.as_mut().expect("original lives until Drop");
+        let status = child.wait()?;
+        #[cfg(windows)]
+        child.release_profile()?;
+        Ok(status)
     }
 
     /// Close still-owned stdin and await terminal observation without an async runtime requirement.

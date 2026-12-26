@@ -255,8 +255,8 @@ pub fn activation(
 ///
 /// # Errors
 /// The activation cannot be drafted or does not apply.
-#[cfg(test)]
-pub(crate) fn activate_for_testing(world: &crate::state::World) -> Result<(), String> {
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub fn activate_for_testing(world: &crate::state::World) -> Result<(), String> {
     // A change set's network scope does not shape the selection it produces.
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::prehashed([0; 32]),

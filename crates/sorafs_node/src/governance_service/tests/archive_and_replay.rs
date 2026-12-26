@@ -1702,21 +1702,22 @@ async fn dns_policy_rejects_mixed_mapped_overcap_and_timeout_answers() {
         .await
         .is_err()
     );
-    let mapped = SocketAddr::new(
-        IpAddr::V6("::ffff:127.0.0.1".parse().expect("mapped IPv6")),
-        443,
-    );
-    assert!(
-        resolve_endpoint_addresses(
-            std::future::ready(Ok(vec![mapped])),
-            Duration::from_secs(1),
-            false,
-        )
-        .await
-        .is_err()
-    );
+    // Mapped, NAT64 and 6to4 forms of a private IPv4 address.
+    for carrier in ["::ffff:127.0.0.1", "64:ff9b::a00:1", "2002:a00:1::"] {
+        let address = SocketAddr::new(carrier.parse().expect("IPv6 fixture"), 443);
+        assert!(
+            resolve_endpoint_addresses(
+                std::future::ready(Ok(vec![address])),
+                Duration::from_secs(1),
+                false,
+            )
+            .await
+            .is_err(),
+            "{carrier}"
+        );
+    }
     let over_cap = (1..=(MAX_DNS_ADDRESSES + 1))
-        .map(|last| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 4, last as u8)), 443))
+        .map(|last| SocketAddr::from(([8, 8, 4, last as u8], 443)))
         .collect::<Vec<_>>();
     assert!(
         resolve_endpoint_addresses(

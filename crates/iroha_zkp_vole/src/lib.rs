@@ -47,8 +47,9 @@
 //! and is byte-identical across hardware. AES uses portable code by default. Keccak selects its deterministic backend using
 //! upstream runtime CPU detection; `--cfg keccak_backend="soft"` forces its software
 //! implementation for parity qualification. The
-//! `accel` feature enables hardware AES through the patched `aes` crate and
-//! carry-less multiplication on capable AArch64 and x86-64 CPUs.
+//! `accel` feature enables hardware AES (AES-256 through the encrypt-only schedule of
+//! [`prg`], the shorter keys through the patched `aes` crate) and carry-less
+//! multiplication on capable AArch64 and x86-64 CPUs.
 //!
 //! # State
 //!
@@ -57,8 +58,9 @@
 //!
 //! # Safety
 //!
-//! Unsafe code is confined to CPU feature dispatch in the field multiplier.
-//! All memory accesses use safe Rust.
+//! Unsafe code is confined to CPU feature dispatch in the field multiplier and in the
+//! generator's AES-256: the calls of functions compiled for instructions that the
+//! same module has detected. All memory accesses use safe Rust.
 
 #![deny(unsafe_code)]
 

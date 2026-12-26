@@ -80,6 +80,10 @@ name = "torii_load_profile"
 path = "tests/torii_load_profile.rs"
 
 [[test]]
+name = "civic_lifecycle"
+path = "tests/civic_lifecycle.rs"
+
+[[test]]
 name = "account_qr_proof"
 path = "tests/account_qr_proof.rs"
 
@@ -162,6 +166,7 @@ futures-util = "0.3.31"
 iroha_test_samples = { workspace = true }
 iroha_genesis = { workspace = true }
 iroha_core = { workspace = true, features = ["node", "iroha-core-tests"], default-features = false }
+iroha_core_timed_ovn = { workspace = true }
 iroha_core_zk = { workspace = true, default-features = false, features = ["test-utils"] }
 iroha_sumeragi = { workspace = true }
 iroha_sccp = { workspace = true }

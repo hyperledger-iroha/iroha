@@ -24,12 +24,15 @@ impl AvailabilitySchedule for PinnedSchedule {
     fn instance(&self) -> Hash32 {
         self.instance
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
         Ok(self
             .config
             .epoch
             .contains(height)
-            .then(|| self.config.clone()))
+            .then(|| self.config.clone().into()))
     }
 }
 

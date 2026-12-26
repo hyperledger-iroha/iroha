@@ -17,6 +17,8 @@ pub struct TypedClause {
     pub error: Option<TypedExpr>,
     /// Exact source range of the condition, when source-backed.
     pub source: Option<SourceRange>,
+    /// Exact source range of the executable error expression, when present.
+    pub error_source: Option<SourceRange>,
     /// Condition source with comments removed and whitespace collapsed to single spaces; empty
     /// when the program was analyzed without its source text.
     pub text: String,
@@ -58,6 +60,11 @@ impl TypedSpec {
 /// One checked seiyaku-level invariant.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedInvariant {
+    /// A transition is checked on each kotoage return and is never assumed.
+    pub transition: bool,
+    /// For a progress declaration the clause is the generated invariant `rank >= 0`.
+    /// Only the designated entry must decrease the rank strictly on positive states.
+    pub progress_driver: Option<String>,
     /// Declared invariant name.
     pub name: String,
     /// Checked condition over durable state and constants.
@@ -74,6 +81,8 @@ pub(super) enum SpecPosition {
     Ensures,
     /// Seiyaku-level `invariant`.
     StateInvariant,
+    /// Two-state property over ordinary transactions.
+    Transition,
     /// Loop `invariant`.
     LoopInvariant,
     /// `prove` statement.
@@ -87,13 +96,17 @@ impl SpecPosition {
             Self::PrivateRequires => "`requires`",
             Self::Ensures => "`ensures`",
             Self::StateInvariant => "an `invariant` declaration",
+            Self::Transition => "a `transition` declaration",
             Self::LoopInvariant => "a loop `invariant`",
             Self::Prove => "`prove`",
         }
     }
     /// Whether the position has an entry state to compare with.
     const fn has_entry_state(self) -> bool {
-        matches!(self, Self::Ensures | Self::LoopInvariant | Self::Prove)
+        matches!(
+            self,
+            Self::Ensures | Self::LoopInvariant | Self::Prove | Self::Transition
+        )
     }
 }
 /// Specification being analyzed.
@@ -198,7 +211,7 @@ fn clause(
     context: &SemanticContext,
     expression: &Expr,
     condition: TypedExpr,
-    error: Option<TypedExpr>,
+    error: Option<(&Expr, TypedExpr)>,
 ) -> TypedClause {
     let source = context.expression_source(expression);
     let text = source
@@ -212,7 +225,10 @@ fn clause(
         .unwrap_or_default();
     TypedClause {
         condition,
-        error,
+        error_source: error
+            .as_ref()
+            .and_then(|(expr, _)| context.expression_source(expr)),
+        error: error.map(|(_, typed)| typed),
         source,
         text,
     }
@@ -225,7 +241,7 @@ fn analyze_condition(
 ) -> Result<TypedExpr, SemanticError> {
     let position = scope.position;
     within(context, scope, || {
-        let typed = analyze_expr_expected(context, expression, &mut vars.clone(), None)?;
+        let typed = analyze_expr_expected(context, expression, &mut proof_locals(vars), None)?;
         require_bool(context, expression, &typed, position.describe())?;
         Ok(typed)
     })
@@ -254,6 +270,98 @@ fn reject_in_tests(context: &SemanticContext, what: &str) -> Result<(), Semantic
     }
     Ok(())
 }
+/// Elaborate a lemma into the ordinary strongest fault policy and an unconditional
+/// postcondition. No clause from the author is assumed, including on an unused lemma.
+fn lemma_clauses(
+    context: &SemanticContext,
+    function: &Function,
+    return_type: &Type,
+) -> Result<FunctionClauses, SemanticError> {
+    reject_in_tests(context, "a lemma")?;
+    if !function.spec.is_empty() {
+        return Err(misplaced(
+            "a lemma cannot declare preconditions or other clauses",
+        ));
+    }
+    let Some(predicate) = function.body.tail.as_deref() else {
+        return Err(ill_typed(
+            "a lemma needs a single boolean expression as its body",
+        ));
+    };
+    if return_type != &Type::Bool || !function.body.statements.is_empty() {
+        return Err(ill_typed(
+            "a lemma must declare `-> bool` and contain only its predicate",
+        ));
+    }
+    let mut clauses = FunctionClauses::default();
+    clauses.spec.verified = true;
+    clauses.spec.ensures.push(clause(
+        context,
+        predicate,
+        typed_expr(ExprKind::SpecResult, Type::Bool),
+        None,
+    ));
+    Ok(clauses)
+}
+
+/// Recheck the typed predicate after linking too. Its only inputs are the declared
+/// scalar arguments. The prover unfolds this expression again at each application.
+pub(super) fn validate_lemma(function: &TypedFunction) -> Result<(), SemanticError> {
+    let spec = &function.spec;
+    if function.modifiers.kind != FunctionKind::Private
+        || function.modifiers.is_test
+        || function.modifiers.authorization.is_some()
+        || function.modifiers.effects.is_some()
+        || !spec.verified
+        || !spec.requires.is_empty()
+        || spec.entry_checks != 0
+        || !matches!(&spec.ensures[..], [goal] if matches!(goal.condition.kind(), ExprKind::SpecResult) && goal.error.is_none())
+        || function.ret_ty != Some(Type::Bool)
+        || !function.body.statements.is_empty()
+    {
+        return Err(misplaced(
+            "a lemma is a private predicate with no preconditions or executable statements",
+        ));
+    }
+    let Some(tail) = function.body.tail.as_deref() else {
+        return Err(ill_typed("a lemma needs a predicate"));
+    };
+    if function.param_types.iter().any(|param| {
+        param.is_state
+            || !matches!(
+                param.ty,
+                Type::Bool | Type::Int | Type::Decimal | Type::Quantity
+            )
+    }) {
+        return Err(ill_typed(
+            "lemma parameters must be `bool`, `int`, `decimal` or `quantity`",
+        ));
+    }
+    let parameters = function.params.iter().collect::<HashSet<_>>();
+    let mut pending = vec![tail];
+    while let Some(expression) = pending.pop() {
+        match expression.kind() {
+            ExprKind::Bool(_) | ExprKind::IntLiteral(_) | ExprKind::DecimalLiteral { .. } => {}
+            ExprKind::Ident(name) if parameters.contains(name) => {}
+            ExprKind::Unary { expr, .. } => pending.push(expr),
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Div | BinaryOp::Mod),
+                ..
+            } => return Err(division_unavailable(type_help::binary_symbol(*op))),
+            ExprKind::Binary { left, right, .. } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            _ => {
+                return Err(impure(
+                    "a lemma may use only scalar parameters, literals, comparisons, logic and arithmetic without division or remainder",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check the clauses of one function, reporting every failing clause.
 ///
 /// `parameters` is the function environment before its body: durable state and parameters.
@@ -263,6 +371,10 @@ pub(super) fn analyze_function_spec(
     parameters: &HashMap<String, Type>,
     return_type: &Type,
 ) -> Result<FunctionClauses, Vec<RecoveredFailure>> {
+    if function.modifiers.is_lemma {
+        return lemma_clauses(context, function, return_type)
+            .map_err(|error| vec![(error, context.declaration_diagnostic(&function.name))]);
+    }
     let mut clauses = FunctionClauses::default();
     if function.spec.is_empty() {
         return Ok(clauses);
@@ -390,7 +502,11 @@ fn analyze_requires(
         )
     });
     let error_expression = error;
-    let error = analyze_expr(context, error_expression, &mut parameters.clone())?;
+    // Both arguments of the generated require call execute, including on a
+    // successful entry. Apply the same purity and control-flow rules to both.
+    let error = within(context, scope(SpecPosition::EntryRequires), || {
+        analyze_expr(context, error_expression, &mut parameters.clone())
+    })?;
     let arguments = [requires.condition.clone(), error_expression.clone()];
     let types = [condition.ty.clone(), error.ty.clone()];
     let check = canonicalize_builtin_result(
@@ -407,7 +523,12 @@ fn analyze_requires(
         context.capture_expression_diagnostic(error_expression, None);
     })?;
     Ok((
-        clause(context, &requires.condition, condition, Some(error)),
+        clause(
+            context,
+            &requires.condition,
+            condition,
+            Some((error_expression, error)),
+        ),
         Some((TypedStatement::Expr(check), source)),
     ))
 }
@@ -435,17 +556,42 @@ pub(super) fn analyze_invariant(
         .iter()
         .map(|(name, ty)| (name.clone(), ty.clone()))
         .collect::<HashMap<_, _>>();
-    let condition = analyze_condition(
-        context,
-        &declaration.condition,
-        &states,
-        SpecScope {
-            position: SpecPosition::StateInvariant,
-            result: None,
-            in_old: false,
+    let scope = SpecScope {
+        position: if declaration.transition {
+            SpecPosition::Transition
+        } else {
+            SpecPosition::StateInvariant
         },
-    )?;
+        result: None,
+        in_old: false,
+    };
+    let condition = if declaration.progress_driver.is_some() {
+        let rank = within(context, scope, || {
+            analyze_expr_expected(
+                context,
+                &declaration.condition,
+                &mut proof_locals(&states),
+                None,
+            )
+        })?;
+        if rank.ty != Type::Int {
+            context.capture_expression_diagnostic(&declaration.condition, None);
+            return Err(ill_typed("a progress rank must have type `int`"));
+        }
+        typed_expr(
+            ExprKind::Binary {
+                op: BinaryOp::Ge,
+                left: Box::new(rank),
+                right: Box::new(typed_int_literal(&BigInt::zero())?),
+            },
+            Type::Bool,
+        )
+    } else {
+        analyze_condition(context, &declaration.condition, &states, scope)?
+    };
     Ok(TypedInvariant {
+        transition: declaration.transition,
+        progress_driver: declaration.progress_driver.clone(),
         name: declaration.name.clone(),
         clause: clause(context, &declaration.condition, condition, None),
     })
@@ -467,15 +613,45 @@ pub(super) fn analyze_prove(
     condition: &Expr,
     vars: &HashMap<String, Type>,
 ) -> Result<TypedClause, SemanticError> {
-    // The parser keeps calls to a `prove` function declared in the same file; one declared in
-    // another file of the unit would otherwise silently lose its calls.
-    if context.function_returns.borrow().contains_key("prove") {
-        return Err(misplaced(
-            "`prove` is also declared as a function of this unit, so the statement is ambiguous; rename the function",
-        ));
-    }
     analyze_body_clause(context, condition, vars, SpecPosition::Prove)
 }
+/// Namespace inaccessible to source identifiers and runtime local lookup.
+pub(super) fn ghost_key(name: &str) -> String {
+    format!("$ghost:{name}")
+}
+
+fn proof_locals(vars: &HashMap<String, Type>) -> HashMap<String, Type> {
+    vars.iter()
+        .map(|(name, ty)| {
+            (
+                name.strip_prefix("$ghost:").unwrap_or(name).to_owned(),
+                ty.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Type an immutable proof snapshot with the same restrictions as a proof assertion.
+pub(super) fn analyze_ghost(
+    context: &SemanticContext,
+    expression: &Expr,
+    vars: &HashMap<String, Type>,
+) -> Result<TypedClause, SemanticError> {
+    reject_in_tests(context, "ghost let")?;
+    let scope = SpecScope {
+        position: SpecPosition::Prove,
+        result: None,
+        in_old: false,
+    };
+    let typed = within(context, scope, || {
+        analyze_expr(context, expression, &mut proof_locals(vars))
+    })?;
+    if !is_eq_comparable_type(&typed.ty) || crate::secret::type_contains_secret(&typed.ty) {
+        return Err(ill_typed("ghost bindings capture comparable values only"));
+    }
+    Ok(clause(context, expression, typed, None))
+}
+
 fn analyze_body_clause(
     context: &SemanticContext,
     expression: &Expr,
@@ -579,7 +755,11 @@ pub(super) fn check_typed_expression(
                     position.describe()
                 )));
             }
-            if position == SpecPosition::StateInvariant && observes_environment(*builtin) {
+            if matches!(
+                position,
+                SpecPosition::StateInvariant | SpecPosition::Transition
+            ) && observes_environment(*builtin)
+            {
                 return Err(misplaced(format!(
                     "an `invariant` declaration holds between invocations and may mention durable state and constants only; `{source_name}` reads the current invocation"
                 )));
@@ -778,6 +958,8 @@ pub(crate) const fn operation_parameters(
 ) -> (&'static [&'static str], &'static [bool]) {
     match operation {
         SpecOp::Implies => (&["antecedent", "consequent"], &[true, true]),
+        SpecOp::Unchanged => (&["state"], &[true]),
+        SpecOp::UnchangedExcept => (&["map", "key", "other"], &[true, true, false]),
         SpecOp::Sum => (&["map"], &[true]),
         SpecOp::LedgerBalance => (
             &["account", "asset_definition", "dataspace"],
@@ -785,6 +967,21 @@ pub(crate) const fn operation_parameters(
         ),
         SpecOp::LedgerTotalSupply => (&["asset_definition"], &[true]),
         SpecOp::LedgerNftOwner => (&["nft"], &[true]),
+        SpecOp::SettlementBalance => (
+            &[
+                "account",
+                "payer",
+                "asset_definition",
+                "fee_asset",
+                "applied",
+                "charge",
+            ],
+            &[true; 6],
+        ),
+        SpecOp::SettlementSupply => (
+            &["asset_definition", "fee_asset", "applied", "charge"],
+            &[true; 4],
+        ),
     }
 }
 /// Labels of one operation's source arguments under the ledger builtin label rule.
@@ -794,7 +991,10 @@ fn operation_labels(
     argument_names: Option<&[Option<String>]>,
     parameters: &[String],
 ) -> Result<Vec<Option<String>>, SemanticError> {
-    let labels_required = !matches!(operation, SpecOp::Implies | SpecOp::Sum);
+    let labels_required = !matches!(
+        operation,
+        SpecOp::Implies | SpecOp::Sum | SpecOp::Unchanged | SpecOp::UnchangedExcept
+    );
     args.iter()
         .enumerate()
         .map(|(index, argument)| {
@@ -823,6 +1023,73 @@ fn operation_labels(
         })
         .collect()
 }
+/// Expand a frame into the same typed equality or quantified Option equality that
+/// a contract can spell out. The compiler-only binder cannot capture a source name.
+fn frame_condition(operation: SpecOp, args: &[TypedExpr]) -> Result<TypedExpr, SemanticError> {
+    let binary = |op, left, right| {
+        typed_expr(
+            ExprKind::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+            Type::Bool,
+        )
+    };
+    let preserved = |read: TypedExpr| {
+        let ty = read.ty.clone();
+        let old = typed_expr(ExprKind::Old(Box::new(read.clone())), ty);
+        binary(BinaryOp::Eq, read, old)
+    };
+    let state = &args[0];
+    let Type::StateMap(key, value) = resolve_struct_type(&state.ty) else {
+        if operation != SpecOp::Unchanged
+            || !is_eq_comparable_type(&state.ty)
+            || crate::secret::type_contains_secret(&state.ty)
+        {
+            return Err(ill_typed(
+                "a frame requires comparable state, and exceptions require a StateMap",
+            ));
+        }
+        return Ok(preserved(state.clone()));
+    };
+    if !is_eq_comparable_type(&key)
+        || !is_eq_comparable_type(&value)
+        || crate::secret::type_contains_secret(&key)
+        || crate::secret::type_contains_secret(&value)
+    {
+        return Err(ill_typed("a map frame needs comparable keys and values"));
+    }
+    let name = "$frame_key".to_owned();
+    let index = typed_expr(ExprKind::Ident(name.clone()), (*key).clone());
+    let read = typed_expr(
+        ExprKind::Call {
+            target: CallTarget::Intrinsic(CompilerIntrinsic::StateMapGet),
+            args: vec![state.clone(), index.clone()],
+        },
+        Type::Option(value),
+    );
+    let mut body = preserved(read);
+    for exception in &args[1..] {
+        if resolve_struct_type(&exception.ty) != resolve_struct_type(&key) {
+            return Err(ill_typed(format!(
+                "frame exception must have the map key type {}",
+                type_help::quoted(&key)
+            )));
+        }
+        let excluded = binary(BinaryOp::Eq, index.clone(), exception.clone());
+        body = binary(BinaryOp::Or, excluded, body);
+    }
+    Ok(typed_expr(
+        ExprKind::Quantified {
+            universal: true,
+            binders: vec![(name, *key)],
+            body: Box::new(body),
+        },
+        Type::Bool,
+    ))
+}
+
 /// Specification-only operation call.
 pub(super) fn analyze_operation(
     context: &SemanticContext,
@@ -863,6 +1130,25 @@ pub(super) fn analyze_operation(
         )))
     };
     let ty = match operation {
+        SpecOp::Unchanged | SpecOp::UnchangedExcept => {
+            if !position.has_entry_state()
+                || context
+                    .specification
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|scope| scope.in_old)
+            {
+                return Err(misplaced(format!(
+                    "`{name}` needs a current and an entry state"
+                )));
+            }
+            if !is_state_handle_expr(context, &typed[0]) {
+                return Err(ill_typed(format!(
+                    "`{name}` requires a durable state binding"
+                )));
+            }
+            return frame_condition(operation, &typed);
+        }
         SpecOp::Implies => {
             check(0, &Type::Bool)?;
             check(1, &Type::Bool)?;
@@ -890,6 +1176,31 @@ pub(super) fn analyze_operation(
             check(2, &Type::DataSpaceId)?;
             Type::Quantity
         }
+        SpecOp::SettlementBalance | SpecOp::SettlementSupply => {
+            if position != SpecPosition::Ensures
+                || context
+                    .specification
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|scope| scope.in_old)
+            {
+                return Err(misplaced(format!(
+                    "`{name}` models an outcome in `ensures` only"
+                )));
+            }
+            let first = if operation == SpecOp::SettlementBalance {
+                check(0, &Type::AccountId)?;
+                check(1, &Type::AccountId)?;
+                2
+            } else {
+                0
+            };
+            check(first, &Type::AssetDefinitionId)?;
+            check(first + 1, &Type::AssetDefinitionId)?;
+            check(first + 2, &Type::Bool)?;
+            check(first + 3, &Type::Quantity)?;
+            Type::Quantity
+        }
         SpecOp::LedgerTotalSupply => {
             check(0, &Type::AssetDefinitionId)?;
             Type::Quantity
@@ -899,9 +1210,13 @@ pub(super) fn analyze_operation(
             Type::AccountId
         }
     };
-    if position == SpecPosition::StateInvariant
-        && !matches!(operation, SpecOp::Implies | SpecOp::Sum)
-    {
+    if matches!(
+        position,
+        SpecPosition::StateInvariant | SpecPosition::Transition
+    ) && !matches!(
+        operation,
+        SpecOp::Implies | SpecOp::Sum | SpecOp::Unchanged | SpecOp::UnchangedExcept
+    ) {
         return Err(misplaced(format!(
             "an `invariant` declaration holds between invocations and may mention durable state and constants only; `{name}` describes the ledger, which changes outside this seiyaku"
         )));
@@ -948,7 +1263,9 @@ fn walk<'a>(
                 | TypedStatement::Return(Some(value)) => pending.push(Work::Expression(value)),
                 TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => {
                 }
-                TypedStatement::Prove(clause) => visit(Node::Clause(clause)),
+                TypedStatement::Prove(clause) | TypedStatement::Ghost { value: clause, .. } => {
+                    visit(Node::Clause(clause))
+                }
                 TypedStatement::If {
                     cond: value,
                     then_branch,
@@ -1115,10 +1432,24 @@ pub(crate) fn body_clauses(body: &TypedBlock) -> Vec<&TypedClause> {
 fn function_clauses(function: &TypedFunction) -> impl Iterator<Item = &TypedClause> {
     function.spec.clauses().chain(body_clauses(&function.body))
 }
-/// Source functions called by one clause.
-fn clause_calls(context: &SemanticContext, clause: &TypedClause) -> IndexSet<String> {
-    let mut calls = IndexSet::new();
-    collect_calls_in_expr(context, &clause.condition, &mut calls);
+/// Source functions called by the condition or error, with their first argument site.
+fn clause_calls(
+    context: &SemanticContext,
+    clause: &TypedClause,
+) -> IndexMap<String, Option<SourceRange>> {
+    let mut calls = IndexMap::new();
+    for (expression, source) in std::iter::once((&clause.condition, clause.source)).chain(
+        clause
+            .error
+            .as_ref()
+            .map(|error| (error, clause.error_source)),
+    ) {
+        let mut callees = IndexSet::new();
+        collect_calls_in_expr(context, expression, &mut callees);
+        for callee in callees {
+            calls.entry(callee).or_insert(source);
+        }
+    }
     calls
 }
 /// Source functions called only by the specification of `function`.
@@ -1127,7 +1458,7 @@ pub(super) fn called_functions(
     function: &TypedFunction,
 ) -> IndexSet<String> {
     function_clauses(function)
-        .flat_map(|clause| clause_calls(context, clause))
+        .flat_map(|clause| clause_calls(context, clause).into_keys())
         .collect()
 }
 /// Whether a function, or anything it calls, reads the invocation, the block or the ledger.
@@ -1187,22 +1518,20 @@ pub(super) fn enforce(
     let effects = compute_transitive_effects(&summaries);
     let mut failures = Vec::new();
     let mut check = |clause: &TypedClause, owner: &str, location: Option<SourceLocation>| {
-        for callee in clause_calls(context, clause) {
+        for (callee, source) in clause_calls(context, clause) {
             let Some(effect) = effects
                 .get(&callee)
                 .copied()
-                .filter(|effects| effects.forbids_view())
+                .and_then(FunctionEffects::specification_violation)
             else {
                 continue;
             };
             failures.push(SemanticFailure {
                 error: impure(format!(
-                    "the specification of `{owner}` calls `{callee}`, which performs {}; a specification may call effect-free functions only",
-                    describe_view_violation(effect)
+                    "the specification of `{owner}` calls `{callee}`, which performs {effect}. A specification may call effect-free functions only"
                 )),
                 location,
-                diagnostic: clause
-                    .source
+                diagnostic: source
                     .map(|source| crate::semantic_diagnostics::SemanticDiagnostic::at(source, None)),
             });
         }
@@ -1218,6 +1547,25 @@ pub(super) fn enforce(
         check(&invariant.clause, &invariant.name, None);
     }
     for invariant in invariants {
+        if let Some(driver) = &invariant.progress_driver
+            && !functions.get(driver.as_str()).is_some_and(|function| {
+                function.modifiers.kind == FunctionKind::Kotoage
+                    && !function.modifiers.is_test
+                    && function.spec.verified
+                    && function.param_types.is_empty()
+            })
+        {
+            failures.push(SemanticFailure {
+                error: misplaced(format!(
+                    "progress `{}` requires `{driver}` to be a parameterless `#[verified] kotoage`",
+                    invariant.name
+                )),
+                location: None,
+                diagnostic: invariant.clause.source.map(|source| {
+                    crate::semantic_diagnostics::SemanticDiagnostic::at(source, None)
+                }),
+            });
+        }
         if let Some(reader) = environment_reader(&invariant.clause.condition, &functions) {
             failures.push(SemanticFailure {
                 error: misplaced(format!(

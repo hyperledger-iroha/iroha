@@ -572,7 +572,7 @@ impl SccpChainProfilesV1 {
             SccpNetworkV1::BscMainnet => self.bsc.supported_until_ms.checked_add(1),
             SccpNetworkV1::TonMainnet => self.ton.supported_until_ms.checked_add(1),
             SccpNetworkV1::TonTestnet => self.ton_testnet.supported_until_ms.checked_add(1),
-            SccpNetworkV1::SoraTaira => None,
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         }
     }
 
@@ -654,7 +654,7 @@ impl SccpLcProfileCatalogV1<'_> {
             SccpNetworkV1::BscMainnet => newest(self.bsc.len()),
             SccpNetworkV1::TonMainnet => newest(self.ton.len()),
             SccpNetworkV1::TonTestnet => newest(self.ton_testnet.len()),
-            SccpNetworkV1::SoraTaira => 0,
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => 0,
         }
     }
 
@@ -675,7 +675,7 @@ impl SccpLcProfileCatalogV1<'_> {
             SccpNetworkV1::TonTestnet => {
                 at_version(self.ton_testnet, version).map(|profile| profile.profile_hash())
             }
-            SccpNetworkV1::SoraTaira => None,
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         }
     }
 
@@ -813,7 +813,7 @@ impl SccpLcActiveProfilesV1 {
             SccpNetworkV1::BscMainnet => Some(self.bsc),
             SccpNetworkV1::TonMainnet => Some(self.ton),
             SccpNetworkV1::TonTestnet => Some(self.ton_testnet),
-            SccpNetworkV1::SoraTaira => None,
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         }
     }
 
@@ -825,7 +825,7 @@ impl SccpLcActiveProfilesV1 {
             SccpNetworkV1::BscMainnet => self.bsc = profile,
             SccpNetworkV1::TonMainnet => self.ton = profile,
             SccpNetworkV1::TonTestnet => self.ton_testnet = profile,
-            SccpNetworkV1::SoraTaira => {}
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {}
         }
         self
     }

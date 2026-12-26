@@ -1006,7 +1006,7 @@ class RetryTests(unittest.TestCase):
                 calls.append(argv)
                 self.assertNotIn("doctor", argv)
                 if directory.name == "readiness":
-                    self.assertEqual(argv[-1], "https://taira.sora.org/readyz")
+                    self.assertEqual(argv[-1], "https://reset.sorafs.taira.sora.org/readyz")
                     self.assertIn("Accept: text/plain", argv)
                     (directory / "stdout").write_bytes(
                         b"503" if variant == "not-ready" else b"200")

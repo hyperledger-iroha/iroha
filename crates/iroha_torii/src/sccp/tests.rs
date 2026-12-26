@@ -20,7 +20,7 @@ use iroha_data_model::{
     sccp::{
         control::{SccpControlRecordV1, SccpLeafRefV1, SccpTransferLeafRefV1},
         deployment::{SccpDeploymentV1, SccpEvmDeploymentV1},
-        escrow::sccp_xor_route_escrow_account_id_v1,
+        escrow::sccp_network_escrow_account_id_v1,
         inbound::{
             SccpInboundRecordV1, SccpInboundStatusV1, SccpPendingReasonV1, SccpSourceLocatorV1,
         },
@@ -99,7 +99,7 @@ fn account(seed: u8) -> AccountId {
 }
 
 fn route(state: &State, next_outbound_nonce: u64) -> SccpRouteV1 {
-    let escrow = sccp_xor_route_escrow_account_id_v1(state.network_id_ref(), ETH).expect("escrow");
+    let escrow = sccp_network_escrow_account_id_v1(state.network_id_ref(), ETH).expect("escrow");
     let mut route = SccpRouteV1::empty(ETH, escrow).expect("route");
     let mut revision = SccpRouteRevisionV1::staged(
         1,

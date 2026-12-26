@@ -2,7 +2,7 @@
 #![allow(unexpected_cfgs)]
 use crate::{
     signature::ed25519::{Ed25519Sha512, PublicKey as Ed25519PublicKey},
-    soranet::certificate::{RelayCertificateBundleV2, RelayCertificateV2, SRC_V2_MAX_BUNDLE_BYTES},
+    soranet::certificate::{RelayCertificateBundleV2, SRC_V2_MAX_BUNDLE_BYTES},
 };
 use blake3::Hasher as Blake3Hasher;
 use norito::{
@@ -502,6 +502,9 @@ impl GuardDirectorySnapshotV2 {
     }
     /// Authenticate an exact snapshot artifact and validate it at a supplied time.
     ///
+    /// Relay certificates are verified but may be inactive at `at_unix`. Check
+    /// each certificate's own window before using its relay.
+    ///
     /// `expected_snapshot_digest` must arrive over a trust path independent of `bytes`. It is a
     /// domain-separated BLAKE3 digest of the exact Norito snapshot bytes, so it commits to the
     /// embedded issuer set as well as all relay certificates. Validity uses a half-open interval:
@@ -720,11 +723,21 @@ impl GuardDirectorySnapshotV2 {
                     "guard directory snapshot contains duplicate relay id".to_string(),
                 ));
             }
-            self.validate_relay_certificate_window(&bundle.certificate)?;
-            let verified = at_unix.map_or_else(
-                || bundle.verify_signatures(&issuer.0, issuer.1),
-                |at_unix| bundle.verify_at(&issuer.0, issuer.1, at_unix),
-            );
+            if bundle.certificate.published_at > self.published_at_unix {
+                return Err(norito::Error::Message(
+                    "guard directory relay certificate published_at is after snapshot publication"
+                        .to_string(),
+                ));
+            }
+            // An inactive certificate disables its own relay. It must not let one
+            // relay invalidate everyone else's directory, so only the requested
+            // relay is checked against the clock.
+            let verified = match at_unix {
+                Some(at_unix) if Some(bundle.certificate.relay_id) == target_relay_id => {
+                    bundle.verify_at(&issuer.0, issuer.1, at_unix)
+                }
+                _ => bundle.verify_signatures(&issuer.0, issuer.1),
+            };
             verified.map_err(|err| {
                 norito::Error::Message(format!(
                     "guard directory relay certificate signature verification failed: {err}"
@@ -735,29 +748,6 @@ impl GuardDirectorySnapshotV2 {
             }
         }
         Ok(selected)
-    }
-    fn validate_relay_certificate_window(
-        &self,
-        certificate: &RelayCertificateV2,
-    ) -> Result<(), norito::Error> {
-        if certificate.published_at > self.published_at_unix {
-            return Err(norito::Error::Message(
-                "guard directory relay certificate published_at is after snapshot publication"
-                    .to_string(),
-            ));
-        }
-        if certificate.valid_after > self.valid_after_unix {
-            return Err(norito::Error::Message(
-                "guard directory relay certificate is not valid at snapshot valid_after"
-                    .to_string(),
-            ));
-        }
-        if certificate.valid_until < self.valid_until_unix {
-            return Err(norito::Error::Message(
-                "guard directory relay certificate expires before snapshot valid_until".to_string(),
-            ));
-        }
-        Ok(())
     }
 }
 /// One relay retained from a fully authenticated guard-directory snapshot.
@@ -1549,25 +1539,46 @@ mod tests {
         assert!(err.to_string().contains("directory_hash"));
     }
     #[test]
-    fn snapshot_rejects_relay_certificate_outside_snapshot_window() {
-        let mut snapshot = sample_snapshot();
-        let snapshot_valid_after = snapshot.valid_after_unix;
-        mutate_first_relay_bundle(&mut snapshot, |bundle| {
-            bundle.certificate.valid_after = snapshot_valid_after + 1;
-        });
-        let bytes = snapshot.to_bytes().expect("serialize");
-        let err = GuardDirectorySnapshotV2::inspect_bytes(&bytes)
-            .expect_err("relay certificate not valid at snapshot start should fail");
-        assert!(err.to_string().contains("valid_after"));
-        let mut snapshot = sample_snapshot();
-        let snapshot_valid_until = snapshot.valid_until_unix;
-        mutate_first_relay_bundle(&mut snapshot, |bundle| {
-            bundle.certificate.valid_until = snapshot_valid_until - 1;
-        });
-        let bytes = snapshot.to_bytes().expect("serialize");
-        let err = GuardDirectorySnapshotV2::inspect_bytes(&bytes)
-            .expect_err("relay certificate expiring inside snapshot window should fail");
-        assert!(err.to_string().contains("valid_until"));
+    fn an_inactive_certificate_disables_its_relay_and_not_the_directory() {
+        let issuer = sample_mldsa_keypair(b"directory-snapshot-issuer");
+        let active = sample_snapshot();
+        let (start, end) = (active.valid_after_unix, active.valid_until_unix);
+        let cases: [(i64, i64, &[i64], &[i64]); 2] = [
+            (start + 10, end, &[start + 10, end - 1], &[start, start + 9]),
+            (start, end - 10, &[start, end - 11], &[end - 10, end - 1]),
+        ];
+        for (valid_after, valid_until, live, inactive) in cases {
+            let mut snapshot = active.clone();
+            let mut certificate =
+                RelayCertificateBundleV2::from_cbor(&snapshot.relays[0].certificate)
+                    .expect("relay bundle")
+                    .certificate;
+            let relay = certificate.relay_id;
+            certificate.valid_after = valid_after;
+            certificate.valid_until = valid_until;
+            let bundle = certificate
+                .issue(&sample_issuer_signing_key(), issuer.secret_key())
+                .expect("reissue");
+            replace_first_relay_bundle(&mut snapshot, &bundle);
+            let bytes = snapshot.to_bytes().expect("serialize");
+            let digest = compute_snapshot_digest(&bytes);
+            for (times, usable) in [(live, true), (inactive, false)] {
+                for &at in times {
+                    GuardDirectorySnapshotV2::authenticate_bytes_at(&bytes, digest, at)
+                        .expect("the directory outlives one certificate");
+                    assert_eq!(
+                        GuardDirectorySnapshotV2::authenticate_relay_bytes_at(
+                            &bytes, digest, relay, at
+                        )
+                        .is_ok(),
+                        usable
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn snapshot_rejects_relay_certificate_published_after_it() {
         let mut snapshot = sample_snapshot();
         let snapshot_published_at = snapshot.published_at_unix;
         mutate_first_relay_bundle(&mut snapshot, |bundle| {

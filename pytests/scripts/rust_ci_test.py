@@ -1507,7 +1507,7 @@ def test_execution_swap_jobs_preserve_packages_and_supported_features() -> None:
     document = result.as_dict()
     rows = document["swap_matrix"]["include"]
     assert {row["lane"] for row in rows} == {
-        "execution-model", "execution-vm", "execution-kagemusha",
+        "execution-model", "execution-vm", "execution-kagemusha", "execution-ballot",
     }
     assert document["standard_matrix"] == document["binary_matrix"] == {"include": []}
     assert document["has_swap_rust"] and not document["has_standard_rust"]
@@ -1534,6 +1534,20 @@ def test_execution_swap_jobs_preserve_packages_and_supported_features() -> None:
         assert sorted(f for cmd in pieces for group in arguments(cmd, "--features") for f in group.split(",")) == sorted(
             f for group in arguments(initial, "--features") for f in group.split(",")
         )
+
+
+def test_ballot_proofs_are_also_tested_on_their_instruction_paths() -> None:
+    """A focused ballot change selects the job that repeats its tests with `accel`."""
+    packages = ("iroha_parliament_ballot", "iroha_parliament_ballot_proof", "iroha_zkp_vole")
+    document = rust_ci.Classification(
+        changed_paths=(), changed_packages=packages, impacted_packages=packages,
+        lane_packages={"execution": packages}, full=False, reasons=(),
+    ).as_dict()
+    row, = document["swap_matrix"]["include"]
+    assert (row["lane"], row["packages"].split(",")) == ("execution-ballot", list(packages))
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    step = workflow.split("if: matrix.lane == 'execution-ballot'")[1].split("\n  rust_privacy:\n")[0]
+    assert all(f"{package}/accel" in step and f"-p {package}" in step for package in packages)
 
 
 @pytest.mark.parametrize("binary_packages", [(), ("iroha_core",), ("ivm",), ("ivm", "iroha_core")])

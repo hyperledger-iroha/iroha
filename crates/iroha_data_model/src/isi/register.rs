@@ -3,7 +3,6 @@ use crate::{account::NewAccount, domain::NewDomain};
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::peer::PeerId;
 
-use norito::json::{FastJsonWrite, JsonSerialize};
 use std::fmt::Display;
 isi! {
     /// Generic instruction for a registration of an object to the identifiable destination.
@@ -13,6 +12,7 @@ isi! {
     /// (e.g., `Peer`, `Domain`, `Account`, ...). It is not a heap `Box`; the "Box" suffix means
     /// "boxed-up family of variants" for easy visiting and serialization.
     #[norito_schema(name = "iroha_data_model::isi::register::Register")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct Register<O: Registered> {
         /// The object that should be registered, should be uniquely identifiable by its id.
         pub object: O::With,
@@ -194,6 +194,7 @@ impl RegisterCommitteePeerWithPop {
 isi! {
     /// Generic instruction for an unregistration of an object from the identifiable destination.
     #[norito_schema(name = "iroha_data_model::isi::register::Unregister")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct Unregister<O: Identifiable> {
         /// [`Identifiable::Id`] of the object which should be unregistered.
         pub object: O::Id,
@@ -263,61 +264,6 @@ impl Unregister<Trigger> {
     }
 }
 
-impl<O> FastJsonWrite for Register<O>
-where
-    O: Registered,
-    O::With: JsonSerialize,
-{
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"object\":");
-        JsonSerialize::json_serialize(&self.object, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"object\":")?;
-            JsonSerialize::json_serialize_to(&self.object, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl<O> FastJsonWrite for Unregister<O>
-where
-    O: Identifiable,
-    O::Id: JsonSerialize,
-{
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"object\":");
-        JsonSerialize::json_serialize(&self.object, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"object\":")?;
-            JsonSerialize::json_serialize_to(&self.object, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
 isi_box! {
     /// Enum with all supported [`Register`] instructions.
     #[norito_schema(name = "iroha_data_model::isi::register::RegisterBox")]
@@ -400,73 +346,17 @@ impl crate::seal::Instruction for Unregister<AssetDefinition> {}
 impl crate::seal::Instruction for Unregister<Nft> {}
 impl crate::seal::Instruction for Unregister<Role> {}
 impl crate::seal::Instruction for Unregister<Trigger> {}
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterPeerWithPop {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let peer = super::decode_aos_canonical_field::<PeerId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let pop = super::decode_aos_canonical_field::<Vec<u8>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let activation_at = super::decode_aos_canonical_field::<Option<u64>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let expiry_at = super::decode_aos_canonical_field::<Option<u64>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                peer,
-                pop,
-                activation_at,
-                expiry_at,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterCommitteePeerWithPop {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let peer = super::decode_aos_canonical_field::<PeerId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let pop = super::decode_aos_canonical_field::<Vec<u8>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let activation_at = super::decode_aos_canonical_field::<Option<u64>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                peer,
-                pop,
-                activation_at,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(RegisterPeerWithPop {
+    peer: PeerId,
+    pop: Vec<u8>,
+    activation_at: Option<u64>,
+    expiry_at: Option<u64>,
+});
+super::impl_aos_decode_from_slice!(RegisterCommitteePeerWithPop {
+    peer: PeerId,
+    pop: Vec<u8>,
+    activation_at: Option<u64>,
+});
 impl<'a, O> norito::core::DecodeFromSlice<'a> for Register<O>
 where
     O: Registered,
@@ -474,8 +364,7 @@ where
     Self: norito::codec::Decode,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let object = super::decode_aos_canonical_field::<O::With>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -495,8 +384,7 @@ where
     Self: norito::codec::Decode,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let object = super::decode_aos_canonical_field::<O::Id>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -509,104 +397,24 @@ where
         Ok((Self { object }, offset))
     }
 }
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Peer(super::decode_aos_slice_field::<RegisterPeerWithPop>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::Domain(super::decode_aos_slice_field::<Register<Domain>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            2 => Self::Account(super::decode_aos_slice_field::<Register<Account>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            3 => Self::AssetDefinition(super::decode_aos_slice_field::<Register<AssetDefinition>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            4 => Self::Nft(super::decode_aos_slice_field::<Register<Nft>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            5 => Self::Role(super::decode_aos_slice_field::<Register<Role>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            6 => Self::Trigger(super::decode_aos_slice_field::<Register<Trigger>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid RegisterBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for UnregisterBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Peer(super::decode_aos_slice_field::<Unregister<Peer>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::Domain(super::decode_aos_slice_field::<Unregister<Domain>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            2 => Self::Account(super::decode_aos_slice_field::<Unregister<Account>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            3 => Self::AssetDefinition(
-                super::decode_aos_slice_field::<Unregister<AssetDefinition>>(
-                    super::read_aos_field(bytes, &mut offset, flags)?,
-                    flags,
-                )?,
-            ),
-            4 => Self::Nft(super::decode_aos_slice_field::<Unregister<Nft>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            5 => Self::Role(super::decode_aos_slice_field::<Unregister<Role>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            6 => Self::Trigger(super::decode_aos_slice_field::<Unregister<Trigger>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid UnregisterBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
+super::impl_box_decode_from_slice!(RegisterBox {
+    0 => Peer(RegisterPeerWithPop),
+    1 => Domain(Register<Domain>),
+    2 => Account(Register<Account>),
+    3 => AssetDefinition(Register<AssetDefinition>),
+    4 => Nft(Register<Nft>),
+    5 => Role(Register<Role>),
+    6 => Trigger(Register<Trigger>),
+});
+super::impl_box_decode_from_slice!(UnregisterBox {
+    0 => Peer(Unregister<Peer>),
+    1 => Domain(Unregister<Domain>),
+    2 => Account(Unregister<Account>),
+    3 => AssetDefinition(Unregister<AssetDefinition>),
+    4 => Nft(Unregister<Nft>),
+    5 => Role(Unregister<Role>),
+    6 => Trigger(Unregister<Trigger>),
+});
 // Stable wire IDs for encoding
 impl RegisterBox {
     /// Norito wire identifier for boxed register instructions.
@@ -837,17 +645,18 @@ mod frame_owner_identity_tests {
 mod checked_container_cleanup_tests {
     //! Original owning writer refusal and nested-depth controls.
     use super::*;
-    use crate::checked_container_refusal_controls::{account, audit};
+    use crate::checked_container_refusal_controls::{account, audit_object};
 
     #[test]
     fn original_register_checked_container_retains_bytes_errors_and_depth() {
-        audit(&Register::account(crate::account::Account::new(account(
-            61,
-        ))));
+        audit_object!(
+            Register::account(crate::account::Account::new(account(61,))),
+            object
+        );
     }
 
     #[test]
     fn original_unregister_checked_container_retains_bytes_errors_and_depth() {
-        audit(&Unregister::account(account(61)));
+        audit_object!(Unregister::account(account(61)), object);
     }
 }

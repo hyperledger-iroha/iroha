@@ -10,7 +10,6 @@ const CATEGORY = Object.freeze({
 const DEFAULT_CODE = "unknown_error";
 const TRANSPORT_CODES = new Set([
   "aborted",
-  "ECONNRESET",
   "ECONNREFUSED",
   "ECONNABORTED",
   "EPIPE",
@@ -146,8 +145,7 @@ export class ConnectQueueError extends Error {
         : "Connect queue overflow";
     super(message);
     this.name = "ConnectQueueError";
-    this.kind =
-      kind ?? ConnectQueueError.KIND.OVERFLOW;
+    this.kind = kind ?? ConnectQueueError.KIND.OVERFLOW;
     this.limit = typeof limit === "number" ? limit : undefined;
     this.ttlMs = typeof ttlMs === "number" ? ttlMs : undefined;
   }
@@ -161,250 +159,90 @@ export class ConnectQueueError extends Error {
   }
 
   toConnectError() {
-    if (this.kind === ConnectQueueError.KIND.EXPIRED) {
-      return new ConnectError({
-        category: CATEGORY.TIMEOUT,
-        code: "queue.expired",
-        message: this.message,
-        fatal: false,
-        underlying:
-          this.ttlMs !== undefined ? `ttlMs=${this.ttlMs}` : undefined,
-        cause: this,
-      });
-    }
+    const expired = this.kind === ConnectQueueError.KIND.EXPIRED;
+    const key = expired ? "ttlMs" : "limit";
+    const value = this[key];
     return new ConnectError({
-      category: CATEGORY.QUEUE_OVERFLOW,
-      code: "queue.overflow",
+      category: expired ? CATEGORY.TIMEOUT : CATEGORY.QUEUE_OVERFLOW,
+      code: expired ? "queue.expired" : "queue.overflow",
       message: this.message,
-      fatal: false,
-      underlying:
-        this.limit !== undefined ? `limit=${this.limit}` : undefined,
+      underlying: value === undefined ? undefined : `${key}=${value}`,
       cause: this,
     });
   }
 }
 
-function isHttpLike(error) {
-  if (error && typeof error === "object") {
-    if (typeof error.status === "number") {
-      return { status: error.status, statusText: error.statusText };
-    }
-    if (error.response && typeof error.response.status === "number") {
-      return {
-        status: error.response.status,
-        statusText: error.response.statusText,
-      };
-    }
-  }
-  return null;
-}
-
-function httpErrorDetails(error) {
-  const info = isHttpLike(error);
-  if (!info) {
-    return null;
-  }
-  const status = info.status;
-  const statusText =
-    typeof info.statusText === "string" ? info.statusText : undefined;
+function httpErrorDetails({ status, statusText }) {
+  const message = typeof statusText === "string" ? statusText : `HTTP ${status}`;
+  let category = CATEGORY.TRANSPORT;
+  let code = "http.other";
   if (status === HTTP_TIMEOUT_STATUS) {
-    return {
-      category: CATEGORY.TIMEOUT,
-      code: "http.timeout",
-      message: statusText ?? `HTTP ${status}`,
-      httpStatus: status,
-    };
+    category = CATEGORY.TIMEOUT;
+    code = "http.timeout";
+  } else if (status === HTTP_RATE_LIMIT_STATUS) {
+    code = "http.rate_limited";
+  } else if (HTTP_AUTH_STATUS.has(status)) {
+    category = CATEGORY.AUTHORIZATION;
+    code = "http.forbidden";
+  } else if (status >= 500) {
+    code = "http.server_error";
+  } else if (status >= 400) {
+    code = "http.client_error";
   }
-  if (status === HTTP_RATE_LIMIT_STATUS) {
-    return {
-      category: CATEGORY.TRANSPORT,
-      code: "http.rate_limited",
-      message: statusText ?? `HTTP ${status}`,
-      httpStatus: status,
-    };
-  }
-  if (status >= 500) {
-    return {
-      category: CATEGORY.TRANSPORT,
-      code: "http.server_error",
-      message: statusText ?? `HTTP ${status}`,
-      httpStatus: status,
-    };
-  }
-  if (HTTP_AUTH_STATUS.has(status)) {
-    return {
-      category: CATEGORY.AUTHORIZATION,
-      code: "http.forbidden",
-      message: statusText ?? `HTTP ${status}`,
-      httpStatus: status,
-    };
-  }
-  if (status >= 400 && status < 500) {
-    return {
-      category: CATEGORY.TRANSPORT,
-      code: "http.client_error",
-      message: statusText ?? `HTTP ${status}`,
-      httpStatus: status,
-    };
-  }
-  return {
-    category: CATEGORY.TRANSPORT,
-    code: "http.other",
-    message: statusText ?? `HTTP ${status}`,
-    httpStatus: status,
-  };
+  return { category, code, message, httpStatus: status };
 }
 
-function tlsErrorDetails(error) {
-  if (
-    !error ||
-    typeof error !== "object" ||
-    (typeof error.code !== "string" &&
-      typeof error.message !== "string" &&
-      typeof error.name !== "string")
-  ) {
-    return null;
-  }
-  if (
-    (typeof error.code === "string" && TLS_CODES.has(error.code)) ||
-    (typeof error.name === "string" &&
-      error.name.toLowerCase().includes("security")) ||
-    (typeof error.message === "string" &&
-      error.message.toLowerCase().includes("certificate"))
-  ) {
-    return {
-      category: CATEGORY.AUTHORIZATION,
-      code: "network.tls_failure",
-      message: error.message,
-    };
-  }
-  return null;
-}
-
-function timeoutErrorDetails(error) {
-  if (!error) {
-    return null;
-  }
-  const name = typeof error.name === "string" ? error.name.toLowerCase() : "";
-  if (name.includes("timeout")) {
-    return {
-      category: CATEGORY.TIMEOUT,
-      code: "network.timeout",
-      message: error.message,
-    };
-  }
-  const code = typeof error.code === "string" ? error.code : undefined;
-  if (code && TIMEOUT_CODES.has(code)) {
-    return {
-      category: CATEGORY.TIMEOUT,
-      code: "network.timeout",
-      message: error.message,
-    };
-  }
-  return null;
-}
-
-function transportErrorDetails(error) {
-  if (!error) {
-    return null;
-  }
-  if (error instanceof ConnectError) {
-    return {
-      category: error.category,
-      code: error.code,
-      message: error.message,
-      httpStatus: error.httpStatus,
-    };
-  }
-  if (
-    typeof error.code === "string" &&
-    error.code === "ECONNRESET"
-  ) {
-    return {
-      category: CATEGORY.TRANSPORT,
-      code: "client.closed",
-      message: error.message,
-    };
-  }
-  if (
-    typeof error.code === "string" &&
-    TRANSPORT_CODES.has(error.code)
-  ) {
-    return {
-      category: CATEGORY.TRANSPORT,
-      code: "network.socket_failure",
-      message: error.message,
-    };
-  }
-  if (
-    typeof error.name === "string" &&
-    error.name === "AbortError"
-  ) {
-    return {
-      category: CATEGORY.TRANSPORT,
-      code: "client.aborted",
-      message: error.message ?? "The connection was aborted",
-    };
-  }
-  if (
-    typeof error.message === "string" &&
-    error.message.toLowerCase().includes("websocket")
-  ) {
-    return {
-      category: CATEGORY.TRANSPORT,
-      code: "network.websocket_failure",
-      message: error.message,
-    };
-  }
-  return null;
-}
-
-function codecErrorDetails(error) {
-  if (!error) {
-    return null;
-  }
-  if (error instanceof SyntaxError) {
-    return {
-      category: CATEGORY.CODEC,
-      code: "codec.syntax_error",
-      message: error.message,
-    };
-  }
-  if (
-    typeof error.name === "string" &&
-    error.name.toLowerCase().includes("decode")
-  ) {
-    return {
-      category: CATEGORY.CODEC,
-      code: "codec.decode_failure",
-      message: error.message,
-    };
-  }
-  return null;
-}
-
-function classifyUnknownError(error) {
-  return {
-    category: CATEGORY.INTERNAL,
-    code: DEFAULT_CODE,
-    message:
-      typeof error?.message === "string"
-        ? error.message
-        : "Unknown Connect error",
-  };
+function lowercase(value) {
+  return typeof value === "string" ? value.toLowerCase() : "";
 }
 
 function mapErrorDetails(error) {
-  const direct =
-    httpErrorDetails(error) ??
-    tlsErrorDetails(error) ??
-    timeoutErrorDetails(error) ??
-    transportErrorDetails(error) ??
-    codecErrorDetails(error);
-  if (direct) {
-    return direct;
+  // Prefer the HTTP response over lower-level symptoms such as socket timeouts.
+  const isObject = error !== null && typeof error === "object";
+  if (isObject) {
+    if (typeof error.status === "number") return httpErrorDetails(error);
+    const response = error.response;
+    if (typeof response?.status === "number") return httpErrorDetails(response);
   }
-  return classifyUnknownError(error);
+
+  const code = error?.code;
+  const name = error?.name;
+  const normalizedName = lowercase(name);
+  const message = error?.message;
+  const text = lowercase(message);
+  if (isObject && (TLS_CODES.has(code) || normalizedName.includes("security") || text.includes("certificate"))) {
+    return { category: CATEGORY.AUTHORIZATION, code: "network.tls_failure", message };
+  }
+  if (normalizedName.includes("timeout") || TIMEOUT_CODES.has(code)) {
+    return { category: CATEGORY.TIMEOUT, code: "network.timeout", message };
+  }
+  if (code === "ECONNRESET") {
+    return { category: CATEGORY.TRANSPORT, code: "client.closed", message };
+  }
+  if (TRANSPORT_CODES.has(code)) {
+    return { category: CATEGORY.TRANSPORT, code: "network.socket_failure", message };
+  }
+  if (name === "AbortError") {
+    return {
+      category: CATEGORY.TRANSPORT,
+      code: "client.aborted",
+      message: message ?? "The connection was aborted",
+    };
+  }
+  if (text.includes("websocket")) {
+    return { category: CATEGORY.TRANSPORT, code: "network.websocket_failure", message };
+  }
+  if (error instanceof SyntaxError) {
+    return { category: CATEGORY.CODEC, code: "codec.syntax_error", message };
+  }
+  if (normalizedName.includes("decode")) {
+    return { category: CATEGORY.CODEC, code: "codec.decode_failure", message };
+  }
+  return {
+    category: CATEGORY.INTERNAL,
+    code: DEFAULT_CODE,
+    message: typeof message === "string" ? message : "Unknown Connect error",
+  };
 }
 
 export function connectErrorFrom(error, options = {}) {
@@ -418,14 +256,10 @@ export function connectErrorFrom(error, options = {}) {
     }
   }
   const details = mapErrorDetails(error);
-  const fatal =
-    options.fatal !== undefined ? normalizeFatal(options.fatal) : false;
-  const httpStatus =
-    normalizeHttpStatus(options.httpStatus) ?? details.httpStatus;
   return new ConnectError({
     ...details,
-    fatal,
-    httpStatus,
+    fatal: options.fatal,
+    httpStatus: normalizeHttpStatus(options.httpStatus) ?? details.httpStatus,
     underlying: formatUnderlying(error),
     cause: error instanceof Error ? error : undefined,
   });

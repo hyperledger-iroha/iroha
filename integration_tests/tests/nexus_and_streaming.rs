@@ -25,5 +25,8 @@ mod sorafs_gateway_conformance;
 mod sorafs_orchestrator_parity;
 #[path = "soranet_web_deploy.rs"]
 mod soranet_web_deploy;
+#[cfg(feature = "stark-network-tests")]
+#[path = "support/status_poll.rs"]
+mod status_poll;
 #[path = "streaming/mod.rs"]
 mod streaming;

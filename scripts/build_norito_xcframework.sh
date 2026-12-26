@@ -502,6 +502,14 @@ if [[ -z "$CARGO_LOCKFILE" ]]; then
   exit 64
 fi
 
+# The demo log turns source mismatches into warnings and leaves no mark in the
+# artifact, so only an explicitly non-release build without an archive may use it.
+if [[ -n "${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" ]] \
+    && [[ -n "$ARCHIVE_OUTPUT" || ( "$ALLOW_DIRTY_SOURCE" != "1" && "$LOCAL_INTEGRATION" != "1" ) ]]; then
+  echo "[-] MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG requires --allow-dirty-source or --local-integration and no --archive-output" >&2
+  exit 1
+fi
+
 CI_HANDOFF_DIR="$OUT_DIR/NoritoBridge.ci-handoff"
 CI_APPLE_SLICE_ARCHIVE="$OUT_DIR/NoritoBridge.apple-slice.tar"
 if [[ -n "$CI_APPLE_SLICE" ]]; then
@@ -1970,6 +1978,17 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "connect_norito_parliament_wallet_finish_v1",
     "connect_norito_parliament_wallet_cancel_v1",
     "connect_norito_parliament_wallet_close_v1",
+    "connect_norito_kaigi_proof_revision_v1",
+    "connect_norito_kaigi_blinding_generate_v1",
+    "connect_norito_kaigi_verifying_key_hashes_v1",
+    "connect_norito_kaigi_derive_v1",
+    "connect_norito_kaigi_prove_v1",
+    "connect_norito_kaigi_verify_v1",
+    "connect_norito_kaigi_media_key_id_v1",
+    "connect_norito_kaigi_voucher_key_v1",
+    "connect_norito_kaigi_voucher_digest_v1",
+    "connect_norito_kaigi_voucher_sign_v1",
+    "connect_norito_kaigi_voucher_verify_v1",
     "connect_norito_domain_id_validate_v1",
     "connect_norito_name_validate_v1",
     "soranet_mldsa_parameters",
@@ -2657,7 +2676,6 @@ if [[ -n "$ARCHIVE_OUTPUT" ]]; then
     ARCHIVE_OWNER_ARGUMENTS+=(--allow-dirty-source)
   fi
   env -i \
-    MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG="${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" \
     HOME="$USER_HOME_DIR" \
     PATH="${PYTHON_BINARY%/*}:${CARGO_BINARY%/*}:${RUSTC_BINARY%/*}:${RUSTDOC_BINARY%/*}:${GIT_BINARY%/*}:/usr/bin:/bin" \
     TMPDIR="$MOBILE_TMPDIR" \

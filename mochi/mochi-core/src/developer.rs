@@ -168,6 +168,7 @@ impl DeveloperWorkspace {
                 network: network.to_owned(),
                 alias: alias.to_owned(),
                 account_alias: "admin".to_owned(),
+                child_admin_policy: None,
                 timeout: Duration::from_secs(60),
             },
         )?)
@@ -1303,6 +1304,7 @@ mod tests {
             ),
             dataspace_id: iroha_model_base::topology::DataSpaceId::from_hash(&selector.name_hash()),
             dataspace_alias: alias.into(),
+            child_admin_policy: None,
         };
         let store = ManagedStore::open(desktop.state_root()).unwrap();
         let request = desktop
@@ -1378,6 +1380,16 @@ mod tests {
         let base = temporary.path().join("state");
         let desktop = DeveloperWorkspace::with_runtime(&base, &workspace, runtime).unwrap();
         let expected = workspace_state_root(&base, &workspace).unwrap();
+        // Windows retains the caller's drive spelling. Canonicalizing only the
+        // expected path would add a verbatim prefix to one side.
+        #[cfg(windows)]
+        assert_eq!(desktop.state_root(), expected);
+        #[cfg(windows)]
+        assert_eq!(
+            desktop.state_root().canonicalize().unwrap(),
+            expected.canonicalize().unwrap()
+        );
+        #[cfg(not(windows))]
         assert_eq!(desktop.state_root(), expected.canonicalize().unwrap());
         assert_eq!(
             desktop.resolve_path(Path::new("contracts/app.ko")),

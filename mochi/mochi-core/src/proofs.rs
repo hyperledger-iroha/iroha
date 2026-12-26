@@ -346,6 +346,8 @@ impl ProofUnit {
 pub struct ProofReport {
     /// What the report is about.
     pub subject: ProofSubject,
+    /// Whether the contract verifier accepted the requested proof and release checks.
+    pub contract_proved: bool,
     /// Checkers and what they did.
     pub checkers: Vec<Checker>,
     /// Obligations per status, counted from `units`.
@@ -400,6 +402,14 @@ impl ProofReport {
             _ => return Err(ProofReportError::Schema("missing".into())),
         }
         let subject = parse_subject(take(&mut root, "subject")?)?;
+        let mut contract_proved = subject.kind == SubjectKind::Seiyaku;
+        for name in ["specified", "proved"] {
+            match root.remove(name) {
+                Some(Value::Bool(value)) => contract_proved &= value,
+                None => contract_proved = false,
+                Some(_) => return Err(field(name, "a boolean")),
+            }
+        }
         let mut checkers = Vec::new();
         for (index, value) in array(take(&mut root, "checkers")?, "checkers", MAX_LIST)?
             .into_iter()
@@ -424,6 +434,7 @@ impl ProofReport {
         )?;
         Ok(Self {
             subject,
+            contract_proved,
             checkers,
             totals,
             units,
@@ -431,11 +442,22 @@ impl ProofReport {
         })
     }
 
-    /// Whether at least one obligation exists, every one is proved, and a checker examined them.
+    /// Whether every obligation was proved and checked. A contract also needs
+    /// source evidence and an affirmative verdict including any release checks.
     #[must_use]
     pub fn is_sealed(&self) -> bool {
         self.totals.all() > 0
             && self.totals.open() == 0
+            && (self.subject.kind != SubjectKind::Seiyaku
+                || (self.contract_proved
+                    && self.checkers.iter().any(|checker| {
+                        checker.name == "kotodama-kernel"
+                            && checker.status == CheckerStatus::Checked
+                    })
+                    && self
+                        .units
+                        .iter()
+                        .any(|u| u.kind != "bytecode" && !u.obligations.is_empty())))
             && self
                 .checkers
                 .iter()
@@ -1078,13 +1100,41 @@ mod tests {
         parse(&text.replacen(old, new, 1)).expect_err(new)
     }
 
+    #[test]
+    fn translation_checks_alone_do_not_seal_an_unspecified_contract() {
+        let mut report = parse(SAVINGS).unwrap();
+        for unit in &mut report.units {
+            unit.kind = "bytecode".to_owned();
+        }
+        assert!(!report.is_sealed());
+    }
+
+    #[test]
+    fn contract_seal_requires_the_verdict_and_source_checker() {
+        for name in ["proved", "specified"] {
+            let key = format!(r#""{name}": true"#);
+            assert!(SAVINGS.contains(&key));
+            let failed = SAVINGS.replacen(&key, &format!(r#""{name}": false"#), 1);
+            assert!(!parse(&failed).unwrap().is_sealed());
+            assert!(
+                refused(SAVINGS, &key, &format!(r#""{name}": 1"#))
+                    .to_string()
+                    .contains(name)
+            );
+        }
+        let mut report = parse(SAVINGS).unwrap();
+        report.checkers[0].status = CheckerStatus::NotRun;
+        report.checkers[1].status = CheckerStatus::Checked;
+        assert!(!report.is_sealed());
+    }
+
     // The fixtures are unedited reports of `koto verify` about the sources beside them.
     #[test]
     fn fixtures_parse_with_consistent_totals() {
         let savings = parse(SAVINGS).unwrap();
         assert_eq!(savings.subject.kind, SubjectKind::Seiyaku);
         assert_eq!(savings.subject.name, "Savings");
-        assert_eq!((savings.totals.proved, savings.totals.open()), (10, 0));
+        assert_eq!((savings.totals.proved, savings.totals.open()), (14, 0));
         assert!(savings.is_sealed());
         let deposit = &savings.units[1];
         assert_eq!(
@@ -1186,7 +1236,7 @@ mod tests {
         for (old, new, expected) in [
             ("iroha.proof_report.v1", "iroha.proof_report.v2", "schema"),
             ("\"seiyaku\"", "\"contract\"", "subject.kind"),
-            ("\"proved\": 10", "\"proved\": 14", "claims 14 proved"),
+            ("\"proved\": 14", "\"proved\": 15", "claims 15 proved"),
             ("\"refuted\": 0", "\"refuted\": \"0\"", "totals.refuted"),
             ("\"status\": \"proved\"", "\"status\": \"true\"", "status"),
             (

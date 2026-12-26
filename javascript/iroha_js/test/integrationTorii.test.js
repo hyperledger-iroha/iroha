@@ -34,6 +34,7 @@ import {
   prepareIsoPayments,
 } from "./integrationToriiEnv.js";
 import { buildIntegrationGovernancePlainBallotPayload } from "./toriiClientGovernanceTests.js";
+import { parseSumeragiStatusPayload } from "../src/sumeragiTyped.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BASE_URL = process.env.IROHA_TORII_INTEGRATION_URL ?? "";
@@ -168,9 +169,8 @@ test(
     assert.notEqual(metricsText.length, 0);
 
     const sumeragiStatus = await OPERATOR_CLIENT.getSumeragiStatusTyped();
-    assert.equal(sumeragiStatus.protocol_version, 4);
-    assert.ok(sumeragiStatus.leader < sumeragiStatus.height_context.validator_count);
-    assert.ok(Array.isArray(sumeragiStatus.committed_lane_blocks));
+    assert.equal(sumeragiStatus.protocol_version, 1);
+    assert.match(sumeragiStatus.instance, /^[0-9a-f]{64}$/);
 
     const connectStatus = await OPERATOR_CLIENT.getConnectStatus();
     assert.ok(connectStatus === null || typeof connectStatus === "object");
@@ -3224,67 +3224,23 @@ test(
 );
 
 test(
-  "governance protected namespaces apply round-trips snapshot (optional)",
+  "governance protected namespaces draft leaves the committed policy unchanged",
   {
     timeout: 60_000,
   },
-  async (t) => {
-    if (!MUTATION_ENABLED) {
-      t.diagnostic("set IROHA_TORII_INTEGRATION_MUTATE=1 to enable governance mutation coverage");
-      return;
-    }
+  async () => {
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
-
-    let baseline;
-    try {
-      baseline = await client.getProtectedNamespaces();
-    } catch (error) {
-      t.diagnostic(
-        `protected namespaces endpoint unavailable: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return;
-    }
-    if (!baseline.found) {
-      t.diagnostic(
-        "protected namespaces configuration not found on the target node; skipping apply coverage",
-      );
-      return;
-    }
-    if (baseline.namespaces.length === 0) {
-      t.diagnostic("protected namespaces list is empty; skipping apply coverage");
-      return;
-    }
-
-    let applyResponse;
-    try {
-      applyResponse = await client.setProtectedNamespaces(baseline.namespaces);
-    } catch (error) {
-      t.diagnostic(
-        `failed to reapply protected namespaces: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return;
-    }
-
-    assert.ok(applyResponse.ok, "protected namespaces apply should indicate success");
-    assertNonNegativeInteger(
-      applyResponse.applied,
-      "protected namespaces apply response should include numeric applied count",
-    );
-
-    const confirmation = await client.getProtectedNamespaces();
-    assert.ok(confirmation.found, "protected namespaces should remain available after apply");
-    assert.deepEqual(
-      confirmation.namespaces,
-      baseline.namespaces,
-      "protected namespaces apply should preserve the namespace snapshot",
-    );
+    const before = await client.getProtectedNamespaces();
+    const namespaces = [...before.namespaces, "sdk-draft-probe"];
+    const draft = await OPERATOR_CLIENT.draftProtectedNamespaces(namespaces);
+    assert.equal(draft.submitted, false);
+    assert.equal(draft.namespace_count, namespaces.length);
+    assert.equal(draft.tx_instructions.length, 1);
+    assert.equal(draft.signable_transaction_b64, null);
+    assert.deepEqual(await client.getProtectedNamespaces(), before);
   },
 );
 
@@ -3335,7 +3291,7 @@ test(
 
     let response;
     try {
-      response = await client.governanceSubmitPlainBallot(ballotPayload, {
+      response = await client.draftGovernancePlainBallot(ballotPayload, {
         canonicalAuth: {
           accountId: ballotPayload.authority,
           privateKey: decodePrivateKeyHex(PRIVATE_KEY_HEX),
@@ -4030,34 +3986,9 @@ function assertSumeragiStatusEvent(event) {
     event?.data && typeof event.data === "object",
     "sumeragi status event must expose a JSON payload",
   );
-  const snapshot = event.data;
-  assert.equal(snapshot.protocol_version, 4, "sumeragi status event must use wire revision 4");
-  assert.ok(
-    snapshot.height_context && typeof snapshot.height_context === "object",
-    "sumeragi status event must include height_context",
-  );
-  assert.ok(
-    Array.isArray(snapshot.lane_settlement_commitments),
-    "sumeragi status event must include lane_settlement_commitments array",
-  );
-  assert.ok(
-    Array.isArray(snapshot.lane_relay_envelopes),
-    "sumeragi status event must include lane_relay_envelopes array",
-  );
-  assert.ok(
-    Array.isArray(snapshot.lane_payload_ownerships),
-    "sumeragi status event must include lane_payload_ownerships array",
-  );
-  assert.ok(
-    Array.isArray(snapshot.committed_lane_blocks),
-    "sumeragi status event must include committed_lane_blocks array",
-  );
-  assert.ok(
-    Array.isArray(snapshot.lane_block_sessions),
-    "sumeragi status event must include lane_block_sessions array",
-  );
-  assert.equal(typeof snapshot.local_peer_removed, "boolean");
-  assert.ok(snapshot.operator && typeof snapshot.operator === "object");
+  // The stream repeats the `/v1/sumeragi/status` payload; the parser admits exactly its native fields.
+  const snapshot = parseSumeragiStatusPayload(event.data);
+  assert.equal(snapshot.protocol_version, 1, "sumeragi status event must use protocol version 1");
 }
 
 function assertUaidPortfolioSnapshot(snapshot, expectedUaid) {

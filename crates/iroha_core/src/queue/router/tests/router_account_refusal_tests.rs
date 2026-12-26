@@ -182,6 +182,42 @@ fn original_signed_account_matcher_refusal_is_not_a_mismatch_or_panic() {
 }
 
 #[test]
+fn fifo_literal_reuses_only_completed_unmetered_parses_of_the_same_pattern() {
+    let (owner, _) = gen_account_in("fifo_owner");
+    let (other, _) = gen_account_in("fifo_other");
+    let first = owner.to_string();
+    let second = other.to_string();
+    let mut slot = AccountLiteral::default();
+    let digits = std::alloc::Layout::array::<u8>(65).unwrap();
+    let (cold, refused) = crate::test_allocations::refuse_one_layout_during(digits, || {
+        match_account_literal(&first, &owner, Some(&mut slot))
+    });
+    assert!(refused);
+    assert_eq!(
+        cold.unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::AllocationUnavailable
+    );
+    assert!(slot.0.is_none());
+    assert!(!match_account_literal(&first, &other, Some(&mut slot)).unwrap());
+    let (warm, refused) = crate::test_allocations::refuse_one_layout_during(digits, || {
+        match_account_literal(&first, &owner, Some(&mut slot))
+    });
+    assert!(
+        !refused,
+        "a repeated FIFO rule must not allocate I105 digits again"
+    );
+    assert!(warm.unwrap());
+    let refused =
+        without_decode_allocation(|| match_account_literal(&first, &owner, Some(&mut slot)));
+    assert_eq!(
+        refused.unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+    );
+    assert!(match_account_literal(&second, &other, Some(&mut slot)).unwrap());
+    assert!(!match_account_literal(&first, &other, Some(&mut slot)).unwrap());
+}
+
+#[test]
 fn original_canonical_account_matcher_preserves_decode_refusal_and_retry() {
     use iroha_data_model::account::address::AccountAddressError;
     use norito::json::JsonDeserialize as _;
@@ -533,6 +569,22 @@ fn original_native_policy_account_matcher_retains_refusal_before_route_selection
     .expect("canonical signature and original signed network admission");
     let inputs = snapshot.inputs(view.world());
     assert_eq!(inputs.route(&tx, 2).unwrap(), Some(LaneId::SINGLE));
+    let mut literal = AccountLiteral::default();
+    let mut scan = || {
+        matchers_match_with_world(
+            Some("holder@universal"),
+            None,
+            &tx,
+            &view.nexus().dataspace_catalog,
+            view.world(),
+            Some(0),
+            Some(&mut literal),
+        )
+    };
+    assert!(scan().unwrap());
+    assert!(without_decode_allocation(&mut scan).is_err());
+    assert!(scan().unwrap());
+    assert!(literal.0.is_none(), "alias answers are never literal IDs");
     assert_original_sns_refusal(view.world(), &alias);
     let result = without_decode_allocation(|| inputs.route(&tx, 2));
     assert_eq!(

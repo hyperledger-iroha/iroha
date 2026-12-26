@@ -97,7 +97,7 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
             return Err(failure("the predecessor bundle is not compiled"));
         };
         implementation.code = declared.code.clone();
-        implementation.entrypoint = EntrypointV1::Instructions(vec![interface]);
+        implementation.entrypoint = EntrypointV1::Instructions(vec![interface].into());
         let mut addition = base.clone();
         addition.implementation =
             catalog.publish(DefinitionDescriptorV1::Implementation(implementation))?;

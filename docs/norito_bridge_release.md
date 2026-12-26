@@ -150,6 +150,12 @@ are rejected.
    exact repository/tool provenance, artifact inventory, manifest link, locks,
    and loader preimage verification remain mandatory. Release commands keep the
    clean-source default.
+   `MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG` turns source mismatches of a local demo build
+   into log entries and leaves no mark in the artifact. Archive creation, archive
+   verification, release packaging, Android publication and the `:client-android`
+   release and publish tasks refuse to run while it is set; the builder, pin owner
+   and artifact checker accept it only with
+   `--allow-dirty-source` or `--local-integration`.
    The Cargo target, artifact, build, and archive-parent directories must already
    exist as owned, writable, non-symbolic canonical directories. The archive output
    itself must be absent, and the external build directory used for retained archive

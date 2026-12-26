@@ -28,12 +28,10 @@ fn encode<T: norito::core::NoritoSerialize>(value: &T) -> Vec<u8> {
     norito::encode_canonical(value).unwrap()
 }
 fn private_dir(path: &Path) {
-    fs::create_dir(path).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    iroha_fs::OwnerDirectory::open(path.parent().unwrap())
+        .unwrap()
+        .create_private_child(path.file_name().unwrap())
+        .unwrap();
 }
 fn put(root: &str, bytes: &[u8]) -> BlobV1 {
     let blob = BlobV1::of(bytes);
@@ -59,12 +57,9 @@ fn install_entries(f: &mut Fixture) {
 }
 fn fixture() -> Fixture {
     let temp = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let root = temp.path().canonicalize().unwrap().join("originals");
+    let parent = temp.path().canonicalize().unwrap().join("private");
+    private_dir(&parent);
+    let root = parent.join("originals");
     private_dir(&root);
     let mut native = NativeFinalityFixture::start("universal-registration-source");
     let genesis = native.verifier();
@@ -311,8 +306,13 @@ fn retained_directory_replacement_fails_even_with_identical_transport_names() {
         REGISTRATION_ENTRY_MAX_BYTES_V1,
         &mut || {
             if !changed {
-                fs::rename(old, &moved).unwrap();
-                private_dir(old);
+                #[cfg(not(windows))]
+                {
+                    fs::rename(old, &moved).unwrap();
+                    private_dir(old);
+                }
+                #[cfg(windows)]
+                crate::windows_custody_test::invalidate_retained_directory(old, &moved);
                 changed = true;
             }
             false
@@ -416,7 +416,9 @@ fn completed_finality_verdict_remains_distinct_from_unfinished_reads() {
 #[test]
 fn publisher_authenticates_lazy_readers_and_emits_deterministic_inventory() {
     let f = fixture();
-    let parent = PrivateDirectory::open_exact(f.temp.path().canonicalize().unwrap()).unwrap();
+    let parent =
+        PrivateDirectory::open_exact(f.temp.path().canonicalize().unwrap().join("private"))
+            .unwrap();
     let selection = RegistrationSelectionV1 {
         genesis: &f.genesis,
         scheme: &f.scheme,
@@ -480,7 +482,9 @@ impl<I: ExactSizeIterator> ExactSizeIterator for Declared<I> {
 #[test]
 fn publisher_refuses_false_counts_foreign_registration_and_cancel_without_manifest() {
     let f = fixture();
-    let parent = PrivateDirectory::open_exact(f.temp.path().canonicalize().unwrap()).unwrap();
+    let parent =
+        PrivateDirectory::open_exact(f.temp.path().canonicalize().unwrap().join("private"))
+            .unwrap();
     for (name, count, asset, cancel) in [
         ("short", 4, f.asset.asset_digest(), false),
         ("excess", 2, f.asset.asset_digest(), false),

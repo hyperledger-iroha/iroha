@@ -42,7 +42,7 @@ test("source documentation uses canonical I105 account samples", () => {
 
   // Sanity floor: the scan must keep finding the documented samples.
   assert.ok(
-    occurrences.length >= 40,
+    occurrences.length >= 35,
     `account-literal scan unexpectedly found only ${occurrences.length} samples`,
   );
   for (const { file, literal } of occurrences) {

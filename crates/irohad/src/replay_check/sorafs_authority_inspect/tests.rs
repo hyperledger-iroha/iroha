@@ -38,13 +38,12 @@ fn inspect_exports_the_original_matched_state_and_keeps_inventory_refusal() {
                     .into(),
             );
         }
-        let (chain, replayed, core, _) = replay_certified_fixture(config, 2);
-        let state = replayed.as_ref();
+        let (chain, state, core, _) = replay_certified_fixture(config, 2);
         let before = tree(chain.kura().store_root().as_path());
         let request = request_for(chain.state());
         let request_bytes = norito::json::to_vec(&request).unwrap();
         let owner = MatchedReplay {
-            state,
+            state: &state,
             report: &core,
             tip_height: chain.height(),
             genesis_hash: request.expected_cut.genesis_hash,
@@ -90,7 +89,7 @@ fn inspect_exports_the_original_matched_state_and_keeps_inventory_refusal() {
         assert_eq!(selection.id().unwrap(), request.expected_cut.selection_id);
         assert_eq!(&selection, state.view().world().runtime_selection());
         let directory = tempfile::tempdir().unwrap();
-        let output = directory.path().join("review");
+        let output = directory.path().canonicalize().unwrap().join("review");
         let publication = write_package(&output, &request_bytes, &prepared).unwrap();
         #[cfg(unix)]
         {
@@ -107,6 +106,19 @@ fn inspect_exports_the_original_matched_state_and_keeps_inventory_refusal() {
                     & 0o077,
                 0
             );
+        }
+        let originals = iroha_fs::PrivateDirectory::open(&output).unwrap();
+        for name in [
+            "request.json",
+            "inspection.json",
+            "selection.norito",
+            "manifest.json",
+        ] {
+            originals
+                .open_retained_private(name)
+                .unwrap()
+                .revalidate()
+                .unwrap();
         }
         let manifest_bytes = std::fs::read(output.join("manifest.json")).unwrap();
         assert_eq!(
@@ -136,9 +148,47 @@ fn inspect_exports_the_original_matched_state_and_keeps_inventory_refusal() {
 
 #[test]
 fn inspection_captures_a_genuinely_replayed_suffix() {
-    let (source, state, core, _) =
-        replay_certified_fixture(TestChainConfig::new(World::new(), 1_000), 3);
-    let before = tree(&source.kura().store_root());
+    // H1 requires signed-genesis replay. H2 is the first restorable keyed
+    // snapshot. H3 authenticates it and no H3/H4 World rows are copied.
+    let start = || {
+        let mut world = World::new();
+        iroha_core::runtime::keyed_state::install_for_test(&mut world);
+        let mut config = TestChainConfig::new(world, 1_000);
+        config.clock_bootstrap_in_genesis = true;
+        CertifiedTestChain::start(config).unwrap()
+    };
+    let mut source = start();
+    source.commit(Vec::new());
+    let mut destination = start();
+    assert_eq!(source.state().network_id, destination.state().network_id);
+    destination.replay_from(&source).unwrap();
+    assert_eq!(destination.height(), 2);
+    source.commit(Vec::new());
+    source.commit(Vec::new());
+    for height in 3..=source.height() {
+        destination
+            .kura()
+            .store_block(source.committed(height).block().clone())
+            .unwrap();
+    }
+    let before = tree(source.kura().store_root().as_path());
+    let source_lanes = destination.kura().store_root().join("lanes");
+    let state = destination.into_snapshot_replay_state().unwrap();
+    assert_eq!(state.committed_height(), 2);
+    let mut replayed = Vec::new();
+    let core = replay_check::check_replay(
+        ReplayCheckInputs {
+            state: Arc::clone(&state),
+            source_lanes,
+            genesis_account: source.genesis_account().clone(),
+            consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+        },
+        &mut |height, _| replayed.push(height),
+    )
+    .unwrap();
+    assert!(matches!(core.outcome, ReplayCheckOutcome::Matched));
+    assert_eq!(core.start, ReplayCheckStart::Snapshot(2));
+    assert_eq!(replayed, vec![3, 4]);
     let request = request_for(source.state());
     let owner = MatchedReplay {
         state: &state,
@@ -244,13 +294,19 @@ fn output_refuses_replacement_source_overlap_and_partial_publication() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert!(output_destination(&config, &path, None).is_err());
     }
+    #[cfg(windows)]
+    {
+        assert!(output_destination(&config, &directory.path().join("review"), None).is_ok());
+        assert!(output_destination(&config, &directory.path().join("KURA/review"), None).is_err());
+        assert!(output_destination(&config, &root.join("SECRETS/review"), None).is_err());
+    }
     let config_path = root.join("config.toml");
     std::fs::write(&config_path, "# fixture").unwrap();
     assert!(output_destination(&config, &output, Some(&config_path)).is_err());
-    std::fs::create_dir(&output).unwrap();
+    let original = publication_directory(&output).unwrap();
     assert!(output_destination(&config, &output, None).is_err());
-    publish_file(&output, "inspection.json", b"partial").unwrap();
-    assert!(publish_file(&output, "inspection.json", b"replacement").is_err());
+    publish_file(&original, "inspection.json", b"partial").unwrap();
+    assert!(publish_file(&original, "inspection.json", b"replacement").is_err());
     assert!(!output.join("manifest.json").exists());
     assert_eq!(
         std::fs::read(output.join("inspection.json")).unwrap(),

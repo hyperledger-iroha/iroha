@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -52,6 +53,9 @@ class ResetTests(unittest.TestCase):
         self.bins = root / f"release-import-{self.commit}-{'b' * 64}/artifacts/bin"
         put(self.bins.parents[1] / "source/source/configs/soranexus/taira/inrou-ovh.apparmor.in", b"profile")
         self.profile = self.enterContext(patch.object(reset.guest, "install_inrou_profile"))
+        self.label = self.enterContext(patch.object(reset.guest, "require_inrou_label"))
+        self.enterContext(patch.object(reset.guest, "systemd",
+            side_effect=lambda unit: {"MainPID": str(2000 + int(unit.removesuffix(".service")[-1]))}))
         self.manifest = self.output / "source-manifest.json"
         self.genesis = {
             "network_id": "checked-network", "genesis_hash": "new-genesis",
@@ -74,7 +78,6 @@ class ResetTests(unittest.TestCase):
         put(Path(self.genesis["faucet_policy"]), {"amount": "25"})
         for name in ("known_hosts", "owner-signing-key", "id_ed25519"):
             put(self.custody / name, b"private-test-placeholder")
-        put(self.custody / "taira.conf", b"provisioned public include", 0o640)
         trusted = put(self.custody / "trusted-public-key.json", {"public_key": "operator"})
         guest = dict(endpoint={"user": "root"}, custody_root=str(reset.GUARDS),
                      dispatcher_path="/usr/local/libexec/iroha-taira-public-reset-v1",
@@ -100,6 +103,7 @@ class ResetTests(unittest.TestCase):
             captured_hosts=dict(provider="ovh", validator_guest=guest, native_edge=edge),
             incumbent=dict(claims=dict(next_genesis_hash="prior-genesis", release={"commit": "old"},
                 owned_publication=dict(publication=dict(file={"path": "/edge/include.conf"}))))))
+        self.route()
         self.commands = []
         self.failure = None
         self.reloads = 0
@@ -134,10 +138,17 @@ class ResetTests(unittest.TestCase):
     def authorize(self, cli, assembly, local, plan, log):
         self.assertEqual(local, self.local)
         self.assertEqual(plan["signing_key"], self.custody / "owner-signing-key")
-        self.assertIsNone(self.deployment)
-        self.assertFalse(any(reset.UNITS.iterdir()))
+        if self.deployment is None:
+            self.assertFalse(any(reset.UNITS.iterdir()))
+        else:
+            self.assertEqual(reset.guest.REPLACEABLE_TAIRA, self.deployment["network_id"])
+            self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
         if self.failure == "drift":
-            put(reset.STATE / reset.ROLES[-1] / "blocks", b"existing ledger")
+            if self.deployment is None:
+                put(reset.STATE / reset.ROLES[-1] / "blocks", b"existing ledger")
+            else:
+                first = self.intent["validators"][0]["initial_state"]["value"]
+                put(Path(first["artifacts"][1]["path"]), b"changed")
         self.commands.append("authorize")
         put(assembly / "authorization.json", {"owner": "signed"})
 
@@ -198,12 +209,29 @@ class ResetTests(unittest.TestCase):
         return reset.deploy_reset(self.output, self.bins, self.commit, self.genesis,
                                   self.manifest, self.custody, apply=apply, deployment=self.deployment)
 
+    def route(self, live=None, *, custody=None, captured=None):
+        """Publish the live include, its captured digest and the custody copy."""
+        if live is None:
+            live = b"".join(b"upstream taira_peer_%d_upstream {\n  server 127.0.0.1:%d;\n  keepalive 16;\n}\n"
+                            b"server {\n  listen unix:/run/peer%d.sock;\n  server_name taira.sora.org;\n}\n"
+                            % (i, port, i) for i, port in enumerate(reset.guest.ORIGINAL_PORTS))
+        path = reset.RUNTIME / "edge/taira.conf"
+        digest = put(path, live, 0o644)
+        put(self.custody / "taira.conf", live if custody is None else custody, 0o640)
+        cap = self.custody / "native-edge-capability.json"
+        capability = json.loads(cap.read_text())
+        capability["incumbent"]["claims"].update(owner_uid=os.geteuid(), owned_publication=dict(
+            publication=dict(file={"path": str(path)}, sha256=captured or digest)))
+        put(cap, capability)
+        return live
+
     def occupied(self, *, updated=False, version="v2"):
         """Materialize the observed and routine-update predecessor layouts."""
         cap = self.custody / "native-edge-capability.json"
         capability = json.loads(cap.read_text())
         capability["incumbent"]["claims"]["next_genesis_hash"] = GENESIS_HASH
         put(cap, capability)
+        self.route()
         config = "1" * 40
         commit = "2" * 40 if updated else config
         attempt = "update-" + "3" * 32
@@ -284,7 +312,9 @@ class ResetTests(unittest.TestCase):
         for i, row in enumerate(self.intent["validators"]):
             self.assertEqual(row["initial_state"]["state"], "admitted_release")
             prior = row["initial_state"]["value"]
-            self.assertEqual(prior["service_state"], {"state": "running", "value": None})
+            ledger = (reset.STATE / row["slug"]).stat()
+            self.assertEqual(prior["service_state"],
+                             {"state": "running", "value": {"device": ledger.st_dev, "inode": ledger.st_ino}})
             self.assertEqual([a["role"] for a in prior["artifacts"]],
                              ["iroha3d", "config", "genesis", "genesis_hash", "validator_unit"])
             self.assertEqual([a["mode"] for a in prior["artifacts"]], [0o755, 0o600, 0o644, 0o644, 0o644])
@@ -341,6 +371,22 @@ class ResetTests(unittest.TestCase):
             self.deploy(apply=False)
         self.assertFalse(self.commands)
 
+    def test_occupied_signs_only_the_state_directory_that_stays_in_place(self):
+        self.occupied()
+        state = reset.STATE / reset.ROLES[0]
+        replica = state.with_name("replica")
+
+        def swap(index, **_kwargs):
+            if index == 0:
+                state.rename(state.with_name("original"))
+                replica.rename(state)
+
+        shutil.copytree(state, replica)
+        self.probe.side_effect = swap
+        with self.assertRaisesRegex(RuntimeError, "changed during observation"):
+            self.deploy(apply=False)
+        self.assertFalse(self.commands)
+
     def test_occupied_requires_exact_prior_genesis_and_an_unused_candidate_release(self):
         self.occupied()
         service = reset.SERVICE / reset.ROLES[-1]
@@ -390,6 +436,61 @@ class ResetTests(unittest.TestCase):
             ledger = reset.STATE / slug / self.deployment["kura_hash_journal"]
             self.assertEqual(ledger.read_bytes(), b"old ledger")
 
+    def test_owner_exception_hands_the_live_predecessor_to_the_native_coordinator(self):
+        self.occupied(updated=True)
+        self.enterContext(patch.object(reset.guest, "REPLACEABLE_TAIRA", NETWORK_ID))
+        report = self.deploy()
+        self.assertTrue(report["completed"])
+        self.assertEqual(report["previous_network_id"], NETWORK_ID)
+        self.assertEqual(self.commands, ["assemble", "authorize", "preflight", "apply"])
+        self.assertEqual({row["initial_state"]["state"] for row in self.intent["validators"]}, {"admitted_release"})
+        # Python never touches the predecessor's units, state or services.
+        self.assertEqual(self.reloads, 0)
+        self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
+        self.assertEqual(self.probe.call_count, 8)
+        # The controller checks the labels after it pins the new network.
+        self.label.assert_not_called()
+
+    def test_no_deployment_can_take_the_main_public_name(self):
+        self.occupied()
+        self.enterContext(patch.object(reset.guest, "REPLACEABLE_TAIRA", NETWORK_ID))
+        live = self.route()
+        new = live
+        for port, own in zip(reset.guest.ORIGINAL_PORTS, self.deployment["ports"], strict=True):
+            new = new.replace(b":%d;" % port, b":%d;" % own)
+        serve, same = "must serve the original network", "must republish the live public route unchanged"
+        occupied = self.deployment
+        for name, arguments, message in (
+            ("live route still serves the reset network", dict(live=new), serve),
+            ("one seat serves the reset network", dict(live=live.replace(b":18883;", b":8083;")), serve),
+            ("one original seat is missing", dict(live=live.replace(b"  server 127.0.0.1:18883;\n", b"")), serve),
+            ("an extra upstream", dict(live=live + b"upstream other {\n  server 127.0.0.1:9000;\n}\n"), serve),
+            ("a direct pass to a reset seat", dict(live=live + b"location / { proxy_pass http://[::1]:8081; }\n"), serve),
+            ("custody would move the name", dict(live=live, custody=new), same),
+            ("custody differs in one byte", dict(live=live, custody=live + b"\n"), same),
+            ("the capture is stale", dict(live=live, captured="0" * 64), "digest differs"),
+        ):
+            for seats, self.deployment in (("occupied", occupied), ("vacant", None)):
+                with self.subTest(name, seats=seats), self.assertRaisesRegex(RuntimeError, message):
+                    self.route(**arguments)
+                    self.deploy()
+        self.deployment = occupied
+        self.assertEqual(self.commands, [])
+        self.assertFalse((self.output / "assembly").exists())
+        self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
+        self.route(live)
+        self.assertTrue(self.deploy()["completed"])
+
+    def test_owner_exception_stops_on_drift_or_preflight_without_touching_units(self):
+        self.occupied()
+        self.enterContext(patch.object(reset.guest, "REPLACEABLE_TAIRA", NETWORK_ID))
+        self.failure = "drift"
+        with self.assertRaisesRegex(RuntimeError, "predecessor or custody changed"):
+            self.deploy()
+        self.assertEqual(self.commands, ["assemble", "authorize"])
+        self.assertEqual(self.reloads, 0)
+        self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
+
     def test_new_ledger_after_authorization_aborts_before_preflight(self):
         self.failure = "drift"
         with self.assertRaisesRegex(RuntimeError, "has existing state"):
@@ -402,6 +503,8 @@ class ResetTests(unittest.TestCase):
         report = self.deploy()
         self.assertTrue(report["completed"])
         self.assertEqual(report["network_id"], "checked-network")
+        self.assertEqual([call.args for call in self.label.call_args_list],
+                         [(role, 2001 + i, self.commit) for i, role in enumerate(reset.ROLES)])
         self.assertEqual(self.commands, ["assemble", "authorize", "preflight", "apply"])
         self.assertEqual(self.reloads, 1)
         self.assertEqual(self.intent["qualification_scope"], "full_inrou")
@@ -425,11 +528,19 @@ class ResetTests(unittest.TestCase):
                              [str(self.bins / name) for name in native.BINARY_ROLES.values()])
         self.assertNotIn("private-test-placeholder", json.dumps(self.intent))
 
+    def test_unconfined_validator_fails_the_install_without_undoing_it(self):
+        self.label.side_effect = [None, RuntimeError("taira-validator-2 runs under AppArmor label 'unconfined'")]
+        with self.assertRaisesRegex(RuntimeError, "taira-validator-2 .*unconfined"):
+            self.deploy()
+        self.assertEqual(self.commands, ["assemble", "authorize", "preflight", "apply"])
+        self.assertEqual(len(list(reset.UNITS.iterdir())), 4)
+
     def test_preview_never_signs_or_provisions(self):
         self.assertFalse(self.deploy(False)["completed"])
         self.assertEqual(self.commands, ["assemble"])
         self.assertFalse(any(reset.UNITS.iterdir()))
         self.assertFalse((reset.RUNTIME / "journal-v1").exists())
+        self.label.assert_not_called()
         self.assertIn("--beacon-validator-unit", self.local)
         self.assertIn("--inrou-stage-dir", self.local)
 

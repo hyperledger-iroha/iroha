@@ -16,6 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use iroha_crypto::Hash;
 use norito::codec::{Decode, Encode};
 
+mod ids;
+
+pub use ids::DefinitionIds;
+
 /// Domain separator of [`DefinitionId`].
 pub const DEFINITION_ID_DOMAIN: &[u8] = b"iroha:runtime:definition:v1\0";
 /// Domain separator of [`SelectionId`].
@@ -370,7 +374,7 @@ pub struct InterfaceDescriptorV1 {
     /// Stable rejection codes the interface may return, sorted and unique.
     pub rejection_codes: Vec<String>,
     /// Event definitions the interface may emit, sorted and unique.
-    pub events: Vec<DefinitionId>,
+    pub events: DefinitionIds,
     /// Metering class every implementation is charged under.
     pub metering_class: String,
     /// Digest of the archived normative statement of observable behaviour.
@@ -434,7 +438,7 @@ pub enum ImplementationCodeV1 {
 pub enum EntrypointV1 {
     /// The instructions of interface definitions, sorted and unique. One implementation answers
     /// several only as a bundle whose handlers cannot yet be separated, such as the baseline.
-    Instructions(Vec<DefinitionId>),
+    Instructions(DefinitionIds),
     /// A named hook of the services profile.
     Hook(String),
     /// A named query.
@@ -489,19 +493,19 @@ pub struct ImplementationDescriptorV1 {
     /// Its code.
     pub code: ImplementationCodeV1,
     /// Storage it reads, sorted and unique.
-    pub reads: Vec<DefinitionId>,
+    pub reads: DefinitionIds,
     /// Storage it writes, sorted and unique.
-    pub writes: Vec<DefinitionId>,
+    pub writes: DefinitionIds,
     /// Storage it scans, sorted and unique.
-    pub scans: Vec<DefinitionId>,
+    pub scans: DefinitionIds,
     /// Events it emits, sorted and unique.
-    pub events: Vec<DefinitionId>,
+    pub events: DefinitionIds,
     /// Permissions it checks, sorted and unique.
-    pub permissions: Vec<DefinitionId>,
+    pub permissions: DefinitionIds,
     /// Parameters it reads, sorted and unique.
-    pub parameters: Vec<DefinitionId>,
+    pub parameters: DefinitionIds,
     /// Interfaces it invokes, sorted and unique.
-    pub invokes: Vec<DefinitionId>,
+    pub invokes: DefinitionIds,
     /// Host profile; required for IVM code and absent for native code.
     pub host_profile: Option<DefinitionId>,
     /// Execution services profile it relies on.
@@ -809,9 +813,9 @@ pub struct MigrationDescriptorV1 {
     /// Migration code.
     pub code: ImplementationCodeV1,
     /// Storage it reads, sorted and unique.
-    pub from: Vec<DefinitionId>,
+    pub from: DefinitionIds,
     /// Storage it fills, sorted and unique.
-    pub to: Vec<DefinitionId>,
+    pub to: DefinitionIds,
     /// Schema of the committed cursor.
     pub cursor: SchemaV1,
     /// Host profile; required for IVM code and absent for native code.

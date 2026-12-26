@@ -2,9 +2,11 @@
 // same operation order as the reference so fitted poses are bit-identical).
 
 /** Applies a row-major 3x3 homography `m` to `(x, y)`. */
-export function applyHomography(m, x, y) {
+export function applyHomography(m, x, y, out = [0, 0]) {
   const w = m[6] * x + m[7] * y + m[8];
-  return [(m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w];
+  out[0] = (m[0] * x + m[1] * y + m[2]) / w;
+  out[1] = (m[3] * x + m[4] * y + m[5]) / w;
+  return out;
 }
 
 /** `a * b` (apply `b` first). */
@@ -408,13 +410,20 @@ export class PetalPose {
    * @returns {[number, number]}
    */
   apply(x, y) {
-    const [ux, uy] = applyHomography(this._m, x, y);
-    if (this.distortion === 0) {
-      return [ux, uy];
-    }
-    const dx = ux - this._cx;
-    const dy = uy - this._cy;
-    const factor = 1 + (this.distortion * (dx * dx + dy * dy)) / this.scale2;
-    return [this._cx + dx * factor, this._cy + dy * factor];
+    return applyPoseInto(this, x, y, [0, 0]);
   }
+}
+
+/** Maps a canvas point to image pixels, reusing the reader's two-element buffer. */
+export function applyPoseInto(pose, x, y, out) {
+  applyHomography(pose._m, x, y, out);
+  const k = pose.distortion;
+  if (k !== 0) {
+    const dx = out[0] - pose._cx;
+    const dy = out[1] - pose._cy;
+    const factor = 1 + (k * (dx * dx + dy * dy)) / pose.scale2;
+    out[0] = pose._cx + dx * factor;
+    out[1] = pose._cy + dy * factor;
+  }
+  return out;
 }

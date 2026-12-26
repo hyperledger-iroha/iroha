@@ -134,8 +134,8 @@ fn commit_vote_requires_durable_prepare_exact_registered_rows_and_owner_count() 
         )
         .unwrap()
     );
-    iroha_crypto::Signature::try_from_bytes(&share.signature)
-        .unwrap()
+    share
+        .signature
         .verify(
             share.signer.public_key(),
             &share.body.signature_preimage().unwrap(),

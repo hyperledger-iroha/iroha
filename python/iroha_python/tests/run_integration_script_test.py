@@ -17,7 +17,7 @@ SPEC.loader.exec_module(RUN_INTEGRATION)
 def test_default_start_does_not_narrow_the_validator_stack(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The compatibility-named compose fixture must start all four validators."""
+    """The default Compose invocation includes all four validators."""
 
     monkeypatch.delenv("COMPOSE_SERVICE", raising=False)
     args = RUN_INTEGRATION._parse_args([])

@@ -479,6 +479,37 @@ impl RuntimeGlobalBeaconShareProvisioningV1 {
         &self.public_session
     }
 
+    /// Consume a prepared share to prove possession for its exact target seat.
+    ///
+    /// The caller first encodes the restart credential, then moves this same zeroizing
+    /// share into a one-use signer. The proof reuses the authenticated session and
+    /// never enters the credential wire.
+    ///
+    /// # Errors
+    /// Rejects invalid custody, a mismatched generation or challenge, or an invalid proof.
+    pub fn prove_seat_readiness(
+        self,
+        generation: &iroha_data_model::sumeragi::epoch::ValidatorGenerationV1,
+        context: &iroha_data_model::nexus::ValidatorSeatReadinessContextV1,
+    ) -> Result<
+        iroha_data_model::consensus::GlobalThresholdBeaconPartialSignatureV1,
+        super::seat_readiness::GlobalThresholdBeaconSeatReadinessErrorV1,
+    > {
+        use super::{
+            GlobalThresholdBeaconPartialSignerV1 as _,
+            InMemoryGlobalThresholdBeaconPartialSignerV1,
+            seat_readiness::GlobalThresholdBeaconSeatReadinessErrorV1::CustodyUnavailable,
+        };
+
+        let signer = InMemoryGlobalThresholdBeaconPartialSignerV1::from_components(
+            self.public_session.clone(),
+            self.signer_index,
+            self.components.into_zeroizing(),
+        )
+        .map_err(|_| CustodyUnavailable)?;
+        signer.prove_seat_readiness(&self.public_session, generation, context)
+    }
+
     /// Whether the retained public transcript belongs to the caller's original pool.
     #[must_use]
     pub fn belongs_to(&self, budget: &AllocationBudget) -> bool {

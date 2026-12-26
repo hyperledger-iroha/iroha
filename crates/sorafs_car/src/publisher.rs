@@ -12,21 +12,27 @@ pub const PUBLISHER_SOURCE_HEADER_MAX_BYTES_V1: usize = 4 * 1024 * 1024;
 /// Maximum canonical staging request: a metadata reservation or one bound chunk.
 pub const PUBLISHER_SOURCE_REQUEST_MAX_BYTES_V1: usize =
     PUBLISHER_SOURCE_HEADER_MAX_BYTES_V1 + 4096;
-/// Maximum assigned-source response: one metadata header or one chunk, never both.
+/// Maximum assigned-source response: one metadata header or one run of chunks, never both.
 pub const PROVIDER_SOURCE_RESPONSE_MAX_BYTES_V1: usize =
     PUBLISHER_SOURCE_HEADER_MAX_BYTES_V1 + 4096;
+/// Maximum payload bytes in one run of consecutive chunks. One largest chunk always fits.
+pub const PROVIDER_SOURCE_RUN_MAX_BYTES_V1: usize = crate::CHUNK_STORE_MAX_CHUNK_BYTES as usize;
+/// Maximum chunks in one run, so that framing stays inside the response bound.
+pub const PROVIDER_SOURCE_RUN_MAX_CHUNKS_V1: usize = 64;
 
 /// Sole canonical response to an assignment-authorized source request.
 ///
 /// Metadata is authenticated once before fetching chunks. Each chunk must then match that
 /// retained metadata's exact ordinal, length and digest; it carries no independent authority.
+/// Every request is signed and uses one entry of the source's replay window, so the source
+/// answers a chunk request with all the consecutive chunks that fit.
 #[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
 #[norito_schema(name = "sorafs_car::publisher::ProviderSourceResponseV1")]
 pub enum ProviderSourceResponseV1 {
     /// Complete metadata returned only when the request has no chunk selector.
     Metadata(PublisherSourceHeaderV1),
-    /// One chunk returned only for the corresponding exact ordinal selector.
-    Chunk(PublisherSourceUploadV1),
+    /// The requested chunk and as many of the chunks after it as the source chose to add.
+    Chunks(Vec<PublisherSourceUploadV1>),
 }
 
 impl ProviderSourceResponseV1 {
@@ -47,11 +53,22 @@ impl ProviderSourceResponseV1 {
             Self::Metadata(header) => {
                 header.verify()?;
             }
-            Self::Chunk(upload) => {
-                if upload.bytes.is_empty()
-                    || upload.bytes.len() > crate::CHUNK_STORE_MAX_CHUNK_BYTES as usize
-                {
+            Self::Chunks(run) => {
+                let mut bytes = 0;
+                if run.is_empty() || run.len() > PROVIDER_SOURCE_RUN_MAX_CHUNKS_V1 {
                     return Err(rejected);
+                }
+                for (position, upload) in run.iter().enumerate() {
+                    let expected = u32::try_from(position)
+                        .ok()
+                        .and_then(|position| run[0].index.checked_add(position));
+                    bytes += upload.bytes.len();
+                    if upload.bytes.is_empty()
+                        || expected != Some(upload.index)
+                        || bytes > PROVIDER_SOURCE_RUN_MAX_BYTES_V1
+                    {
+                        return Err(rejected);
+                    }
                 }
             }
         }
@@ -338,14 +355,14 @@ mod tests {
         let header = PublisherSourceHeaderV1::new([1; 32], [2; 32], 1, &manifest, &plan).unwrap();
         for response in [
             ProviderSourceResponseV1::Metadata(header),
-            ProviderSourceResponseV1::Chunk(PublisherSourceUploadV1 {
+            ProviderSourceResponseV1::Chunks(vec![PublisherSourceUploadV1 {
                 index: 0,
                 bytes: payload.to_vec(),
-            }),
+            }]),
         ] {
             let bytes = norito::encode_canonical(&response).unwrap();
             assert_eq!(ProviderSourceResponseV1::decode(&bytes).unwrap(), response);
-            if matches!(response, ProviderSourceResponseV1::Chunk(_)) {
+            if matches!(response, ProviderSourceResponseV1::Chunks(_)) {
                 assert!(
                     bytes.len() < payload.len() + 256,
                     "chunks must not repeat the manifest plan"
@@ -358,17 +375,45 @@ mod tests {
     }
 
     #[test]
-    fn assigned_source_response_rejects_empty_and_oversized_chunks() {
-        for bytes in [
-            Vec::new(),
-            vec![0; crate::CHUNK_STORE_MAX_CHUNK_BYTES as usize + 1],
-        ] {
-            let response =
-                ProviderSourceResponseV1::Chunk(PublisherSourceUploadV1 { index: 0, bytes });
-            assert!(
-                ProviderSourceResponseV1::decode(&norito::encode_canonical(&response).unwrap())
-                    .is_err()
+    fn assigned_source_response_accepts_only_bounded_consecutive_chunks() {
+        let run = |chunks: &[(u32, usize)]| {
+            let response = ProviderSourceResponseV1::Chunks(
+                chunks
+                    .iter()
+                    .map(|&(index, length)| PublisherSourceUploadV1 {
+                        index,
+                        bytes: vec![0; length],
+                    })
+                    .collect(),
             );
+            let bytes = norito::encode_canonical(&response).unwrap();
+            ProviderSourceResponseV1::decode(&bytes).map(|_| bytes.len())
+        };
+        let maximum = PROVIDER_SOURCE_RUN_MAX_BYTES_V1;
+        assert!(run(&[(0, maximum)]).is_ok());
+        assert!(run(&[(7, 1), (8, 2), (9, 3)]).is_ok());
+        // The fullest run, both in chunks and in bytes, still fits one response.
+        let count = PROVIDER_SOURCE_RUN_MAX_CHUNKS_V1;
+        let full = (0..u32::try_from(count).unwrap())
+            .map(|index| (index, maximum / count))
+            .collect::<Vec<_>>();
+        assert!(run(&full).unwrap() <= PROVIDER_SOURCE_RESPONSE_MAX_BYTES_V1);
+        let long = (0..=u32::try_from(count).unwrap())
+            .map(|index| (index, 1))
+            .collect::<Vec<_>>();
+        for refused in [
+            &[][..],
+            &[(0, 0)],
+            &[(0, 1), (1, 0)],
+            &[(0, maximum + 1)],
+            &[(0, maximum), (1, 1)],
+            &[(0, 1), (2, 1)],
+            &[(1, 1), (0, 1)],
+            &[(0, 1), (0, 1)],
+            &[(u32::MAX, 1), (0, 1)],
+            &long,
+        ] {
+            assert!(run(refused).is_err(), "{refused:?}");
         }
     }
 }

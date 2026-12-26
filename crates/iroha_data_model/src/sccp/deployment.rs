@@ -213,9 +213,12 @@ impl SccpDeploymentV1 {
             (Self::Evm(deployment), SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet) => {
                 deployment.address != [0; 20]
             }
-            (Self::Ton(deployment), SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet) => {
-                deployment.master_account != [0; 32]
-            }
+            (
+                Self::Ton(deployment),
+                SccpNetworkV1::TonMainnet
+                | SccpNetworkV1::TonTestnet
+                | SccpNetworkV1::TonTestnetKusd,
+            ) => deployment.master_account != [0; 32],
             _ => false,
         }
     }
@@ -289,12 +292,13 @@ mod tests {
         }
     }
 
-    const NETWORKS: [SccpNetworkV1; 5] = [
+    const NETWORKS: [SccpNetworkV1; 6] = [
         SccpNetworkV1::SoraTaira,
         SccpNetworkV1::EthereumMainnet,
         SccpNetworkV1::BscMainnet,
         SccpNetworkV1::TonMainnet,
         SccpNetworkV1::TonTestnet,
+        SccpNetworkV1::TonTestnetKusd,
     ];
 
     fn code(seed: u8) -> SccpTonCodeRefV1 {

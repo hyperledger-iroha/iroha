@@ -9,6 +9,7 @@ on:
       - "crates/iroha_derive/src/**"
       - "crates/iroha_data_model_derive/src/**"
       - "crates/iroha_schema_derive/src/**"
+      - "crates/norito_derive_syntax/src/**"
       - "crates/iroha_primitives/src/bigint.rs"
       - "crates/iroha_primitives/src/numeric.rs"
       - "crates/iroha_primitives/src/numeric/**"

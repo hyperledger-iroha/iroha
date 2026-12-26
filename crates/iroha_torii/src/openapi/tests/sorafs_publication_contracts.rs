@@ -162,7 +162,7 @@ fn provider_source_contract_binds_assignment_authority_and_metadata_chunk_bounds
         "before and after payload I/O",
         "healthy admitted payload",
         "Metadata variant once",
-        "only the Chunk variant",
+        "only the Chunks variant",
         "without repeating the complete metadata",
     ] {
         assert!(

@@ -48,7 +48,7 @@ fn roundtrip(id: &DomainId, flags: u8) {
 
 #[test]
 fn domain_identity_preserves_captured_frame_and_schema() {
-    // Unchanged domain record from tests/fixtures/base_model_wire_identity_frames.json.
+    // Domain record from crates/iroha_data_model/tests/fixtures/base_model_wire_identity_frames.json.
     let frame = hex::decode(concat!(
         "4e5254300000044c225b83d013da67e985809c84abcc001100000000000000",
         "a114d9f8ff20f9390208076172636869766507067061796e6574"

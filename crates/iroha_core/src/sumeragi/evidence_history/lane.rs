@@ -87,9 +87,11 @@ impl LaneProofRead {
             }
         };
         let crypto = BlsCrypto::new();
-        if let Err(error) =
-            crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &context.authority)
-        {
+        if let Err(error) = crate::sumeragi::runtime_availability::admit_lane_authority(
+            &crypto,
+            &context.authority,
+            &context.budget,
+        ) {
             return Err((context, error));
         }
         let LaneEvidenceContext {

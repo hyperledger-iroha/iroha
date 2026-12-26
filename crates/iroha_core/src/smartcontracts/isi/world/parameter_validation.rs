@@ -64,6 +64,31 @@ pub(super) fn validate_parliament_lifecycle_parameter(
     Ok(())
 }
 
+/// Refuse a protected-contract namespace list that the deployment and call gates could not read.
+///
+/// Both gates fail closed on a malformed list, so committing one would stop every deployment and
+/// contract call until it is replaced. Local codec refusals remain deferred attempts for the World
+/// owner to retain.
+pub(super) fn validate_protected_contract_namespaces_parameter(
+    parameter: &Parameter,
+) -> Result<(), ExecutionAttemptError<InstructionExecutionError>> {
+    use crate::smartcontracts::code;
+    let Parameter::Custom(custom) = parameter else {
+        return Ok(());
+    };
+    if custom.id().name().as_ref() != code::PROTECTED_CONTRACT_NAMESPACES_PARAMETER {
+        return Ok(());
+    }
+    code::decode_protected_contract_namespaces(custom).map_err(|error| {
+        error.map_rejection(|error| {
+            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
+                error.to_string(),
+            ))
+        })
+    })?;
+    Ok(())
+}
+
 /// Admit only a new private-settlement schedule rooted in the exact current policy.
 /// Captured protocol drain authority is never caller-writable.
 pub(super) fn prepare_private_settlement_parameter(
@@ -154,5 +179,58 @@ mod tests {
             core::num::NonZeroU64::new(1).expect("nonzero"),
         ));
         assert!(validate_parliament_lifecycle_parameter(&regular).is_ok());
+    }
+
+    #[test]
+    fn protected_namespace_validation_accepts_exactly_what_the_reader_accepts() {
+        use crate::smartcontracts::code::{
+            PROTECTED_CONTRACT_NAMESPACES_PARAMETER, protected_contract_namespaces,
+        };
+        let parameter = |name: &str, payload: &str| {
+            Parameter::Custom(CustomParameter::new(
+                name.parse().expect("parameter identity"),
+                Json::from_str_norito(payload).expect("JSON payload"),
+            ))
+        };
+        for (payload, valid) in [
+            ("[]", true),
+            (r#"["*"]"#, true),
+            (r#"["apps","dataspace:0"]"#, true),
+            (r#""apps""#, false),
+            ("null", false),
+            (r#"{"namespaces":["apps"]}"#, false),
+            ("[1]", false),
+            (r#"[""]"#, false),
+            (r#"["two words"]"#, false),
+            (r#"["système"]"#, false),
+            (r#"["apps","apps"]"#, false),
+        ] {
+            let protected = parameter(PROTECTED_CONTRACT_NAMESPACES_PARAMETER, payload);
+            let outcome = validate_protected_contract_namespaces_parameter(&protected);
+            assert_eq!(outcome.is_ok(), valid, "{payload}");
+            assert!(
+                valid
+                    || matches!(
+                        outcome,
+                        Err(ExecutionAttemptError::Rejected(
+                            InstructionExecutionError::InvalidParameter(_)
+                        ))
+                    ),
+                "{payload}"
+            );
+            let mut stored = iroha_data_model::parameter::Parameters::default();
+            stored.set_parameter(protected);
+            assert_eq!(
+                protected_contract_namespaces(&stored).is_ok(),
+                valid,
+                "{payload}"
+            );
+            let unrelated = parameter("application_policy", payload);
+            assert!(validate_protected_contract_namespaces_parameter(&unrelated).is_ok());
+        }
+        let regular = Parameter::SmartContract(SmartContractParameter::Memory(
+            core::num::NonZeroU64::new(1).expect("nonzero"),
+        ));
+        assert!(validate_protected_contract_namespaces_parameter(&regular).is_ok());
     }
 }

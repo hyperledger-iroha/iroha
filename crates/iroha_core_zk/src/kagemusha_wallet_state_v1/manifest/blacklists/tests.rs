@@ -393,7 +393,8 @@ fn install_keeps_storage_for_one_more_operation() {
 
 #[test]
 fn a_full_size_list_is_named_by_a_bounded_manifest_selection() {
-    let accounts: Vec<_> = (1..=9_000).map(account).collect();
+    // 34 bytes per entry: enough entries to exceed the largest operation request.
+    let accounts: Vec<_> = (1..=33_000).map(account).collect();
     let list = signed(1, &accounts);
     let original = list.to_canonical_bytes().unwrap();
     assert!(

@@ -125,6 +125,7 @@ import {
   retryLevels,
 } from "../src/petal/decode.js";
 import { twoMeans } from "../src/petal/support.js";
+import { applyPoseInto } from "../src/petal/geometry.js";
 import { completeTriple, strongFinders } from "../src/petal/locate.js";
 import { renderPetalSquare } from "../src/petal/render.js";
 import { KANA_MEMORY, TURN_MEMORY } from "../src/petal/session.js";
@@ -439,6 +440,15 @@ test("ring slots provide exactly the lane D capacity", () => {
   assert.deepEqual(splitSlot(0), [0, 0]);
   assert.deepEqual(splitSlot(88), [1, 0]);
   assert.deepEqual(splitSlot(295), [2, 107]);
+});
+
+test("outer ring gate crosses slot zero without changing data bit order", () => {
+  const roles = slotRoles();
+  const outer = roles.slice(188);
+  const slots = (kind) => outer.flatMap((role, index) => role.kind === kind ? [index] : []);
+  assert.deepEqual(slots("gate"), [0, 1, 27, 28, 54, 55, 107]);
+  assert.deepEqual(slots("guard"), [2, 26, 29, 53, 56, 106]);
+  dataSlots().forEach((slot, bit) => assert.deepEqual(roles[slot], { kind: "data", bit }));
 });
 
 test("gates and guards never touch the top of a ring", () => {
@@ -1075,6 +1085,18 @@ test("turn lane sizes and ids are consistent", () => {
   assert.throws(() => turnFirstId(0.5, 0), TypeError);
 });
 
+test("frame indices wrap across readers, but lane headers must already fit on the wire", () => {
+  for (const lookup of [isBeaconFrame, (frame) => turnFirstId(frame, 0), (frame) => kanaFirstId(frame, "K0")]) {
+    assert.equal(lookup(-1), lookup(65535));
+    assert.equal(lookup(65536), lookup(0));
+    assert.throws(() => lookup(1.5), /frame must be an integer/u);
+  }
+  for (const header of [{ tag: 256, frame: 0 }, { tag: 0, frame: -1 }, { tag: 0, frame: 65536 }]) {
+    assert.throws(() => turnPacket(header, 0, []), /lane header/u);
+    assert.throws(() => kanaPacket(header, "K0", []), /lane header/u);
+  }
+});
+
 test("Gray labels differ in one bit between neighbouring turns", () => {
   for (let position = 0; position < 4; position += 1) {
     assert.equal(turnPosition(turnLabel(position)), position);
@@ -1472,6 +1494,30 @@ test("a fitted pose takes its source points onto distorted image points", () => 
   plain.homography.values.forEach((value, index) => assert.ok(Math.abs(value - direct[index]) <= 1e-9 * Math.max(1, Math.abs(value))));
 });
 
+test("pose projection reuses scratch space without changing previous public results", () => {
+  const pose = new PetalPose(PetalHomography.identity(), 0.5, [1, 1], 25);
+  const point = pose.apply(4, 5);
+  const scratch = new Float64Array(2);
+  assert.deepEqual(point, [5.5, 7]);
+  assert.equal(applyPoseInto(pose, 4, 5, scratch), scratch);
+  assert.deepEqual([...scratch], point);
+  applyPoseInto(pose, 1, 1, scratch);
+  assert.deepEqual([...scratch], [1, 1]);
+  assert.deepEqual(point, [5.5, 7]);
+});
+
+test("readers distinguish malformed luma from an incomplete byte buffer", () => {
+  const frame = { pose: PetalPose.plain(PetalHomography.identity()), fields: [null, null, null, null] };
+  const header = { tag: 255, frame: 65535 };
+  const invalid = { width: 2, height: 2, data: new Float32Array(4) };
+  const short = { ...invalid, data: new Uint8ClampedArray(3) };
+  assert.throws(() => decodePetalFrame(invalid), /image must be a PetalLuma/u);
+  for (const read of [(image) => readTurns(image, frame), (image) => readKana(image, frame, header)]) {
+    assert.throws(() => read(invalid), /image must be a PetalLuma/u);
+    assert.deepEqual(read(short), [null, null, null, null]);
+  }
+});
+
 // ---------------------------------------------------------------- renderer
 
 function renderCells(seed) {
@@ -1784,7 +1830,18 @@ test("the largest candidates win when clutter precedes them", () => {
   // decoys large enough to pass the size-class filter: only ranking the
   // candidates largest first keeps the real finders among the ten combined
   const large = Array.from({ length: 12 }, (_, i) => blob(10 + 7 * i, 5, 40));
-  assert.deepEqual(selectQuad([...large, ...real]), real);
+  assert.deepEqual(selectQuad(Object.freeze([...large, ...real])), real);
+});
+
+test("equal sizes keep discovery order at the ten-finder limit", () => {
+  const blob = (x, y) => ({ x, y, size: 30 });
+  const square = [blob(0, 0), blob(220, 0), blob(220, 220), blob(0, 220)];
+  const line = Array.from({ length: 10 }, (_, i) => blob(1000 + i, 0));
+  const crowded = [...line, ...square];
+  assert.equal(selectQuad(crowded), null);
+  assert.equal(selectTriple(crowded), null);
+  assert.deepEqual(selectQuad([...square, ...line]), square);
+  assert.deepEqual(selectTriple([...square, ...line]).corners, square);
 });
 
 test("a blank image has no finders", () => {
@@ -1828,6 +1885,24 @@ function locatorFrame() {
   const encoder = new PetalStreamEncoder(new Uint8Array(200).fill(9), 1);
   return squareLuma(encoder.cells(1), 512, 2);
 }
+
+test("equal finders preserve fallback order and return independent candidates", () => {
+  const image = new PetalLuma(200, 200);
+  for (const cy of [25, 175]) {
+    for (const cx of [25, 175]) {
+      for (let y = cy - 10; y <= cy + 10; y += 1) {
+        for (let x = cx - 10; x <= cx + 10; x += 1) {
+          if ((x - cx) ** 2 + (y - cy) ** 2 <= 100) image.data[y * image.width + x] = 250;
+        }
+      }
+    }
+  }
+  const sets = locateCandidates(image);
+  assert.deepEqual(sets.map((set) => set.inferred), [null, null, null, null, null, 2]);
+  for (const set of sets) assert.deepEqual(set.corners, sets[0].corners);
+  sets[0].corners[0].x = -1;
+  assert.equal(sets[4].corners[0].x, 25.5);
+});
 
 test("a hidden blossom yields an inferred candidate", () => {
   const luma = locatorFrame();

@@ -380,6 +380,15 @@ impl PersistentReplayLedger {
         self.active_len(now_ms)
     }
 
+    /// How far the latest time that this ledger has seen lies ahead of `now_ms`, in milliseconds.
+    ///
+    /// The ledger never goes back in time, because it may have forgotten what expired until then. It
+    /// therefore refuses everything that expires before that time.
+    #[must_use]
+    pub const fn clock_lead_ms(&self, now_ms: u64) -> u64 {
+        self.high_watermark_ms.saturating_sub(now_ms)
+    }
+
     /// Configured maximum number of active records.
     #[must_use]
     pub const fn capacity(&self) -> usize {
@@ -751,6 +760,40 @@ mod tests {
             reloaded.insert(id, 500, 20).expect("replay status"),
             ReplayInsertStatus::Duplicate
         );
+    }
+    #[test]
+    fn a_full_ledger_can_be_reopened() {
+        fn id(index: usize) -> [u8; 32] {
+            *blake3::hash(&index.to_be_bytes()).as_bytes()
+        }
+        let directory = tempdir().expect("temporary directory");
+        for capacity in [1, 100, REPLAY_LEDGER_MAX_ENTRIES_V1] {
+            let path = directory.path().join(format!("full-{capacity}.norito"));
+            let mut ledger =
+                PersistentReplayLedger::load(&path, NAMESPACE, limits(capacity), 10).expect("load");
+            // One write for each entry would take minutes. The last one writes them all.
+            ledger
+                .records
+                .extend((1..capacity).map(|index| (id(index), 500)));
+            assert_eq!(
+                ledger.insert(id(0), 500, 10).expect("last free place"),
+                ReplayInsertStatus::Accepted
+            );
+            drop(ledger);
+            let mut reopened = PersistentReplayLedger::load(&path, NAMESPACE, limits(capacity), 20)
+                .unwrap_or_else(|error| panic!("reopen {capacity} entries: {error}"));
+            assert_eq!(reopened.active_len_at(20), capacity);
+            for index in [0, capacity - 1] {
+                assert_eq!(
+                    reopened.insert(id(index), 500, 20).expect("replay status"),
+                    ReplayInsertStatus::Duplicate
+                );
+            }
+            assert_eq!(
+                reopened.insert(id(capacity), 500, 20).expect("no place"),
+                ReplayInsertStatus::Capacity
+            );
+        }
     }
     #[test]
     fn durable_high_watermark_prevents_clock_rollback_replay() {

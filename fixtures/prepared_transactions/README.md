@@ -40,5 +40,5 @@ operation fields. Its schema is `iroha.prepared-signature-transcript.v1`.
 
 Regenerate the JSON with the Torii library test
 `routing::prepared_transaction_signature_fixture_tests::print_prepared_transaction_signature_fixture`
-and `IROHA_PRINT_PREPARED_TRANSACTION_SIGNATURE_FIXTURE=1`. Recompile fixture
+and the arguments `--ignored --exact --nocapture`. Recompile fixture
 consumers after regeneration because Rust tests embed this JSON at compile time.

@@ -33,12 +33,9 @@ fn a_large_wire_receipt_yields_the_same_typed_result_and_proof() {
         .block_by_number(BlockTag::Number(0x18d_af08))
         .unwrap()
         .unwrap();
-    let expected = client.transaction_receipt(&hash).unwrap().unwrap();
+    let expected = client.receipt_position(&hash).unwrap().unwrap();
     let proof = client.block_receipt_proof(&block, 0, 1_048_576).unwrap();
-    assert_eq!(
-        client.transaction_receipt(&hash).unwrap().unwrap(),
-        expected
-    );
+    assert_eq!(client.receipt_position(&hash).unwrap().unwrap(), expected);
     assert_eq!(
         client.block_receipt_proof(&block, 0, 1_048_576).unwrap(),
         proof
@@ -75,8 +72,8 @@ fn explicit_wire_limits_fail_over_before_publishing_an_oversized_receipt() {
             )
             .0,
         );
-        let receipt = client.transaction_receipt(&hash).unwrap().unwrap();
-        assert_eq!(receipt.status, Some(1));
+        let receipt = client.receipt_position(&hash).unwrap().unwrap();
+        assert_eq!(receipt.status, 1);
         assert_eq!((first.request_count(), second.request_count()), (1, 1));
     }
 }
@@ -102,28 +99,24 @@ fn single_receipt_preserves_same_request_failover_for_non_json_and_excess_metada
         let first = MockServer::start(vec![bad]);
         let second = MockServer::start(vec![answer.clone()]);
         let client = EvmClient::new(transport(&[&first, &second], 1).0);
-        let result = client.transaction_receipt(&hash).unwrap().unwrap();
+        let result = client.receipt_position(&hash).unwrap().unwrap();
         assert_eq!(result.transaction_hash, hash);
         assert_eq!((first.request_count(), second.request_count()), (1, 1));
     }
-    // A syntactically valid answer about the requested transaction remains
-    // a refusal. Only the next request moves to the other endpoint.
-    let first = MockServer::start(vec![Reply::rpc_result(r#"{"logs":[],"status":"0x2"}"#)]);
-    let second = MockServer::start(vec![answer]);
-    let client = EvmClient::new(transport(&[&first, &second], 1).0);
-    assert!(matches!(
-        client.transaction_receipt(&hash),
-        Err(RpcError::InvalidResponse { .. })
-    ));
-    assert_eq!(second.request_count(), 0);
-    assert_eq!(
-        client
-            .transaction_receipt(&hash)
-            .unwrap()
-            .unwrap()
-            .transaction_hash,
-        hash
-    );
+    // Valid JSON that is no receipt only discredits the endpoint that served
+    // it. The call asks each of the others once, and refuses if none is left.
+    let malformed = || Reply::rpc_result(r#"{"logs":[],"status":"0x2"}"#);
+    for (last, refused) in [(answer, false), (malformed(), true)] {
+        let first = MockServer::start(vec![malformed()]);
+        let second = MockServer::start(vec![last]);
+        let client = EvmClient::new(transport(&[&first, &second], 1).0);
+        match client.receipt_position(&hash) {
+            Ok(Some(found)) => assert!(!refused && found.transaction_hash == hash),
+            Err(RpcError::InvalidResponse { .. }) => assert!(refused),
+            other => panic!("unexpected answer {other:?}"),
+        }
+        assert_eq!((first.request_count(), second.request_count()), (1, 1));
+    }
 }
 
 #[test]
@@ -139,7 +132,7 @@ fn an_explicit_default_sized_wire_cap_still_checks_the_announced_length() {
         )
         .0,
     );
-    let error = client.transaction_receipt(&[0; 32]).unwrap_err();
+    let error = client.receipt_position(&[0; 32]).unwrap_err();
     assert!(matches!(
         error.last_failure(),
         RpcError::ResponseTooLarge {

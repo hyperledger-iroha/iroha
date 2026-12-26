@@ -1640,6 +1640,7 @@ fn registered_bond_units_only_enter_attributed_custody() {
     for purpose in [
         "game-seat-funding",
         "vpn-lease-funding",
+        "kaigi-usage-funding",
         "native-amx-prepare",
         "sccp-escrow-lock",
         "fx-corridor-owner-funding",

@@ -67,7 +67,7 @@ function scrypt(password, salt, keylen, options) {
 }
 
 function exactHex(value, bytes, context) {
-  if (typeof value !== "string" || !/^(?:[0-9a-f]{2})+$/u.test(value) || value.length !== bytes * 2) {
+  if (typeof value !== "string" || !/^(?:[0-9a-f]{2})+$/.test(value) || value.length !== bytes * 2) {
     throw new TypeError(`${context} must be ${bytes} lowercase hexadecimal bytes`);
   }
   return Buffer.from(value, "hex");

@@ -70,7 +70,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
-use tokio::sync::watch;
+#[path = "provider_ingest_runtime/transfer.rs"]
+mod transfer;
+use transfer::{SourceJobV1, SourceTransferV1, SourceTransfersV1};
 const REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1: usize = 256 * 1024;
 const PROVIDER_INGEST_SOURCE_QUALIFICATION_VERSION_V1: u8 = 1;
 const PROVIDER_INGEST_COMPLETION_SIGNER_QUALIFICATION_VERSION_V1: u8 = 1;
@@ -103,7 +105,7 @@ pub struct ProviderIngestRuntimePolicyV1 {
     pub max_page_rows: usize,
     /// Maximum finalized pages reconciled in one tick.
     pub max_pages_per_tick: usize,
-    /// Maximum source jobs performed in one tick.
+    /// Maximum source jobs started in one tick, and the most that transfer at one time.
     pub max_source_jobs_per_tick: usize,
     /// Maximum governed source provider identities passed to one fetch.
     pub max_source_providers: usize,
@@ -1725,6 +1727,16 @@ impl<Fetched: Send + 'static> ProviderIngestAuthenticatedSourceFetchV1
 pub enum ProviderIngestLocalStorageErrorV1 {
     /// Local storage failed in a retryable manner.
     Retryable,
+    /// The source stopped before the last byte, or this node stopped reading it.
+    ///
+    /// Neither the payload nor local storage was found at fault, so the attempt is repeated
+    /// without being counted against the job.
+    SourceInterrupted,
+    /// Local storage has no room for the payload now.
+    ///
+    /// Neither the payload nor its source is at fault, and garbage collection or the operator
+    /// can make room later. The attempt is repeated without being counted against the job.
+    Full,
     /// Local storage permanently rejected exact verified material.
     Permanent,
     /// Newly admitted material permanently failed post-admission verification.
@@ -2420,8 +2432,14 @@ impl ProviderIngestClockV1 for ProviderIngestSystemClockV1 {
 /// Payload-free counters for one bounded runtime tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProviderIngestTickOutcomeV1 {
-    /// Finalized rows validated.
+    /// Finalized rows inspected.
     pub rows_scanned: usize,
+    /// Rows whose own binding, source, storage or signer check failed.
+    ///
+    /// Each failure stays with its row: the scan went on to the next one.
+    pub rows_failed: usize,
+    /// Rows left for a later scan because the durable outbox was full.
+    pub rows_deferred: usize,
     /// New durable jobs admitted.
     pub jobs_inserted: usize,
     /// Jobs reconciled to semantic finalized completion.
@@ -2436,6 +2454,16 @@ pub struct ProviderIngestTickOutcomeV1 {
     pub completions_signed: usize,
     /// Completion transaction exposure attempts.
     pub completion_submissions: usize,
+}
+impl ProviderIngestTickOutcomeV1 {
+    fn record_row_failure(&mut self, order_id: &[u8; 32], error: &ProviderIngestRuntimeErrorV1) {
+        self.rows_failed = self.rows_failed.saturating_add(1);
+        iroha_logger::warn!(
+            order_id = %hex::encode(order_id),
+            %error,
+            "SoraFS ingest row failed its own checks, continuing with the other assignments"
+        );
+    }
 }
 /// Supervised provider-ingest runtime.
 pub struct ProviderIngestRuntimeV1<Ledger, Fetch, Storage, Builder, Resolver, Ingress, Clock>
@@ -2463,6 +2491,11 @@ where
     last_finalized_cursor: Option<ProviderIngestFinalizedCursorV1>,
     scan_cursor: Option<ProviderIngestFinalizedCursorV1>,
     scan_after_order_id: Option<[u8; 32]>,
+    transfers: SourceTransfersV1,
+    /// First order of this scan that is due but found no free transfer.
+    waiting_source: Option<[u8; 32]>,
+    /// `waiting_source` of the previous scan. Orders before it already had their turn.
+    source_turn: Option<[u8; 32]>,
 }
 impl<Ledger, Fetch, Storage, Builder, Resolver, Ingress, Clock>
     ProviderIngestRuntimeV1<Ledger, Fetch, Storage, Builder, Resolver, Ingress, Clock>
@@ -2515,86 +2548,110 @@ where
             last_finalized_cursor,
             scan_cursor: None,
             scan_after_order_id: None,
+            transfers: SourceTransfersV1::default(),
+            waiting_source: None,
+            source_turn: None,
         })
     }
-    /// Run until shutdown or a fatal supervised-runtime error.
-    pub async fn run(
-        mut self,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> Result<(), ProviderIngestRuntimeErrorV1> {
-        if *shutdown.borrow() {
-            return Ok(());
-        }
-        let mut interval =
-            tokio::time::interval(Duration::from_millis(self.policy.scan_interval_ms));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    /// Execute one bounded finalized scan and delivery pass.
+    ///
+    /// Source transfers run beside the scan. A tick reports the ones that ended,
+    /// starts new ones, and completes every payload that is already stored.
+    ///
+    /// The current row always runs to a durable boundary. A shutdown request
+    /// observed between rows or pages prevents additional work from starting, so
+    /// callers may keep polling this same future after selecting their shutdown
+    /// signal, and then call [`Self::finish_transfers`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only for a failure that concerns the whole scan: the
+    /// finalized ledger, the page itself, or the durable outbox. A row that
+    /// fails its own checks is counted in the outcome and never hides others.
+    pub async fn tick_with_shutdown(
+        &mut self,
+        shutdown_requested: &AtomicBool,
+    ) -> Result<ProviderIngestTickOutcomeV1, ProviderIngestRuntimeErrorV1> {
+        self.transfers.reap();
+        let free = self
+            .policy
+            .max_source_jobs_per_tick
+            .saturating_sub(self.transfers.running());
+        self.tick_with_source_budget(shutdown_requested, free).await
+    }
+    /// Wait until a running transfer has stored its payload. The next tick completes it.
+    ///
+    /// Never returns while no transfer stores anything. A cancelled wait loses nothing.
+    pub async fn payload_stored(&mut self) {
         loop {
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return Ok(());
-                    }
-                }
-                _ = interval.tick() => {
-                    let shutdown_requested = std::sync::atomic::AtomicBool::new(false);
-                    let tick = self.tick_with_shutdown(&shutdown_requested);
-                    tokio::pin!(tick);
-                    let mut stop_after_tick = false;
-                    loop {
-                        tokio::select! {
-                            result = &mut tick => {
-                                result?;
-                                break;
-                            }
-                            changed = shutdown.changed(), if !stop_after_tick => {
-                                if changed.is_err() || *shutdown.borrow() {
-                                    shutdown_requested.store(
-                                        true,
-                                        std::sync::atomic::Ordering::Release,
-                                    );
-                                    stop_after_tick = true;
-                                }
-                            }
-                        }
-                    }
-                    if stop_after_tick {
-                        return Ok(());
-                    }
-                }
+            match self.transfers.next_end().await {
+                Some(true) => return,
+                Some(false) => {}
+                None => std::future::pending::<()>().await,
             }
         }
     }
-    /// Execute one bounded finalized scan and delivery pass.
-    pub async fn tick(
-        &mut self,
-    ) -> Result<ProviderIngestTickOutcomeV1, ProviderIngestRuntimeErrorV1> {
-        self.tick_inner(None).await
-    }
-    /// Execute one bounded scan while honoring a cooperative shutdown request.
+    /// Let every running transfer reach its next durable state, and report them.
     ///
-    /// The current row always runs to a durable boundary. A request observed
-    /// between rows or pages prevents additional work from starting, so callers
-    /// may keep polling this same future after selecting their shutdown signal
-    /// without detaching a source claim or an in-flight storage mutation.
-    pub async fn tick_with_shutdown(
+    /// # Errors
+    ///
+    /// Returns an error when a transfer could not use the durable outbox.
+    pub async fn finish_transfers(
         &mut self,
-        shutdown_requested: &std::sync::atomic::AtomicBool,
     ) -> Result<ProviderIngestTickOutcomeV1, ProviderIngestRuntimeErrorV1> {
-        self.tick_inner(Some(shutdown_requested)).await
+        while self.transfers.next_end().await.is_some() {}
+        let mut outcome = ProviderIngestTickOutcomeV1::default();
+        self.transfers.report(&mut outcome)?;
+        Ok(outcome)
     }
-    async fn tick_inner(
+    async fn tick_with_source_budget(
         &mut self,
-        shutdown_requested: Option<&std::sync::atomic::AtomicBool>,
+        shutdown_requested: &AtomicBool,
+        source_budget: usize,
     ) -> Result<ProviderIngestTickOutcomeV1, ProviderIngestRuntimeErrorV1> {
         let mut outcome = ProviderIngestTickOutcomeV1::default();
-        let mut source_budget = self.policy.max_source_jobs_per_tick;
+        self.transfers.report(&mut outcome)?;
+        let result = self.scan(shutdown_requested, source_budget, outcome).await;
+        if result.as_ref().is_err_and(|error| {
+            !matches!(
+                error,
+                ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable
+            )
+        }) {
+            // Repeating the same position against the same retained cursor
+            // would repeat the refusal, so start again at a fresh head.
+            self.scan_after_order_id = None;
+            self.scan_cursor = None;
+        }
+        result
+    }
+    /// Keep the scan position only when the same read can succeed later. A refused or
+    /// retired position would be refused again, so the next scan starts at a fresh head.
+    fn finalized_read_failed(
+        &mut self,
+        error: ProviderIngestFinalizedLedgerErrorV1,
+    ) -> ProviderIngestRuntimeErrorV1 {
+        match error {
+            ProviderIngestFinalizedLedgerErrorV1::Unavailable => {}
+            ProviderIngestFinalizedLedgerErrorV1::Rejected
+            | ProviderIngestFinalizedLedgerErrorV1::ScanAnchorRetired => {
+                self.scan_after_order_id = None;
+                self.scan_cursor = None;
+            }
+        }
+        ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable
+    }
+    async fn scan(
+        &mut self,
+        shutdown_requested: &AtomicBool,
+        mut source_budget: usize,
+        mut outcome: ProviderIngestTickOutcomeV1,
+    ) -> Result<ProviderIngestTickOutcomeV1, ProviderIngestRuntimeErrorV1> {
         let mut after = self.scan_after_order_id;
         let mut expected_cursor = self.scan_cursor;
         let mut recovered_interrupted_signing = false;
         for _ in 0..self.policy.max_pages_per_tick {
-            if shutdown_requested
-                .is_some_and(|requested| requested.load(std::sync::atomic::Ordering::Acquire))
-            {
+            if shutdown_requested.load(Ordering::Acquire) {
                 return Ok(outcome);
             }
             let page = match self
@@ -2608,12 +2665,7 @@ where
                 .await
             {
                 Ok(page) => page,
-                Err(ProviderIngestFinalizedLedgerErrorV1::ScanAnchorRetired) => {
-                    self.scan_after_order_id = None;
-                    self.scan_cursor = None;
-                    return Err(ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable);
-                }
-                Err(_) => return Err(ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable),
+                Err(error) => return Err(self.finalized_read_failed(error)),
             };
             if after.is_some()
                 && expected_cursor.is_some_and(|cursor| cursor != page.finalized_cursor)
@@ -2624,15 +2676,10 @@ where
             validate_page(&page, after, cursor, self.policy.max_page_rows)?;
             validate_monotonic_finalized_cursor(self.last_finalized_cursor, cursor)?;
             // Page bytes alone do not pin history. Acquire before touching the outbox and
-            // hold through every row's durable boundary, including asynchronous source work.
-            let _anchor_lease = match self.ledger.retain_exact_cursor(cursor).await {
-                Ok(lease) => lease,
-                Err(ProviderIngestFinalizedLedgerErrorV1::ScanAnchorRetired) => {
-                    self.scan_after_order_id = None;
-                    self.scan_cursor = None;
-                    return Err(ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable);
-                }
-                Err(_) => return Err(ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable),
+            // hold through every row's durable boundary. Each source transfer keeps a share.
+            let anchor = match self.ledger.retain_exact_cursor(cursor).await {
+                Ok(lease) => Arc::new(lease),
+                Err(error) => return Err(self.finalized_read_failed(error)),
             };
             self.outbox
                 .observe_finalized_snapshot(cursor, page.finalized_block_time_ms)?;
@@ -2649,18 +2696,20 @@ where
             let mut validated = Vec::with_capacity(page.rows.len());
             let mut present = BTreeMap::new();
             let mut terminal_rows = 0;
-            for row in &page.rows {
-                let assignment = validate_assignment(
-                    row,
-                    cursor,
-                    self.provider_id,
-                    &self.network_id,
-                    self.policy,
-                )?;
-                present.insert(
-                    assignment.authorization.order_id(),
-                    assignment.authorization.job_id(),
-                );
+            for row in page.rows {
+                let order_id = *row.order.order_id.as_bytes();
+                let assignment =
+                    match validate_assignment(&row, cursor, self.provider_id, &self.network_id) {
+                        Ok(assignment) => assignment,
+                        Err(error) => {
+                            // The order is still listed, so its job is not withdrawn.
+                            present.insert(order_id, None);
+                            outcome.rows_scanned = outcome.rows_scanned.saturating_add(1);
+                            outcome.record_row_failure(&order_id, &error);
+                            continue;
+                        }
+                    };
+                present.insert(order_id, Some(assignment.authorization.job_id()));
                 if !matches!(row.order.status, ReplicationOrderStatus::Pending)
                     || row
                         .order
@@ -2669,7 +2718,7 @@ where
                 {
                     terminal_rows += 1;
                 }
-                validated.push(assignment);
+                validated.push((row, assignment));
             }
             outcome.jobs_cancelled =
                 outcome
@@ -2682,26 +2731,40 @@ where
                         &present,
                         terminal_rows,
                     )?);
-            for (row, assignment) in page.rows.into_iter().zip(validated) {
-                if shutdown_requested
-                    .is_some_and(|requested| requested.load(std::sync::atomic::Ordering::Acquire))
-                {
+            for (row, assignment) in validated {
+                if shutdown_requested.load(Ordering::Acquire) {
                     return Ok(outcome);
                 }
                 outcome.rows_scanned = outcome.rows_scanned.saturating_add(1);
-                self.process_row(
-                    (row, assignment),
-                    cursor,
-                    finalized_block_time_ms,
-                    &mut source_budget,
-                    &mut outcome,
-                )
-                .await?;
+                let order_id = *row.order.order_id.as_bytes();
+                match self
+                    .process_row(
+                        (row, assignment),
+                        cursor,
+                        &anchor,
+                        finalized_block_time_ms,
+                        &mut source_budget,
+                        &mut outcome,
+                    )
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(ProviderIngestRuntimeErrorV1::Outbox(error)) if error.is_full() => {
+                        // The finalized row is the durable request. It is
+                        // admitted by a later scan, after another job ends.
+                        outcome.rows_deferred = outcome.rows_deferred.saturating_add(1);
+                    }
+                    Err(error) if error.concerns_one_row() => {
+                        outcome.record_row_failure(&order_id, &error);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             after = page.next_after_order_id;
             if after.is_none() {
                 self.scan_after_order_id = None;
                 self.scan_cursor = None;
+                self.source_turn = self.waiting_source.take();
                 return Ok(outcome);
             }
         }
@@ -2711,9 +2774,10 @@ where
     }
     #[allow(clippy::too_many_lines)]
     async fn process_row(
-        &self,
+        &mut self,
         (row, assignment): (ProviderIngestFinalizedAssignmentV1, ValidatedAssignmentV1),
         cursor: ProviderIngestFinalizedCursorV1,
+        anchor: &Arc<ProviderIngestFinalizedAnchorLeaseV1>,
         finalized_block_time_ms: u64,
         source_budget: &mut usize,
         outcome: &mut ProviderIngestTickOutcomeV1,
@@ -2787,64 +2851,6 @@ where
         let authorization = self.outbox.authorization(job_id)?;
         let status = self.outbox.status(job_id)?;
         match status.state {
-            ProviderIngestDeliveryStateV1::PendingSource { .. }
-            | ProviderIngestDeliveryStateV1::RetryScheduled { .. }
-            | ProviderIngestDeliveryStateV1::SourceClaimed { .. }
-                if *source_budget != 0 =>
-            {
-                let attempted = match self
-                    .process_source(
-                        authorization.clone(),
-                        source_provider_ids,
-                        is_recovery,
-                        musubi_archive.clone(),
-                        cursor,
-                        outcome,
-                    )
-                    .await
-                {
-                    Ok(attempted) => attempted,
-                    Err(ProviderIngestRuntimeErrorV1::Outbox(
-                        ProviderIngestOutboxError::SourceClaimExpired,
-                    )) => {
-                        // Discard the stale result. Only the next bounded claim may
-                        // charge this expiry and verify any bytes already published.
-                        *source_budget -= 1;
-                        iroha_logger::warn!(
-                            "SoraFS ingest source lease expired during work, leaving the job for revalidation"
-                        );
-                        return Ok(());
-                    }
-                    Err(error) => return Err(error),
-                };
-                if attempted {
-                    *source_budget -= 1;
-                    if let Ok(status) = self.outbox.status(job_id)
-                        && let ProviderIngestDeliveryStateV1::LocalStored {
-                            musubi_bundle,
-                            completion,
-                            ..
-                        } = status.state
-                    {
-                        if !persisted_receipt_matches(
-                            &authorization,
-                            musubi_archive.as_ref(),
-                            musubi_bundle.as_deref(),
-                        ) {
-                            return Err(ProviderIngestRuntimeErrorV1::StorageProtocolViolation);
-                        }
-                        self.process_completion(
-                            &row,
-                            status.job_id,
-                            completion,
-                            cursor,
-                            finalized_block_time_ms,
-                            outcome,
-                        )
-                        .await?;
-                    }
-                }
-            }
             ProviderIngestDeliveryStateV1::LocalStored {
                 musubi_bundle,
                 completion,
@@ -2867,6 +2873,20 @@ where
                 )
                 .await?;
             }
+            state if state.awaits_source_at(self.clock.now_ms()) => {
+                self.start_source_transfer(
+                    ValidatedAssignmentV1 {
+                        authorization,
+                        source_provider_ids,
+                        is_recovery,
+                        musubi_archive,
+                    },
+                    cursor,
+                    anchor,
+                    source_budget,
+                    outcome,
+                )?;
+            }
             ProviderIngestDeliveryStateV1::PendingSource { .. }
             | ProviderIngestDeliveryStateV1::RetryScheduled { .. }
             | ProviderIngestDeliveryStateV1::SourceClaimed { .. }
@@ -2876,329 +2896,61 @@ where
         }
         Ok(())
     }
-    #[allow(clippy::too_many_lines)]
-    async fn process_source(
-        &self,
-        authorization: FinalizedProviderIngestAuthorizationV1,
-        source_provider_ids: Vec<[u8; 32]>,
-        is_recovery: bool,
-        musubi_archive: Option<ProviderIngestFinalizedMusubiArchiveClaimV1>,
-        cursor: ProviderIngestFinalizedCursorV1,
-        outcome: &mut ProviderIngestTickOutcomeV1,
-    ) -> Result<bool, ProviderIngestRuntimeErrorV1> {
-        // This is intentionally the pre-completion path. Finalized completed
-        // rows are independently scanned and reverified by the completed-Musubi
-        // capture driver before an approval-only attestation enters its journal;
-        // neither this claim nor its receipt authorizes one.
-        let claim = match self.outbox.claim_source(
-            authorization.job_id(),
-            self.claim_owner,
-            self.clock.now_ms(),
-            cursor,
-        ) {
-            Ok(claim) => claim,
-            Err(
-                ProviderIngestOutboxError::RetryNotDue
-                | ProviderIngestOutboxError::LeaseAlreadyHeld
-                | ProviderIngestOutboxError::InvalidTransition
-                | ProviderIngestOutboxError::RetryExhausted,
-            ) => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        outcome.source_jobs_claimed = outcome.source_jobs_claimed.saturating_add(1);
-        let verify = self
-            .storage
-            .verify_existing(authorization.clone(), musubi_archive.clone());
-        // A local hit can commit a staged upload. Hold the claim until the
-        // physical operation settles, even if its soft deadline passes.
-        let (claim, existing) = self
-            .await_mutating_storage_with_lease(claim, cursor, verify)
-            .await?;
-        match existing {
-            Ok(Some(stored)) => {
-                if !local_stored_matches(&stored, &authorization, musubi_archive.as_ref()) {
-                    self.outbox.dead_letter_source(
-                        &claim,
-                        self.clock.now_ms(),
-                        cursor,
-                        ProviderIngestDeadLetterReasonV1::StorageRejected,
-                        ProviderIngestFailureClassV1::BindingMismatch,
-                    )?;
-                    return Err(ProviderIngestRuntimeErrorV1::StorageProtocolViolation);
-                }
-                if let Err(error) = self.outbox.mark_local_stored_verified(
-                    &claim,
-                    self.clock.now_ms(),
-                    stored.manifest_id().to_owned(),
-                    stored.musubi_bundle().cloned(),
-                ) {
-                    if error == ProviderIngestOutboxError::InvalidManifestId {
-                        self.outbox.dead_letter_source(
-                            &claim,
-                            self.clock.now_ms(),
-                            cursor,
-                            ProviderIngestDeadLetterReasonV1::StorageRejected,
-                            ProviderIngestFailureClassV1::StorageRejected,
-                        )?;
-                        return Err(ProviderIngestRuntimeErrorV1::StorageProtocolViolation);
-                    }
-                    return Err(error.into());
-                }
-                outcome.manifests_stored = outcome.manifests_stored.saturating_add(1);
-                return Ok(true);
-            }
-            // An incomplete staged upload is a clean miss even after a slow scan.
-            // Give the assigned peers their independent fetch budget.
-            Ok(None) => {}
-            Err(error) => {
-                self.handle_storage_failure(claim, cursor, error)?;
-                return Ok(true);
-            }
-        }
-        let (claim, source_provider_ids) = if is_recovery && source_provider_ids.is_empty() {
-            let resolve = self.fetch.recovery_sources(authorization.clone());
-            let (claim, result) = self.await_with_lease(claim, cursor, resolve).await?;
-            let sources = match result {
-                LeaseOperationOutcomeV1::Completed(ids) => ids,
-                LeaseOperationOutcomeV1::TimedOut => Vec::new(),
-            };
-            (claim, sources)
-        } else {
-            (claim, source_provider_ids)
-        };
-        if source_provider_ids.is_empty() {
-            // No admitted source exists yet: wait for staging or an assigned provider's
-            // completion without consuming the bounded retry budget.
-            self.outbox
-                .defer_source_unavailable(&claim, self.clock.now_ms(), cursor)?;
-            return Ok(true);
-        }
-        let mut request = match ProviderIngestSourceRequestV1::new(
-            authorization.clone(),
-            source_provider_ids,
-            musubi_archive
-                .as_ref()
-                .map(ProviderIngestMusubiArchiveFetchBindingV1::from_finalized_claim),
-        ) {
-            Ok(request) => request,
-            Err(_) => {
-                self.outbox.schedule_source_retry(
-                    &claim,
-                    self.clock.now_ms(),
-                    cursor,
-                    ProviderIngestFailureClassV1::SourceRejected,
-                )?;
-                return Err(ProviderIngestRuntimeErrorV1::SourceProtocolViolation);
-            }
-        };
-        // Oversized ordinary assignments were rejected at validation. Only
-        // recovery can span pages, but both kinds rotate the first peer.
-        request.schedule_sources(self.policy.max_source_providers, claim.generation());
-        let fetch = self.fetch.fetch(request);
-        let (claim, fetched) = self.await_with_lease(claim, cursor, fetch).await?;
-        let fetched = match fetched {
-            LeaseOperationOutcomeV1::Completed(Ok(fetched)) => fetched,
-            LeaseOperationOutcomeV1::Completed(Err(
-                ProviderIngestSourceFetchErrorV1::Unavailable,
-            )) => {
-                // Every admitted source answered that it does not hold the payload yet (or was
-                // unreachable). Keep polling until the finalized order deadline instead of
-                // dead-lettering while the publisher is still staging a large payload.
-                self.outbox
-                    .defer_source_unavailable(&claim, self.clock.now_ms(), cursor)?;
-                return Ok(true);
-            }
-            LeaseOperationOutcomeV1::TimedOut => {
-                self.outbox.schedule_source_retry(
-                    &claim,
-                    self.clock.now_ms(),
-                    cursor,
-                    ProviderIngestFailureClassV1::SourceUnavailable,
-                )?;
-                return Ok(true);
-            }
-            LeaseOperationOutcomeV1::Completed(Err(
-                ProviderIngestSourceFetchErrorV1::ContentRejected,
-            )) => {
-                self.outbox.schedule_source_retry(
-                    &claim,
-                    self.clock.now_ms(),
-                    cursor,
-                    ProviderIngestFailureClassV1::SourceRejected,
-                )?;
-                return Ok(true);
-            }
-            LeaseOperationOutcomeV1::Completed(Err(ProviderIngestSourceFetchErrorV1::Rejected)) => {
-                self.outbox.schedule_source_retry(
-                    &claim,
-                    self.clock.now_ms(),
-                    cursor,
-                    ProviderIngestFailureClassV1::SourceRejected,
-                )?;
-                return Err(ProviderIngestRuntimeErrorV1::SourceProtocolViolation);
-            }
-        };
-        let store = self
-            .storage
-            .store(authorization.clone(), musubi_archive.clone(), fetched);
-        let (claim, stored) = self
-            .await_mutating_storage_with_lease(claim, cursor, store)
-            .await?;
-        match stored {
-            Ok(stored) => {
-                if !local_stored_matches(&stored, &authorization, musubi_archive.as_ref()) {
-                    self.outbox.dead_letter_source(
-                        &claim,
-                        self.clock.now_ms(),
-                        cursor,
-                        ProviderIngestDeadLetterReasonV1::StorageRejected,
-                        ProviderIngestFailureClassV1::BindingMismatch,
-                    )?;
-                    return Err(ProviderIngestRuntimeErrorV1::StorageProtocolViolation);
-                }
-                if let Err(error) = self.outbox.mark_local_stored_verified(
-                    &claim,
-                    self.clock.now_ms(),
-                    stored.manifest_id().to_owned(),
-                    stored.musubi_bundle().cloned(),
-                ) {
-                    if error == ProviderIngestOutboxError::InvalidManifestId {
-                        self.outbox.dead_letter_source(
-                            &claim,
-                            self.clock.now_ms(),
-                            cursor,
-                            ProviderIngestDeadLetterReasonV1::StorageRejected,
-                            ProviderIngestFailureClassV1::StorageRejected,
-                        )?;
-                        return Err(ProviderIngestRuntimeErrorV1::StorageProtocolViolation);
-                    }
-                    return Err(error.into());
-                }
-                outcome.manifests_stored = outcome.manifests_stored.saturating_add(1);
-            }
-            Err(error) => {
-                self.handle_storage_failure(claim, cursor, error)?;
-            }
-        }
-        Ok(true)
-    }
-    fn handle_storage_failure(
-        &self,
-        claim: ProviderIngestSourceClaimV1,
-        cursor: ProviderIngestFinalizedCursorV1,
-        error: ProviderIngestLocalStorageErrorV1,
-    ) -> Result<(), ProviderIngestRuntimeErrorV1> {
-        match error {
-            ProviderIngestLocalStorageErrorV1::Retryable => {
-                self.outbox.schedule_source_retry(
-                    &claim,
-                    self.clock.now_ms(),
-                    cursor,
-                    ProviderIngestFailureClassV1::StorageRejected,
-                )?;
-            }
-            ProviderIngestLocalStorageErrorV1::Permanent
-            | ProviderIngestLocalStorageErrorV1::Quarantined => {
-                self.outbox.dead_letter_source(
-                    &claim,
-                    self.clock.now_ms(),
-                    cursor,
-                    ProviderIngestDeadLetterReasonV1::StorageRejected,
-                    ProviderIngestFailureClassV1::StorageRejected,
-                )?;
-            }
-        }
-        Ok(())
-    }
-    async fn await_with_lease<T, Fut>(
-        &self,
-        mut claim: ProviderIngestSourceClaimV1,
-        cursor: ProviderIngestFinalizedCursorV1,
-        future: Fut,
-    ) -> Result<
-        (ProviderIngestSourceClaimV1, LeaseOperationOutcomeV1<T>),
-        ProviderIngestRuntimeErrorV1,
-    >
-    where
-        Fut: Future<Output = T> + Send,
-    {
-        let future = future;
-        tokio::pin!(future);
-        let timeout = tokio::time::sleep(Duration::from_millis(
-            self.policy.source_operation_timeout_ms,
-        ));
-        tokio::pin!(timeout);
-        let renew_period = Duration::from_millis(self.policy.source_lease_renew_interval_ms);
-        let mut renewal =
-            tokio::time::interval_at(tokio::time::Instant::now() + renew_period, renew_period);
-        renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                _ = renewal.tick() => {
-                    claim = self.outbox.renew_source_claim(
-                        &claim,
-                        self.clock.now_ms(),
-                        cursor,
-                    )?;
-                }
-                output = &mut future => {
-                    return Ok((claim, LeaseOperationOutcomeV1::Completed(output)));
-                }
-                _ = &mut timeout => {
-                    return Ok((claim, LeaseOperationOutcomeV1::TimedOut));
-                }
-            }
-        }
-    }
-    /// Await an in-flight atomic storage mutation without ever detaching it.
+    /// Claim one due assignment and transfer its payload beside the scan.
     ///
-    /// The configured operation timeout is a soft diagnostic boundary for mutating storage. Once
-    /// storage may be writing, the runtime keeps the durable claim renewed and waits for the exact
-    /// operation to finish before it can persist success or schedule a retry. This prevents a
-    /// timed-out blocking writer from racing a replacement attempt.
-    async fn await_mutating_storage_with_lease<T, Fut>(
-        &self,
-        mut claim: ProviderIngestSourceClaimV1,
+    /// While every transfer slot is taken, the scan remembers the first due order. The next
+    /// scan starts there, so orders that fail again and again cannot keep the later ones out.
+    fn start_source_transfer(
+        &mut self,
+        assignment: ValidatedAssignmentV1,
         cursor: ProviderIngestFinalizedCursorV1,
-        future: Fut,
-    ) -> Result<(ProviderIngestSourceClaimV1, T), ProviderIngestRuntimeErrorV1>
-    where
-        Fut: Future<Output = T> + Send,
-    {
-        let future = future;
-        tokio::pin!(future);
-        let soft_timeout = tokio::time::sleep(Duration::from_millis(
-            self.policy.source_operation_timeout_ms,
-        ));
-        tokio::pin!(soft_timeout);
-        let renew_period = Duration::from_millis(self.policy.source_lease_renew_interval_ms);
-        let mut renewal =
-            tokio::time::interval_at(tokio::time::Instant::now() + renew_period, renew_period);
-        renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut exceeded_soft_timeout = false;
-        loop {
-            tokio::select! {
-                biased;
-                _ = renewal.tick() => {
-                    claim = self.outbox.renew_source_claim(
-                        &claim,
-                        self.clock.now_ms(),
-                        cursor,
-                    )?;
-                }
-                output = &mut future => {
-                    return Ok((claim, output));
-                }
-                _ = &mut soft_timeout, if !exceeded_soft_timeout => {
-                    exceeded_soft_timeout = true;
-                    iroha_logger::warn!(
-                        timeout_ms = self.policy.source_operation_timeout_ms,
-                        "SoraFS ingest storage exceeded its soft deadline, awaiting the active writer"
-                    );
-                }
-            }
+        anchor: &Arc<ProviderIngestFinalizedAnchorLeaseV1>,
+        source_budget: &mut usize,
+        outcome: &mut ProviderIngestTickOutcomeV1,
+    ) -> Result<(), ProviderIngestRuntimeErrorV1> {
+        let job_id = assignment.authorization.job_id();
+        let order_id = assignment.authorization.order_id();
+        // One writer per manifest, also after it missed its renewals. Another order of the same
+        // manifest finds the stored payload once that writer ends.
+        if self
+            .transfers
+            .writes(&assignment.authorization.manifest_digest())
+            || self.source_turn.is_some_and(|turn| order_id < turn)
+        {
+            return Ok(());
         }
+        if *source_budget == 0 {
+            self.waiting_source.get_or_insert(order_id);
+            return Ok(());
+        }
+        let claim =
+            match self
+                .outbox
+                .claim_source(job_id, self.claim_owner, self.clock.now_ms(), cursor)
+            {
+                Ok(claim) => claim,
+                // The last attempt ended with an expired claim, so the job is a dead letter now.
+                Err(ProviderIngestOutboxError::RetryExhausted) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+        *source_budget -= 1;
+        outcome.source_jobs_claimed = outcome.source_jobs_claimed.saturating_add(1);
+        self.transfers.start(
+            SourceTransferV1 {
+                policy: self.policy,
+                outbox: self.outbox.clone(),
+                fetch: Arc::clone(&self.fetch),
+                storage: Arc::clone(&self.storage),
+                clock: Arc::clone(&self.clock),
+            },
+            SourceJobV1 {
+                claim,
+                assignment,
+                cursor,
+                anchor: Arc::clone(anchor),
+            },
+        );
+        Ok(())
     }
     #[allow(clippy::too_many_lines)]
     async fn process_completion(
@@ -4053,49 +3805,6 @@ fn validate_assignment(
     cursor: ProviderIngestFinalizedCursorV1,
     provider_id: [u8; 32],
     network_id: &NetworkId,
-    policy: ProviderIngestRuntimePolicyV1,
-) -> Result<ValidatedAssignmentV1, ProviderIngestRuntimeErrorV1> {
-    validate_assignment_with_source_bound(
-        row,
-        cursor,
-        provider_id,
-        network_id,
-        policy.max_source_providers,
-    )
-}
-/// Decode the single canonical order and bind every duplicated immutable record field.
-fn decode_bound_replication_order(
-    record: &ReplicationOrderRecord,
-) -> Result<ReplicationOrderV1, ProviderIngestRuntimeErrorV1> {
-    if record.canonical_order.is_empty()
-        || record.canonical_order.len() > REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1
-    {
-        return Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding);
-    }
-    let order = decode_canonical_with_limits::<ReplicationOrderV1>(
-        &record.canonical_order,
-        REPLICATION_ORDER_DECODE_LIMITS_V1,
-    )
-    .map_err(|_| ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)?;
-    order
-        .validate()
-        .map_err(|_| ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)?;
-    if order.order_id != *record.order_id.as_bytes()
-        || order.manifest_digest != *record.manifest_digest.as_bytes()
-        || order.manifest_cid.as_slice() != record.manifest_root_cid.as_bytes()
-        || order.issued_at != record.issued_epoch
-        || order.deadline_at != record.deadline_epoch
-    {
-        return Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding);
-    }
-    Ok(order)
-}
-fn validate_assignment_with_source_bound(
-    row: &ProviderIngestFinalizedAssignmentV1,
-    cursor: ProviderIngestFinalizedCursorV1,
-    provider_id: [u8; 32],
-    network_id: &NetworkId,
-    max_source_providers: usize,
 ) -> Result<ValidatedAssignmentV1, ProviderIngestRuntimeErrorV1> {
     if row.pin.finalized_cursor.height != cursor.height
         || row.pin.finalized_cursor.block_hash != cursor.block_hash
@@ -4194,9 +3903,6 @@ fn validate_assignment_with_source_bound(
             (assignment.provider_id != provider_id).then_some(assignment.provider_id)
         })
         .collect::<Vec<_>>();
-    if source_provider_ids.len() > max_source_providers {
-        return Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding);
-    }
     let target_replicas = usize::from(order.target_replicas);
     if row.order.provider_completions.len() > target_replicas {
         return Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding);
@@ -4320,6 +4026,33 @@ fn validate_assignment_with_source_bound(
         musubi_archive: row.musubi_archive.clone(),
     })
 }
+/// Decode the single canonical order and bind every duplicated immutable record field.
+fn decode_bound_replication_order(
+    record: &ReplicationOrderRecord,
+) -> Result<ReplicationOrderV1, ProviderIngestRuntimeErrorV1> {
+    if record.canonical_order.is_empty()
+        || record.canonical_order.len() > REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1
+    {
+        return Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding);
+    }
+    let order = decode_canonical_with_limits::<ReplicationOrderV1>(
+        &record.canonical_order,
+        REPLICATION_ORDER_DECODE_LIMITS_V1,
+    )
+    .map_err(|_| ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)?;
+    order
+        .validate()
+        .map_err(|_| ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)?;
+    if order.order_id != *record.order_id.as_bytes()
+        || order.manifest_digest != *record.manifest_digest.as_bytes()
+        || order.manifest_cid.as_slice() != record.manifest_root_cid.as_bytes()
+        || order.issued_at != record.issued_epoch
+        || order.deadline_at != record.deadline_epoch
+    {
+        return Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding);
+    }
+    Ok(order)
+}
 fn authorization_from_status_and_row(
     status: &crate::provider_ingest_outbox::ProviderIngestStatusV1,
     row: &ProviderIngestFinalizedAssignmentV1,
@@ -4359,10 +4092,6 @@ fn authorization_from_status_and_row(
     }
     Ok(authorization)
 }
-enum LeaseOperationOutcomeV1<T> {
-    Completed(T),
-    TimedOut,
-}
 /// Fatal supervised-runtime failure.
 #[allow(clippy::large_enum_variant, variant_size_differences)]
 #[derive(Debug, Error)]
@@ -4401,6 +4130,24 @@ pub enum ProviderIngestRuntimeErrorV1 {
     #[error(transparent)]
     Outbox(#[from] ProviderIngestOutboxError),
 }
+impl ProviderIngestRuntimeErrorV1 {
+    /// Whether the failure concerns one assignment and says nothing about others.
+    fn concerns_one_row(&self) -> bool {
+        match self {
+            Self::InvalidFinalizedBinding
+            | Self::StorageProtocolViolation
+            | Self::SourceProtocolViolation
+            | Self::SignerProtocolViolation
+            | Self::IngressProtocolViolation => true,
+            Self::Outbox(error) => !error.concerns_whole_outbox(),
+            Self::InvalidPolicy
+            | Self::InvalidProviderId
+            | Self::InvalidNetworkId
+            | Self::FinalizedLedgerUnavailable
+            | Self::InvalidFinalizedPage => false,
+        }
+    }
+}
 #[cfg(test)]
 #[allow(clippy::too_many_lines)]
 mod tests {
@@ -4408,5 +4155,6 @@ mod tests {
     include!("provider_ingest_runtime/tests/capture_source.rs");
     include!("provider_ingest_runtime/tests/native_attestation.rs");
     include!("provider_ingest_runtime/tests/runtime.rs");
+    include!("provider_ingest_runtime/tests/transfers.rs");
     include!("provider_ingest_runtime/tests/canonical_order.rs");
 }

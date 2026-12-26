@@ -227,7 +227,7 @@ flowchart LR
 
 ### Publication
 
-1. The builder invokes `sorafs_manifest_builder` (commonly via `cargo run -p sorafs_car --bin sorafs_manifest_builder -- <payload>`), which:
+1. The builder invokes `sorafs_manifest_builder` with the payload, retention epoch and council signing inputs, which:
    1. Streams the payload through `ChunkProfile::DEFAULT`.
    2. Uses `CarBuildPlan` + `CarStreamingWriter` to emit deterministic CAR payload/index files.
    3. Calls `ManifestBuilder` to materialise the `ManifestV1` Norito record, governance envelope, and optional JSON reports.
@@ -235,13 +235,9 @@ flowchart LR
       `sorafs.chunk_fetch_plan.v1` object (`--chunk-fetch-plan-out`) for
       `sorafs_fetch`. Standalone bare arrays are not a V1 wire format.
 
-   ```bash
-  cargo run -p sorafs_car --bin sorafs_manifest_builder -- docs/book \
-     --manifest-out target/sorafs/docs.manifest \
-     --manifest-signatures-out target/sorafs/docs.manifest_signatures.json \
-     --car-out target/sorafs/docs.car \
-     --chunk-fetch-plan-out target/sorafs/docs.fetch_plan.json
-   ```
+   The [local CLI rehearsal](examples/sorafs_manifest/cli_end_to_end.md) checks
+   the resulting archive and reconstructs the original payload. See the
+   [manifest pipeline](sorafs/manifest_pipeline.md) for signing requirements.
 2. Builder submits the manifest to the Pin Registry along with desired
    pin-policy overrides.
 3. Governance actors co-sign the manifest digest and update the on-chain pin set.

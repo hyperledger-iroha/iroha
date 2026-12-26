@@ -1,3 +1,8 @@
+---
+title: Swift Native Framework Completion Goals
+summary: Outstanding goals, owners and completion criteria for the ABI-34 NoritoBridge native framework used by the Swift SDK.
+---
+
 # Swift native framework completion goals
 
 The current Swift SDK requires the real ABI-34 NoritoBridge native implementation.

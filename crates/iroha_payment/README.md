@@ -14,7 +14,11 @@ hostnames against the Mozilla roots bundled with the bridge. It needs no
 Java trust manager initialization. Updating that trust bundle requires a
 bridge rebuild. Other platforms use their system trust stores.
 
-The engine validates the exact signed carrier before preflight. It records
+Before either adapter probes the network, it verifies the signature, network,
+authority and both journal digests against the original signed bytes. A
+different binding returns `BindingMismatch`. Malformed bytes return
+`NonCanonicalEncoding` and local resource refusals remain retryable.
+The engine records
 dispatch intent durably before polling the prepared send. Dropping the send
 after a failed journal write leaves the transaction unsent. Recovery verifies
 the candidate against an independently authenticated Global trust root.

@@ -59,13 +59,7 @@ fn retain_execution(
     fee: KagemushaWalletPayoutRecordV1,
 ) {
     // Publication is exclusive and starts only after every execution/replay assertion passed.
-    let mut directory = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        directory.mode(0o700);
-    }
-    directory.create(output).unwrap();
+    let directory = create_export_directory(output);
     let mut records = originals
         .iter()
         .map(|(name, bytes)| publish(output, name, bytes))
@@ -266,11 +260,7 @@ fn retain_execution(
         "settlement.json",
         &norito::json::to_vec(&result).unwrap(),
     );
-    File::open(output).unwrap().sync_all().unwrap();
-    File::open(output.parent().unwrap())
-        .unwrap()
-        .sync_all()
-        .unwrap();
+    sync_export_directory(directory);
 }
 
 #[test]

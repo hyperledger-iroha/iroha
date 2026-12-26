@@ -114,6 +114,8 @@ structure Input where
   sealOk : Bool
   asset : AssetDefId
   xor : AssetDefId
+  /-- The lane whose validators earn the rewards. -/
+  lane : Nat
   treasury : AccountId
   vault : AccountId
   pool : AccountId
@@ -126,7 +128,7 @@ def checks (a : AccountId) (i : Input) (w : World (State R)) : List (Bool × Err
   let s := w.fam
   [(bondedCitizen s a, .unauthorized), (i.shapeOk, .malformed), (i.sealOk, .malformed),
    ((s.assets i.asset).isSome, .notFound), ((s.assets i.asset).all (fun d => d.scale == some 2), .spec),
-   (s.xorAsset i.xor, .policy), (w.ledger.account i.treasury, .notFound),
+   (s.xorAsset i.xor, .policy), (s.stakingLane i.lane, .policy), (w.ledger.account i.treasury, .notFound),
    (w.ledger.account i.vault, .notFound), (w.ledger.account i.pool, .notFound),
    (s.instances i.poolContract == some i.poolCode, .policy), (s.fees.isSome, .malformed),
    (((s.fees.bind id).bind FeeRegistry.payout).all (· == i.custody), .policy)]
@@ -161,16 +163,22 @@ theorem keeps_custody {c : Codec} {a i} {w w' : World (State R)}
   refine ⟨by simpa using hp, fun reg x hr hx => ?_⟩
   simpa [hr, hx] using hk
 
+/-- Every later block records the validator service of the reward lane before its transactions, so a
+lane without a stake-elected owner is never proposed. -/
+theorem lane_owned {c : Codec} {a i} {w w' : World (State R)}
+    (h : (exec c a i).run w = .ok ((), w')) : w.fam.stakingLane i.lane = true :=
+  ((ok_iff ..).1 h).1.1 (w.fam.stakingLane i.lane, .policy) (by simp [checks])
+
 theorem once {c : Codec} {a i} {w w' : World (State R)} (h : (exec c a i).run w = .ok ((), w')) :
     Extends w.fam w'.fam := propose_extends h
 
 isi "iroha.instruction.v1::governance::ProposeValidationFeePayoutLifecycle" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePayoutLifecycle", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(", "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePayoutLifecycle", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_payout_lane_has_staking_owner(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(", "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  invariant := [once, keeps_custody]
+  invariant := [once, keeps_custody, lane_owned]
 
 end ProposeValidationFeePayoutLifecycle
 end Iroha.Isi.Governance.Proposal

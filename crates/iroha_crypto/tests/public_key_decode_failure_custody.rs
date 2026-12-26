@@ -451,6 +451,9 @@ fn fresh_thread_byte_sequence_relations_allocate_zero() {
 fn arbitrary_decoder_hook_has_separate_cold_process_custody() {
     const CHILD: &str = "IROHA_TEST_PUBLIC_KEY_HOOK_CHILD";
     if std::env::var_os(CHILD).is_some() {
+        // Resolve only trace policy. The Windows environment lookup allocates
+        // a UTF-16 key, independently of the decoder and its panic hook.
+        assert!(!norito::debug_trace_enabled());
         // A fixed-width scalar field is decoded in place. No arbitrary decoder
         // runs for it, so even a cold process installs no panic hook.
         let (scalar, scalar_calls) =
@@ -476,6 +479,7 @@ fn arbitrary_decoder_hook_has_separate_cold_process_custody() {
             "--nocapture",
         ])
         .env(CHILD, "1")
+        .env_remove("NORITO_TRACE")
         .output()
         .unwrap();
     assert!(

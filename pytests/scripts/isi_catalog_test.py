@@ -125,3 +125,42 @@ def test_the_report_counts_theorems_and_groups_families():
     assert report["totals"]["proved"] == 8
     assert [unit["name"] for unit in report["units"]] == ["a", "b/X"]
     assert all(unit["kind"] == "Family" for unit in report["units"])
+
+
+def test_only_refresh_writes_the_root_module(tmp_path, monkeypatch, capsys):
+    lean = tmp_path / "formal/lean"
+    (lean / "Iroha/Isi/Family").mkdir(parents=True)
+    (lean / "Iroha/Isi/Family/File.lean").write_text("", encoding="utf-8")
+    (lean / "lean-toolchain").write_text("leanprover/lean4:v4.0.0\n", encoding="utf-8")
+    root = lean / "Iroha.lean"
+    root.write_text("import Iroha.Core.Witness\n", encoding="utf-8")
+    (tmp_path / "file.rs").write_text("fn item() {}\n", encoding="utf-8")
+    catalog = [{**entry("a"), "rust": ["file.rs::fn item"]}]
+    for name, value in {
+        "ROOT": tmp_path,
+        "LEAN": lean,
+        "ANCHORS": lean / "anchors.json",
+        "REPORT": lean / "report.json",
+        "registered_wire_ids": lambda: {"a": "A"},
+        "boxed_variants": lambda: {},
+        "write_sites": lambda: {},
+        "export_entries": lambda build: catalog,
+    }.items():
+        monkeypatch.setattr(isi_catalog, name, value)
+
+    def files():
+        return {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+    before = files()
+    for arguments in (["--check"], []):
+        assert isi_catalog.main(arguments) == 1
+        assert "Iroha.lean does not import exactly the instruction modules" in capsys.readouterr().err
+        assert files() == before
+    assert isi_catalog.main(["--refresh"]) == 0
+    assert root.read_text(encoding="utf-8") == "import Iroha.Core.Witness\nimport Iroha.Isi.Family.File\n"
+    refreshed = files()
+    assert isi_catalog.main(["--check"]) == 0
+    assert files() == refreshed
+    root.unlink()
+    assert isi_catalog.main(["--check"]) == 1
+    assert not root.exists()

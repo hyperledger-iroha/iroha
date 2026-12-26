@@ -102,7 +102,7 @@ class PublicContractSchemaTests(unittest.TestCase):
         self.assertFalse(validator.is_valid(response | {'output_ciphertext': 'ABCD'}))
         for opening in [None, {}, dict(payload=payload, signature='aa' * 64)]:
             self.assertFalse(validator.is_valid(response | {'output_opening': opening}))
-        source = (ROOT / 'crates/iroha_torii/src/routing.rs').read_text()
+        source = (ROOT / 'crates/iroha_torii_shared/src/ram_lfe.rs').read_text()
         body = re.search(r'pub struct RamLfeExecuteResponseDto \{(.*?)\n\}', source, re.S).group(1)
         self.assertEqual(set(re.findall(r'pub (\w+):', body)),
                          set(self.schemas['RamLfeExecuteResponse']['properties']))

@@ -78,21 +78,27 @@ comments.
 
 ## Monitoring & Dashboards
 
-The Grafana board `dashboards/grafana/soranet_bgp_policy.json` surfaces the
-following Prometheus metrics:
+No program in this repository exports BGP metrics. Boards and alerts stay empty
+until the PoP operator maps the output of an FRR exporter to the names below, for
+example with Prometheus recording rules. An alert on a metric that does not exist
+never fires, so check each expression against the PoP's Prometheus first.
 
-- `soranet_bgp_announcements_total{neighbor=...}` – per-neighbor announcement
-  churn.
-- `soranet_bgp_rpki_invalid_total{neighbor=...}` – invalid prefixes blocked by
-  the generated route-maps.
-- `soranet_bgp_med_observed` / `soranet_bgp_local_pref_observed` – telemetry
-  mirroring the exported MED and local-pref decisions so operators can confirm
-  parity across PoPs.
+The PoP policy harness generates a board and alert rules for one descriptor. They
+use `frr_bgp_neighbor_state`, `frr_bgp_prefixes_received_total`,
+`frr_bgp_prefix_bestpath_localpref`, `frr_bgp_prefix_bestpath_med`,
+`frr_bfd_sessions_up` and `frr_rpki_cache_state`.
 
-Add the dashboard to your region’s Grafana folders and pin it to the SNNet
-operations board before Stage A rehearsals. The panel definitions rely on a
-templated Prometheus data source (`PROMETHEUS` UID) to stay aligned with the
-existing observability stack.
+The shared board `dashboards/grafana/soranet_bgp_policy.json` compares PoPs. It
+uses these metrics, each with the labels `pop` and `neighbor`:
+
+- `soranet_bgp_announcements_total`: prefixes announced or withdrawn.
+- `soranet_bgp_rpki_invalid_total`: prefixes refused by the generated
+  `match rpki invalid` rule.
+- `soranet_bgp_local_pref_observed` and `soranet_bgp_med_observed`: values in
+  effect on the router, for comparison with the descriptor.
+
+The `BgpSessionFlap` alert of the generated gateway rules uses
+`soranet_bgp_session_up`, which is 1 while a session is established.
 
 ## Additional Resources
 

@@ -70,6 +70,11 @@ fn envelope_fixtures_align_with_descriptor_binding() {
     }
     let issuer = KeyPair::from_seed(vec![0xA5; 32], Algorithm::Ed25519);
     for spend in &envelope.spends.happy {
+        let wire = to_bytes(spend).expect("encode the original issuer-signed fixture");
+        let decoded: AxtAnchoredSpendV1 =
+            norito::decode_canonical(&wire).expect("decode signed fixture");
+        assert_eq!(&decoded, spend);
+        let spend = &decoded;
         let handle = &spend.draft;
         spend
             .verify_issuer_signatures_v1(

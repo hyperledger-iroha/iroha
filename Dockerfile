@@ -122,7 +122,6 @@ RUN <<EOT
     test -f /etc/ssl/certs/ca-certificates.crt
     if [ "$CONFIG_PROFILE" = "taira" ]; then
       command -v python3 >/dev/null
-      command -v qemu-img >/dev/null
       test -x /usr/sbin/mke2fs || test -x /sbin/mke2fs
       command -v ip >/dev/null
       command -v iptables >/dev/null
@@ -138,7 +137,7 @@ RUN <<EOT
     if [ "$CONFIG_PROFILE" = "taira" ]; then
       apt-get install -y \
         python3-minimal util-linux socat \
-        qemu-system-x86 qemu-system-arm qemu-utils \
+        qemu-system-x86 qemu-system-arm \
         e2fsprogs iproute2 iptables
     fi
   fi

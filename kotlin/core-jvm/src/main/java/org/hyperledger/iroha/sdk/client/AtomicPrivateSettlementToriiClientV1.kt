@@ -20,6 +20,7 @@ import java.util.concurrent.CompletionException
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.crypto.BlsNormalPublicKeyAdmission
+import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
 import org.hyperledger.iroha.sdk.core.util.HashLiteral
 
 /** Authentication class required by an atomic-private-settlement Torii operation. */
@@ -940,11 +941,11 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                 integer(typedBody["lifecycle_code"]) == BigInteger.valueOf(lifecycleCode.toLong()) &&
                 typedBody["network_id"] == localSigningContext.networkId().literal &&
                 typedBody["payload_digest"] == expectedPayloadDigest.jsonLiteral() &&
-                typedBody["responder"] is String &&
-                BlsNormalPublicKeyAdmission.isCanonicalBlsNormalPeerId(typedBody["responder"] as String),
+                typedBody["responder"] is String,
         ) { "settlement auditor capsule responder attestation is invalid" }
-        requireCanonicalBlsSignature(
+        requireCanonicalMemberSignature(
             attestation["signature"],
+            typedBody["responder"] as String,
             "settlement auditor capsule responder attestation.signature",
         )
         for (field in listOf("network_id", "payload_digest", "view_digest", "authority_digest")) {
@@ -1024,8 +1025,7 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                 typedBody["payload_digest"] == expectedPayloadDigest.jsonLiteral() &&
                 parsed["payload_digest"] == expectedPayloadDigest.jsonLiteral() &&
                 integer(typedBody["lifecycle_code"]) == BigInteger.valueOf(lifecycleCode.toLong()) &&
-                typedBody["responder"] is String &&
-                BlsNormalPublicKeyAdmission.isCanonicalBlsNormalPeerId(typedBody["responder"] as String),
+                typedBody["responder"] is String,
         ) { "settlement approval acknowledgement responder attestation is invalid" }
         requireCanonicalHashLiteral(
             parsed["bundle_id"],
@@ -1044,8 +1044,9 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         ) {
             "settlement approval acknowledgement authority is substituted"
         }
-        requireCanonicalBlsSignature(
+        requireCanonicalMemberSignature(
             attestation["signature"],
+            typedBody["responder"] as String,
             "settlement approval acknowledgement responder attestation.signature",
         )
         for (field in listOf(
@@ -1172,18 +1173,48 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         require(parsed.jsonLiteral() == value) { "$field must be a canonical Iroha hash literal" }
     }
 
-    private fun requireCanonicalBlsSignature(value: Any?, field: String) {
-        require(value is String && value.isNotEmpty() && value == value.trim()) {
+    /**
+     * Syntax preflight of one suite-tagged `PrivateSettlementMemberSignatureV1`: exact keys, a
+     * known committee suite, canonical standard base64 of exactly that suite's signature width,
+     * and a responder key of the same suite (a canonical BLS-Normal subgroup point, or a
+     * canonical ML-DSA-65 key literal).
+     *
+     * This is allocation-bounded only. The mandatory native verifier then reconstructs the typed
+     * Norito preimage and verifies the responder's BLS-Normal (with its roster PoP) or ML-DSA-65
+     * signature before the client returns the response.
+     */
+    private fun requireCanonicalMemberSignature(value: Any?, responder: String, field: String) {
+        require(value is Map<*, *> && value.keys == MEMBER_SIGNATURE_FIELDS) {
+            "$field must be a suite-tagged committee signature"
+        }
+        val suite = value["suite"]
+        val signatureBytes = when (suite) {
+            BLS_NORMAL_SUITE -> BLS_SIGNATURE_BYTES
+            ML_DSA_65_SUITE -> ML_DSA_65_SIGNATURE_BYTES
+            else -> throw IllegalArgumentException("$field names an unknown committee signature suite")
+        }
+        val inner = value["signature"]
+        require(inner is Map<*, *> && inner.keys == MEMBER_SIGNATURE_BYTES_FIELDS) {
+            "$field must carry one signature bytes object"
+        }
+        val encoded = inner["bytes"]
+        require(encoded is String && encoded.length == 4 * ((signatureBytes + 2) / 3)) {
             "$field must be canonical base64"
         }
         val decoded = try {
-            Base64.getDecoder().decode(value)
+            Base64.getDecoder().decode(encoded)
         } catch (error: IllegalArgumentException) {
             throw IllegalArgumentException("$field must be canonical base64", error)
         }
-        require(decoded.size == BLS_SIGNATURE_BYTES && Base64.getEncoder().encodeToString(decoded) == value) {
-            "$field must encode one exact BLS-normal signature"
+        require(decoded.size == signatureBytes && Base64.getEncoder().encodeToString(decoded) == encoded) {
+            "$field must encode one exact $suite signature"
         }
+        val responderMatches = if (suite == BLS_NORMAL_SUITE) {
+            BlsNormalPublicKeyAdmission.isCanonicalBlsNormalPeerId(responder)
+        } else {
+            MlDsaPublicKeyAdmission.isCanonicalMlDsa65PeerId(responder)
+        }
+        require(responderMatches) { "$field suite differs from the responder key" }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1353,7 +1384,12 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         private val U64_MAX: BigInteger = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
         private val U8_MAX: BigInteger = BigInteger.valueOf(255)
         private val U32_MAX: BigInteger = BigInteger.valueOf(0xFFFF_FFFFL)
+        private const val BLS_NORMAL_SUITE = "bls_normal"
+        private const val ML_DSA_65_SUITE = "ml_dsa65"
         private const val BLS_SIGNATURE_BYTES = 96
+        private const val ML_DSA_65_SIGNATURE_BYTES = 3_309
+        private val MEMBER_SIGNATURE_FIELDS = setOf("suite", "signature")
+        private val MEMBER_SIGNATURE_BYTES_FIELDS = setOf("bytes")
         private val REJECT_CODE = Regex("^[A-Za-z0-9_.:-]{1,128}$")
 
         private val FORBIDDEN_DEFAULT_HEADERS = setOf(

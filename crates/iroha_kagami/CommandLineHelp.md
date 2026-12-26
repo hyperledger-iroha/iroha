@@ -822,6 +822,7 @@ Generate a Sora network bundle without starting validators
 * `-p`, `--peers <COUNT>` — Number of validators to generate (an exact `3f + 1` committee, minimum four)
 
   Default value: `4`
+* `--taira-max-validators <COUNT>` — Sign a future global election ceiling for fresh Taira genesis (4, 7, …, 31). Taira still starts with four validators. Defaults to four
 * `-s`, `--seed <SEED>` — Optional UTF-8 seed for deterministic keys.
 
    Omit this option to generate independent keys from operating-system entropy.
@@ -843,6 +844,16 @@ Generate a Sora network bundle without starting validators
   Default value: `1337`
 * `-o`, `--out-dir <DIR>` — Output directory for configs/genesis/scripts
 * `--block-cadence-ms <MILLISECONDS>` — Override the immutable signed block cadence in milliseconds. Leave unset to use the one-second default cadence
+* `--runtime-foundation <FOUNDATION>` — Found the network on one compiled runtime addition instead of the plain baseline. Inrou guests run on the plain baseline
+
+  Possible values:
+  - `private-swap`:
+    The baseline and the isolated private swap module
+  - `sorafs-reliability`:
+    The baseline and the complete SoraFS reliability rules
+  - `citizen-referenda`:
+    The baseline and public referenda that citizens create
+
 
 
 
@@ -969,6 +980,16 @@ Generate a genesis configuration and standard-output in JSON format
   Possible values: `permissioned`, `npos`
 
 * `--lane-policy <PATH>` — Optional path to a JSON Sumeragi lane policy (fixed lanes, routes, autoscale) to set in genesis. If omitted, the chain has lane 0 only until governance sets a policy
+* `--runtime-foundation <FOUNDATION>` — Found a new global network on one compiled runtime addition instead of the plain baseline. A running network adopts the same addition through a governed change set
+
+  Possible values:
+  - `private-swap`:
+    The baseline and the isolated private swap module
+  - `sorafs-reliability`:
+    The baseline and the complete SoraFS reliability rules
+  - `citizen-referenda`:
+    The baseline and public referenda that citizens create
+
 * `--allowed-signing <ALGO>` — Explicit ordinary signing/controller algorithms in ascending canonical tag order. Repeat this flag for every selected member; duplicates and omissions are not filled in
 
 
@@ -1180,7 +1201,7 @@ Generate per-client CLI configs from a base client.toml
 ###### **Options:**
 
 * `--base-config <PATH>` — Base client config to copy the chain, exact network identity, account network context, Torii URL, and credentials from
-* `--out-dir <DIR>` — Output directory for generated client configs (default: <base-config-dir>/clients)
+* `--out-dir <DIR>` — Output directory for generated client configs (default: `<base-config-dir>/clients`)
 * `--seed-hex <HEX>` — A 32-byte secret master seed encoded as 64 hexadecimal characters.
 
    Per-client keys are derived with an explicit domain and client name. Omit this option for independent operating-system-random keys.

@@ -159,6 +159,52 @@ pub fn permanent_refusal(
     }
 }
 
+/// Project the refusal of a read whose only source is one block, read without ancestry.
+///
+/// Nothing but that block spent the cumulative allowance, so running out of it is as final as
+/// a [`permanent_refusal`], not the retryable capacity it is for a walk. The owner is marked
+/// either way, so a routed read still tries a larger one first.
+#[cfg(feature = "app_api")]
+pub fn single_block_error(error: ExecutionAttemptError<QueryExecutionFail>) -> crate::Error {
+    let oversized = match &error {
+        ExecutionAttemptError::Deferred(deferred) => cumulative_refusal(deferred),
+        ExecutionAttemptError::Rejected(_) => None,
+    };
+    let error = query_attempt_error(error);
+    oversized.unwrap_or(error)
+}
+
+/// The typed refusal of a read whose cumulative decode allowance ran out on its only block.
+/// See [`single_block_error`] for the condition under which this is final.
+#[cfg(feature = "app_api")]
+fn cumulative_refusal(
+    deferred: &iroha_core::execution_attempt::ExecutionDeferred,
+) -> Option<crate::Error> {
+    use iroha_core::execution_attempt::ExecutionPhase;
+    use norito::core::{DecodeLocalRefusalKind, DecodeResourceError};
+    if deferred.phase() != Some(ExecutionPhase::HistoryTarget) {
+        return None;
+    }
+    let refusal = deferred.decode_refusal()?;
+    if refusal.kind() != DecodeLocalRefusalKind::EnclosingLimit {
+        return None;
+    }
+    let (resource, required, limit) = match refusal.resource_error() {
+        DecodeResourceError::TotalAllocationExceeded { attempted, limit } => {
+            ("decoded bytes", attempted, limit)
+        }
+        DecodeResourceError::TotalElementsExceeded { attempted, limit } => {
+            ("decoded elements", attempted, limit)
+        }
+        _ => return None,
+    };
+    Some(crate::Error::HistoryReadExceedsBudget {
+        resource,
+        required,
+        limit,
+    })
+}
+
 /// The typed permanent refusal envelope of [`crate::Error::HistoryReadExceedsBudget`].
 ///
 /// HTTP 413 with the stable code `history_read_exceeds_request_budget`, like the other

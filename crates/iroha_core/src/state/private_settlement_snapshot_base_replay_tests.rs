@@ -113,6 +113,12 @@ fn frozen_pool_fields() -> (SnapshotJsonMap<'static>, Vec<&'static str>) {
         added,
         [
             "account_controllers",
+            "citizen_referenda",
+            "citizen_referendum_proposers",
+            "kaigi_calls",
+            "kaigi_deposits",
+            "kaigi_roster_pages",
+            "kaigi_seats",
             "priced_settlement_bundles",
             "private_settlement_padding",
             "private_swap_head_locks",

@@ -33,6 +33,7 @@ mod jurisdiction;
 mod nexus;
 mod offline;
 mod operator_key;
+mod owned_process_group;
 mod runtime;
 mod sccp;
 mod soracloud;
@@ -521,9 +522,10 @@ struct Args {
     /// By default, `iroha` reads `client.toml` from the current directory; relative paths are
     /// resolved against the current directory. Runtime commands require a readable configuration,
     /// while offline helpers (`tools address|crypto|ivm|version`) run without one. `taira doctor`,
-    /// `taira inrou-workspace` and the runtime-authorized `taira public-reset` surface never read
-    /// client configuration or ledger signing material. `dataspace` builds its runtime client
-    /// directly from its definition and explicitly selected public trust profile.
+    /// `taira inrou-workspace`, `taira inrou-guest-qualification` and the runtime-authorized
+    /// `taira public-reset` surface never read client configuration or ledger signing material.
+    /// `dataspace` builds its runtime client directly from its definition and explicitly selected
+    /// public trust profile.
     #[arg(short, long, value_name("PATH"))]
     config: Option<PathBuf>,
     /// Read an owner-private regular inherited configuration descriptor without environment overrides.
@@ -765,6 +767,24 @@ trait RunContext {
         wait_for_confirmation: bool,
         gas_limit: Option<u64>,
     ) -> Result<()> {
+        self.submit_with_receipt_fields(
+            instructions,
+            metadata,
+            wait_for_confirmation,
+            gas_limit,
+            &[],
+        )
+    }
+    /// Submit like [`Self::submit_with_metadata_and_gas`] and report the command's own `fields`
+    /// with the submission, so that standard output stays one JSON document.
+    fn submit_with_receipt_fields(
+        &mut self,
+        instructions: impl Into<Executable>,
+        metadata: Metadata,
+        wait_for_confirmation: bool,
+        gas_limit: Option<u64>,
+        fields: &[(&'static str, String)],
+    ) -> Result<()> {
         let executable = instructions.into();
         let executable = match executable {
             Executable::ContractCall(invocation) => {
@@ -843,19 +863,34 @@ trait RunContext {
                 .wrap_err(err_msg.clone())?;
             (hash, i18n.t("info.tx_submitted_no_confirmation"))
         };
+        self.print_submission(hash, &transaction, &fee_quote, &confirmation_msg, fields)
+    }
+    /// Print one submitted transaction followed by the command's own `fields`.
+    fn print_submission(
+        &mut self,
+        hash: HashOf<SignedTransaction>,
+        transaction: &SignedTransaction,
+        fee_quote: &FeeQuoteResponse,
+        confirmation: &str,
+        fields: &[(&'static str, String)],
+    ) -> Result<()> {
         match self.output_format() {
             CliOutputFormat::Json => {
-                let result = json_utils::json_object(transaction_submission_receipt_fields(
-                    hash,
-                    &transaction,
-                    &fee_quote,
-                )?)?;
-                self.print_data(&result)
+                let mut receipt =
+                    transaction_submission_receipt_fields(hash, transaction, fee_quote)?;
+                for (name, value) in fields {
+                    receipt.push((*name, json_utils::json_value(value)?));
+                }
+                self.print_data(&json_utils::json_object(receipt)?)
             }
             CliOutputFormat::Text => {
-                print_fee_quote_text(self, &fee_quote)?;
-                self.println(confirmation_msg)?;
-                self.println(format!("{}: {}", i18n.t("label.hash"), hash))?;
+                print_fee_quote_text(self, fee_quote)?;
+                self.println(confirmation)?;
+                let label = self.i18n().t("label.hash");
+                self.println(format!("{label}: {hash}"))?;
+                for (name, value) in fields {
+                    self.println(format!("{name}: {value}"))?;
+                }
                 Ok(())
             }
         }
@@ -1283,9 +1318,15 @@ mod app {
                 | IncentivesServiceCommand::Dashboard(_)
                 | IncentivesServiceCommand::Audit(_)
                 | IncentivesServiceCommand::ShadowRun(_)
-                | IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::AdoptBudget(_)
+                | IncentivesServiceCommand::Halt(_)
+                | IncentivesServiceCommand::Resume(_)
                 | IncentivesServiceCommand::SubmissionStatus(_)
                 | IncentivesServiceCommand::Daemon(_) => true,
+                IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::OwedTransfers(_)
+                | IncentivesServiceCommand::ResolveSubmissions(_)
+                | IncentivesServiceCommand::SignReport(_) => false,
             },
             SorafsCommand::Incentives(IncentivesCommand::Finalize(_))
             | SorafsCommand::Pin(_)
@@ -1303,7 +1344,8 @@ mod app {
             | SorafsCommand::Billing(_)
             | SorafsCommand::Hedging(_)
             | SorafsCommand::Gc(_)
-            | SorafsCommand::Fetch(_) => false,
+            | SorafsCommand::Fetch(_)
+            | SorafsCommand::PrivateRead(_) => false,
         }
     }
 }
@@ -1631,6 +1673,18 @@ fn run(raw_args: &[std::ffi::OsString]) -> ReportResult<std::process::ExitCode, 
         return Ok(std::process::ExitCode::SUCCESS);
     }
     error_stack::Report::set_color_mode(color_mode());
+    #[cfg(unix)]
+    if let Command::Taira(taira::Command::Join(join)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira join")?;
+        return map_command_result(join.run(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    #[cfg(unix)]
+    if let Command::Taira(taira::Command::SignBootstrap(sign)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira sign-bootstrap")?;
+        return map_command_result(sign.run(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
     if let Command::Taira(taira::Command::Doctor(doctor)) = &args.command {
         reject_irrelevant_taira_doctor_globals(&args)?;
         return map_command_result(
@@ -1644,6 +1698,11 @@ fn run(raw_args: &[std::ffi::OsString]) -> ReportResult<std::process::ExitCode, 
             workspace.run_without_client_config(effective_output_format(&args), io::stdout()),
         )
         .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    #[cfg(unix)]
+    if let Command::Taira(taira::Command::InrouGuestQualification(qualification)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira inrou-guest-qualification")?;
+        return map_command_result(qualification.exec()).map(|()| std::process::ExitCode::SUCCESS);
     }
     if let Some(result) = run_local_payment_credit(&args, io::stdout()) {
         return result.map(|()| std::process::ExitCode::SUCCESS);

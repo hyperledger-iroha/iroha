@@ -6,13 +6,14 @@
 //! Routes and committee keys are deterministic; hybrid auditor keys use hedged
 //! generation, so separately constructed material need not share policy digests.
 
-use iroha_crypto::{Algorithm, Hash, KeyPair, Signature};
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     NetworkId,
     account::AccountId,
     nexus::*,
     privacy::{
-        PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1, PrivacyCommitmentV1,
+        PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1,
+        PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1, PrivacyCommitmentV1,
         PrivacyEncryptedOutputV1, PrivacyEncryptionKeyV1, PrivacyNullifierV1, PrivacyPoolIdV1,
         PrivacyRecipientIdV1, PrivacyRootV1,
     },
@@ -98,8 +99,8 @@ pub fn finalization_delta_v1(
         .map(|(slot, commitment)| {
             let slot = u8::try_from(slot).expect("fixture slot fits u8");
             let seed = base.saturating_add(8).saturating_add(slot);
-            let mut ciphertext = vec![seed; PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1];
-            ciphertext[..4].copy_from_slice(b"IPNE");
+            let mut ciphertext = vec![seed; PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+            ciphertext[..4].copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
             PrivacyEncryptedOutputV1 {
                 recipient: PrivacyRecipientIdV1::new([seed; 32]),
                 ephemeral_public_key: PrivacyEncryptionKeyV1::new([seed.saturating_add(1); 32]),
@@ -380,10 +381,8 @@ pub fn availability_material_fixture_v1(
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             body: material.availability_body,
             signer: material.committee_authority.validators[index].clone(),
-            signature: Signature::try_new(key.private_key(), &preimage)
-                .expect("fixture availability signature")
-                .payload()
-                .to_vec(),
+            signature: PrivateSettlementMemberSignatureV1::sign(key, &preimage)
+                .expect("fixture availability signature"),
         })
         .collect();
     (material, shares)
@@ -520,8 +519,8 @@ mod tests {
         let message = material.availability_body.signature_preimage().unwrap();
         for share in shares {
             assert_eq!(share.body, material.availability_body);
-            Signature::try_from_bytes(&share.signature)
-                .unwrap()
+            share
+                .signature
                 .verify(share.signer.public_key(), &message)
                 .unwrap();
         }

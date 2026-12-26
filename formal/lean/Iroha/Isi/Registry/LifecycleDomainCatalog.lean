@@ -210,6 +210,7 @@ theorem reachable_invariant {w v : World State} {ks : List AssetKey}
 isi "iroha.unregister" / "Domain" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Unregister<Domain> {",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_kaigi_domain_can_unregister(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn first_call_in_domain",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(crate) fn ensure_nft_domain_unreserved(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn remove_domain_associated_permissions(",
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::pub(crate) fn remove_nft_associated_permissions(",

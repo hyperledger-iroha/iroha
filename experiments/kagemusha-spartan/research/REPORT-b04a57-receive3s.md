@@ -1,3 +1,5 @@
+> The [historical output index](../LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 **In-clear inheritance removes a major cost, but it does not get the current Path 2 shape to 2.55 s Send or 2.95 s Receive.** Row precommitment helps; reaching those caps also requires a smaller recursive relation or a different proof schedule.
 
 Historical research record. See [the experiment README](../README.md) for current implementation status and production gaps.
@@ -42,7 +44,7 @@ Thus my earlier statement needs narrowing: **Receive still cannot precompute its
 
 The final combination depends on the incoming Payment. Removing privacy restructuring does not make that Payment known earlier.
 
-One-time setup comprises authenticated parameters, circuit/layout data and optional fixed-base tables. Recorded Vesta parameter derivation is **0.988 s M at 8,192**, **7.3 s M at 65,536**, and **31.8 s M at 262,144**. The selected 32,768-column setup is unmeasured. Load/cache these parameters; do not hide installation or process-restoration costs inside a “prepared” result. [Pixel Pasta results:9](../../../output/kagemusha-100x-20261108/pixel-pasta/RESULTS.md), [:41](../../../output/kagemusha-100x-20261108/pixel-pasta/RESULTS.md)
+One-time setup comprises authenticated parameters, circuit/layout data and optional fixed-base tables. Recorded Vesta parameter derivation is **0.988 s M at 8,192**, **7.3 s M at 65,536**, and **31.8 s M at 262,144**. The selected 32,768-column setup is unmeasured. Load/cache these parameters; do not hide installation or process-restoration costs inside a “prepared” result. [Pixel Pasta results:9](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-pixel-pasta-results-md), [:41](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-pixel-pasta-results-md)
 
 The source’s fitted model decomposes as follows. [main.rs:292](../src/main.rs)
 
@@ -225,7 +227,7 @@ For an illustrative accumulator with **\(2^{20}\) primary and \(2^{17}\) seconda
 - Reopening the witness vectors independently costs approximately **2.5 s D**, using the measured large full-width MSM rate; including that error vector gives approximately **2.8 s D**.
 - Those costs exclude relation evaluation, preparation, folding and persistence.
 
-The existing generic reopening approach therefore fails the Receive budget. [Pixel Pasta results:27](../../../output/kagemusha-100x-20261108/pixel-pasta/RESULTS.md), [decide.rs:35](../../../crates/iroha_fold/src/decide.rs)
+The existing generic reopening approach therefore fails the Receive budget. [Pixel Pasta results:27](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-pixel-pasta-results-md), [decide.rs:35](../../../crates/iroha_fold/src/decide.rs)
 
 With batched openings, two 8,192-length secret MSMs contribute approximately **0.065–0.073 s D from measured kernels**, plus dense field passes and terminal relation evaluation. A **0.60 s A complete local-decision gate** is worth testing. It is not an achieved result.
 

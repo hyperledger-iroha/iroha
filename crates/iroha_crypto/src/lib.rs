@@ -8,8 +8,10 @@ pub mod bfv_test_fixtures;
 mod bls_decode_cache;
 #[cfg(test)]
 mod captured_schema_tests;
+mod codec_refusal;
 mod confidential;
 mod consensus_signatures;
+pub use codec_refusal::LocalCodecRefusal;
 pub use consensus_signatures::{ConsensusContext, consensus_pop_prove, consensus_pop_verify};
 #[cfg(feature = "pqc")]
 pub use consensus_signatures::{consensus_sign_mldsa, consensus_verify_mldsa};
@@ -38,6 +40,7 @@ mod merkle_map;
 mod mldsa_batch;
 #[cfg(feature = "pqc")]
 mod mldsa_seed;
+pub use public_ip::is_public_ip;
 pub use soranet_pq::MlDsaSuite;
 /// CPU verification split by signer or, for one short message, by matrix rows.
 #[cfg(all(feature = "pqc", feature = "rayon"))]
@@ -52,6 +55,7 @@ mod multihash;
 pub mod native_commitment;
 /// Lane privacy commitment registry (NX-10).
 pub mod privacy;
+mod public_ip;
 mod public_key_text;
 /// RAM-LFE commitment and evaluation interfaces.
 pub mod ram_lfe;
@@ -147,6 +151,10 @@ pub use self::signature::bls::{
 /// (`specs/sumeragi_pq_finality.md` §4.2): deterministic FIPS 204 signing over the same
 /// allowlisted preimages as [`bls::consensus`], under the context `"sumeragi/consensus"`.
 pub use self::signature::mldsa_consensus;
+#[cfg(feature = "pqc")]
+/// ML-DSA-65 signatures of private-settlement committee members: deterministic FIPS 204
+/// signing over settlement purpose domains, under the context `"iroha/private-settlement"`.
+pub use self::signature::mldsa_settlement;
 pub use blake2;
 mod prepared_decode;
 pub use prepared_decode::{
@@ -197,7 +205,7 @@ pub use hash::*;
 pub use hybrid::{
     DerivedSecret as HybridDerivedSecret, HybridError, HybridKemCiphertext, HybridKeyPair,
     HybridPublicKey, HybridSecretKey, HybridSuite, decapsulate as hybrid_decapsulate,
-    encapsulate as hybrid_encapsulate,
+    encapsulate as hybrid_encapsulate, encapsulate_from_opening as hybrid_encapsulate_from_opening,
 };
 use iroha_primitives::const_vec::ConstVec;
 use iroha_schema::{Declaration, IntoSchema, MetaMap, Metadata, NamedFieldsMeta, TypeId};

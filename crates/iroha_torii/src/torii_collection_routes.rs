@@ -271,6 +271,7 @@ async fn execute_collection_on_route(
         response,
         ToriiProxyResponseFormatV1::Json,
         &mut budget,
+        None,
     )
     .await
     {

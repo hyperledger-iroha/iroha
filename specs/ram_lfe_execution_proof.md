@@ -187,9 +187,8 @@ when an SDK row no longer matches its file.
 | `RamLfeReceiptAttestation::Signed`, `RamLfeOutputOpening::verify_signature` | `crates/iroha_data_model/src/ram_lfe.rs` | Signed receipt types still exist. An opening is a signature by the policy's opening key. |
 | `sign_attestation_payload`, `validate_output_opening` | `crates/iroha_torii/src/identifier_resolution.rs` | The Torii runtime signer and the signature check of an opening. |
 | `PhoneRetailCanonicalityAttestationV1`, `phone_retail_attestor_public_key` | `crates/iroha_data_model/src/identifier.rs` | Phone canonicality is a signature by a pinned attestor. |
-| `ramLfeEncryptionUnavailable` | `IrohaSwift/Sources/IrohaSwift/ToriiClient.swift` | The Swift input-encryption helpers throw. The HTTP adapters for the routes exist. |
-| `RamLfeEncryptionUnavailableException` | `kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeEncryptionUnavailableException.kt` | The Kotlin input-encryption helpers throw. The HTTP adapters exist. |
-| `encryptInput`, `encryptedRequestFromInput` | `java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierPolicySummary.java` | The Java duplicate awaiting migration refuses with the same code. |
+| `ToriiRamLfeExecuteRequest`, `executeRamLfeProgram` | `IrohaSwift/Sources/IrohaSwift/ToriiClient.swift` | Swift carries owner-input requests and the HTTP adapters for the routes. It has no input-encryption helper. |
+| `RamLfeExecuteRequest::ownerInput` | `kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteRequest.kt` | Kotlin carries owner-input requests, and its HTTP client has the adapters for the routes. It has no input-encryption helper. |
 | `RamLfeEncryptionUnavailableError`, `encryptIdentifierInputForPolicy` | `javascript/iroha_js/src/toriiClient.js` | The JavaScript input-encryption helper throws before it reads its arguments. |
 | `encode_identifier_resolution_receipt_payload`, `verify_identifier_resolution_receipt` | `python/iroha_torii_client/identifier_receipts.py` | Python carries receipt encoding and signature verification only. It has no input-encryption helper. |
 | `ToriiRamLfeOutputOpening`, `ToriiIdentifierResolveRequest` | `csharp/src/Hyperledger.Iroha.Sdk/Torii/IdentifierResolveRequest.cs` | C# carries request and opening models only. It has no input-encryption helper. |
@@ -995,25 +994,32 @@ conditions 256 and zero with unequal branches 17 and 99. Each case executes
 coefficients, including off-stride zeros. A separate ignored N256 full cross-bank
 tape exercises canonical evaluation through target banks one and two and final
 projection, with independent all-bank phases at gates 127/128/255/256/318.
+
+The wave29 records below belong to the external `dist/zk-delivery-handoff/`
+bundle. Report filenames are relative to `reports/algorithm-resume-root-2026-10-29/`
+and audit paths are relative to `candidates/` within that bundle.
+
 Both first-gate drivers passed for both conditions in the captured wave29
 campaign. The complete N128 maximum-319, nonzero-cross-bank and 64 distinct ordered
-snapshot tapes passed ([record](../dist/zk-delivery-handoff/reports/algorithm-resume-root-2026-10-29/target-bank-full-r9-01.json),
-[log](../dist/zk-delivery-handoff/reports/algorithm-resume-root-2026-10-29/target-bank-full-r9-01.log)). The separate complete N256
-cross-bank tape also passed ([record](../dist/zk-delivery-handoff/reports/algorithm-resume-root-2026-10-29/target-bank-full-r9-d2-01.json),
-[log](../dist/zk-delivery-handoff/reports/algorithm-resume-root-2026-10-29/target-bank-full-r9-d2-01.log)). Each tape evaluation executes all
+snapshot tapes passed (`target-bank-full-r9-01.json`,
+`target-bank-full-r9-01.log`). The separate complete N256
+cross-bank tape also passed (`target-bank-full-r9-d2-01.json`,
+`target-bank-full-r9-d2-01.log`). Each tape evaluation executes all
 2,871 steps and 2,872 bootstraps through canonical evaluation, including
 independent all-bank phase checks at gates 127/128/255/256/318 and final
 ordered projection. These are unselected small-ring arithmetic diagnostics.
 
-The [wave29 component summary](../dist/zk-delivery-handoff/reports/algorithm-resume-root-2026-10-29/wave-29-native-summary.json)
+The wave29 component summary `wave-29-native-summary.json`
 (SHA-256 `f8f5ace9c16ca10071d80b8652343583d69b3154c3e6576d541b5d254bf3a5cc`) records all three complete bounded
 encrypted fixtures, 375 ordinary FHE tests (14 ignored), 275 RAM-LFE tests
 (10 ignored), both expanded first-gate drivers and the current 640-source
-N65536 public planner as passing. The [independent audit](../dist/zk-delivery-handoff/candidates/wave29-native-independent-audit-2026-10-31/manifest.json)
+N65536 public planner as passing. The independent audit
+`wave29-native-independent-audit-2026-10-31/manifest.json`
 binds every result to its captured source and Git controls. These are the
 test bytes before the subsequent test-only lint cleanup; their source pins
-remain unchanged. The separate [post-cleanup summary](../dist/zk-delivery-handoff/reports/algorithm-resume-root-2026-10-29/wave-29-post-cleanup-summary.json)
-and [audit](../dist/zk-delivery-handoff/candidates/wave29-post-test-cleanup-native-audit-2026-11-01/focused-current-complete.json)
+remain unchanged. The separate post-cleanup summary
+`wave-29-post-cleanup-summary.json` and audit
+`wave29-post-test-cleanup-native-audit-2026-11-01/focused-current-complete.json`
 record passing focused all-target strict Clippy, 376 ordinary FHE tests
 (15 ignored) and 275 RAM-LFE tests (10 ignored), with source/Git captures held.
 Its exact records and logs are `target-bank-clippy-05`, `target-bank-fhe-02`
@@ -1023,10 +1029,10 @@ maximum-tape receipts.
 
 The separate genuine N65536/F257/E3 q23 `ScalarSlots` diagnostic now passes
 honest key generation, encryption, bootstrap and one square/repeated-refresh
-cycle ([record](../dist/zk-delivery-handoff/reports/algorithm-resume-root-2026-10-29/scalar-fullsize-bootstrap-01.json),
-[log](../dist/zk-delivery-handoff/reports/algorithm-resume-root-2026-10-29/scalar-fullsize-bootstrap-01.log),
-[summary](../dist/zk-delivery-handoff/reports/algorithm-resume-root-2026-10-29/wave-29-fullsize-bootstrap-summary.json),
-[independent audit](../dist/zk-delivery-handoff/candidates/fullsize-scalar-native-independent-audit-2026-11-01/review.json)).
+cycle (`scalar-fullsize-bootstrap-01.json`,
+`scalar-fullsize-bootstrap-01.log`,
+`wave-29-fullsize-bootstrap-summary.json` and the independent audit
+`fullsize-scalar-native-independent-audit-2026-11-01/review.json`).
 Both bootstraps use the same closed scalar owner and shared preparation, with
 full dense homomorphic decryption and strict carry. At seven checkpoints,
 production inner-product words plus independent `BigInt` CRT check all 65,536

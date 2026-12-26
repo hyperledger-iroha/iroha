@@ -91,6 +91,17 @@ impl QuantityCommitmentJournal {
         self.entries.get(hash).map(|entry| &entry.commitment)
     }
 
+    /// Borrow live, covered rows in storage order. Indexed appends often keep
+    /// source order, but a merged run can place any key at the next position.
+    pub(super) fn covered_rows(
+        &self,
+    ) -> Option<impl Iterator<Item = (&Hash, &FastpqExecutionEffectCommitmentV1)>> {
+        if self.invalid || self.unsupported.is_some() {
+            return None;
+        }
+        Some(self.entries.iter().map(|(key, row)| (key, &row.commitment)))
+    }
+
     /// Apply exactly the pre-admitted child replacements after original World apply.
     /// No admission, allocation, serialization or payload clone occurs here.
     pub(super) fn apply(&mut self, mut pending: Self) {
@@ -323,6 +334,77 @@ mod tests {
                 dataspace_id: DataSpaceId::UNIVERSAL,
             },
         })
+    }
+
+    #[test]
+    fn covered_rows_preserve_physical_keys_and_require_live_coverage() {
+        let pool = AllocationBudget::new(4096 + 2 * size_of::<(Hash, Entry)>());
+        let mut keys = [Hash::new([1]), Hash::new([2])];
+        keys.sort_unstable_by(|a, b| b.cmp(a));
+        for invalid in [false, true] {
+            let mut journal = QuantityCommitmentJournal::default();
+            journal.plan_appends(128, &pool);
+            journal
+                .entries
+                .grow(QuantityArchiveMap::reserve(2, &pool).unwrap());
+            for hash in keys {
+                journal.entries.insert_reserved(
+                    hash,
+                    Entry {
+                        commitment: original(hash),
+                        baseline: None,
+                    },
+                );
+            }
+            {
+                let mut rows = journal.covered_rows().unwrap().peekable();
+                assert!(rows.next_if(|(key, _)| **key == keys[1]).is_none());
+                for hash in keys {
+                    let (key, value) = rows.next().unwrap();
+                    assert_eq!(*key, hash);
+                    assert_eq!(Some(value), journal.get(key));
+                    assert_eq!(value.count(), 0);
+                }
+                assert!(rows.next().is_none());
+            }
+            if invalid {
+                journal.invalidate();
+            } else {
+                journal.unsupported(CoverageGap::RawQuantityWrite);
+            }
+            assert!(journal.covered_rows().is_none());
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn census_rejects_a_changed_commitment_in_the_matching_physical_row() {
+        super::super::tests::with_sealed_quantity_source_census(|block, _, _, _| {
+            let archive = &mut block.fields.as_mut().unwrap().fastpq_quantity_candidate;
+            let super::super::source_census::QuantitySourceCensusState::Sealed(census) =
+                &archive.source_census
+            else {
+                panic!("the original census must be live");
+            };
+            let first = census.entries()[0].commitment;
+            let key = first.context().entry.entry_hash;
+            assert_eq!(
+                archive.commitments.covered_rows().unwrap().next(),
+                Some((&key, &first))
+            );
+            assert!(first.count() > 0);
+            // Keep the exact key and context but remove the live effect chain.
+            archive.commitments.entries.for_each_mut(|row| {
+                if row.commitment == first {
+                    row.commitment = FastpqExecutionEffectCommitmentV1::new(*first.context());
+                }
+            });
+            block.observe_quantity_block_journals();
+            assert_eq!(
+                block.fastpq_quantity_candidate.issue,
+                Some(QuantityCaptureIssue::InvalidFacts)
+            );
+        });
     }
 
     #[test]

@@ -92,6 +92,36 @@ macro_rules! impl_aos_decode_from_slice {
     };
 }
 pub(crate) use impl_aos_decode_from_slice;
+// An instruction box is an enum tag followed by one length-delimited variant payload.
+macro_rules! impl_box_decode_from_slice {
+    ($ty:ident { $($tag:literal => $variant:ident($variant_ty:ty)),+ $(,)? }) => {
+        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
+            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
+                let flags = $crate::isi::instruction_tuple_flags();
+                // A `u32` word in minor-0 layouts, a varint in the dense layout.
+                let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
+                let value = match tag {
+                    $($tag => Self::$variant($crate::isi::decode_aos_slice_field::<$variant_ty>(
+                        $crate::isi::read_aos_field(bytes, &mut offset, flags)?,
+                        flags,
+                    )?),)+
+                    _ => {
+                        return Err(norito::core::Error::Message(format!(
+                            concat!("invalid ", stringify!($ty), " tag {}"),
+                            tag
+                        )));
+                    }
+                };
+                if offset != bytes.len() {
+                    return Err(norito::core::Error::LengthMismatch);
+                }
+                norito::core::note_payload_access(bytes, offset);
+                Ok((value, offset))
+            }
+        }
+    };
+}
+pub(crate) use impl_box_decode_from_slice;
 
 /// Explicit threshold administration of independently founded child roots.
 pub mod child_runtime;
@@ -315,6 +345,15 @@ impl_direct_instruction_box!(crate::isi::asset_fi_context::AssertAssetFiTransfer
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::BindRetailIdentityV1);
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::RetailMonetaryMovementV1);
 impl_direct_instruction_box!(crate::isi::account_signing_key::SetAccountSigningKeyV1);
+impl_direct_instruction_box!(
+    crate::isi::kaigi_session::SetKaigiMediaKeyV1,
+    crate::isi::kaigi_session::SetKaigiTariffV1,
+    crate::isi::kaigi_session::FundKaigiUsageV1,
+    crate::isi::kaigi_session::ClaimKaigiUsageV1,
+    crate::isi::kaigi_session::RefundKaigiUsageV1,
+    crate::isi::kaigi_session::PruneKaigiV1,
+);
+impl_direct_instruction_box!(crate::isi::citizen_referendum::CreateCitizenReferendumV1);
 impl_direct_instruction_box!(
     crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
     crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
@@ -2456,6 +2495,7 @@ pub mod bond;
 pub mod bridge;
 /// Shared chain-level due-work maintenance.
 pub mod chain;
+pub mod citizen_referendum;
 /// Confidential registry management instructions.
 pub mod confidential;
 /// Content lane instructions.
@@ -2470,10 +2510,15 @@ pub mod escrow;
 pub mod escrow_control;
 /// Hidden-function-backed identifier policy instructions.
 pub mod identifier;
+pub mod installed_sccp;
+pub mod installed_settlement;
+pub mod installed_soracloud;
 /// KAGEMUSHA wallet ledger boundary.
 pub mod kagemusha_wallet;
 /// Kaigi collaboration instructions.
 pub mod kaigi;
+pub mod kaigi_session;
+pub mod layout_successors;
 /// Mint and burn instruction variants and helpers.
 pub mod mint_burn;
 /// Musubi package registry instructions.

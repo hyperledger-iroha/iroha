@@ -19,6 +19,8 @@
 //! loads the declared include/import closure within the entry file's parent directory; the build
 //! driver and CLI also accept an explicit source root. Declaration includes share their owner's
 //! scope, while imported modules expose only declarations marked `export`.
+// The typed program nests deeper than the default 128 when the compiler proves its phases `Send`.
+#![recursion_limit = "256"]
 mod abi_schema;
 pub mod ast;
 mod call_abi;

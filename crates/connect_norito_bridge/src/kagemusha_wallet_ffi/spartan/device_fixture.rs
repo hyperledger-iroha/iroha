@@ -112,6 +112,8 @@ fn process_threads() -> Option<u32> {
 #[cfg(target_vendor = "apple")]
 fn process_threads() -> Option<u32> {
     unsafe extern "C" {
+        /// The task port that `mach_task_self()` names in `<mach/mach_init.h>`.
+        static mach_task_self_: libc::mach_port_t;
         fn mach_port_deallocate(
             task: libc::mach_port_t,
             name: libc::mach_port_t,
@@ -141,7 +143,7 @@ fn process_threads() -> Option<u32> {
     }
     // SAFETY: the port names this process; task_threads writes both outputs.
     let mut threads = Threads {
-        task: unsafe { libc::mach_task_self() },
+        task: unsafe { mach_task_self_ },
         ports: std::ptr::null_mut(),
         count: 0,
     };

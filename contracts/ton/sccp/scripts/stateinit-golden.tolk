@@ -41,7 +41,7 @@ fun printCode(name: string, key: string) {
 
 fun emitVector(
     label: string,
-    globalId: int,
+    profileTag: int,
     revision: int,
     maxSupply: int,
     generation: int,
@@ -62,7 +62,7 @@ fun emitVector(
         untilMs,
     };
     val config: MinterConfig = {
-        globalId,
+        profileTag,
         tairaNetworkId: VEC_NETWORK_ID,
         consensusInstance: VEC_CONSENSUS_INSTANCE,
         routeRevision: revision,
@@ -111,7 +111,7 @@ fun emitVector(
     val stateInitHash = StateInit.calcHashCodeData(code, data);
     val deployment: AutoDeployAddress = { workchain: BASECHAIN, stateInit: { code, data } };
     val (workchain, accountId) = deployment.calculateAddress().getWorkchainAndHash();
-    println("sccp-stateinit {} global_id={}", label, globalId);
+    println("sccp-stateinit {} profile_tag={}", label, profileTag);
     println("sccp-stateinit {} committee_root={:064x}", label, root);
     println("sccp-stateinit {} pin_hash={:064x}", label, pin.toCell().hash());
     println("sccp-stateinit {} config_hash={:064x}", label, config.toCell().hash());
@@ -157,7 +157,7 @@ fun main() {
     printCode("SccpConsumedBucket", "bucket");
     emitVector(
         "n4",
-        SCCP_TON_MAINNET_GLOBAL_ID,
+        SCCP_TAG_TON_MAINNET,
         1,
         1000000000000000000,
         7,
@@ -167,7 +167,7 @@ fun main() {
     );
     emitVector(
         "n31",
-        SCCP_TON_MAINNET_GLOBAL_ID,
+        SCCP_TAG_TON_MAINNET,
         2,
         0xffffffffffffffffffffffff,
         12,
@@ -175,10 +175,20 @@ fun main() {
         1801209600000,
         committeeKeys(vecCommitteeN31()),
     );
-    // the same deployment as `n4` on the other TON profile
+    // the same deployment as `n4` on the other TON profiles
     emitVector(
         "n4_testnet",
-        SCCP_TON_TESTNET_GLOBAL_ID,
+        SCCP_TAG_TON_TESTNET,
+        1,
+        1000000000000000000,
+        7,
+        7000,
+        1791209600000,
+        committeeKeys(vecCommitteeN4()),
+    );
+    emitVector(
+        "n4_testnet_kusd",
+        SCCP_TAG_TON_TESTNET_KUSD,
         1,
         1000000000000000000,
         7,

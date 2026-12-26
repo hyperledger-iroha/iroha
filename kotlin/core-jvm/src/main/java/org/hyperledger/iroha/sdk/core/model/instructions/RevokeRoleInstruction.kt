@@ -52,15 +52,9 @@ class RevokeRoleInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RevokeRoleInstruction {
-            val dest = require(arguments, "destination")
-            val role = require(arguments, "role")
+            val dest = arguments.requiredArgument("destination")
+            val role = arguments.requiredArgument("role")
             return RevokeRoleInstruction(dest, role, LinkedHashMap(arguments))
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun requireNotBlank(value: String?, name: String): String {

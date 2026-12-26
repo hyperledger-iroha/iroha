@@ -394,20 +394,20 @@ pub fn controls_page(
 // Light clients
 // ---------------------------------------------------------------------------------------------
 
-/// The last source time the newest profile version of `network` the running release compiles
-/// verifies. The chain verifies under the version active at its height
+/// The last source time the newest profile version of `network`'s source chain that the running
+/// release compiles verifies. The chain verifies under the version active at its height
 /// ([`super::light_client_profiles`]), which may be older until the Parliament activates the
 /// newer one (§4.13.2).
 #[must_use]
 pub fn compiled_supported_until_ms(network: SccpNetworkV1) -> Option<u64> {
-    SccpChainProfilesV1::latest().supported_until_ms(network)
+    SccpChainProfilesV1::latest().supported_until_ms(network.source_chain())
 }
 
 /// The newest compiled source-chain profiles of the running release, in network order
 /// (`GET /v1/sccp/capabilities`).
 #[must_use]
 pub fn compiled_profiles() -> Vec<SccpChainProfileViewV1> {
-    iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1
+    iroha_data_model::sccp::registry::SCCP_SOURCE_CHAINS_V1
         .into_iter()
         .map(|network| SccpChainProfileViewV1 {
             network,

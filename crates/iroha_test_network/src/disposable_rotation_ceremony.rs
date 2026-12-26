@@ -110,6 +110,8 @@ pub struct DisposablePreparedBeaconCustody {
     pub catalog_path: PathBuf,
     /// Native signed-context preparation receipt.
     pub receipt_path: PathBuf,
+    /// Public seat admission command emitted by the custody import, in Norito JSON.
+    pub admission_path: PathBuf,
     _owner_root: Arc<TempDir>,
 }
 
@@ -155,6 +157,8 @@ pub struct DisposableRotationDkgOutput {
     pub public_bundle_path: PathBuf,
     /// Native exact-incumbent-quorum finalization instructions, encoded as Norito JSON.
     pub finalization_instruction_path: PathBuf,
+    /// Public committee credentials command emitted alongside the finalization instruction.
+    pub credentials_path: PathBuf,
     _controller_root: Arc<TempDir>,
 }
 
@@ -1713,6 +1717,7 @@ pub async fn prepare_disposable_pending_custody(
         credential_path: output.join(GLOBAL_BEACON_CREDENTIAL_FILE),
         catalog_path: output.join("runtime-provider-catalog.norito"),
         receipt_path: output.join("pending-beacon-custody.json"),
+        admission_path: output.join("admit-seat.json"),
         _owner_root: root,
     })
 }
@@ -2386,6 +2391,7 @@ where
         signatures.push(signature);
     }
     let finalization_instruction_path = controller.path().join("rotation-finalization.json");
+    let credentials_path = controller.path().join("prepare-credentials.json");
     let mut finalize_args = vec![
         "beacon-bootstrap".to_owned(),
         "--credential-max-memory-bytes".to_owned(),
@@ -2405,6 +2411,8 @@ where
     finalize_args.extend([
         "--output".to_owned(),
         finalization_instruction_path.display().to_string(),
+        "--credentials-output".to_owned(),
+        credentials_path.display().to_string(),
     ]);
     run_genesis_public_command(
         &binary,
@@ -2417,6 +2425,7 @@ where
         seats: outputs,
         public_bundle_path,
         finalization_instruction_path,
+        credentials_path,
         _controller_root: controller,
     })
 }

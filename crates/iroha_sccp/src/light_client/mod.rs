@@ -363,7 +363,9 @@ fn ensure_supported(network: SccpNetworkV1) -> Result<(), SccpLcError> {
         | SccpNetworkV1::BscMainnet
         | SccpNetworkV1::TonMainnet
         | SccpNetworkV1::TonTestnet => Ok(()),
-        SccpNetworkV1::SoraTaira => Err(SccpLcError::UnsupportedNetwork(network)),
+        SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
+            Err(SccpLcError::UnsupportedNetwork(network))
+        }
     }
 }
 
@@ -675,6 +677,10 @@ pub fn verify_proof<V: SccpLcStateView + ?Sized>(
 /// Verify a source proof against stored data (§4.10, §4.12, §4.16) and return the normalized
 /// source event and the checkpoints (origin `Proof`) to record.
 ///
+/// `route` is the profile whose route the event belongs to. Its light client, chain profile and
+/// proof frame are those of its source chain ([`SccpNetworkV1::source_chain`]); a transfer event
+/// must carry a payload of `route` itself.
+///
 /// The caller checks the event kind, the emitter against the revision's deployment and the
 /// event fields against the payload.
 ///
@@ -684,10 +690,11 @@ pub fn verify_proof<V: SccpLcStateView + ?Sized>(
 pub fn verify_proof_with_profiles<V: SccpLcStateView + ?Sized>(
     profiles: &SccpChainProfilesV1,
     view: &V,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     proof: &SccpSourceProofBytesV1,
     taira_now_ms: u64,
 ) -> Result<SccpVerifiedProofV1, SccpLcError> {
+    let network = route.source_chain();
     ensure_supported(network)?;
     let light_client = usable_light_client(view, network)?;
     check_frame_len(
@@ -713,6 +720,7 @@ pub fn verify_proof_with_profiles<V: SccpLcStateView + ?Sized>(
                 .ton_for(network)
                 .ok_or(SccpLcError::UnsupportedNetwork(network))?,
             view,
+            route,
             &proof,
             taira_now_ms,
         ),
@@ -965,7 +973,9 @@ fn signing_deadline<'a>(
                 memory,
             )
         }
-        SccpNetworkV1::SoraTaira => Err(SccpLcError::UnsupportedNetwork(network).into()),
+        SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
+            Err(SccpLcError::UnsupportedNetwork(network).into())
+        }
     }
 }
 
@@ -1045,15 +1055,16 @@ pub fn advance_work(
     .with_frame_bytes(advance.len()))
 }
 
-/// Work estimate of a source event proof, from its frame alone.
+/// Work estimate of a source event proof of `route`, from its frame alone.
 ///
 /// # Errors
 ///
 /// Returns a frame error for an undecodable proof.
 pub fn proof_work(
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     proof: &SccpSourceProofBytesV1,
 ) -> Result<SccpVerifierWorkV1, SccpLcError> {
+    let network = route.source_chain();
     ensure_supported(network)?;
     let decoded = SccpSourceProofV1::from_frame(proof.as_bytes())?;
     decoded.expect_network(network)?;

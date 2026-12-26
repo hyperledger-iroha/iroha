@@ -276,7 +276,15 @@ async function main() {
   assert(expiringChallenge.status === 200, "expiring challenge should be issued");
   const snapshot = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
   const challengeKey = `/state/auth/challenges/${expiringChallenge.body.challenge_id}`;
-  snapshot.records[challengeKey].expires_at_unix_ms = Date.now() - 1;
+  // Use the issuing replica's own time. A 1 ms offset from this process can
+  // still be in the future on Windows, making the signature check run first.
+  const expiringRecord = snapshot.records[challengeKey];
+  assert(
+    Number.isSafeInteger(expiringRecord.issued_at_unix_ms) &&
+      expiringRecord.issued_at_unix_ms === expiringChallenge.body.issued_at_unix_ms,
+    "stored challenge must match the issuing replica's timestamp"
+  );
+  expiringRecord.expires_at_unix_ms = expiringRecord.issued_at_unix_ms;
   fs.writeFileSync(STATE_FILE, JSON.stringify(snapshot));
   const expiringSignature = crypto
     .sign(null, Buffer.from(expiringChallenge.body.message, "utf8"), privateKey)

@@ -126,3 +126,31 @@ fn detached_approval_directory_and_publication_are_exclusive() {
     assert!(!accepts("commission-approve", 5));
     assert!(accepts("commission-source", 1));
 }
+
+#[test]
+fn authorization_actions_have_no_inline_signers_or_optional_source() {
+    for (action, count) in [
+        ("commission-author-request", 2),
+        ("commission-author-verify", 3),
+        ("commission-runtime-request", 3),
+        ("commission-runtime-assemble", 4),
+        ("commission-request", 5),
+        ("commission-approve", 6),
+    ] {
+        for len in 0..=8 {
+            assert_eq!(accepts(action, len), len == count);
+        }
+    }
+    assert!(!accepts("commission-runtime-sign", 4));
+    assert!(!accepts("commission-author-sign", 3));
+}
+
+#[test]
+fn a_foreign_cut_cannot_obtain_a_runtime_request_even_with_four_validators() {
+    let (review, _) = example();
+    let donor = &review.source;
+    let error = authorization::runtime(donor, "{}", &donor.committee, &[], Path::new("."))
+        .err()
+        .expect("wrong boundary");
+    assert!(error.to_string().contains("electorate"));
+}

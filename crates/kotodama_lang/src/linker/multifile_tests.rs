@@ -1166,14 +1166,101 @@ fn linked_specifications_stay_effect_free_and_acyclic() {
     );
 }
 #[test]
-fn a_prove_statement_is_ambiguous_beside_an_included_prove_function() {
-    let ambiguous = codes(project(
-        r#"seiyaku App { include "part.ko"; view fn run() authorize(anyone) -> int { prove(true); 1 } }"#,
-        &[("part.ko", "fn prove(bool a) {}")],
-    ));
+fn prove_is_reserved_even_without_a_proof_statement() {
+    for request in [
+        project("seiyaku App { fn prove(bool a) {} }", &[]),
+        project(
+            "seiyaku App { fn run() { prove(false); } fn prove(bool a) {} }",
+            &[],
+        ),
+        project(
+            r#"seiyaku App { include "part.ko"; view fn run() authorize(anyone) -> int { prove(true); 1 } }"#,
+            &[("part.ko", "fn prove(bool a) {}")],
+        ),
+        project(
+            r#"seiyaku App { import "lib.ko" as lib; fn run() { prove(true); } }"#,
+            &[("lib.ko", "module Lib { export fn prove(bool a) {} }")],
+        ),
+        project("seiyaku App { view fn prove() authorize(anyone) {} }", &[]),
+        project("seiyaku App { struct prove { int n } }", &[]),
+        project("seiyaku App { fn run() { let prove = true; } }", &[]),
+    ] {
+        let diagnostics = codes(request);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|code| code == "E_RESERVED_DECLARATION"),
+            "{diagnostics:?}"
+        );
+    }
+    assert!(is_reserved_import_alias("prove"));
+}
+
+#[test]
+fn linking_checks_calls_in_the_public_requires_error_expression() {
+    let root = r#"seiyaku App {
+        import "lib.ko" as lib;
+        error enum E { Bad = 1 }
+        kotoage fn run(AccountId a, AssetDefinitionId d) authorize(anyone)
+            requires(true, if lib::select(a, d) { E::Bad } else { E::Bad })
+        {}
+    }"#;
+    let library = "module Lib { export fn select(AccountId a, AssetDefinitionId d) -> bool { ledger::asset::mint(account: a, asset_definition: d, amount: 1); true } }";
+    let diagnostics = codes(project(root, &[("lib.ko", library)]));
     assert!(
-        ambiguous.iter().any(|code| code == "E_SPEC_POSITION"),
-        "{ambiguous:?}"
+        diagnostics.iter().any(|code| code == "E_SPEC_IMPURE"),
+        "{diagnostics:?}"
+    );
+    let pure = "module Lib { export fn select(AccountId a, AssetDefinitionId d) -> bool { true } }";
+    let program = link(project(root, &[("lib.ko", pure)]));
+    let names = program
+        .items
+        .iter()
+        .map(|TypedItem::Function(f)| f.name.as_str())
+        .collect::<HashSet<_>>();
+    let error = program
+        .items
+        .iter()
+        .find_map(|TypedItem::Function(f)| f.spec.requires.first()?.error.as_ref())
+        .expect("entry error");
+    let mut resolved = false;
+    crate::semantic::visit_expressions(error, &mut |expr| {
+        if let ExprKind::Call { target, .. } = expr.kind()
+            && let Some(name) = target.user_name()
+        {
+            assert!(names.contains(name));
+            resolved = true;
+        }
+    });
+    assert!(resolved);
+}
+
+#[test]
+fn public_requires_cannot_reach_an_imported_view_through_a_helper() {
+    let mut request = project(
+        r#"seiyaku App {
+            import seiyaku "./pool.to" as Pool;
+            error enum E { Bad = 1 }
+            fn ready(bytes address) -> bool {
+                let pool = Pool::at(address: address);
+                pool.quote() > 0
+            }
+            kotoage fn run(bytes address) authorize(anyone)
+                requires(ready(address), E::Bad)
+            {}
+        }"#,
+        &[],
+    );
+    request.artifacts.push(SourceContractArtifact {
+        source_name: "pool.to".into(),
+        artifact: crate::compiler::Compiler::new()
+            .compile_source("seiyaku Pool { view fn quote() authorize(anyone) -> int { 7 } }")
+            .unwrap(),
+    });
+    let diagnostics = codes(request);
+    assert!(
+        diagnostics.iter().any(|code| code == "E_SPEC_IMPURE"),
+        "{diagnostics:?}"
     );
 }
 #[test]
@@ -1199,4 +1286,71 @@ fn a_clause_never_changes_an_exported_interface() {
             .collect::<Vec<_>>()
     };
     assert_eq!(interface(plain), interface(specified));
+}
+
+#[test]
+fn declared_effects_include_helpers_across_module_boundaries() {
+    let source = r#"seiyaku App {
+        import "payments.ko" as payments;
+        #[effects(ledger)] kotoage fn run(AccountId who, AssetDefinitionId asset) authorize(anyone) {
+            payments::reward(who, asset);
+        }
+    }"#;
+    let payments = r#"module Payments {
+        import "library.ko" as library;
+        #[effects(ledger)] export fn reward(AccountId _ who, AssetDefinitionId _ asset) {
+            library::credit(who, asset);
+        }
+    }"#;
+    let library = r#"module Library {
+        export fn credit(AccountId _ who, AssetDefinitionId _ asset) {
+            ledger::asset::mint(account: who, asset_definition: asset, amount: 1);
+        }
+    }"#;
+    let request = |app: &str, payments: &str| {
+        project(app, &[("payments.ko", payments), ("library.ko", library)])
+    };
+    link(request(source, payments));
+    for invalid in [
+        request(&source.replace("effects(ledger)", "effects()"), payments),
+        request(
+            source,
+            &payments.replace("effects(ledger)", "effects(state)"),
+        ),
+    ] {
+        let diagnostics = codes(invalid);
+        assert!(
+            diagnostics.iter().any(|code| code == "K2004"),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn declared_effects_include_external_views_even_when_invoked_in_helpers() {
+    let source = r#"seiyaku App {
+        import seiyaku "./pool.to" as Pool;
+        fn read(bytes address) -> int {
+            let pool = Pool::at(address: address);
+            pool.quote()
+        }
+        #[effects(call)] view fn run(bytes address) authorize(anyone) -> int { read(address) }
+    }"#;
+    let artifact = crate::compiler::Compiler::new()
+        .compile_source("seiyaku Pool { view fn quote() authorize(anyone) -> int { 7 } }")
+        .unwrap();
+    let request = |source: &str| {
+        let mut request = project(source, &[]);
+        request.artifacts.push(SourceContractArtifact {
+            source_name: "pool.to".into(),
+            artifact: artifact.clone(),
+        });
+        request
+    };
+    link(request(source));
+    assert!(
+        codes(request(&source.replace("effects(call)", "effects(host)")))
+            .iter()
+            .any(|code| code == "K2004")
+    );
 }

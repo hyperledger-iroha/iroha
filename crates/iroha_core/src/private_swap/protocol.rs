@@ -11,12 +11,12 @@
 //! [`PrivateSwapProofSystemV1`], whose linked implementation is the APX1 STARK
 //! of `iroha_core_privacy` ([`Apx1PrivateSwapProofSystemV1`]).
 
-use iroha_crypto::{Algorithm, KeyPair, Signature};
+use iroha_crypto::KeyPair;
 use iroha_data_model::nexus::{
-    LedgerSwapStatementV1, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1,
-    PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1, PRIVATE_SWAP_MAX_PROOF_BYTES_V1, PricedPhaseBodyV1,
-    PricedPhaseCertificateV1, PricedPhaseVoteV1, PricedPrepareBarrierV1,
-    PrivateSettlementCommitteeAuthorityV1, PrivateSettlementPhaseV1, SwapAssetBindingV1,
+    LedgerSwapStatementV1, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1, PRIVATE_SWAP_MAX_PROOF_BYTES_V1,
+    PricedPhaseBodyV1, PricedPhaseCertificateV1, PricedPhaseVoteV1, PricedPrepareBarrierV1,
+    PrivateSettlementCommitteeAuthorityV1, PrivateSettlementMemberSignatureV1,
+    PrivateSettlementPhaseV1, PrivateSettlementQuorumSignatureV1, SwapAssetBindingV1,
     SwapPoolConfigV1, SwapRuleV1, SwapSlotV1, SwapStatementDigestV1,
     validate_private_settlement_authority_cryptography_v1,
 };
@@ -322,30 +322,28 @@ pub fn verify_private_swap_proof_v1<P: PrivateSwapProofSystemV1>(
     proof_system.statement_digest(&resolved)
 }
 
-/// Produce one purpose-separated BLS vote over a priced phase body.
+/// Produce one purpose-separated vote over a priced phase body in the signer
+/// key's committee suite.
 ///
 /// The caller has already checked everything the body certifies.
 ///
 /// # Errors
 ///
-/// Returns [`PricedProtocolErrorV1::Vote`] when the key is not BLS-normal or
-/// signing fails.
+/// Returns [`PricedProtocolErrorV1::Vote`] when the key is neither BLS-normal
+/// nor ML-DSA-65, or signing fails.
 pub fn sign_priced_phase_vote_v1(
     body: PricedPhaseBodyV1,
     signer: &KeyPair,
 ) -> Result<PricedPhaseVoteV1, PricedProtocolErrorV1> {
-    if signer.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal) {
-        return Err(PricedProtocolErrorV1::Vote);
-    }
     let preimage = body
         .signature_preimage()
         .map_err(|_| PricedProtocolErrorV1::CanonicalEncoding)?;
-    let signature = Signature::try_new(signer.private_key(), &preimage)
+    let signature = PrivateSettlementMemberSignatureV1::sign(signer, &preimage)
         .map_err(|_| PricedProtocolErrorV1::Vote)?;
     Ok(PricedPhaseVoteV1 {
         body,
         signer: PeerId::from(signer.public_key().clone()),
-        signature: signature.payload().to_vec(),
+        signature,
     })
 }
 
@@ -362,6 +360,56 @@ fn check_authority_binding_v1(
         return Err(PricedProtocolErrorV1::Binding);
     }
     Ok(())
+}
+
+/// Verify one member's priced phase vote before a collector counts it.
+///
+/// `expected` is the one body the sponsor asked this committee to certify, derived from the
+/// sponsor's own request: [`iroha_data_model::nexus::priced_phase_body_v1`] for Prepare and
+/// [`PricedPrepareBarrierV1::expected_phase_body`] for Commit. The vote must carry exactly
+/// that body. A member's genuine vote for another bundle, leg or phase on the same committee
+/// is refused. `expected` must name `authority` (route and authority digest), and the vote
+/// must carry the signature of the roster member at `index` over the body in the roster's
+/// suite, BLS-normal or ML-DSA-65.
+///
+/// [`aggregate_priced_phase_votes_v1`] makes the same checks, so votes of three different
+/// members that verify against one `expected` body form a certificate.
+///
+/// # Errors
+///
+/// [`PricedProtocolErrorV1::Authority`] or [`PricedProtocolErrorV1::Binding`] for the roster
+/// or a different body, otherwise [`PricedProtocolErrorV1::Vote`].
+pub fn verify_priced_phase_vote_v1(
+    vote: &PricedPhaseVoteV1,
+    authority: &PrivateSettlementCommitteeAuthorityV1,
+    index: usize,
+    expected: &PricedPhaseBodyV1,
+) -> Result<(), PricedProtocolErrorV1> {
+    if vote.body != *expected {
+        return Err(PricedProtocolErrorV1::Binding);
+    }
+    check_authority_binding_v1(expected, authority)?;
+    let preimage = expected
+        .signature_preimage()
+        .map_err(|_| PricedProtocolErrorV1::CanonicalEncoding)?;
+    if verify_vote_signature_v1(vote, authority, &preimage)? != index {
+        return Err(PricedProtocolErrorV1::Vote);
+    }
+    Ok(())
+}
+
+// Shape and member signature of one vote whose body the caller has bound; the signer's
+// roster index.
+fn verify_vote_signature_v1(
+    vote: &PricedPhaseVoteV1,
+    authority: &PrivateSettlementCommitteeAuthorityV1,
+    preimage: &[u8],
+) -> Result<usize, PricedProtocolErrorV1> {
+    vote.validate_shape()
+        .map_err(|_| PricedProtocolErrorV1::Vote)?;
+    authority
+        .verify_member_signature(&vote.signer, &vote.signature, preimage)
+        .map_err(|_| PricedProtocolErrorV1::Vote)
 }
 
 /// Aggregate exactly three valid votes into a priced phase certificate.
@@ -382,39 +430,25 @@ pub fn aggregate_priced_phase_votes_v1(
     let preimage = body
         .signature_preimage()
         .map_err(|_| PricedProtocolErrorV1::CanonicalEncoding)?;
-    let mut indexed = std::collections::BTreeMap::<usize, &[u8]>::new();
+    let mut indexed =
+        std::collections::BTreeMap::<usize, PrivateSettlementMemberSignatureV1>::new();
     for vote in votes {
-        if vote.validate_shape().is_err() || vote.body != body {
+        if vote.body != body {
             return Err(PricedProtocolErrorV1::Vote);
         }
-        let index = authority
-            .validators
-            .iter()
-            .position(|validator| validator == &vote.signer)
-            .ok_or(PricedProtocolErrorV1::Vote)?;
-        Signature::try_from_bytes(&vote.signature)
-            .map_err(|_| PricedProtocolErrorV1::Vote)?
-            .verify(vote.signer.public_key(), &preimage)
-            .map_err(|_| PricedProtocolErrorV1::Vote)?;
-        if indexed.insert(index, vote.signature.as_slice()).is_some() {
+        let index = verify_vote_signature_v1(vote, authority, &preimage)?;
+        if indexed.insert(index, vote.signature.clone()).is_some() {
             return Err(PricedProtocolErrorV1::Vote);
         }
     }
-    let mut signers_bitmap = 0_u8;
-    let signatures = indexed
-        .into_iter()
-        .map(|(index, signature)| {
-            signers_bitmap |= 1_u8 << index;
-            signature
-        })
-        .collect::<Vec<_>>();
-    let aggregate_signature = iroha_crypto::bls_normal_aggregate_signatures(&signatures)
-        .map_err(|_| PricedProtocolErrorV1::Vote)?;
+    let (signers_bitmap, quorum_signature) =
+        PrivateSettlementQuorumSignatureV1::from_indexed_members(&indexed)
+            .map_err(|_| PricedProtocolErrorV1::Vote)?;
     let certificate = PricedPhaseCertificateV1 {
         authority_catalog_index: body.leg_ordinal,
         body,
         signers_bitmap,
-        aggregate_signature,
+        quorum_signature,
     };
     verify_priced_phase_certificate_v1(&certificate, authority)?;
     Ok(certificate)
@@ -422,10 +456,11 @@ pub fn aggregate_priced_phase_votes_v1(
 
 /// Verify one exact-three-of-four priced phase certificate.
 ///
-/// Checks the certificate shape, the authority's roster cryptography and
-/// proofs of possession, the body's route and authority digest, and the BLS
-/// aggregate over the body's purpose-separated preimage. Whether the body is
-/// the expected one for a registration is the caller's check.
+/// Checks the certificate shape, the authority's roster cryptography (one
+/// suite; BLS proofs of possession), the body's route and authority digest,
+/// and the quorum signature over the body's purpose-separated preimage in the
+/// roster's suite. Whether the body is the expected one for a registration is
+/// the caller's check.
 ///
 /// # Errors
 ///
@@ -438,38 +473,21 @@ pub fn verify_priced_phase_certificate_v1(
         .validate_shape()
         .map_err(|_| PricedProtocolErrorV1::Certificate)?;
     check_authority_binding_v1(&certificate.body, authority)?;
-    let quorum = usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1);
-    let mut signer_keys = Vec::with_capacity(quorum);
-    let mut signer_pops = Vec::with_capacity(quorum);
-    for index in 0..PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1 {
-        if certificate.signers_bitmap & (1_u8 << index) == 0 {
-            continue;
-        }
-        let validator = authority
-            .validators
-            .get(index)
-            .ok_or(PricedProtocolErrorV1::Certificate)?;
-        let pop = authority
-            .validator_pops
-            .get(index)
-            .ok_or(PricedProtocolErrorV1::Certificate)?;
-        signer_keys.push(validator.public_key());
-        signer_pops.push(pop.as_slice());
-    }
-    if signer_keys.len() != quorum {
+    if certificate.signers_bitmap.count_ones() != u32::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
+    {
         return Err(PricedProtocolErrorV1::Quorum);
     }
     let preimage = certificate
         .body
         .signature_preimage()
         .map_err(|_| PricedProtocolErrorV1::CanonicalEncoding)?;
-    iroha_crypto::bls_normal_verify_preaggregated_same_message(
-        &preimage,
-        &certificate.aggregate_signature,
-        &signer_keys,
-        &signer_pops,
-    )
-    .map_err(|_| PricedProtocolErrorV1::Certificate)
+    authority
+        .verify_quorum_signature(
+            &certificate.quorum_signature,
+            certificate.signers_bitmap,
+            &preimage,
+        )
+        .map_err(|_| PricedProtocolErrorV1::Certificate)
 }
 
 /// Verify a complete priced Prepare barrier: structure and both Prepare QCs.

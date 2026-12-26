@@ -520,8 +520,11 @@ fn down_reconciles_terminal_eof_only_after_the_admitted_owner_releases() {
             .write_atomic(STATUS, &encode(&terminal).unwrap(), PublishMode::Replace)
             .unwrap();
         drop(connection);
-        after_eof.recv_timeout(Duration::from_secs(10)).unwrap();
+        // On Windows the listener owns the completion runtime for the accepted
+        // pipe. Close it before waiting for EOF, keeping runtime.lock held until
+        // the observer confirms it is waiting for this exact owner.
         drop(listener);
+        after_eof.recv_timeout(Duration::from_secs(10)).unwrap();
         drop(runtime);
     });
     let result = store.down("local");

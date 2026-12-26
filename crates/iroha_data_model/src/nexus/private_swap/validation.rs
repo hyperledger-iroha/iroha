@@ -1,6 +1,6 @@
 //! Structural validation of priced private-settlement records.
 //!
-//! Everything here is signature-free and state-free: core verifies aggregate
+//! Everything here is signature-free and state-free: core verifies quorum
 //! signatures against the pinned authorities and checks every record against
 //! committed World state. A record that passes these checks repeats each
 //! field consistently with its source inside the same record.
@@ -376,6 +376,7 @@ impl PricedPrepareBarrierV1 {
             certificate.validate_shape().map_err(|_| invalid)?;
             if certificate.body
                 != self.expected_phase_body(index, PrivateSettlementPhaseV1::Prepare)?
+                || self.authorities.leg_suite(index) != Some(certificate.quorum_signature.suite())
             {
                 return Err(invalid);
             }
@@ -391,8 +392,9 @@ impl PricedPrepareBarrierV1 {
 
     /// Validate a Commit certificate's shape and body for this barrier.
     ///
-    /// Returns the leg ordinal the certificate belongs to. The aggregate
-    /// signature is verified separately against the pinned authority.
+    /// Returns the leg ordinal the certificate belongs to. Its quorum
+    /// signature must be in the leg roster's suite; the signature itself is
+    /// verified separately against the pinned authority.
     ///
     /// # Errors
     ///
@@ -408,7 +410,10 @@ impl PricedPrepareBarrierV1 {
         let expected = self
             .expected_phase_body(usize::from(ordinal), PrivateSettlementPhaseV1::Commit)
             .map_err(|_| invalid)?;
-        if certificate.body != expected {
+        if certificate.body != expected
+            || self.authorities.leg_suite(usize::from(ordinal))
+                != Some(certificate.quorum_signature.suite())
+        {
             return Err(invalid);
         }
         Ok(ordinal)

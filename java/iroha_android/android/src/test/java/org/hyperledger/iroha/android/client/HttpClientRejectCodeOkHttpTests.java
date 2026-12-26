@@ -12,9 +12,8 @@ import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
-import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.android.testing.TestAccountIds;
 import org.junit.Test;
 
 /** Android/OkHttp regression to ensure reject headers propagate through the transport stack. */
@@ -65,7 +64,7 @@ public final class HttpClientRejectCodeOkHttpTests {
                     java.util.Collections.emptyList(), 1L))
             .setNetworkId(
                 org.hyperledger.iroha.android.testing.TestNetworkIds.fromSeed(seed & 0xffL))
-            .setAuthority("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
+            .setAuthority(TestAccountIds.ed25519Authority(0x51))
             .setCreationTimeMs(1_700_000_000_000L + (seed & 0xFF))
             .setInstructionBytes(new byte[] {seed, (byte) (seed + 1)})
             .setTimeToLiveMs(5_000L)
@@ -82,11 +81,10 @@ public final class HttpClientRejectCodeOkHttpTests {
       throw new IllegalStateException("Failed to encode transaction payload", ex);
     }
     final byte[] signature = new byte[64];
-    final byte[] publicKey = new byte[32];
     return new SignedTransaction(
         encoded,
         signature,
-        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        TestAccountIds.ed25519Witness(0x51),
         codec.schemaName());
   }
 }

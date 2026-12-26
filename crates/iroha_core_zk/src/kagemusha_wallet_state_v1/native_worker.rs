@@ -285,24 +285,11 @@ impl NativeFoldWorkerV1 {
                     .collect::<Result<Vec<_>, Error>>()?
             };
         }
-        // Position is included below because each native family has its own typed
-        // A/W enum. Descriptor/key and source-verified carrier remain mandatory.
+        // The position is hashed below because the native layouts differ in type and
+        // only the staged ones name an A/W role. Descriptor, key and source-verified
+        // carrier remain mandatory.
         let mut result = match proof(self.sources.route(route))?.owner() {
-            QualifiedOperationOwnerV1::Bootstrap(owner) => {
-                proof(owner.prover().checkpoint_layouts())?
-                    .iter()
-                    .enumerate()
-                    .map(|(stage, entry)| {
-                        layout(
-                            entry.descriptor_digest(),
-                            entry.verifying_key_digest(),
-                            2,
-                            u32::try_from(stage).map_err(|_| Error::Proof("stage count"))?,
-                            entry.payload_bytes(),
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            }
+            QualifiedOperationOwnerV1::Bootstrap(owner) => layouts!(owner.prover()),
             QualifiedOperationOwnerV1::Load(owner) => layouts!(owner),
             QualifiedOperationOwnerV1::Send(owner) => layouts!(owner),
             QualifiedOperationOwnerV1::Receive(owner) => layouts!(owner),
@@ -389,50 +376,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_native_checkpoint_family_keeps_original_refusal_and_semantic_verdicts() {
+    fn a_native_checkpoint_keeps_its_original_refusal_and_semantic_verdicts() {
+        use iroha_kagemusha_proof::a_relation::native::Error as Native;
+
         let bytes = norito::encode_canonical(&vec![7u8; 128]).unwrap();
         let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
-        macro_rules! check {
-            ($ty:ty) => {{
-                let captured = norito::with_decode_limits_scope(limits, || {
-                    norito::decode_canonical_for_admission::<Vec<u8>>(
-                        &bytes, norito::canonical_decode_limits(bytes.len()),
-                    )
-                }).unwrap_err();
-                let expected = captured.local_refusal().unwrap();
-                let native = <$ty>::from(captured);
-                assert!(!native.is_cancelled());
-                assert!(std::error::Error::source(&native).is_some());
-                let copy = native.clone();
-                for original in [native, copy] {
-                    assert!(matches!(proof::<(), _>(Err(original)),
-                        Err(Error::DecodeResource(original)) if original == expected));
-                }
-                // The same numeric ceiling supplied as this decoder's protocol
-                // limit is invalid input, not an enclosing admission refusal.
-                let protocol = norito::decode_canonical_for_admission::<Vec<u8>>(
-                    &bytes, limits,
-                ).unwrap_err();
-                assert_eq!(<$ty>::from(protocol), <$ty>::Input);
-                // Replaying a retired observer cannot originate a new refusal.
-                let replay = norito::core::classify_decode_attempt(|| {
-                    Err::<(), _>(expected.into_error())
-                }).unwrap_err();
-                assert_eq!(<$ty>::from(replay), <$ty>::Input);
-                assert!(matches!(proof::<(), _>(Err(<$ty>::Cancelled)), Err(Error::Cancelled)));
-                for invalid in [<$ty>::Input, <$ty>::Artifact, <$ty>::Proof, <$ty>::Prover] {
-                    assert!(matches!(proof::<(), _>(Err(invalid)),
-                        Err(Error::Proof("native fold source or proof"))));
-                }
-            }};
+        let captured = norito::with_decode_limits_scope(limits, || {
+            norito::decode_canonical_for_admission::<Vec<u8>>(
+                &bytes,
+                norito::canonical_decode_limits(bytes.len()),
+            )
+        })
+        .unwrap_err();
+        let expected = captured.local_refusal().unwrap();
+        let native = Native::from(captured);
+        assert!(!native.is_cancelled());
+        assert!(std::error::Error::source(&native).is_some());
+        let copy = native.clone();
+        for original in [native, copy] {
+            assert!(matches!(proof::<(), _>(Err(original)),
+                Err(Error::DecodeResource(original)) if original == expected));
         }
-        check!(bootstrap::Error);
-        check!(load::Error);
-        check!(send::Error);
-        check!(receive::Error);
-        check!(archive::Error);
-        check!(consuming::Error);
-        check!(refresh::Error);
+        // The same numeric ceiling supplied as this decoder's protocol
+        // limit is invalid input, not an enclosing admission refusal.
+        let protocol =
+            norito::decode_canonical_for_admission::<Vec<u8>>(&bytes, limits).unwrap_err();
+        assert_eq!(Native::from(protocol), Native::Input);
+        // Replaying a retired observer cannot originate a new refusal.
+        let replay = norito::core::classify_decode_attempt(|| Err::<(), _>(expected.into_error()))
+            .unwrap_err();
+        assert_eq!(Native::from(replay), Native::Input);
+        assert!(matches!(
+            proof::<(), _>(Err(Native::Cancelled)),
+            Err(Error::Cancelled)
+        ));
+        for invalid in [
+            Native::Input,
+            Native::Artifact,
+            Native::Proof,
+            Native::Prover,
+        ] {
+            assert!(matches!(
+                proof::<(), _>(Err(invalid)),
+                Err(Error::Proof("native fold source or proof"))
+            ));
+        }
     }
 
     #[test]

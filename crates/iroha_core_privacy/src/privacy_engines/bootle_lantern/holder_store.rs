@@ -1600,11 +1600,11 @@ impl BootleLanternFileHolderStoreV1 {
             self.sealed_head_qualification,
         )
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn inject_next_write_before_rename_failure_v1(&self) {
         self.fail_next_write_stage.store(1, Ordering::SeqCst);
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn inject_next_write_after_rename_failure_v1(&self) {
         self.fail_next_write_stage.store(2, Ordering::SeqCst);
     }
@@ -3317,18 +3317,22 @@ fn take_slice_v1<'a>(
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::issuer::issuer_blind_issue_once_encoded_with_rng_v1;
     use super::super::issuer::{
-        BootleLanternInMemoryIssuanceStoreV1, BootleLanternIssuerKeyPairV1,
+        BootleLanternInMemoryIssuanceStoreV1, BootleLanternIssuancePreflightV1,
+        BootleLanternIssuanceStoreV1, BootleLanternIssuerKeyPairV1,
         BootleLanternIssuerPolicyMetadataV1, issuer_authorize_blind_issuance_with_rng_v1,
-        issuer_blind_issue_once_encoded_with_rng_v1,
     };
     use super::*;
     use iroha_crypto::{Hash, HashOf};
+    #[cfg(unix)]
+    use iroha_data_model::privacy::BootleLanternDisclosedAttributeV1;
     use iroha_data_model::privacy::{
         BootleLanternAllowedAttributeValuesV1, BootleLanternAttributeValueV1,
-        BootleLanternDisclosedAttributeV1, PrivacyEngineManifestDigestV1, PrivacyIssuerIdV1,
-        PrivacyParameterDigestV1, PrivacyParameterIdV1, PrivacyPolicyIdV1,
-        PrivacyStatementSchemaDigestV1, PrivacyTransactionIntentDigestV1, PrivacyVerifierDigestV1,
+        PrivacyEngineManifestDigestV1, PrivacyIssuerIdV1, PrivacyParameterDigestV1,
+        PrivacyParameterIdV1, PrivacyPolicyIdV1, PrivacyStatementSchemaDigestV1,
+        PrivacyTransactionIntentDigestV1, PrivacyVerifierDigestV1,
     };
     use iroha_data_model::{NetworkId, block::BlockHeader};
     struct TestRng {
@@ -3367,7 +3371,9 @@ mod tests {
         }
     }
     impl rand::TryCryptoRng for TestRng {}
+    #[cfg(unix)]
     struct PanicRng;
+    #[cfg(unix)]
     impl rand::TryRng for PanicRng {
         type Error = std::io::Error;
         fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
@@ -3381,6 +3387,7 @@ mod tests {
             panic!("idempotent holder recovery consumed RNG")
         }
     }
+    #[cfg(unix)]
     impl rand::TryCryptoRng for PanicRng {}
     #[derive(Debug)]
     struct TestWrapper {
@@ -3398,6 +3405,7 @@ mod tests {
                 zero_unwrap: false,
             }
         }
+        #[cfg(unix)]
         fn zero_unwrap() -> Self {
             Self {
                 zero_unwrap: true,
@@ -3469,11 +3477,13 @@ mod tests {
         fn inject(&self, outcome: BootleLanternHolderExternalErrorV1) {
             *self.next_outcome.lock().unwrap() = Some(outcome);
         }
+        #[cfg(unix)]
         fn inject_ambiguous_without_commit(&self) {
             *self.next_outcome.lock().unwrap() =
                 Some(BootleLanternHolderExternalErrorV1::Ambiguous);
             *self.ambiguous_without_commit.lock().unwrap() = true;
         }
+        #[cfg(unix)]
         fn inject_post_cas_load_failure(&self, outcome: BootleLanternHolderExternalErrorV1) {
             *self.post_cas_load_outcome.lock().unwrap() = Some(outcome);
         }
@@ -3565,11 +3575,13 @@ mod tests {
                 .collect(),
         }
     }
+    #[cfg(unix)]
     fn attributes_v1() -> [[u8; 8]; BOOTLE_LANTERN_ATTRIBUTE_COUNT_V1] {
         let mut attributes = [[0_u8; 8]; BOOTLE_LANTERN_ATTRIBUTE_COUNT_V1];
         attributes[1] = [1; 8];
         attributes
     }
+    #[cfg(unix)]
     fn presentation_statement_v1(
         context: PrivacyStatementContextV1,
         policy: &BootleLanternIssuerPolicyV1,
@@ -3601,6 +3613,7 @@ mod tests {
             heads,
         )
     }
+    #[cfg(unix)]
     fn publish_rejected_test_record_v1(
         store: &BootleLanternFileHolderStoreV1,
         discriminator: u8,
@@ -3661,8 +3674,13 @@ mod tests {
         assert_eq!(HOLDER_ENVELOPE_HEADER_BYTES_V1, 276);
         assert_eq!(HOLDER_MANIFEST_ENTRY_BYTES_V1, 208);
     }
-    #[test]
-    fn canonical_holder_lifecycle_survives_cached_and_finalized_restarts() {
+    fn authorized_holder_v1() -> (
+        BootleLanternIssuerKeyPairV1,
+        BootleLanternIssuerPolicyV1,
+        PrivacyStatementContextV1,
+        BootleLanternInMemoryIssuanceStoreV1,
+        BootleLanternIssuanceAuthorizationV1,
+    ) {
         let mut keygen_rng = TestRng::healthy(0x6a09_e667_f3bc_c908);
         let issuer = BootleLanternIssuerKeyPairV1::generate_with_rng_v1(
             PrivacyParameterIdV1::new(digest(0x41)),
@@ -3690,6 +3708,80 @@ mod tests {
             &mut authorization_rng,
         )
         .expect("holder authorization");
+        (issuer, policy, context, issuance_store, authorization)
+    }
+    #[test]
+    fn holder_authorization_is_fresh_before_preparation() {
+        let (_, _, _, issuance_store, authorization) = authorized_holder_v1();
+        assert_eq!(
+            issuance_store.preflight_v1(
+                authorization.authorization_id(),
+                authorization.authorization_digest(),
+                digest(0x44),
+                10,
+            ),
+            Ok(BootleLanternIssuancePreflightV1::Fresh)
+        );
+    }
+    #[cfg(not(unix))]
+    #[test]
+    fn unsupported_holder_open_preserves_namespace_and_sealed_custody() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("holder");
+        let wrapper = Arc::new(TestWrapper::exact());
+        let heads = Arc::new(TestHeads::new());
+        let unavailable = BootleLanternHolderExternalErrorV1::Unavailable;
+        *heads.next_load_outcome.lock().unwrap() = Some(unavailable);
+        heads.inject(unavailable);
+        let assert_refused = || {
+            let head = heads.head.lock().unwrap().clone();
+            assert_eq!(
+                open_test_store_v1(&root, Arc::clone(&wrapper), Arc::clone(&heads)).unwrap_err(),
+                BootleLanternHolderStoreErrorV1::UnsupportedPlatform
+            );
+            // Neither a load nor a compare-and-swap may consume its queued outcome.
+            assert_eq!(*heads.next_load_outcome.lock().unwrap(), Some(unavailable));
+            assert_eq!(*heads.next_outcome.lock().unwrap(), Some(unavailable));
+            assert_eq!(*heads.head.lock().unwrap(), head);
+        };
+        assert_refused();
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        let objects = root.join(HOLDER_OBJECTS_DIRECTORY_V1);
+        let temp = root.join(HOLDER_TEMP_DIRECTORY_V1);
+        let lock = root.join(HOLDER_WRITER_LOCK_FILE_V1);
+        fs::create_dir_all(&objects).unwrap();
+        fs::create_dir(&temp).unwrap();
+        fs::write(&lock, []).unwrap();
+        // A canonical orphan and bounded temp file would be cleanup candidates on Unix.
+        let bytes = encode_envelope_v1(&pending_envelope_v1(digest(0x91))).unwrap();
+        let name = holder_object_file_name_v1(envelope_digest_v1(&bytes));
+        let object = objects.join(&name);
+        let pending = temp.join(format!("{name}{HOLDER_TEMP_EXTENSION_V1}"));
+        fs::write(&object, &bytes).unwrap();
+        fs::write(&pending, b"uncommitted").unwrap();
+        *heads.head.lock().unwrap() = Some(
+            HolderManifestV1::empty(digest(0x91))
+                .unwrap()
+                .sealed_head()
+                .unwrap(),
+        );
+        assert_refused();
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
+        validate_holder_root_namespace_v1(&root).unwrap();
+        assert_eq!(fs::read_dir(&objects).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
+        assert_eq!(fs::read(&object).unwrap(), bytes);
+        assert_eq!(fs::read(&pending).unwrap(), b"uncommitted");
+        assert!(fs::read(&lock).unwrap().is_empty());
+        let _lease = acquire_holder_lease_v1(fs::canonicalize(&root).unwrap()).unwrap();
+    }
+    // Durable holder operations require the profile's lifetime Unix flock.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_holder_lifecycle_survives_cached_and_finalized_restarts() {
+        let (issuer, policy, context, issuance_store, authorization) = authorized_holder_v1();
+        let genesis_hash = *context.network_id.as_bytes();
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("holder");
         let wrapper = Arc::new(TestWrapper::exact());
@@ -3981,6 +4073,7 @@ mod tests {
             Err(BootleLanternHolderStoreErrorV1::ProviderDrift)
         );
     }
+    #[cfg(unix)]
     #[test]
     fn encrypted_object_commit_readback_and_restart_are_authoritative() {
         let parent = tempfile::tempdir().unwrap();
@@ -4002,6 +4095,7 @@ mod tests {
             BootleLanternHolderPhaseV1::Rejected
         );
     }
+    #[cfg(unix)]
     #[test]
     fn pre_rename_failure_is_retryable_but_post_rename_uncertainty_poisons() {
         let parent = tempfile::tempdir().unwrap();
@@ -4036,6 +4130,7 @@ mod tests {
             Err(BootleLanternHolderStoreErrorV1::NotFound)
         );
     }
+    #[cfg(unix)]
     #[test]
     fn committed_cas_with_failed_readback_is_uncertain_until_exact_reopen() {
         let parent = tempfile::tempdir().unwrap();
@@ -4061,6 +4156,7 @@ mod tests {
             BootleLanternHolderPhaseV1::Rejected
         );
     }
+    #[cfg(unix)]
     #[test]
     fn ambiguous_cas_without_commit_fails_closed_and_restart_discards_orphan() {
         let parent = tempfile::tempdir().unwrap();
@@ -4121,6 +4217,7 @@ mod tests {
             "streaming recovery removes every validated orphan"
         );
     }
+    #[cfg(unix)]
     #[test]
     fn unavailable_cas_does_not_publish_and_is_retryable() {
         let parent = tempfile::tempdir().unwrap();
@@ -4148,6 +4245,7 @@ mod tests {
         let reopened = open_test_store_v1(&root, wrapper, heads).unwrap();
         assert_eq!(fs::read_dir(&reopened.objects_root).unwrap().count(), 1);
     }
+    #[cfg(unix)]
     #[test]
     fn authoritative_head_rollback_poisons_live_store_even_if_head_is_restored() {
         let parent = tempfile::tempdir().unwrap();
@@ -4169,6 +4267,7 @@ mod tests {
             Err(BootleLanternHolderStoreErrorV1::DurabilityUncertain)
         );
     }
+    #[cfg(unix)]
     #[test]
     fn unusable_wrapped_dek_never_advances_the_sealed_head() {
         let parent = tempfile::tempdir().unwrap();
@@ -4183,6 +4282,7 @@ mod tests {
         assert_eq!(heads.head.lock().unwrap().as_ref().unwrap().generation(), 1);
         assert_eq!(fs::read_dir(&store.objects_root).unwrap().count(), 0);
     }
+    #[cfg(unix)]
     #[test]
     fn restart_audits_every_active_dek_before_open_succeeds() {
         let parent = tempfile::tempdir().unwrap();
@@ -4197,6 +4297,7 @@ mod tests {
             BootleLanternHolderStoreErrorV1::KeyWrapping
         );
     }
+    #[cfg(unix)]
     #[test]
     fn active_object_substitution_and_permission_widening_fail_reopen() {
         let parent = tempfile::tempdir().unwrap();
@@ -4239,7 +4340,7 @@ mod tests {
         }
     }
     #[test]
-    fn sealed_head_constructor_and_provider_drift_reject_noncanonical_state() {
+    fn sealed_head_constructor_rejects_noncanonical_state() {
         for (generation, revision, payload) in [
             (0, digest(1), vec![1]),
             (1, [0; 32], vec![1]),
@@ -4262,6 +4363,10 @@ mod tests {
                 .is_err()
             );
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn holder_rejects_provider_drift_after_open() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("holder");
         let wrapper = Arc::new(TestWrapper::exact());
@@ -4274,11 +4379,10 @@ mod tests {
             Err(BootleLanternHolderStoreErrorV1::ProviderDrift)
         );
     }
-    #[test]
-    fn envelope_header_and_aad_bind_every_public_field() {
+    fn pending_envelope_v1(vault_id: [u8; 32]) -> HolderEnvelopeV1 {
         let header = HolderEnvelopeHeaderV1 {
             phase: BootleLanternHolderPhaseV1::Pending,
-            vault_id: digest(1),
+            vault_id,
             authorization_digest: digest(2),
             request_digest: digest(3),
             scope_digest: digest(4),
@@ -4296,12 +4400,16 @@ mod tests {
             wrapped_dek_len: 32,
             nonce: [7; 24],
         };
-        let envelope = HolderEnvelopeV1 {
+        HolderEnvelopeV1 {
             header,
             wrapping_key_id: "key-1".to_owned(),
             wrapped_dek: vec![8; 32],
             ciphertext: vec![9; BOOTLE_LANTERN_HOLDER_PENDING_PLAINTEXT_BYTES_V1 + 16],
-        };
+        }
+    }
+    #[test]
+    fn envelope_header_and_aad_bind_every_public_field() {
+        let envelope = pending_envelope_v1(digest(1));
         let encoded = encode_envelope_v1(&envelope).unwrap();
         assert_eq!(decode_envelope_v1(&encoded).unwrap(), envelope);
         let baseline = envelope_aad_v1(&envelope).unwrap();
@@ -4362,19 +4470,37 @@ mod tests {
     fn private_directory_and_content_address_reject_symlink_hardlink_and_substitution() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("holder");
-        ensure_holder_root_v1(&root).unwrap();
         let objects = root.join(HOLDER_OBJECTS_DIRECTORY_V1);
+        // Existing directories can be validated without Unix directory fsync.
+        #[cfg(not(unix))]
+        fs::create_dir_all(&objects).unwrap();
+        ensure_holder_root_v1(&root).unwrap();
         ensure_private_subdirectory_v1(&root, &objects).unwrap();
         let bytes = vec![1_u8; 64];
         let digest = envelope_digest_v1(&bytes);
-        let path = objects.join(holder_object_file_name_v1(digest));
+        let name = holder_object_file_name_v1(digest);
+        assert_eq!(parse_holder_object_file_name_v1(&name), Ok(digest));
+        assert!(
+            parse_holder_object_file_name_v1(&format!("{name}{HOLDER_TEMP_EXTENSION_V1}")).is_err()
+        );
+        let path = objects.join(name);
         fs::write(&path, &bytes).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
+        assert_eq!(
+            read_regular_bounded_v1(&path, 63),
+            Err(BootleLanternHolderStoreErrorV1::Corrupt)
+        );
+        #[cfg(unix)]
         assert_eq!(read_regular_bounded_v1(&path, 128).unwrap(), bytes);
+        #[cfg(not(unix))]
+        assert_eq!(
+            read_regular_bounded_v1(&path, 128),
+            Err(BootleLanternHolderStoreErrorV1::UnsupportedPlatform)
+        );
         fs::write(&path, [2_u8; 64]).unwrap();
         assert_ne!(envelope_digest_v1(&fs::read(&path).unwrap()), digest);
         #[cfg(unix)]
@@ -4397,6 +4523,7 @@ mod tests {
             assert_eq!(fs::read(outside).unwrap(), b"sentinel");
         }
     }
+    #[cfg(unix)]
     #[test]
     fn vault_lease_writer_lock_and_root_identity_reject_aliasing() {
         let parent = tempfile::tempdir().unwrap();

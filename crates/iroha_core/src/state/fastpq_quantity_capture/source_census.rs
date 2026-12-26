@@ -382,6 +382,11 @@ impl QuantitySourceCensus {
         // The independent commitment journal still has to match on every read.
         let metered =
             norito::core::decode_limits_active() || norito::core::encode_work_accounting_active();
+        let mut rows = if norito::core::unmetered_encode_root() {
+            archive.commitments.covered_rows().map(Iterator::peekable)
+        } else {
+            None
+        };
         let mut present = 0usize;
         for (retained, original) in self.entries.as_slice().iter().zip(self.inventory.entries()) {
             let found = if metered || retained.frame_bytes > norito::core::max_archive_len() {
@@ -391,9 +396,20 @@ impl QuantitySourceCensus {
                 }
                 found
             } else {
-                // Count only lookups of the inventory's own key, even on the
-                // path that reuses a frozen tape's measured length and chain.
-                let found = retained.verify_journal(archive)?;
+                // A matching physical row proves presence, including explicit
+                // empty commitments. A missing or out-of-order key still needs
+                // the original lookup and must not consume the next row.
+                let found = if let Some((_, live)) = rows
+                    .as_mut()
+                    .and_then(|rows| rows.next_if(|(key, _)| **key == original.entry_hash))
+                {
+                    if live != &retained.commitment {
+                        return Err(QuantityCaptureIssue::InvalidFacts);
+                    }
+                    true
+                } else {
+                    retained.verify_journal(archive)?
+                };
                 if retained.commitment.context().entry != *original {
                     return Err(QuantityCaptureIssue::InvalidFacts);
                 }

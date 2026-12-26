@@ -435,7 +435,7 @@ fn paid_payment_at_final_tip(label: &str, previous_controller: Option<KeyPair>) 
             None
         };
         let initial_height = if rotation.is_some() {
-            let height = rt.block_on(gateway.client().status().get())?.blocks;
+            let height = status_poll::read_client(&rt, &gateway)?.blocks;
             ensure!(height == 2);
             height
         } else {

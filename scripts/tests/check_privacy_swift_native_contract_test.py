@@ -159,6 +159,7 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
 
     def test_swift_runner_reauthenticates_external_apple_artifact(self) -> None:
         source = read("ci/check_privacy_swift_sdk.sh")
+        self.assertNotIn("PRIVACY_SWIFT_SDK_PYTHON_BIN", source)
         for marker in (
             '"$(uname -s)" != "Darwin"',
             '"${MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT:-}" != "1"',
@@ -605,6 +606,7 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
     def test_workflow_builds_authenticates_and_tests_exact_apple_artifact(self) -> None:
         source = read(".github/workflows/pr_privacy_sdk_guard.yml")
         job = workflow_job(source, "privacy_swift_sdk_parse")
+        self.assertNotIn("PRIVACY_SWIFT_SDK_PYTHON_BIN", job)
         for trigger in (
             ".github/workflows/mobile_sdk_artifacts.yml",
             "ci/README.md",

@@ -3,7 +3,7 @@
 
 Purpose
     Pins the canonical initial data and workchain-0 address of the SCCP v1 TON
-    minter for a fixed TON global id, NetworkId, consensus instance, pinned
+    minter for a fixed TON profile tag, NetworkId, consensus instance, pinned
     generation, revision and cap, together with the code cell hashes and
     depths of the minter, wallet and bucket. Taira (`RegisterRoute`) and the
     Rust `iroha_sccp::v1::ton_cell` builder must reproduce these values from
@@ -13,9 +13,10 @@ Vectors
     `n4` and `n31` pin the committees of the same names of
     `fixtures/sccp/finality_v1.json` (compressed BLS12-381 G1 keys in
     canonical order) under that fixture's NetworkId and consensus instance,
-    bound to `ton-mainnet` (`global_id = -239`). `n4_testnet` is `n4` bound to
-    `ton-testnet` (`global_id = -3`) and nothing else changed: one minter code
-    serves both networks, and the bound id alone moves the address. The
+    bound to `ton-mainnet` (tag `0x44`). `n4_testnet` and `n4_testnet_kusd` are
+    `n4` bound to `ton-testnet` (`0x45`) and `ton-testnet-kusd` (`0x46`) and
+    nothing else changed: one minter code serves every TON route, and the bound
+    tag alone moves the address. The
     committee root computed here must equal the root the fixture records.
 
 Method
@@ -83,10 +84,20 @@ VECTORS: Tuple[Dict[str, Any], ...] = (
         "start_height": 86_400,
         "until_ms": 1_801_209_600_000,
     },
-    # `n4` on the other TON profile: only the bound global id differs.
+    # `n4` on the other TON profiles: only the bound profile tag differs.
     {
         "label": "n4_testnet",
         "network": builder.TON_TESTNET_NETWORK,
+        "committee": "n4",
+        "route_revision": 1,
+        "max_supply": 10**18,
+        "generation": 7,
+        "start_height": 7000,
+        "until_ms": 1_791_209_600_000,
+    },
+    {
+        "label": "n4_testnet_kusd",
+        "network": builder.TON_KUSD_NETWORK,
         "committee": "n4",
         "route_revision": 1,
         "max_supply": 10**18,
@@ -175,9 +186,9 @@ def compute(project: Path = builder.PROJECT) -> Dict[str, Any]:
     for spec in VECTORS:
         keys, committee_root = context["committees"][spec["committee"]]
         n = len(keys)
-        global_id = builder.TON_GLOBAL_IDS[spec["network"]]
+        profile_tag = builder.TON_PROFILE_TAGS[spec["network"]]
         cells = builder.minter_initial_data(
-            global_id,
+            profile_tag,
             context["network_id"],
             context["consensus_instance"],
             spec["route_revision"],
@@ -204,7 +215,7 @@ def compute(project: Path = builder.PROJECT) -> Dict[str, Any]:
             {
                 "label": spec["label"],
                 "network": spec["network"],
-                "global_id": global_id,
+                "profile_tag": profile_tag,
                 "taira_network_id": f"{context['network_id']:064x}",
                 "consensus_instance": f"{context['consensus_instance']:064x}",
                 "route_revision": spec["route_revision"],
@@ -283,7 +294,7 @@ def cross_check(fixture: Dict[str, Any], tolk: Dict[Tuple[str, str], str]) -> No
     for vector in fixture["vectors"]:
         label = vector["label"]
         data = vector["initial_data"]
-        expected[(label, "global_id")] = str(vector["global_id"])
+        expected[(label, "profile_tag")] = str(vector["profile_tag"])
         expected[(label, "committee_root")] = vector["pin"]["committee_root"]
         expected[(label, "pin_hash")] = data["initial_pin"]["hash"]
         expected[(label, "config_hash")] = data["config"]["hash"]

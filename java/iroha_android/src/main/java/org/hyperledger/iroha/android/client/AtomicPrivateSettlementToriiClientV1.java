@@ -22,6 +22,7 @@ import java.util.regex.Pattern;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
 import org.hyperledger.iroha.sdk.crypto.BlsNormalPublicKeyAdmission;
+import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission;
 
 /** Exact-route V1 client for prepared-leg, audit, coordination, and redacted query workflows. */
 public final class AtomicPrivateSettlementToriiClientV1 {
@@ -106,7 +107,12 @@ public final class AtomicPrivateSettlementToriiClientV1 {
       Pattern.compile("^[A-Za-z0-9_.:-]{1,128}$");
   private static final BigInteger U8_MAX = BigInteger.valueOf(255L);
   private static final BigInteger U32_MAX = BigInteger.valueOf(0xFFFF_FFFFL);
+  private static final String BLS_NORMAL_SUITE = "bls_normal";
+  private static final String ML_DSA_65_SUITE = "ml_dsa65";
   private static final int BLS_SIGNATURE_BYTES = 96;
+  private static final int ML_DSA_65_SIGNATURE_BYTES = 3_309;
+  private static final Set<String> MEMBER_SIGNATURE_FIELDS = Set.of("suite", "signature");
+  private static final Set<String> MEMBER_SIGNATURE_BYTES_FIELDS = Set.of("bytes");
 
   private static final Set<String> FORBIDDEN_DEFAULT_HEADERS =
       Set.of(
@@ -727,13 +733,12 @@ public final class AtomicPrivateSettlementToriiClientV1 {
         || !code.equals(BigInteger.valueOf(lifecycleCode))
         || !expectedNetworkId.equals(typedBody.get("network_id"))
         || !expectedPayloadDigest.jsonLiteral().equals(typedBody.get("payload_digest"))
-        || !(typedBody.get("responder") instanceof String responder)
-        || !BlsNormalPublicKeyAdmission.isCanonicalBlsNormalPeerId(responder)) {
+        || !(typedBody.get("responder") instanceof String responder)) {
       throw new AtomicPrivateSettlementToriiExceptionV1(
           "settlement auditor capsule responder attestation is invalid");
     }
-    requireCanonicalBlsSignature(
-        signature, "settlement auditor capsule responder attestation.signature");
+    requireCanonicalMemberSignature(
+        signature, responder, "settlement auditor capsule responder attestation.signature");
     for (final String field :
         List.of("network_id", "payload_digest", "view_digest", "authority_digest")) {
       requireCanonicalHashLiteral(
@@ -826,8 +831,7 @@ public final class AtomicPrivateSettlementToriiClientV1 {
         || !expectedPayloadDigest.jsonLiteral().equals(typedBody.get("payload_digest"))
         || !expectedPayloadDigest.jsonLiteral().equals(parsed.get("payload_digest"))
         || !code.equals(BigInteger.valueOf(lifecycleCode))
-        || !(typedBody.get("responder") instanceof String responder)
-        || !BlsNormalPublicKeyAdmission.isCanonicalBlsNormalPeerId(responder)) {
+        || !(typedBody.get("responder") instanceof String responder)) {
       throw new AtomicPrivateSettlementToriiExceptionV1(
           "settlement approval acknowledgement responder attestation is invalid");
     }
@@ -843,8 +847,10 @@ public final class AtomicPrivateSettlementToriiClientV1 {
       throw new AtomicPrivateSettlementToriiExceptionV1(
           "settlement approval acknowledgement authority is substituted");
     }
-    requireCanonicalBlsSignature(
-        signature, "settlement approval acknowledgement responder attestation.signature");
+    requireCanonicalMemberSignature(
+        signature,
+        responder,
+        "settlement approval acknowledgement responder attestation.signature");
     for (final String field :
         List.of(
             "network_id",
@@ -1018,10 +1024,40 @@ public final class AtomicPrivateSettlementToriiClientV1 {
     }
   }
 
-  private static void requireCanonicalBlsSignature(final Object value, final String field) {
-    if (!(value instanceof String encoded)
-        || encoded.isEmpty()
-        || !encoded.equals(encoded.trim())) {
+  /**
+   * Syntax preflight of one suite-tagged {@code PrivateSettlementMemberSignatureV1}: exact keys, a
+   * known committee suite, canonical standard base64 of exactly that suite's signature width, and
+   * a responder key of the same suite (a canonical BLS-Normal subgroup point, or a canonical
+   * ML-DSA-65 key literal).
+   *
+   * <p>This is allocation-bounded only. The mandatory native verifier then reconstructs the typed
+   * Norito preimage and verifies the responder's BLS-Normal (with its roster PoP) or ML-DSA-65
+   * signature before the client returns the response.
+   */
+  private static void requireCanonicalMemberSignature(
+      final Object value, final String responder, final String field) {
+    if (!(value instanceof Map<?, ?> tagged)
+        || !tagged.keySet().equals(MEMBER_SIGNATURE_FIELDS)) {
+      throw new AtomicPrivateSettlementToriiExceptionV1(
+          field + " must be a suite-tagged committee signature");
+    }
+    final Object suite = tagged.get("suite");
+    final int signatureBytes;
+    if (BLS_NORMAL_SUITE.equals(suite)) {
+      signatureBytes = BLS_SIGNATURE_BYTES;
+    } else if (ML_DSA_65_SUITE.equals(suite)) {
+      signatureBytes = ML_DSA_65_SIGNATURE_BYTES;
+    } else {
+      throw new AtomicPrivateSettlementToriiExceptionV1(
+          field + " names an unknown committee signature suite");
+    }
+    if (!(tagged.get("signature") instanceof Map<?, ?> inner)
+        || !inner.keySet().equals(MEMBER_SIGNATURE_BYTES_FIELDS)) {
+      throw new AtomicPrivateSettlementToriiExceptionV1(
+          field + " must carry one signature bytes object");
+    }
+    if (!(inner.get("bytes") instanceof String encoded)
+        || encoded.length() != 4 * ((signatureBytes + 2) / 3)) {
       throw new AtomicPrivateSettlementToriiExceptionV1(field + " must be canonical base64");
     }
     final byte[] decoded;
@@ -1031,10 +1067,18 @@ public final class AtomicPrivateSettlementToriiClientV1 {
       throw new AtomicPrivateSettlementToriiExceptionV1(
           field + " must be canonical base64", error);
     }
-    if (decoded.length != BLS_SIGNATURE_BYTES
+    if (decoded.length != signatureBytes
         || !Base64.getEncoder().encodeToString(decoded).equals(encoded)) {
       throw new AtomicPrivateSettlementToriiExceptionV1(
-          field + " must encode one exact BLS-normal signature");
+          field + " must encode one exact " + suite + " signature");
+    }
+    final boolean responderMatches =
+        BLS_NORMAL_SUITE.equals(suite)
+            ? BlsNormalPublicKeyAdmission.isCanonicalBlsNormalPeerId(responder)
+            : MlDsaPublicKeyAdmission.isCanonicalMlDsa65PeerId(responder);
+    if (!responderMatches) {
+      throw new AtomicPrivateSettlementToriiExceptionV1(
+          field + " suite differs from the responder key");
     }
   }
 

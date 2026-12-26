@@ -2,8 +2,12 @@
 
 The first release uses one commitment layout across account classes. The
 implementation and its generated artifacts require joint qualification before
-use on a network. Taira retains compatible history and replaces
-an incompatible testnet with fresh signed genesis (section 9.2). Minamoto
+use on a network. Taira retains its ledger. Confirmed incompatibility
+stops its deployment, and only a separately authorized genesis that preserves
+the complete current State may start a new network. The owner approved one
+exception, which
+[replaces a single named network](../docs/source/taira_release.md#replace-the-one-approved-network)
+without its State (section 9.2). Minamoto
 requires a one-time adoption import (section 9.3). Section 11 records the
 remaining decisions and the rulings used for this candidate.
 
@@ -84,11 +88,9 @@ clear.
 **Protocol**: header `0x14`, `curve_id` `0x00`. A protocol account is a
 deterministic identity owned by protocol logic (custody, vaults, escrow, keyless
 roles). It has no controller, and no witness can match it, so it can never
-authorize a signed object. It replaces today's
-`AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`
-(`crates/iroha_crypto/src/protocol_key.rs`; every non-test use wraps the
-derived point in `AccountId::new`). Reasons for a class
-rather than keeping derived-key commitments:
+authorize a signed object. The former representation wrapped a derived Ed25519
+public key in `AccountId::new`. The protocol class removes that key from
+the identity for the following reasons.
 
 - The derived Ed25519 point's safety rests on the discrete-log assumption. A
   quantum adversary can compute a private key for it and sign as a custody
@@ -1169,7 +1171,7 @@ immediately.
 | `SignedTransaction` (`transaction/signed.rs`) | `authority_witness` | `AuthorityWitness` (section 5.2) | fourth, last | no (in the envelope hash) | section 5.3 | section 5.3 |
 | `SignedQuery` (`query/mod.rs`) | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.5) | after `payload` | no | section 5.5 | section 5.5 |
 | `SignedSealedTransactionCommitment` | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.6) | last | no (in the entrypoint hash) | section 5.6 | section 5.6 |
-| Oracle `Observation` (`oracle/mod.rs`), verified by Core at submission (`isi/oracle.rs`); the copies that conversion attempts and allocations retain as reference observations are re-verified through `FeeEvidenceWindowProofV1::verify` (`fee_evidence.rs`) by the window-proof query (`query/native_receipts.rs`) and the offline verifier (`validation_fee_rewards_evidence_verify.rs`) | `provider_key` | `PublicKey` | third, after `signature` | no: the signature, `Observation::hash()` and `ReportEntry.observation_hash` cover `ObservationBody` only, and nothing covers the key | provider class single key; key canonical; `AccountId::new(provider_key) == body.provider_id`; signature over `body` | Core: the existing oracle signature error, "oracle providers must use single-signature controllers" for the class and "oracle provider key does not match the provider" for the binding, without slashing; fee-evidence verifiers: "reference provider has no single signing controller" and "reference provider key does not match the provider" |
+| Oracle `Observation` (`oracle/mod.rs`), verified by Core at submission (`isi/oracle.rs`); the copies that conversion attempts and allocations retain as reference observations are re-verified through `FeeEvidenceChainVerifierV1` (`fee_evidence/chain.rs`), for one window or several, by the window producer (`query/native_receipts/fee_windows.rs`) and the offline verifier (`validation_fee_rewards_evidence_verify.rs`) | `provider_key` | `PublicKey` | third, after `signature` | no: the signature, `Observation::hash()` and `ReportEntry.observation_hash` cover `ObservationBody` only, and nothing covers the key | provider class single key; key canonical; `AccountId::new(provider_key) == body.provider_id`; signature over `body` | Core: the existing oracle signature error, "oracle providers must use single-signature controllers" for the class and "oracle provider key does not match the provider" for the binding, without slashing; fee-evidence verifiers: "reference provider has no single signing controller" and "reference provider key does not match the provider" |
 | DeFi oracle attestation (`isi/oracle.rs`) | none: `signer_public_key` already present | | | | `AccountId::new(signer_public_key) == provider` replaces the comparison with the provider's controller | existing "DeFi oracle signer must match provider account controller" error |
 | `TicketEnvelopeV1` (`soranet/ticket.rs`) | `issuer_key` | `PublicKey` | after `signature` | no (`TicketSignaturePayloadV1` unchanged) | commitment (existing); issuer class single key; `AccountId::new(issuer_key) == body.issuer_id`; signature | `TicketSignatureError::IssuerKeyMismatch`, "ticket issuer key does not match the issuer", for the class and the binding (replaces `MissingIssuerSignatory`) |
 | `RelayBandwidthProofV1` (`soranet/incentives.rs`) | `verifier_key` | `PublicKey` | after `signature` | no (`RelayBandwidthProofPayloadV1` unchanged) | verifier class single key; `AccountId::new(verifier_key) == verifier_id`; signature | `RelayBandwidthProofSignatureError::VerifierKeyMismatch`, "relay bandwidth proof verifier key does not match the verifier", for the class and the binding (replaces `MissingVerifierSignatory`) |
@@ -1487,6 +1489,22 @@ closed with the binding error instead of accepting a wrong key.
   strictly increasing and below the member count; each signature under its
   member's key; the weight at least the threshold. Refusals use the existing
   canonical-auth `NotPermitted` errors.
+- **An account that is not on the ledger** is refused with the stable code
+  `canonical_account_not_registered`, on the signature and on the witness path
+  (`app_auth.rs` `account_not_registered`). Every other refused credential keeps
+  the code it shares with the rest, so a client can tell a new account from a bad
+  signature by the code alone:
+
+  | Routes | Account not on the ledger | Any other refused credential |
+  |---|---|---|
+  | Signed `/v1/gov/*` routes and every other route that returns the shared refusal as it is, for example VPN sessions and ledger carriers | 403 `canonical_account_not_registered` | 403 `query_validation_failed` |
+  | Routes that classify it as failed authentication (`canonical_authentication_error`), for example `/v1/explorer/metrics` and `/v1/roles` | 401 `canonical_account_not_registered` | 401 `canonical_authentication_invalid` |
+
+  The account is looked up before its key and signature are checked, so this code
+  does not say that the signature was good. The fee-quote exception for an
+  authority that registers itself is unchanged. A route that answers every refused
+  credential alike, such as push registration, the AMX approval proof and the
+  SoraFS control routes, keeps its one answer.
 - `app_auth` hands handlers the keys it verified (`VerifiedCanonicalRequest`:
   `account`, `signer`, `verified_signers`, `offchain_signing_key`), not a
   controller. DA ingest (`da/ingest.rs` `authenticate_da_ingest_request`)
@@ -1592,7 +1610,7 @@ later only together with that contract.
   (`sorafs_provider_ingest_runtime/native_source.rs`, `sorafs_repair_source.rs`);
   `sorafs_orchestrator/src/bin/sorafs_cli.rs`;
   `iroha_storage_client/src/musubi_archive_fetch/account_registry.rs`;
-  `musubi/src/registry.rs`; `tools/soranet-relay/src/bin/soranet_vpn_settlement.rs`;
+  `musubi/src/registry.rs`;
   the mock verifier `mochi/mochi-integration/src/mock_stream_auth.rs`.
 - SDKs: Kotlin `CanonicalRequestSigner.kt`, `OperatorRequestSigner.kt`,
   `TransportSecurity.kt`, `transport/TransportRequest.kt`,
@@ -2851,7 +2869,50 @@ Per [`first_release_history_cutover.md`](first_release_history_cutover.md):
 | `genesis` | `fresh_genesis` | Signed genesis manifests and profile literals name accounts by I105 |
 | `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and of permissionless multisig registration, the removal of `MultisigRegister`'s foreign-anchor rekey, and the `Register<Account>` refusal order (section 7.3); the stream-token gateway Check's refusal of two accounts that share a key, moved from the stateless check (`Invalid`) to `roles()` (`BindingMismatch`) (section 6.2, gateway Check rule) |
 | `abi` | `contract_redeployment`, under Taira's governed transition and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
-| `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change |
+| `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change; the verifier and engine manifest digests of the IVM private note (IPS1), Orchard and Ironwood profiles change, while their parameters and statement schemas stay; the statement schema, verifier and engine manifest digests of the ZK-ACE, ZK-AMS and zk-X.509 profiles change, while their parameters stay; the transaction intent digest that every privacy proof binds covers the authority's `AccountId` |
+
+The digests of six compiled privacy profiles bind a schema that contains
+`AccountId` (`crates/iroha_core_privacy/src/privacy_profiles.rs`), so they
+change with it:
+
+| Profile | Schema that names an account | Digests that change | Engine in this build |
+| --- | --- | --- | --- |
+| IVM private note (IPS1), Orchard, Ironwood | Pool bootstrap, `reserve_account` | Verifier, engine manifest | Available |
+| ZK-ACE | Statement, `source` and `destination` | Statement schema, verifier, engine manifest | Unavailable (`ZK_ACE_FULL_ENGINE_AVAILABLE_V1` is `false`) |
+| ZK-AMS | Statement, `account_id` of the provisioning action | Statement schema, verifier, engine manifest | Unavailable (`zk_ams_mkhe_readiness_v1` is not ready) |
+| zk-X.509 | Statement, `wallet_account` | Statement schema, verifier, engine manifest | Unavailable (`JointSecurityReductionIncomplete`) |
+
+`account_bootstrap_schemas_bind_the_reserve_commitment` pins the three
+bootstrap schema digests. No digest of the anonymous PGC, `VeRange`, Jindo,
+Bootle Lantern, FCMP++ or PQ-MASP profile binds such a schema, and Vega has no
+compiled profile.
+
+Verification compares every digest in an envelope with the compiled profile
+(`validate_privacy_profile_identity_v1`), so a proof prepared with the
+predecessor's digests and not yet submitted is refused. While an engine is
+unavailable, this build refuses every proof of its profile, whichever digests
+the proof carries.
+
+Equal profile digests do not save a prepared proof. Every privacy proof binds a
+digest of the transaction that carries it. That digest covers the encoded
+payload, including the authority's `AccountId`
+(`TransactionPayload::privacy_transaction_intent_digest_v1`; for zk-X.509,
+`ordered_intent_digest_v1` through the signed action statement). Admission
+derives the digest again. An unsubmitted proof of any privacy profile that was
+prepared for a payload in the predecessor's encoding must therefore be prepared
+again.
+So must a Parliament credential registration for an anonymous ballot: its proof
+binds the hash of the encoded `AccountId`
+(`crates/iroha_data_model/src/governance/anonymous_ballot/digests.rs`
+`authority_binding_v1`), which verification derives again from the registering
+account.
+
+Accepted proofs in Taira's archived blocks are not verified again. Up to the
+archive boundary, Strict startup verifies each block's finality certificate
+against the contiguous chain and compares its proposal, recorded execution,
+result and availability with the original journal frame
+(`iroha_core/src/kura/taira_history.rs`). It neither decodes nor executes the
+archived transactions.
 
 Regenerate in phase 4 (section 9.4), except the carriers of the ABI hash,
 which regenerate in series step 5: `fixtures/account/address_vectors.json` (format
@@ -3023,7 +3084,22 @@ signatures. Require separate owner authorization and all four incumbent
 validator attestations to the exact source and signed destination, fresh
 stores, verified restart and certified successor replay before handover.
 An offline rehearsal grants no installation authority. Empty genesis remains
-limited to a verified vacant installation.
+limited to a verified vacant installation, with the one exception below.
+
+**Owner exception, 2026-12-23.** The public network founded on 2026-12-22,
+`hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5`,
+may be replaced once by a genesis that carries none of its State over. It has
+no SCCP test-network operator and no binding ballot, so it cannot approve a
+bridge route, and an operator can only be set at genesis
+([`sccp.md`](sccp.md) §4.14.8). The replacement must seat an operator. The
+exception:
+
+- names that network alone, in `REPLACEABLE_TAIRA`, and ends with it;
+- keeps the original Taira network (`4978D0BD…`) with BOI and BPNG running,
+  verified before and after the replacement;
+- archives the four complete state directories and checks every retained block,
+  and restores the predecessor if the new network does not start;
+- needs the owner's separate go-ahead for the cutover itself.
 
 The [Core rehearsal](../crates/iroha_core/src/snapshot/taira_genesis.rs)
 uses a four-seat founding committee, World commitment and inactive
@@ -3206,6 +3282,7 @@ owner holds its own domain literal, equal byte for byte to its
 | --- | --- | --- | --- |
 | `ESCROW_CUSTODY` | `iroha_core` `isi/escrow.rs` `escrow_custody_account_id` | network ID, escrow ID hash, asset definition text | `asset_escrows` (`AssetEscrowRecord`, which stores `custody`). It holds every escrow: openings, partitions, orderbook locks, conditional escrows and contract-controlled locks |
 | `VPN_LEASE_CUSTODY` | `isi/vpn.rs` `vpn_lease_custody_account_id` | network ID, lease ID, asset definition text | `vpn_leases` (`VpnLeaseRecordV1`, which stores `custody_account_id`, not the network) |
+| `KAIGI_USAGE_CUSTODY` | `isi/kaigi/settlement.rs` `kaigi_usage_custody_account_id`; added after `00583776df` | network ID | None at `H`. Later: `kaigi_deposits`, present while the account holds money |
 | `BOND_VAULT` | `iroha_data_model` `bond.rs` `bond_vault_account_id` | bond asset definition bytes; no network | `bonds` keys |
 | `PROFILE_PROTOCOL_CUSTODY` | `iroha_config` `profile.rs` `protocol_custody_account` | profile ID text | None. Candidates: the 3 compiled `ProfileId`s |
 | `PROFILE_KEYLESS_ROLE` | `profile.rs` `keyless_role_account` | profile ID text, role configuration key | None. Candidates: 3 profiles × the 7 `KeylessRole`s |
@@ -3847,8 +3924,8 @@ history leaves behind the signed history root and in the assignment IDs, roster
 root and credential authorization. Their original signatures remain historical
 evidence.
 
-The deployment decisions cover Taira replacement and BPNG transaction
-retention (section 9.2) and Minamoto's
+The deployment decisions cover the preservation of Taira's ledger and of its
+original signed history, including BPNG transactions (section 9.2), and Minamoto's
 XOR holdings and claimability (section 9.3, 2026-12-13). Everything in
 the "Decided during implementation" lists below was ruled by the coordinator, a
 lane or this record's spec lane, is applied provisionally, and awaits the
@@ -5019,10 +5096,9 @@ Decisions and open items in detail
       there, then the same command with `--check --output-root <repository
       root>`;
     - `prepared_transaction_signature_v1.json`:
-      `IROHA_PRINT_PREPARED_TRANSACTION_SIGNATURE_FIXTURE=1 cargo test -p
-      iroha_torii --lib --
+      `cargo test -p iroha_torii --lib --
       routing::prepared_transaction_signature_fixture_tests::print_prepared_transaction_signature_fixture
-      --exact --nocapture`, which prints the file's JSON; its Rust readers
+      --ignored --exact --nocapture`, which prints the file's JSON; its Rust readers
       embed the file at compile time and must be rebuilt
       (`fixtures/prepared_transactions/README.md`).
 13. The SORA 2 claim application (`https://minamoto.sora.org/claim`): its

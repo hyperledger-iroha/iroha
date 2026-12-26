@@ -25,6 +25,13 @@ fn original_file_handle_keeps_only_metadata_and_rejects_changed_payloads() {
     let original = Original::persist(&path, vec![1], vec![2], vec![3, 4]);
     assert_eq!(original.read(2), [3, 4]);
     assert!(!path.with_extension("pending").try_exists().unwrap());
+    let retry = Original::persist(&path, vec![1], vec![2], vec![3, 4]);
+    assert_eq!(retry.read(2), original.read(2));
+    assert!(
+        std::panic::catch_unwind(|| Original::persist(&path, vec![1], vec![2], vec![3, 5]))
+            .is_err()
+    );
+    assert_eq!(original.read(2), [3, 4]);
     assert!(std::panic::catch_unwind(|| original.read(1)).is_err());
     fs::write(&path, [3, 5]).unwrap();
     assert!(std::panic::catch_unwind(|| original.read(2)).is_err());

@@ -1,4 +1,4 @@
-//! Synthetic policy inputs only. Never read an operational checkpoint or key.
+//! Synthetic policy inputs and the public signed origin only. No operational checkpoint or key.
 
 use super::*;
 use iroha_adoption_import::{predecessor::predecessor_id_bytes, retired_literal};
@@ -146,6 +146,148 @@ fn fixture(seed: u8) -> (String, String, Addresses) {
     let source = native.replace(&current, &retired);
     assert_ne!(native, source);
     (source, native, Addresses::from([(retired, current)]))
+}
+
+fn staking_fixture(seed: u8, use_origin: bool) -> String {
+    let (_, native, _) = fixture(seed);
+    let mut params: Parameters = json::from_str(&native).unwrap();
+    let original = staking::recover().unwrap();
+    let mut signed: ConsensusHandshakeMetadata = json::from_str(
+        params
+            .custom()
+            .get_by_name("consensus_handshake_meta")
+            .unwrap()
+            .payload()
+            .get(),
+    )
+    .unwrap();
+    signed.sumeragi_context.nexus_amx_context_hash = original.context;
+    params.set_parameter(Parameter::Custom(CustomParameter::new(
+        "consensus_handshake_meta".parse().unwrap(),
+        Json::new(signed),
+    )));
+    if use_origin {
+        let mut fees = RootFeePolicy::from_parameters(&params).unwrap().unwrap();
+        fees.fee_asset_id = original.policy.stake_asset_id;
+        fees.fee_sink_account_id = original.policy.slash_sink_account_id;
+        fees.sponsor_vault_custody_account_id = original.policy.stake_escrow_account_id;
+        params.set_parameter(Parameter::Custom(fees.into_custom_parameter().unwrap()));
+    }
+    write(&params).unwrap()
+}
+
+#[test]
+fn staking_recovery_is_separate_from_conversion_and_never_overwrites_a_committed_rule() {
+    use iroha_data_model::{asset::AssetId, block::consensus::PublicLaneStakingPolicy};
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let native = staking_fixture(7, true);
+    let current: Parameters = json::from_str(&native).unwrap();
+    let fee = RootFeePolicy::from_parameters(&current).unwrap().unwrap();
+    let escrow = AssetId::new(fee.fee_asset_id.clone(), fee.fee_sink_account_id.clone());
+    let mapped = wrap(&native, Some(&native));
+    assert!(PublicLaneStakingPolicy::from_parameters(&current).is_err());
+    let draft = review_staking(&mapped, &escrow).unwrap();
+    let text = parameters::review_staking(&native, &escrow, &staking::recover().unwrap()).unwrap();
+    assert_eq!(draft, wrap(&text, Some(&text)));
+    let decoded: Parameters = json::from_str(&text).unwrap();
+    let policy = PublicLaneStakingPolicy::from_parameters(&decoded).unwrap();
+    assert_eq!(
+        policy.min_validator_stake,
+        iroha_primitives::numeric::Quantity::from(1u64)
+    );
+    assert_eq!(policy.max_stake_shares_per_validator.get(), 256);
+    assert_eq!(policy.max_pending_unbonds_per_share.get(), 8);
+    assert_eq!(policy.max_slash_bps, 10_000);
+    assert_eq!(policy.unbonding_delay_ms, 1_814_400_000);
+    assert_eq!(policy.stake_asset_id, fee.fee_asset_id);
+    assert_eq!(
+        policy.stake_escrow_account_id,
+        fee.sponsor_vault_custody_account_id
+    );
+    assert_eq!(policy.slash_sink_account_id, fee.fee_sink_account_id);
+    let mut expected = current;
+    expected.set_parameter(Parameter::Custom(policy.into_custom_parameter().unwrap()));
+    assert_eq!(expected, decoded);
+    assert_eq!(review_staking(&draft, &escrow), Err(1304));
+    assert_eq!(
+        review_staking(&wrap(&native, Some(&text)), &escrow),
+        Err(1304)
+    );
+    assert_eq!(mapped, wrap(&native, Some(&native)));
+    assert_eq!(
+        review_staking(&wrap(&native, None), &escrow).unwrap(),
+        wrap(&text, None)
+    );
+}
+
+#[test]
+fn commission_checks_both_signed_staking_images_even_for_a_valid_replacement() {
+    use iroha_data_model::asset::AssetId;
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let old = staking_fixture(5, true);
+    let original = staking::recover().unwrap();
+    let policy = &original.policy;
+    let escrow = AssetId::new(
+        policy.stake_asset_id.clone(),
+        policy.stake_escrow_account_id.clone(),
+    );
+    let new = parameters::review_staking(&old, &escrow, &original).unwrap();
+    let source = wrap(&old, Some(&old));
+    let target = wrap(&new, Some(&new));
+    verify_staking_transition(&source, &target).unwrap();
+    verify_staking_transition(&wrap(&old, None), &wrap(&new, None)).unwrap();
+    let mut altered = policy.clone();
+    altered.unbonding_delay_ms -= 1;
+    let mut fields: Parameters = json::from_str(&new).unwrap();
+    fields.set_parameter(Parameter::Custom(altered.into_custom_parameter().unwrap()));
+    let replacement = write(&fields).unwrap();
+    for wrong in [&old, &replacement] {
+        assert_eq!(
+            verify_staking_transition(&source, &wrap(wrong, Some(&new))),
+            Err(1319)
+        );
+        assert_eq!(
+            verify_staking_transition(&source, &wrap(&new, Some(wrong))),
+            Err(1319)
+        );
+    }
+    assert_eq!(
+        verify_staking_transition(&wrap(&old, Some(&new)), &target),
+        Err(1304)
+    );
+    let (_, foreign, _) = fixture(6);
+    assert_eq!(
+        verify_staking_transition(&wrap(&foreign, None), &target),
+        Err(1301)
+    );
+}
+
+#[test]
+fn staking_recovery_rejects_different_context_custody_or_asset_in_either_image() {
+    use iroha_data_model::asset::{AssetDefinitionId, AssetId};
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let native = staking_fixture(2, true);
+    let other = staking_fixture(3, false);
+    let current: Parameters = json::from_str(&native).unwrap();
+    let fee = RootFeePolicy::from_parameters(&current).unwrap().unwrap();
+    let escrow = AssetId::new(fee.fee_asset_id.clone(), fee.fee_sink_account_id.clone());
+    let wrong = AssetId::new(
+        AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::parse_fully_qualified("app.acme").unwrap(),
+            "different".parse().unwrap(),
+        ),
+        fee.fee_sink_account_id,
+    );
+    assert_eq!(review_staking(&wrap(&native, None), &wrong), Err(1306));
+    let (_, wrong_context, _) = fixture(2);
+    assert_eq!(
+        review_staking(&wrap(&native, Some(&wrong_context)), &escrow),
+        Err(1301)
+    );
+    for bad in [wrap(&native, Some(&other)), wrap(&other, Some(&native))] {
+        assert_eq!(review_staking(&bad, &escrow), Err(1306));
+    }
+    assert!(review_staking(&wrap(&native, Some("{}")), &escrow).is_err());
 }
 
 #[test]

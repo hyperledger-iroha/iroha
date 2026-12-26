@@ -34,7 +34,9 @@ _SCCP_SUBJECTS = (
     "fast_hold",
     "fast_pause_control",
 )
-_SCCP_TON_NETWORKS = ("ton_mainnet", "ton_testnet")
+_SCCP_TON_NETWORKS = ("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
+# The light client of `ton_testnet` verifies this route, which has none of its own.
+_SCCP_NETWORKS_WITHOUT_LIGHT_CLIENT = ("ton_testnet_kusd",)
 _SCCP_NETWORKS = ("ethereum_mainnet", "bsc_mainnet", *_SCCP_TON_NETWORKS)
 _SCCP_ACTIONS = {
     "register_route": (
@@ -656,6 +658,8 @@ def _sccp_light_client(value: Any, name: str, context: str) -> None:
         )
         if derived and integer != 0:
             raise TypeError(f"{context}.{field} must be zero for TON")
+    if params["set_retention_ms"] < params["ws_bound_ms"]:
+        raise TypeError(f"{context}.set_retention_ms must be at least ws_bound_ms")
     for field in u32_fields:
         _uint(params[field], f"{context}.{field}", 0xFFFF_FFFF, positive=True)
 
@@ -734,6 +738,8 @@ def _sccp_action(
         context,
     )
     name = None if tag == "parameters" else _sccp_network(record["network"], f"{context}.network")
+    if tag == "light_client" and name in _SCCP_NETWORKS_WITHOUT_LIGHT_CLIENT:
+        raise TypeError(f"{context}.network must name a network with its own light client")
     if "revision" in record:
         _uint(record["revision"], f"{context}.revision", 0xFFFF_FFFF, positive=True)
     if action == "register_route":

@@ -24,6 +24,7 @@ const ETH: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 const BSC: SccpNetworkV1 = SccpNetworkV1::BscMainnet;
 const TON: SccpNetworkV1 = SccpNetworkV1::TonMainnet;
 const TON_TEST: SccpNetworkV1 = SccpNetworkV1::TonTestnet;
+const TON_TEST_KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
 
 fn hx(bytes: &[u8]) -> String {
     format!("0x{}", to_hex(bytes))
@@ -44,6 +45,7 @@ fn subject_json(subject: Subject) -> Value {
         BSC => "bsc-mainnet",
         TON => "ton-mainnet",
         TON_TEST => "ton-testnet",
+        TON_TEST_KUSD => "ton-testnet-kusd",
         _ => panic!("external fixture network"),
     });
     json!({"kind": kind, "network": network})
@@ -64,6 +66,7 @@ fn action_json(action: &Action) -> Value {
         BSC => "bsc-mainnet",
         TON => "ton-mainnet",
         TON_TEST => "ton-testnet",
+        TON_TEST_KUSD => "ton-testnet-kusd",
         _ => unreachable!(),
     };
     match action {
@@ -177,7 +180,7 @@ fn row(
 fn build() -> Value {
     let mut subjects = Vec::new();
     for constructor in [Subject::Route, Subject::RouteControl, Subject::LightClient] {
-        subjects.extend([ETH, BSC, TON, TON_TEST].map(constructor));
+        subjects.extend([ETH, BSC, TON, TON_TEST, TON_TEST_KUSD].map(constructor));
     }
     subjects.push(Subject::Parameters);
     for constructor in [
@@ -185,7 +188,7 @@ fn build() -> Value {
         Subject::FastHold,
         Subject::FastPauseControl,
     ] {
-        subjects.extend([ETH, BSC, TON, TON_TEST].map(constructor));
+        subjects.extend([ETH, BSC, TON, TON_TEST, TON_TEST_KUSD].map(constructor));
     }
     let revisions: Vec<_> = subjects
         .iter()

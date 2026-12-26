@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::privacy_engines::{
-    ivm_private_note::decrypt_profiled_wallet_note_v1,
+    ivm_private_note::{IVM_PRIVATE_HYBRID_VIEW_SECRET_BYTES_V1, decrypt_profiled_hybrid_note_v1},
     proof_managed_accumulator::{PrivateSettlementFundingPathV1, verify_proof_managed_path_v1},
 };
 use iroha_data_model::privacy::PrivacyRootV1;
@@ -41,7 +41,7 @@ impl AtomicPrivateSettlementReceivedNoteV1 {
         network_id: NetworkId,
         pool_id: PrivacyPoolIdV1,
         output: &PrivacyEncryptedOutputV1,
-        view_secret: &[u8; 32],
+        view_secret: &[u8; IVM_PRIVATE_HYBRID_VIEW_SECRET_BYTES_V1],
         spending_secret: &[u8; 32],
         path: &PrivateSettlementFundingPathV1,
     ) -> Result<Option<Self>, Error> {
@@ -50,7 +50,7 @@ impl AtomicPrivateSettlementReceivedNoteV1 {
         // from the exact decrypted memo, including when its value is zero.
         let profile =
             PrivateNoteRelationProfileV1::exact_three_output_balanced([[1; 32]; 3], [1; 32]);
-        let note = decrypt_profiled_wallet_note_v1(
+        let note = decrypt_profiled_hybrid_note_v1(
             pool_id,
             atomic_private_settlement_program_id_v1()?,
             output.commitment,
@@ -344,7 +344,7 @@ mod tests {
             aps_sidecar_material_fixture_v1, authorize_output_view_keys, authorize_payer_inputs,
             network,
         },
-        ivm_private_note::ivm_private_recipient_public_key_v1,
+        ivm_private_note::ivm_private_hybrid_recipient_public_key_v1,
         proof_managed_accumulator::{
             append_proof_managed_commitments_v1, build_proof_managed_frontier_v1,
             private_settlement_funding_path_v1,
@@ -378,15 +378,15 @@ mod tests {
             )
             .unwrap();
             let slot = u8::try_from(index).unwrap();
-            let view = [0xa1 + slot; 32];
+            let view = [0xa1 + slot; 64];
             let spending = [0x91 + slot; 32];
             let open = |output: &PrivacyEncryptedOutputV1,
-                        view: &[u8; 32],
+                        view: &[u8; 64],
                         spending: &[u8; 32],
                         path: &PrivateSettlementFundingPathV1| {
                 Received::decrypt(chain, pool, output, view, spending, path)
             };
-            assert!(open(output, &[0x77; 32], &spending, &path).is_err());
+            assert!(open(output, &[0x77; 64], &spending, &path).is_err());
             assert!(open(output, &view, &[0x77; 32], &path).is_err());
             let mut damaged = output.clone();
             *damaged.ciphertext.last_mut().unwrap() ^= 1;
@@ -471,7 +471,7 @@ mod tests {
             fixture.plaintext.network_id,
             pool,
             output,
-            &[0xa1; 32],
+            &[0xa1; 64],
             &[0x91; 32],
             &path,
         )
@@ -497,7 +497,7 @@ mod tests {
             for (index, output) in second.outputs.iter_mut().enumerate() {
                 let slot = u8::try_from(index).unwrap();
                 output.recipient_view_key =
-                    ivm_private_recipient_public_key_v1(&[0xb1 + slot; 32]).unwrap();
+                    ivm_private_hybrid_recipient_public_key_v1(&[0xb1 + slot; 64]).unwrap();
                 output.note.rho[0] ^= 1;
             }
             authorize_payer_inputs(&mut second, &nullifiers, &accounts.recipient);

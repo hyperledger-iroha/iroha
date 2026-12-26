@@ -763,6 +763,7 @@ mod tests {
                 sbd_minor: 10,
                 min_xor_minor: 101,
                 sequence: 0,
+                reference_observations: Vec::new(),
             },
             101,
         )

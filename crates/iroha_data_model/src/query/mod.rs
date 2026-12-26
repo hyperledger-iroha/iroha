@@ -2487,9 +2487,11 @@ impl CommittedTransaction {
             && self.output_proof.verify(&self.output_hash, &outputs)
     }
 }
-// Server-side predicate support for CommittedTransaction (feature-gated on std)
-/// Filters applied when matching committed transactions.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+/// In-memory conjunction used to build predicates and plan indexed reads.
+///
+/// [`CompoundPredicate::from_filters`] converts these fields to a typed
+/// predicate for encoding and evaluation. Empty lists impose no condition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommittedTxFilters {
     /// Require the carrier block hash to equal the provided hash.
     pub block_eq: Option<HashOf<BlockHeader>>,
@@ -2535,143 +2537,6 @@ pub struct CommittedTxFilters {
     pub result_ok_nin: std::vec::Vec<bool>,
     /// Require whether a result is present (`true`) or absent (`false`).
     pub result_exists: Option<bool>,
-}
-impl CommittedTxFilters {
-    /// Helper associated with query processing.
-    #[allow(clippy::too_many_lines)]
-    pub fn applies(&self, tx: &CommittedTransaction) -> bool {
-        if self.block_exists == Some(false) {
-            return false;
-        }
-        if self
-            .block_eq
-            .as_ref()
-            .is_some_and(|hash| &tx.block_hash != hash)
-        {
-            return false;
-        }
-        if self
-            .block_ne
-            .as_ref()
-            .is_some_and(|hash| &tx.block_hash == hash)
-        {
-            return false;
-        }
-        if !self.block_in.is_empty() && !self.block_in.iter().any(|hash| hash == &tx.block_hash) {
-            return false;
-        }
-        if self.block_nin.iter().any(|hash| hash == &tx.block_hash) {
-            return false;
-        }
-        let authority_val = tx.entrypoint.authority_opt().cloned();
-        if let Some(required) = self.authority_exists
-            && (required != authority_val.is_some())
-        {
-            return false;
-        }
-        if self
-            .authority_eq
-            .as_ref()
-            .is_some_and(|eq| authority_val.as_ref() != Some(eq))
-        {
-            return false;
-        }
-        if self
-            .authority_ne
-            .as_ref()
-            .is_some_and(|ne| authority_val.as_ref() == Some(ne))
-        {
-            return false;
-        }
-        if !self.authority_in.is_empty()
-            && !authority_val
-                .as_ref()
-                .is_some_and(|a| self.authority_in.iter().any(|x| x == a))
-        {
-            return false;
-        }
-        if !self.authority_nin.is_empty()
-            && authority_val
-                .as_ref()
-                .is_some_and(|a| self.authority_nin.iter().any(|x| x == a))
-        {
-            return false;
-        }
-        // timestamp lower bound
-        if let Some(ge) = self.ts_ge {
-            let created_ms = tx.entrypoint.creation_time_ms().unwrap_or(0);
-            if created_ms < ge {
-                return false;
-            }
-        }
-        // timestamp upper bound
-        if let Some(le) = self.ts_le {
-            let created_ms = tx.entrypoint.creation_time_ms().unwrap_or(u64::MAX);
-            if created_ms > le {
-                return false;
-            }
-        }
-        // entrypoint hash
-        if self
-            .entry_eq
-            .as_ref()
-            .is_some_and(|eq| &tx.entrypoint_hash != eq)
-        {
-            return false;
-        }
-        if self
-            .entry_ne
-            .as_ref()
-            .is_some_and(|ne| &tx.entrypoint_hash == ne)
-        {
-            return false;
-        }
-        if let Some(required) = self.entry_exists {
-            // Entrypoint hash always exists for committed transactions.
-            // If the predicate requires non-existence, this cannot match.
-            if !required {
-                return false;
-            }
-        }
-        if !self.entry_in.is_empty() && !self.entry_in.iter().any(|h| h == &tx.entrypoint_hash) {
-            return false;
-        }
-        if !self.entry_nin.is_empty() && self.entry_nin.iter().any(|h| h == &tx.entrypoint_hash) {
-            return false;
-        }
-        // result_ok
-        if let Some(required) = self.result_exists {
-            // Result is always present for committed transactions; require true.
-            if !required {
-                return false;
-            }
-        }
-        if let Some(ok) = self.result_ok {
-            let actual = tx.result().as_ref().is_ok();
-            if actual != ok {
-                return false;
-            }
-        }
-        if let Some(ne) = self.result_ok_ne {
-            let actual = tx.result().as_ref().is_ok();
-            if actual == ne {
-                return false;
-            }
-        }
-        if !self.result_ok_in.is_empty() {
-            let actual = tx.result().as_ref().is_ok();
-            if !self.result_ok_in.contains(&actual) {
-                return false;
-            }
-        }
-        if !self.result_ok_nin.is_empty() {
-            let actual = tx.result().as_ref().is_ok();
-            if self.result_ok_nin.contains(&actual) {
-                return false;
-            }
-        }
-        true
-    }
 }
 impl crate::seal::SingularQuery for SingularQueryBox {}
 /// A type-erased iterable query retaining its predicate and selector.

@@ -32,6 +32,21 @@ def _selector(value: bytes | str, length: int) -> str:
     raise ValueError(f"Expected exactly {length} bytes or their lowercase hexadecimal encoding")
 
 
+def _bounded_body(response: http.client.HTTPResponse, limit: int) -> bytes:
+    """Read a complete identity-encoded response within both declared and route limits."""
+    if response.getheader("Content-Encoding", "identity").lower() != "identity":
+        raise ValueError("Unexpected anonymous ballot content encoding")
+    declared = response.getheader("Content-Length")
+    if declared is not None:
+        if not re.fullmatch(r"[0-9]{1,19}", declared) or int(declared) > limit:
+            raise ValueError("Anonymous ballot response exceeds its bound")
+        limit = int(declared)
+    body = response.read(limit + 1)
+    if len(body) > limit or (declared is not None and len(body) != limit):
+        raise ValueError("Invalid anonymous ballot response length")
+    return body
+
+
 class AnonymousBallotClientV1:
     """Dedicated transport with no account, session, cookie store or automatic redirect."""
 
@@ -44,7 +59,7 @@ class AnonymousBallotClientV1:
             local = ip.is_loopback or any(ip in block for block in _LOCAL_V4)
         except ValueError:
             local = url.hostname == "localhost"
-        if url.scheme != "https" and not (url.scheme == "http" and allow_local_http and local):
+        if url.scheme != "https" and not (url.scheme == "http" and allow_local_http is True and local):
             raise ValueError("Expected HTTPS or an explicitly permitted local HTTP origin")
         if not timeout > 0:
             raise ValueError("timeout must be positive")
@@ -73,25 +88,23 @@ class AnonymousBallotClientV1:
             response = connection.getresponse()
             if not 200 <= response.status < 300:
                 code = None
-                if response.getheader("Content-Encoding", "identity").lower() == "identity":
+                media = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
+                if media == "application/json":
                     try:
-                        body = response.read(65_537)
-                        if len(body) <= 65_536:
-                            code = _envelope_fields(body)[0]
-                    except (OSError, http.client.HTTPException, RecursionError):
+                        body = _bounded_body(response, 65_536)
+                        # The general error parser replaces damaged text for display.
+                        # Only expose a code from an intact UTF-8 envelope here.
+                        body.decode("utf-8")
+                        code = _envelope_fields(body)[0]
+                    except (OSError, http.client.HTTPException, RecursionError, ValueError):
                         pass
                 raise AnonymousBallotRefusal(response.status, code, response.getheader("Retry-After"))
             if response.status != (200 if envelope is None else 202):
                 raise ValueError("Unexpected anonymous ballot success status")
-            if response.getheader("Content-Encoding", "identity").lower() != "identity":
-                raise ValueError("Unexpected anonymous ballot content encoding")
             if envelope is None and response.getheader("Content-Type", "").lower() != _NORITO:
                 raise ValueError("Expected the exact Norito media type")
-            declared = response.getheader("Content-Length")
-            if declared is not None and (not re.fullmatch(r"[0-9]{1,19}", declared) or int(declared) > limit):
-                raise ValueError("Anonymous ballot response exceeds its bound")
-            body = response.read(limit + 1)
-            if len(body) > limit or (declared is not None and len(body) != int(declared)) or (envelope is None and not body):
+            body = _bounded_body(response, limit)
+            if envelope is None and not body:
                 raise ValueError("Invalid anonymous ballot response length")
             return body
         finally:

@@ -93,7 +93,7 @@ batch order. No SSE `id:` field is emitted.
 
 `/v1/contracts/events/sse` emits `event: contract_event` plus one JSON `data:`
 field carrying the same call-derived row as the contract events collection
-(see [Call-derived contract activity and events](collection_queries.md#call-derived-contract-activity-and-events)):
+(see [Contract activity and native events](collection_queries.md#contract-activity-and-native-events)):
 rows are projected from committed `ContractCall` transactions, never from
 contract-emitted events, and `provenance` is always `derived`. The JSON
 payload's `event_id` remains stable enough for consumer-side

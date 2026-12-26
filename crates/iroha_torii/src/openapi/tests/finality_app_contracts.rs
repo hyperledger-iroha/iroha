@@ -97,16 +97,11 @@ fn inrou_first_release_openapi_matches_block_clock_and_exact_admission() {
     assert_exact_closed_required_schema_fields(&schemas, "SoraInrouHostCapabilityRecordV1", &contract_words(concat!("schema_version validator_account_id peer_id supported_guest_isas ", "trusted_guest_artifact max_hosted_replica_capacity max_cpu_millis ", "max_memory_bytes max_storage_bytes advertised_at_ms heartbeat_expires_at_ms")));
     assert_exact_closed_required_schema_fields(&schemas, "SoraInrouPlacementTargetV1", &contract_words("validator_account_id peer_id"));
     assert_exact_closed_required_schema_fields(&schemas, "SoraInrouReplicaPlacementV1", &contract_words(concat!("replica_slot economic_clock lease_started_height placement_incarnation ", "host_availability validator_account_id peer_id selected_guest_isa")));
-    assert_exact_closed_required_schema_fields(&schemas, "SoracloudRuntimeInrouPlan", &contract_words(concat!("selected_guest_isa kernel_image_path rootfs_image_path initrd_image_path ", "root_volume_name")));
-    assert_exact_closed_required_schema_fields(&schemas, "SoracloudRuntimeLeaseVolumePlan", &contract_words(concat!("volume_name kind storage_class mount_path max_total_bytes lease_started_height ", "lease_expires_height authoritative_generation local_materialization_dir")));
-    assert_exact_closed_required_schema_fields(&schemas, "SoracloudRuntimeReplicaPlan", &contract_words(concat!("replica_slot lease_started_height placement_incarnation host_availability ", "validator_account_id peer_id materialization_dir health_status listen_base_url ", "pid last_error")));
     assert_exact_closed_required_schema_fields(
         &schemas,
         "SoracloudPublicServiceDiscoveryV1",
         &contract_words(concat!("schema_version service_name service_version execution_plane runtime route_host ", "path_prefix base_url healthcheck_path healthcheck_url service_manifest_hash ", "container_manifest_hash deployment_bundle_hash document_hash content_cid ", "public_discovery_url public_discovery_cid_host_url manifest_digest_hex")),
     );
-    let runtime_service = contract_object(contract_schema(&schemas, "SoracloudRuntimeServicePlan").get("properties"), "SoracloudRuntimeServicePlan properties");
-    member_contracts! { runtime_service; Present => ["lease_expires_height"]; Absent => contract_words("lease_expires_sequence supports_private_secret_payload_reads"); }
     let control_plane_service = contract_schema(&schemas, "ControlPlaneServiceSnapshot");
     let control_plane_properties = contract_object(control_plane_service.get("properties"), "ControlPlaneServiceSnapshot properties");
     let control_plane_required = schema_string_field_set(control_plane_service, "required", "ControlPlaneServiceSnapshot");
@@ -446,6 +441,8 @@ fn generated_spec_documents_exact_soracloud_priority_contracts() {
     let schemas = component_schemas(&document);
     member_contracts! { schemas; Absent => contract_words("AgentAutonomyRunPayload SignedAgentAutonomyRunRequest AgentAutonomyFinalizeRequest"); }
     inline_shapes! { schemas; "SignedBundleRequest", &contract_words("bundle initial_service_configs initial_service_secrets provenance"), &[]; }
+    inline_shapes! { schemas; "RollbackPayload", &contract_words("service_name target_version precondition"), &[]; "RolloutAdvancePayload", &contract_words(concat!("service_name rollout_handle expected_updated_sequence healthy ", "promote_to_percent governance_tx_hash")), &[]; "SoraServiceExactCurrentRevisionPreconditionV1", &contract_words(concat!("service_version service_manifest_hash container_manifest_hash ", "process_generation config_generation secret_generation")), &[]; }
+    text_contracts! { contract_property(schemas, "RollbackPayload", "precondition").get("$ref").and_then(Value::as_str).expect("rollback precondition reference") => "#/components/schemas/SoraServiceMutationPreconditionV1"; }
     let status_operation = openapi_operation(&document, "/v1/soracloud/status", "get");
     text_contracts! { operation_response_schema_ref(status_operation, "200", "/v1/soracloud/status") => "#/components/schemas/SoracloudStatusV1"; }
     let status = contract_text(status_operation.get("description"), "Soracloud status description");
@@ -470,7 +467,7 @@ fn generated_spec_documents_exact_soracloud_priority_contracts() {
     inline_shapes! { schemas; "AgentWalletSpendPayload", &contract_words("apartment_name request_id asset_definition amount"), &[]; "SoracloudStatusV1", &contract_words(concat!("schema_version service_health routing hosted_http_topology resource_pressure ", "failed_admissions runtime_manager control_plane")), &[]; }
     let topology = contract_property(schemas, "SoracloudStatusV1", "hosted_http_topology");
     scalar_contracts! { topology.get("additionalProperties") => Flag(false); }
-    let topology_fields = contract_word_set("active_capability_adverts hosted_replica_count placed_host_count unavailable_replica_count");
+    let topology_fields = contract_word_set("active_capability_adverts assigned_replica_count desired_replica_count healthy_replica_count placed_host_count");
     assert_eq!(object_field_set(topology.get("properties").and_then(Value::as_object).expect("Soracloud hosted HTTP topology properties")), topology_fields);
     set_contracts! { schema_fields(topology, "required", "Soracloud hosted HTTP topology").iter().map(|field| field.as_str().expect("topology field")).collect::<BTreeSet<_>>() => topology_fields; }
     for field in topology_fields {
@@ -700,7 +697,9 @@ fn scoped_artifact_openapi_binds_network_full_dataspace_and_content() {
         );
     }
     let manifest = openapi_operation(
-        &document, "/v1/contracts/artifacts/{dataspace_id}/{code_hash}", "get"
+        &document,
+        "/v1/contracts/artifacts/{dataspace_id}/{code_hash}",
+        "get",
     );
     let media = &manifest["responses"]["200"]["content"];
     assert_eq!(

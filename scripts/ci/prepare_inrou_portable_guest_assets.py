@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Prepare repository-pinned Debian guest assets for the Inrou PortableVm smoke.
+"""Prepare repository-pinned Debian guest assets for Inrou guest qualification.
 
 Requires Python 3.11+, e2fsprogs, and access to Debian's pinned HTTPS image.
 The default output is a per-user cache under TMPDIR. Derived assets are rebuilt
 on each run. Pass --force to replace the cached Debian inputs.
+
+A complete directory contains `guest-assets.json`, which names the kernel, root
+filesystem and initrd. It is removed before a rebuild and published last. The
+directory path is the only standard output:
+
+    cargo xtask inrou-guest-qualification --guest-assets-dir DIR
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import lzma
 import os
 import platform
 import re
-import shlex
 import shutil
 import stat
 import struct
@@ -34,6 +40,9 @@ DEBIAN_CODENAME = "bookworm"
 DEBIAN_RELEASE = "12"
 DEBIAN_IMAGE_BUILD = "20260413-2447"
 DEBIAN_VARIANT = "genericcloud"
+# The success marker of a complete asset directory.
+GUEST_ASSETS_MARKER = "guest-assets.json"
+GUEST_ASSETS_SCHEMA_VERSION = 1
 EFI_SYSTEM_PARTITION = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 SECTOR_SIZE = 512
 ZERO_IMAGE_CHUNK = bytes(1024 * 1024)
@@ -73,14 +82,15 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Download and prepare verified Debian genericcloud assets for "
-            "cargo xtask soracloud-inrou-smoke portable."
+            "cargo xtask inrou-guest-qualification --guest-assets-dir DIR. "
+            "Prints the prepared directory."
         )
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=default_output,
-        help="directory where prepared assets and env.sh are written",
+        help=f"directory where prepared assets and {GUEST_ASSETS_MARKER} are written",
     )
     parser.add_argument(
         "--force",
@@ -89,11 +99,6 @@ def parse_args() -> argparse.Namespace:
             "redownload upstream inputs before rebuilding; derived guest assets "
             "are always rebuilt from the verified archive"
         ),
-    )
-    parser.add_argument(
-        "--print-env",
-        action="store_true",
-        help="print shell exports for the prepared IROHA_INROU_PORTABLE_* paths",
     )
     return parser.parse_args()
 
@@ -473,15 +478,25 @@ def copy_range(source: Path, destination: Path, offset: int, length: int, force:
         _copy_sparse_image(src, out, length, source)
 
 
+def debugfs_word(value: object) -> str:
+    """Quote one argument for debugfs, whose request parser splits on spaces."""
+    text = str(value)
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in text):
+        raise SystemExit(f"debugfs cannot address a path with control characters: {text!r}")
+    return '"' + text.replace('"', '""') + '"'
+
+
 def patch_rootfs(rootfs: Path, root_label: str, debugfs: str, tune2fs: str) -> None:
     run([tune2fs, "-L", root_label, str(rootfs)])
     fstab = rootfs.parent / "fstab"
-    fstab.write_text(
-        f"LABEL={root_label} / ext4 rw,discard,errors=remount-ro,x-systemd.growfs 0 1\n",
-        encoding="utf-8",
-    )
-    run([debugfs, "-w", "-R", "rm /etc/fstab", str(rootfs)], check=False)
-    run([debugfs, "-w", "-R", f"write {fstab} /etc/fstab", str(rootfs)])
+    contents = f"LABEL={root_label} / ext4 rw,discard,errors=remount-ro,x-systemd.growfs 0 1\n"
+    fstab.write_text(contents, encoding="utf-8")
+    run([debugfs, "-w", "-R", "rm /etc/fstab", str(rootfs)])
+    run([debugfs, "-w", "-R", f"write {debugfs_word(fstab)} /etc/fstab", str(rootfs)])
+    # debugfs exits 0 when a request fails, so only the image itself can show
+    # whether the old file was removed and the new one written.
+    if debugfs_stdout(debugfs, "cat /etc/fstab", rootfs) != contents:
+        raise SystemExit(f"debugfs did not install the guest /etc/fstab in {rootfs}")
 
 
 def ext4_filesystem_bytes(stream: BinaryIO) -> int:
@@ -569,32 +584,46 @@ def newest_boot_file(debugfs: str, rootfs: Path, prefix: str) -> str:
 
 
 def dump_boot_file(debugfs: str, rootfs: Path, source_name: str, destination: Path) -> None:
+    """Copy one boot file out of the image and check it against its inode size."""
     if destination.exists():
         destination.unlink()
-    run([debugfs, "-R", f"dump -p /boot/{source_name} {destination}", str(rootfs)])
+    source = debugfs_word(f"/boot/{source_name}")
+    run([debugfs, "-R", f"dump -p {source} {debugfs_word(destination)}", str(rootfs)])
+    # debugfs exits 0 after a failed or short dump. `ls -p` prints
+    # /inode/mode/uid/gid/name/size/ for each entry.
+    listing = debugfs_stdout(debugfs, "ls -p /boot", rootfs)
+    entry = rf"^/\d+/100[0-7]{{3}}/\d+/\d+/{re.escape(source_name)}/(\d+)/$"
+    sizes = [int(size) for size in re.findall(entry, listing, re.MULTILINE)]
+    if len(sizes) != 1 or not sizes[0]:
+        raise SystemExit(f"/boot/{source_name} is not one nonempty regular file in {rootfs}")
+    if not destination.is_file() or destination.stat().st_size != sizes[0]:
+        raise SystemExit(f"debugfs did not copy all of /boot/{source_name} to {destination}")
 
 
-def write_env(output_dir: Path, kernel: Path, rootfs: Path, initrd: Path, print_env: bool) -> None:
-    lines = [
-        f"export IROHA_INROU_PORTABLE_KERNEL_IMAGE={shlex.quote(str(kernel))}",
-        f"export IROHA_INROU_PORTABLE_ROOTFS_IMAGE={shlex.quote(str(rootfs))}",
-        f"export IROHA_INROU_PORTABLE_INITRD_IMAGE={shlex.quote(str(initrd))}",
-    ]
-    env_path = output_dir / "env.sh"
-    with atomic_output(env_path) as out:
-        out.write(("\n".join(lines) + "\n").encode("utf-8"))
-    if print_env:
-        print("\n".join(lines))
-    else:
-        print(f"Wrote {env_path}")
+def write_marker(output_dir: Path, guest_isa: str, kernel: Path, rootfs: Path, initrd: Path) -> None:
+    """Publish the success marker last, naming only complete files beside it."""
+    assets = {"kernel": kernel, "rootfs": rootfs, "initrd": initrd}
+    for role, path in assets.items():
+        if path.parent != output_dir or path.is_symlink() or not path.is_file():
+            raise SystemExit(f"guest {role} is not a regular file in {output_dir}: {path}")
+        if not path.stat().st_size:
+            raise SystemExit(f"guest {role} is empty: {path}")
+    marker = {
+        "schema_version": GUEST_ASSETS_SCHEMA_VERSION,
+        "guest_isa": guest_isa,
+        **{role: path.name for role, path in assets.items()},
+    }
+    with atomic_output(output_dir / GUEST_ASSETS_MARKER) as out:
+        out.write((json.dumps(marker, sort_keys=True) + "\n").encode("ascii"))
 
 
 def main() -> None:
     args = parse_args()
     deb_arch, guest_arch, root_label = host_asset_arch()
     output_dir = prepare_output_directory(args.output_dir)
-    # A failed rebuild must not leave a success entry point for partial assets.
-    remove_cached_download(output_dir / "env.sh")
+    # A failed rebuild must not leave a success marker for partial assets.
+    marker = output_dir / GUEST_ASSETS_MARKER
+    remove_cached_download(marker)
 
     base_url = default_image_base_url()
     archive_name = debian_archive_name(deb_arch)
@@ -631,7 +660,9 @@ def main() -> None:
     initrd_name = newest_boot_file(debugfs, rootfs, "initrd.img-")
     dump_boot_file(debugfs, rootfs, kernel_name, kernel)
     dump_boot_file(debugfs, rootfs, initrd_name, initrd)
-    write_env(output_dir, kernel, rootfs, initrd, args.print_env)
+    write_marker(output_dir, guest_arch, kernel, rootfs, initrd)
+    print(f"Wrote {marker}", file=sys.stderr)
+    print(output_dir)
 
 
 if __name__ == "__main__":

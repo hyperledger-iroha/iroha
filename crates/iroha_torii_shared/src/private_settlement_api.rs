@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use iroha_crypto::{Algorithm, Hash, PublicKey, Signature};
+use iroha_crypto::{Hash, PublicKey};
 use iroha_data_model::NetworkId;
 use iroha_data_model::nexus::{
     ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, AtomicPrivateSettlementV1,
@@ -26,7 +26,7 @@ use iroha_data_model::nexus::{
     PrivateSettlementPrepareBarrierV1, PrivateSettlementProofStatementV1,
     PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementReceiptV1,
     PrivateSettlementRouteV1, PrivateSettlementSidecarAvailabilityV1,
-    private_settlement_proof_digest_v1,
+    private_settlement_proof_digest_v1, validate_private_settlement_authority_cryptography_v1,
 };
 use iroha_data_model::transaction::SignedTransaction;
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
@@ -776,39 +776,21 @@ fn validate_response_availability_certificate_v1(
 ) -> Result<(), PrivateSettlementResponseValidationErrorV1> {
     let invalid = PrivateSettlementResponseValidationErrorV1::CommitteeProofResponse;
     certificate.validate_shape().map_err(|_| invalid)?;
-    authority.validate().map_err(|_| invalid)?;
+    validate_private_settlement_authority_cryptography_v1(authority).map_err(|_| invalid)?;
     let authority_digest = authority.digest().map_err(|_| invalid)?;
     if certificate.body.route != authority.route
         || certificate.body.authority_digest != authority_digest
     {
         return Err(invalid);
     }
-    let mut signer_keys = Vec::with_capacity(3);
-    let mut signer_pops = Vec::with_capacity(3);
-    for (index, (validator, pop)) in authority
-        .validators
-        .iter()
-        .zip(&authority.validator_pops)
-        .enumerate()
-    {
-        if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-            || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-        {
-            return Err(invalid);
-        }
-        if certificate.signers_bitmap & (1_u8 << index) != 0 {
-            signer_keys.push(validator.public_key());
-            signer_pops.push(pop.as_slice());
-        }
-    }
     let preimage = certificate.signature_preimage().map_err(|_| invalid)?;
-    iroha_crypto::bls_normal_verify_preaggregated_same_message(
-        &preimage,
-        &certificate.aggregate_signature,
-        &signer_keys,
-        &signer_pops,
-    )
-    .map_err(|_| invalid)
+    authority
+        .verify_quorum_signature(
+            &certificate.quorum_signature,
+            certificate.signers_bitmap,
+            &preimage,
+        )
+        .map_err(|_| invalid)
 }
 
 /// Validate a committee-only proof response against the exact requested leg.
@@ -969,34 +951,16 @@ fn validate_private_settlement_auditor_view_attestation_v1(
     if attestation.body != expected_body {
         return Err(invalid);
     }
-    let responder_index = response
+    validate_private_settlement_authority_cryptography_v1(&response.committee_authority)
+        .map_err(|_| invalid)?;
+    response
         .committee_authority
-        .validators
-        .iter()
-        .position(|validator| validator == &attestation.body.responder)
-        .ok_or(invalid)?;
-    let responder_pop = response
-        .committee_authority
-        .validator_pops
-        .get(responder_index)
-        .ok_or(invalid)?;
-    if attestation.body.responder.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-        || iroha_crypto::bls_normal_pop_verify(
-            attestation.body.responder.public_key(),
-            responder_pop,
-        )
-        .is_err()
-    {
-        return Err(invalid);
-    }
-    let signature = Signature::try_from_bytes(&attestation.signature).map_err(|_| invalid)?;
-    signature
-        .verify(
-            attestation.body.responder.public_key(),
+        .verify_member_signature(
+            &attestation.body.responder,
+            &attestation.signature,
             &attestation.body.signature_preimage().map_err(|_| invalid)?,
         )
-        .map_err(|_| invalid)?;
-    Ok(responder_index)
+        .map_err(|_| invalid)
 }
 
 fn private_settlement_auditor_policy_access_is_valid_v1(
@@ -1384,18 +1348,8 @@ pub fn validate_private_settlement_auditor_identity_v1(
         .committee_authority
         .validate()
         .map_err(|_| invalid)?;
-    for (validator, pop) in response
-        .committee_authority
-        .validators
-        .iter()
-        .zip(&response.committee_authority.validator_pops)
-    {
-        if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-            || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-        {
-            return Err(invalid);
-        }
-    }
+    validate_private_settlement_authority_cryptography_v1(&response.committee_authority)
+        .map_err(|_| invalid)?;
     if !private_settlement_auditor_policy_access_is_valid_v1(
         &response.audit_policy,
         &response.access_audit_policy,
@@ -1495,18 +1449,8 @@ pub fn validate_private_settlement_audit_approval_response_v1(
     {
         return Err(invalid);
     }
-    for (validator, pop) in response
-        .committee_authority
-        .validators
-        .iter()
-        .zip(&response.committee_authority.validator_pops)
-    {
-        if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-            || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-        {
-            return Err(invalid);
-        }
-    }
+    validate_private_settlement_authority_cryptography_v1(&response.committee_authority)
+        .map_err(|_| invalid)?;
     let approval_digest = request.approval.digest().map_err(|_| invalid)?;
     let acknowledgement_digest = response.acknowledgement_digest().map_err(|_| invalid)?;
     let authority_digest = response.committee_authority.digest().map_err(|_| invalid)?;
@@ -1530,20 +1474,14 @@ pub fn validate_private_settlement_audit_approval_response_v1(
     if attestation.body != expected_body {
         return Err(invalid);
     }
-    let responder_index = response
+    response
         .committee_authority
-        .validators
-        .iter()
-        .position(|validator| validator == &attestation.body.responder)
-        .ok_or(invalid)?;
-    let signature = Signature::try_from_bytes(&attestation.signature).map_err(|_| invalid)?;
-    signature
-        .verify(
-            attestation.body.responder.public_key(),
+        .verify_member_signature(
+            &attestation.body.responder,
+            &attestation.signature,
             &attestation.body.signature_preimage().map_err(|_| invalid)?,
         )
-        .map_err(|_| invalid)?;
-    Ok(responder_index)
+        .map_err(|_| invalid)
 }
 
 /// Sponsor-authenticated Prepare-lock registration, finalization, or abort
@@ -1645,7 +1583,10 @@ pub enum PrivateSettlementBundleReceiptResponseV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_crypto::{HashOf, HybridKeyPair, KeyPair};
+    use iroha_crypto::{Algorithm, HashOf, HybridKeyPair, KeyPair};
+    use iroha_data_model::nexus::{
+        PrivateSettlementMemberSignatureV1, PrivateSettlementQuorumSignatureV1,
+    };
     use iroha_data_model::{
         account::AccountId,
         block::BlockHeader,
@@ -1661,7 +1602,8 @@ mod tests {
             PrivateSettlementProofProfileV1, PrivateSettlementWrappedDekV1,
         },
         privacy::{
-            PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1, PrivacyCommitmentV1,
+            PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1,
+            PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1, PrivacyCommitmentV1,
             PrivacyEncryptedOutputV1, PrivacyEncryptionKeyV1, PrivacyNullifierV1, PrivacyPoolIdV1,
             PrivacyRecipientIdV1, PrivacyRootV1,
         },
@@ -1732,8 +1674,8 @@ mod tests {
 
     fn validation_output(seed: u8) -> PrivacyEncryptedOutputV1 {
         let commitment = PrivacyCommitmentV1::new([seed; 32]);
-        let mut ciphertext = vec![seed; PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1];
-        ciphertext[..4].copy_from_slice(b"IPNE");
+        let mut ciphertext = vec![seed; PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+        ciphertext[..4].copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
         PrivacyEncryptedOutputV1 {
             recipient: PrivacyRecipientIdV1::new([seed.wrapping_add(0x10); 32]),
             ephemeral_public_key: PrivacyEncryptionKeyV1::new([seed.wrapping_add(0x20); 32]),
@@ -1742,11 +1684,12 @@ mod tests {
         }
     }
 
-    pub(super) fn sign_bytes(key: &KeyPair, preimage: &[u8]) -> Vec<u8> {
-        Signature::try_new(key.private_key(), preimage)
-            .expect("fixture signature")
-            .payload()
-            .to_vec()
+    pub(super) fn sign_bytes(key: &KeyPair, preimage: &[u8]) -> PrivateSettlementMemberSignatureV1 {
+        PrivateSettlementMemberSignatureV1::sign(key, preimage).expect("fixture signature")
+    }
+
+    fn placeholder_member_signature() -> PrivateSettlementMemberSignatureV1 {
+        PrivateSettlementMemberSignatureV1::BlsNormal([0; 96].into())
     }
 
     fn attest_auditor_response_v1(
@@ -2032,21 +1975,14 @@ mod tests {
         let availability_preimage = availability_body
             .signature_preimage()
             .expect("fixture availability preimage");
-        let availability_signatures = validator_keys[..3]
-            .iter()
-            .map(|key| sign_bytes(key, &availability_preimage))
-            .collect::<Vec<_>>();
-        let availability_signature_refs = availability_signatures
-            .iter()
-            .map(Vec::as_slice)
-            .collect::<Vec<_>>();
         let availability = PrivateSettlementSidecarAvailabilityV1 {
             body: availability_body,
             signers_bitmap: 0b0111,
-            aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(
-                &availability_signature_refs,
+            quorum_signature: PrivateSettlementQuorumSignatureV1::sign_by_members(
+                [&validator_keys[0], &validator_keys[1], &validator_keys[2]],
+                &availability_preimage,
             )
-            .expect("fixture availability aggregate"),
+            .expect("fixture availability quorum"),
         };
         manifest.legs[0].payload_digest = payload_digest;
         manifest.legs[0].delta_digest = delta_digest;
@@ -2122,7 +2058,7 @@ mod tests {
             lifecycle: PrivateSettlementLifecycleDtoV1::Collecting,
             responder_attestation: PrivateSettlementAuditorViewAttestationV1 {
                 body: placeholder_view_body,
-                signature: vec![0; 96],
+                signature: placeholder_member_signature(),
             },
         };
         let view_body = PrivateSettlementAuditorViewAttestationBodyV1 {
@@ -2170,7 +2106,7 @@ mod tests {
             lifecycle: PrivateSettlementLifecycleDtoV1::Audited,
             responder_attestation: PrivateSettlementAuditApprovalAcknowledgementAttestationV1 {
                 body: placeholder_ack_body,
-                signature: vec![0; 96],
+                signature: placeholder_member_signature(),
             },
         };
         let acknowledgement_body = PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1 {
@@ -2211,6 +2147,108 @@ mod tests {
             approval_request,
             approval_response,
         }
+    }
+
+    #[test]
+    fn availability_certificates_verify_in_the_committee_suite() {
+        let route = validation_route(9);
+        let committee = |algorithm| {
+            let mut keys = (0_u8..4)
+                .map(|index| KeyPair::from_seed(vec![0x70 + index; 32], algorithm))
+                .collect::<Vec<_>>();
+            keys.sort_by(|left, right| {
+                PeerId::from(left.public_key().clone())
+                    .cmp(&PeerId::from(right.public_key().clone()))
+            });
+            let validators = keys
+                .iter()
+                .map(|key| PeerId::from(key.public_key().clone()))
+                .collect::<Vec<_>>();
+            let validator_pops = if algorithm == Algorithm::BlsNormal {
+                keys.iter()
+                    .map(|key| iroha_crypto::bls_normal_pop_prove(key.private_key()).expect("PoP"))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let authority = PrivateSettlementCommitteeAuthorityV1 {
+                route,
+                validator_set_hash: HashOf::new(&validators),
+                validators,
+                validator_pops,
+            };
+            (authority, keys)
+        };
+        let certificate = |authority: &PrivateSettlementCommitteeAuthorityV1, keys: &[KeyPair]| {
+            let body = iroha_data_model::nexus::PrivateSettlementSidecarAvailabilityBodyV1 {
+                version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+                network_id: validation_network(0x39),
+                bundle_id: Hash::new(b"suite bundle"),
+                leg_ordinal: 0,
+                route,
+                authority_digest: authority.digest().expect("authority digest"),
+                authority_context_height: 10,
+                payload_digest: Hash::new(b"suite payload"),
+                payload_bytes: 4096,
+                retention_until_height: 120,
+            };
+            let preimage = body.signature_preimage().expect("availability preimage");
+            PrivateSettlementSidecarAvailabilityV1 {
+                body,
+                signers_bitmap: 0b1110,
+                quorum_signature: PrivateSettlementQuorumSignatureV1::sign_by_members(
+                    [&keys[1], &keys[2], &keys[3]],
+                    &preimage,
+                )
+                .expect("availability quorum"),
+            }
+        };
+        let (ml_dsa, ml_dsa_keys) = committee(Algorithm::MlDsa);
+        let (bls, bls_keys) = committee(Algorithm::BlsNormal);
+        let accepted = certificate(&ml_dsa, &ml_dsa_keys);
+        assert!(matches!(
+            accepted.quorum_signature,
+            PrivateSettlementQuorumSignatureV1::MlDsa65(_)
+        ));
+        validate_response_availability_certificate_v1(&accepted, &ml_dsa)
+            .expect("an ML-DSA committee's certificate verifies");
+        validate_response_availability_certificate_v1(&certificate(&bls, &bls_keys), &bls)
+            .expect("a BLS committee's certificate verifies");
+
+        let invalid = Err(PrivateSettlementResponseValidationErrorV1::CommitteeProofResponse);
+        let mut foreign_suite = accepted.clone();
+        foreign_suite.quorum_signature = certificate(&bls, &bls_keys).quorum_signature;
+        assert_eq!(
+            validate_response_availability_certificate_v1(&foreign_suite, &ml_dsa),
+            invalid
+        );
+        let mut with_pops = ml_dsa.clone();
+        with_pops.validator_pops = bls.validator_pops.clone();
+        assert_eq!(
+            validate_response_availability_certificate_v1(&accepted, &with_pops),
+            invalid,
+            "an ML-DSA roster carries no proofs of possession"
+        );
+        let mut other_signers = accepted.clone();
+        other_signers.signers_bitmap = 0b0111;
+        assert_eq!(
+            validate_response_availability_certificate_v1(&other_signers, &ml_dsa),
+            invalid
+        );
+        let mut tampered = accepted;
+        let PrivateSettlementQuorumSignatureV1::MlDsa65(quorum) = &mut tampered.quorum_signature
+        else {
+            unreachable!("checked above");
+        };
+        let mut bytes = quorum.signatures[2].as_bytes().to_vec();
+        bytes[0] ^= 1;
+        quorum.signatures[2] =
+            iroha_data_model::nexus::PrivateSettlementMlDsa65SignatureV1::try_from_slice(&bytes)
+                .expect("same width");
+        assert_eq!(
+            validate_response_availability_certificate_v1(&tampered, &ml_dsa),
+            invalid
+        );
     }
 
     #[test]

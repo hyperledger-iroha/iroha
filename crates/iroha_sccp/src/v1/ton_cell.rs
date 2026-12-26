@@ -30,6 +30,7 @@ use super::{
         MAX_TAIRA_ACCOUNT_BYTES, TON_AMOUNT_BOUND, TON_HASH_CHUNK_HASHES, TON_KEY_CHUNK_KEYS,
         TON_SNAKE_CHUNK_BYTES,
     },
+    network::tag,
 };
 
 /// Maximum data bits of one cell.
@@ -50,9 +51,9 @@ pub const fn locked_code_refs() -> [SccpTonCodeRefV1; 3] {
     [
         SccpTonCodeRefV1 {
             hash: [
-                0xdf, 0x18, 0xd4, 0x7c, 0x39, 0x95, 0x5b, 0x07, 0xef, 0xf7, 0xf9, 0xc2, 0x7e, 0xef,
-                0x60, 0x06, 0xaf, 0x3e, 0x62, 0x57, 0x15, 0x89, 0x8d, 0x93, 0xdb, 0xba, 0xd6, 0x90,
-                0x85, 0x87, 0xe1, 0xda,
+                0x71, 0x00, 0x5d, 0xc1, 0x6f, 0x05, 0x29, 0xa1, 0x15, 0xb8, 0x19, 0xdd, 0xb9, 0x4f,
+                0x9a, 0x1a, 0x9c, 0x12, 0x30, 0x0f, 0x81, 0xdc, 0x3a, 0xf2, 0x25, 0xa4, 0x23, 0x5d,
+                0x1a, 0x6f, 0x61, 0x48,
             ],
             depth: 18,
         },
@@ -660,7 +661,8 @@ pub fn hash_chunks(hashes: &[[u8; 32]]) -> Result<Option<Cell>, TonCellError> {
 /// Inputs of the canonical minter initial data for a deployment pinned to one generation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TonMinterInitV1 {
-    /// TON deployment network bound into this minter address.
+    /// TON profile whose tag is bound into this minter address (§5.3.1): it fixes the chain,
+    /// the route and the token.
     pub network: SccpNetworkV1,
     /// Live Taira `NetworkId` bytes.
     pub taira_network_id: [u8; 32],
@@ -766,12 +768,11 @@ fn minter_initial_data_with_code(
         .store_uint(u128::from(init.pin.until_ms), 64)?;
     let initial_pin = initial_pin.build();
     let mut config = CellBuilder::new();
-    let global_id = init
-        .network
-        .ton_global_id()
-        .ok_or(TonCellError::BadConfig)?;
+    if !init.network.is_ton() {
+        return Err(TonCellError::BadConfig);
+    }
     config
-        .store_bytes(&global_id.to_be_bytes())?
+        .store_uint(u128::from(tag(init.network)), 8)?
         .store_bytes(&init.taira_network_id)?
         .store_bytes(&init.consensus_instance)?
         .store_uint(u128::from(init.route_revision), 32)?
@@ -1284,7 +1285,7 @@ mod tests {
         let initial = &vector["initial_data"];
         let children = &vector["children"];
         let data = minter_initial_data(&init).unwrap();
-        assert_eq!(data.config.bit_len(), 644);
+        assert_eq!(data.config.bit_len(), 620);
         assert_eq!(
             hex(data.config.hash()),
             fixture_text(&initial["config"], "hash")
@@ -1435,7 +1436,7 @@ mod tests {
         let wallet_code = fixture_code(&fixture, "wallet");
         let bucket_code = fixture_code(&fixture, "bucket");
         let vectors = fixture["vectors"].as_array().expect("vectors");
-        assert_eq!(vectors.len(), 3);
+        assert_eq!(vectors.len(), 4);
         for vector in vectors {
             let init = fixture_init(&fixture, vector);
             let label = fixture_text(vector, "label");

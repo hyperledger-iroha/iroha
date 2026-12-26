@@ -1244,7 +1244,7 @@ record excluded from W. Neither B nor a monetary map leaf contains its own final
 receipt/package. Persist both records before returning; a commitment or a
 key-store marker alone is insufficient for onward spending. Capacity checks
 count the complete wrapper, including its opening and framing, for both retained
-copies within the unchanged 524,288-byte capsule cap. The sole first-release
+copies within the 1,327,104-byte capsule cap. The sole first-release
 provider-contract identity binds these semantics; regenerated credentials,
 fixtures and authenticated artifacts use that identity without a fallback.
 

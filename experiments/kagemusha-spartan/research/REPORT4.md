@@ -1,3 +1,5 @@
+> The [historical output index](../LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 **I would choose a direct Pasta-cycle prover: one primary operation proof and one secondary proof, with rectangular commitments and native decisions of accumulated IPA claims.** It is the strongest candidate for fast QR payments without a trusted setup.
 
 Historical research record. See [the experiment README](../README.md) for current implementation status and production gaps.
@@ -117,7 +119,7 @@ The measured three-signature Q1 witness is not predominantly bits or 16-bit limb
 | ≤128 bits | 17,004 |
 | Above 128 bits | 48 |
 
-There are also 730,329 zero positions in that capture. The foreign-field gadget uses 87-bit limbs, wider intermediates and range-check **running sums**. Its 15-bit lookup differences are not its entire committed witness. [Measured census](../../../output/kagemusha-nova-folding-20261106/RESULTS.md), [foreign-field representation](../../../crates/iroha_plonk_gadgets/src/ff/mod.rs).
+There are also 730,329 zero positions in that capture. The foreign-field gadget uses 87-bit limbs, wider intermediates and range-check **running sums**. Its 15-bit lookup differences are not its entire committed witness. [Measured census](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md), [foreign-field representation](../../../crates/iroha_plonk_gadgets/src/ff/mod.rs).
 
 Measured Q1 advice commitments already cost **5.67 G instructions = 0.366 s**, versus 5.37 G with explicit width bounds. Grouped LogUp commitments add **9.50 G = 0.613 s**. A naïve full-width charge followed by a “255/16 improvement” double-counts savings.
 
@@ -140,7 +142,7 @@ I_{\rm commit,Send}=11.655G\Rightarrow0.752s,
 I_{\rm commit,Receive}=17.333G\Rightarrow1.118s.
 \]
 
-Transcript-dependent lookup/copy helpers and privacy masks need separate accounting. The measured 16-bit secret MSM costs 5.7k instructions, substantially above ideal bit-linear scaling. [Kernel measurements](../../../output/kagemusha-nova-folding-20261106/RESULTS.md).
+Transcript-dependent lookup/copy helpers and privacy masks need separate accounting. The measured 16-bit secret MSM costs 5.7k instructions, substantially above ideal bit-linear scaling. [Kernel measurements](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md).
 
 The secondary census is aggressive: two primary verifiers can expose roughly 96 variable-base multiplication terms before accumulation. Batched MSM arithmetization must justify the count.
 
@@ -172,7 +174,7 @@ The following is a conditional allocation. **P** means kernel projection; **A** 
 | Remaining privacy work | \(Z_S\) | \(Z_S\) | \(Z_R\) | \(Z_R\) | Unmeasured |
 | **Total** | **6.88 + \(P_S+Z_S\)** | **6.68 + \(Z_S\)** | **9.07 + \(P_R+Z_R\)** | **8.82 + \(Z_R\)** | Conditional |
 
-Native verification uses the measured **4.15 G k16 generator decision**. Four decisions—own/inherited on each curve—project to approximately 0.60 s at k16/k13. Receive checks incoming and outgoing pairs. [Decision measurement](../../../output/kagemusha-nova-folding-20261106/RESULTS.md).
+Native verification uses the measured **4.15 G k16 generator decision**. Four decisions—own/inherited on each curve—project to approximately 0.60 s at k16/k13. Receive checks incoming and outgoing pairs. [Decision measurement](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md).
 
 For an explicit acceptance target, allocate \(P_S≤0.4\), \(P_R≤0.6\), \(Z_S≤0.8\), \(Z_R≤1.0\) seconds. That yields:
 
@@ -212,7 +214,7 @@ They do not make the existing deciders compact:
 - That simple pair’s proving/opening work is **157 G ≈10.1 s**. It is smaller than the complete operation behind the supplied **61-second decider** measurement.
 - The supplied **168-second four-wrap** cost disappears only after replacing their actual field/group bindings, not by deleting the wraps.
 
-[Decider contract](../../../crates/iroha_fold/src/decider_v2/mod.rs), [measurements](../../../output/kagemusha-nova-folding-20261106/RESULTS.md), [wrap obligations](../../../crates/iroha_kagemusha_proof/src/fold_wrap/mod.rs).
+[Decider contract](../../../crates/iroha_fold/src/decider_v2/mod.rs), [measurements](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md), [wrap obligations](../../../crates/iroha_kagemusha_proof/src/fold_wrap/mod.rs).
 
 Fresh advice benefits from small scalars; folded values and reciprocal helpers are generally full width. ProtoGalaxy updates folded commitments homomorphically, so it does not recommit the whole random accumulator each step—but its terminal prover still processes it.
 
@@ -220,7 +222,7 @@ A sufficiently redesigned compact ProtoGalaxy decider converges on the selected 
 
 **Hash-only does not presently supply an admissible ≤10 KB option.**
 
-The measured non-ZK recursive layer is **168,751 B and 24.006 G instructions ≈1.55 s**. Its constant base proof is already 56,892 B. Repeating that layer has not demonstrated convergence to a tiny terminal trace. [Measured log](../../../output/kagemusha-100x-20261108/spike/runs/agg-nozk-b3p20.log).
+The measured non-ZK recursive layer is **168,751 B and 24.006 G instructions ≈1.55 s**. Its constant base proof is already 56,892 B. Repeating that layer has not demonstrated convergence to a tiny terminal trace. [Measured log](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-spike-runs-agg-nozk-b3p20-log).
 
 WHIR’s published 63 KiB result is at **100-bit security**; STIR reports 114 KiB for its cited 128-bit example. Neither establishes a complete private recursive payment proof below 10 KB. [WHIR](https://eprint.iacr.org/2024/1586), [STIR](https://eprint.iacr.org/2024/390).
 
@@ -232,7 +234,7 @@ Higher **code rate** increases the query burden. Higher **blowup**, or inverse r
 | 64 | 37 | 19 |
 | 256 | 28 | 14 |
 
-[Parameter formulas](../../../output/kagemusha-100x-20261108/spike/Plonky3/security/src/assumption.rs).
+[Parameter formulas](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-spike-plonky3-security-src-assumption-rs).
 
 At blowup 256, the measured recursion’s Poseidon table alone needs:
 

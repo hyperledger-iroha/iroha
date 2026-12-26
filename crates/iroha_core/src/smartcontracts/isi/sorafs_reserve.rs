@@ -1176,6 +1176,21 @@ pub(super) fn seed_verified_provider_bond_for_test(
     state_transaction.world.assets.insert(asset_id, asset);
     Ok(())
 }
+/// Move a seeded reserve account into default without waiting out its unpaid rent.
+#[cfg(test)]
+pub(super) fn seed_provider_default_for_test(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    provider_id: ProviderId,
+) -> Result<(), InstructionExecutionError> {
+    let mut account = read_provider(state_transaction.world(), provider_id)?
+        .ok_or_else(|| corrupt_state("test reserve account is missing"))?;
+    account.lifecycle_stage = ReserveLifecycleStage::Default;
+    state_transaction.world.smart_contract_state.insert(
+        reserve_provider_key(provider_id),
+        encode_state(&account, "test reserve provider account")?,
+    );
+    Ok(())
+}
 fn decode_provider_record(
     bytes: &[u8],
     provider_id: ProviderId,

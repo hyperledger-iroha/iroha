@@ -56,7 +56,7 @@ function coerceNumber(value, name) {
   return coerced;
 }
 
-function coercePositiveInt(value, name, allowZero = false) {
+function coerceNonNegativeInt(value, name) {
   const number = coerceNumber(value, name);
   if (number === null) {
     return null;
@@ -67,18 +67,10 @@ function coercePositiveInt(value, name, allowZero = false) {
   if (!Number.isSafeInteger(number)) {
     throw new RangeError(`${name} must be a safe integer`);
   }
-  if (number < 0 || (!allowZero && number === 0)) {
-    throw new TypeError(`${name} must be ${allowZero ? "non-negative" : "positive"}`);
+  if (number < 0) {
+    throw new TypeError(`${name} must be non-negative`);
   }
   return number;
-}
-
-function toSetFromIterable(iterable, transform) {
-  const set = new Set();
-  for (const entry of iterable || []) {
-    set.add(transform(entry));
-  }
-  return set;
 }
 
 function parseList(value, transform) {
@@ -151,69 +143,55 @@ function pickApiToken(config) {
   return null;
 }
 
-function cloneRetryProfileFromConfig(config) {
-  return {
-    maxRetries: config.maxRetries,
-    backoffInitialMs: config.backoffInitialMs,
-    backoffMultiplier: config.backoffMultiplier,
-    maxBackoffMs: config.maxBackoffMs,
-    retryStatuses: new Set(config.retryStatuses),
-    retryMethods: new Set([...config.retryMethods].map((method) => method.toUpperCase())),
-  };
+const RETRY_FIELDS = [
+  "maxRetries",
+  "backoffInitialMs",
+  "backoffMultiplier",
+  "maxBackoffMs",
+  "retryStatuses",
+  "retryMethods",
+];
+const CLIENT_RETRY_FIELDS = ["timeoutMs", ...RETRY_FIELDS];
+
+function applyRetryOption(target, key, value, { profile = false, label = key } = {}) {
+  if (value === undefined) return;
+  const name = profile ? `retryProfiles.${key}` : label;
+  if (key === "retryStatuses") {
+    target.retryStatuses = new Set(parseList(value, (entry) => coerceNonNegativeInt(entry, name)));
+  } else if (key === "retryMethods") {
+    target.retryMethods = new Set(
+      parseList(value, (entry) => (entry ? String(entry).toUpperCase() : null)),
+    );
+  } else if (key === "backoffMultiplier") {
+    const multiplier = coerceNumber(value, name);
+    if (multiplier === null) return;
+    if (multiplier < 1) {
+      // Profiles keep the inherited multiplier. Client settings reject it.
+      if (profile) return;
+      throw new RangeError(`${name} must be at least 1`);
+    }
+    target.backoffMultiplier = multiplier;
+  } else {
+    target[key] = coerceNonNegativeInt(value, name) ?? target[key];
+  }
 }
 
-function applyRetryProfilePatch(target, patch) {
-  if (!patch || typeof patch !== "object") {
-    return target;
+function buildRetryProfile(base, ...patches) {
+  const profile = {
+    maxRetries: base.maxRetries,
+    backoffInitialMs: base.backoffInitialMs,
+    backoffMultiplier: base.backoffMultiplier,
+    maxBackoffMs: base.maxBackoffMs,
+    retryStatuses: new Set(base.retryStatuses),
+    retryMethods: new Set([...base.retryMethods].map((method) => method.toUpperCase())),
+  };
+  for (const patch of patches) {
+    if (!patch) continue;
+    for (const key of RETRY_FIELDS) {
+      applyRetryOption(profile, key, patch[key], { profile: true });
+    }
   }
-  const patchMaxRetries = coercePositiveInt(
-    patch.maxRetries,
-    "retryProfiles.maxRetries",
-    true,
-  );
-  if (patchMaxRetries !== null) {
-    target.maxRetries = patchMaxRetries;
-  }
-  const patchBackoffInitial = coercePositiveInt(
-    patch.backoffInitialMs,
-    "retryProfiles.backoffInitialMs",
-    true,
-  );
-  if (patchBackoffInitial !== null) {
-    target.backoffInitialMs = patchBackoffInitial;
-  }
-  const patchBackoffMultiplier = coerceNumber(
-    patch.backoffMultiplier,
-    "retryProfiles.backoffMultiplier",
-  );
-  if (patchBackoffMultiplier !== null && patchBackoffMultiplier >= 1) {
-    target.backoffMultiplier = patchBackoffMultiplier;
-  }
-  const patchMaxBackoff = coercePositiveInt(
-    patch.maxBackoffMs,
-    "retryProfiles.maxBackoffMs",
-    true,
-  );
-  if (patchMaxBackoff !== null) {
-    target.maxBackoffMs = patchMaxBackoff;
-  }
-  const patchRetryStatuses = patch.retryStatuses;
-  if (patchRetryStatuses !== undefined) {
-    target.retryStatuses = toSetFromIterable(
-      parseList(patchRetryStatuses, (value) =>
-        coercePositiveInt(value, "retryProfiles.retryStatuses", true),
-      ),
-      (entry) => entry,
-    );
-  }
-  const patchRetryMethods = patch.retryMethods;
-  if (patchRetryMethods !== undefined) {
-    target.retryMethods = toSetFromIterable(
-      parseList(patchRetryMethods, (value) => (value ? String(value).toUpperCase() : null)),
-      (entry) => entry,
-    );
-  }
-  return target;
+  return profile;
 }
 
 /**
@@ -249,18 +227,10 @@ function applyRetryProfilePatch(target, patch) {
 export function resolveToriiClientConfig(input = {}) {
   const { config, env = {}, overrides = {} } = input;
   const result = {
-    timeoutMs: DEFAULT_TORII_CLIENT_CONFIG.timeoutMs,
-    maxRetries: DEFAULT_TORII_CLIENT_CONFIG.maxRetries,
-    backoffInitialMs: DEFAULT_TORII_CLIENT_CONFIG.backoffInitialMs,
-    backoffMultiplier: DEFAULT_TORII_CLIENT_CONFIG.backoffMultiplier,
-    maxBackoffMs: DEFAULT_TORII_CLIENT_CONFIG.maxBackoffMs,
-    retryStatuses: new Set(DEFAULT_TORII_CLIENT_CONFIG.retryStatuses),
-    retryMethods: new Set(DEFAULT_TORII_CLIENT_CONFIG.retryMethods.map((method) => method.toUpperCase())),
+    ...DEFAULT_TORII_CLIENT_CONFIG,
+    ...buildRetryProfile(DEFAULT_TORII_CLIENT_CONFIG),
     defaultHeaders: { ...DEFAULT_TORII_CLIENT_CONFIG.defaultHeaders },
-    authToken: DEFAULT_TORII_CLIENT_CONFIG.authToken,
     apiToken: pickApiToken(config),
-    retryTelemetryHook: DEFAULT_TORII_CLIENT_CONFIG.retryTelemetryHook,
-    insecureTransportTelemetryHook: DEFAULT_TORII_CLIENT_CONFIG.insecureTransportTelemetryHook,
   };
 
   const sources = [extractToriiClientSource(config), overrides];
@@ -274,9 +244,6 @@ export function resolveToriiClientConfig(input = {}) {
   const profileOverrides = new Map();
 
   const collectProfileOverrides = (container) => {
-    if (!container || typeof container !== "object") {
-      return;
-    }
     const rawProfiles = container.retryProfiles;
     if (!rawProfiles || typeof rawProfiles !== "object") {
       return;
@@ -300,65 +267,11 @@ export function resolveToriiClientConfig(input = {}) {
       }
     }
     collectProfileOverrides(source);
-    const timeout = coercePositiveInt(
-      source.timeoutMs,
-      "timeoutMs",
-      true,
-    );
-    if (timeout !== null) {
-      result.timeoutMs = timeout;
-    }
-    const retries = coercePositiveInt(
-      source.maxRetries,
-      "maxRetries",
-      true,
-    );
-    if (retries !== null) {
-      result.maxRetries = retries;
-    }
-    const backoffInitial = coercePositiveInt(
-      source.backoffInitialMs,
-      "backoffInitialMs",
-      true,
-    );
-    if (backoffInitial !== null) {
-      result.backoffInitialMs = backoffInitial;
-    }
-    const backoffMultiplier = coerceNumber(
-      source.backoffMultiplier,
-      "backoffMultiplier",
-    );
-    if (backoffMultiplier !== null) {
-      if (backoffMultiplier < 1) {
-        throw new RangeError("backoffMultiplier must be at least 1");
-      }
-      result.backoffMultiplier = backoffMultiplier;
-    }
-    const maxBackoff = coercePositiveInt(
-      source.maxBackoffMs,
-      "maxBackoffMs",
-      true,
-    );
-    if (maxBackoff !== null) {
-      result.maxBackoffMs = maxBackoff;
-    }
-    const retryStatuses = source.retryStatuses;
-    if (retryStatuses !== undefined) {
-      result.retryStatuses = toSetFromIterable(
-        parseList(retryStatuses, (value) => coercePositiveInt(value, "retryStatuses", true)),
-        (entry) => entry,
-      );
-    }
-    const retryMethods = source.retryMethods;
-    if (retryMethods !== undefined) {
-      result.retryMethods = toSetFromIterable(
-        parseList(retryMethods, (value) => (value ? String(value).toUpperCase() : null)),
-        (entry) => entry,
-      );
+    for (const key of CLIENT_RETRY_FIELDS) {
+      applyRetryOption(result, key, source[key]);
     }
     if (source.defaultHeaders) {
-      const headers = normalizeHeaders(source.defaultHeaders);
-      result.defaultHeaders = headers;
+      result.defaultHeaders = normalizeHeaders(source.defaultHeaders);
     }
     if (source.authToken) {
       result.authToken = String(source.authToken);
@@ -374,65 +287,11 @@ export function resolveToriiClientConfig(input = {}) {
     }
   }
 
-  if (!hasSourceOption("timeoutMs") && ENV_KEYS.timeoutMs in env && env[ENV_KEYS.timeoutMs]) {
-    const timeout = coercePositiveInt(env[ENV_KEYS.timeoutMs], "IROHA_TORII_TIMEOUT_MS", true);
-    if (timeout !== null) {
-      result.timeoutMs = timeout;
+  for (const key of CLIENT_RETRY_FIELDS) {
+    const label = ENV_KEYS[key];
+    if (!hasSourceOption(key) && label in env && env[label]) {
+      applyRetryOption(result, key, env[label], { label });
     }
-  }
-  if (!hasSourceOption("maxRetries") && ENV_KEYS.maxRetries in env && env[ENV_KEYS.maxRetries]) {
-    const retries = coercePositiveInt(env[ENV_KEYS.maxRetries], "IROHA_TORII_MAX_RETRIES", true);
-    if (retries !== null) {
-      result.maxRetries = retries;
-    }
-  }
-  if (!hasSourceOption("backoffInitialMs") && ENV_KEYS.backoffInitialMs in env && env[ENV_KEYS.backoffInitialMs]) {
-    const backoffInitial = coercePositiveInt(
-      env[ENV_KEYS.backoffInitialMs],
-      "IROHA_TORII_BACKOFF_INITIAL_MS",
-      true,
-    );
-    if (backoffInitial !== null) {
-      result.backoffInitialMs = backoffInitial;
-    }
-  }
-  if (!hasSourceOption("backoffMultiplier") && ENV_KEYS.backoffMultiplier in env && env[ENV_KEYS.backoffMultiplier]) {
-    const backoffMultiplier = coerceNumber(
-      env[ENV_KEYS.backoffMultiplier],
-      "IROHA_TORII_BACKOFF_MULTIPLIER",
-    );
-    if (backoffMultiplier !== null) {
-      if (backoffMultiplier < 1) {
-        throw new RangeError("IROHA_TORII_BACKOFF_MULTIPLIER must be at least 1");
-      }
-      result.backoffMultiplier = backoffMultiplier;
-    }
-  }
-  if (!hasSourceOption("maxBackoffMs") && ENV_KEYS.maxBackoffMs in env && env[ENV_KEYS.maxBackoffMs]) {
-    const maxBackoff = coercePositiveInt(
-      env[ENV_KEYS.maxBackoffMs],
-      "IROHA_TORII_MAX_BACKOFF_MS",
-      true,
-    );
-    if (maxBackoff !== null) {
-      result.maxBackoffMs = maxBackoff;
-    }
-  }
-  if (!hasSourceOption("retryStatuses") && ENV_KEYS.retryStatuses in env && env[ENV_KEYS.retryStatuses]) {
-    result.retryStatuses = toSetFromIterable(
-      parseList(env[ENV_KEYS.retryStatuses], (value) =>
-        coercePositiveInt(value, "IROHA_TORII_RETRY_STATUSES", true),
-      ),
-      (entry) => entry,
-    );
-  }
-  if (!hasSourceOption("retryMethods") && ENV_KEYS.retryMethods in env && env[ENV_KEYS.retryMethods]) {
-    result.retryMethods = toSetFromIterable(
-      parseList(env[ENV_KEYS.retryMethods], (value) =>
-        value ? String(value).toUpperCase() : null,
-      ),
-      (entry) => entry,
-    );
   }
   if (
     !hasSourceOption("apiToken") &&
@@ -445,37 +304,20 @@ export function resolveToriiClientConfig(input = {}) {
   if (!hasSourceOption("authToken") && ENV_KEYS.authToken in env && env[ENV_KEYS.authToken]) {
     result.authToken = env[ENV_KEYS.authToken] || null;
   }
-  const defaultOverride = profileOverrides.get("default");
-  if (defaultOverride) {
-    profileOverrides.delete("default");
-  }
-  const defaultProfile = cloneRetryProfileFromConfig(result);
-  applyRetryProfilePatch(defaultProfile, defaultOverride);
   const resolvedProfiles = Object.create(null);
-  resolvedProfiles.default = defaultProfile;
-
-  const buildProfile = (name, template) => {
-    const profile = cloneRetryProfileFromConfig(resolvedProfiles.default);
-    if (template) {
-      applyRetryProfilePatch(profile, template);
+  const base = buildRetryProfile(result, profileOverrides.get("default"));
+  resolvedProfiles.default = base;
+  resolvedProfiles.pipeline = buildRetryProfile(
+    base, DEFAULT_RETRY_PROFILE_PIPELINE, profileOverrides.get("pipeline"),
+  );
+  resolvedProfiles.streaming = buildRetryProfile(
+    base, DEFAULT_RETRY_PROFILE_STREAMING, profileOverrides.get("streaming"),
+  );
+  for (const [name, patch] of profileOverrides) {
+    if (!(name in resolvedProfiles)) {
+      resolvedProfiles[name] = buildRetryProfile(base, patch);
     }
-    const override = profileOverrides.get(name);
-    if (override) {
-      applyRetryProfilePatch(profile, override);
-      profileOverrides.delete(name);
-    }
-    resolvedProfiles[name] = profile;
-  };
-
-  buildProfile("pipeline", DEFAULT_RETRY_PROFILE_PIPELINE);
-  buildProfile("streaming", DEFAULT_RETRY_PROFILE_STREAMING);
-
-  for (const [name, override] of profileOverrides.entries()) {
-    const profile = cloneRetryProfileFromConfig(resolvedProfiles.default);
-    applyRetryProfilePatch(profile, override);
-    resolvedProfiles[name] = profile;
   }
-
   result.retryProfiles = resolvedProfiles;
 
   return result;
@@ -544,50 +386,19 @@ export function extractToriiFeatureConfig(input = {}) {
  */
 export function extractConfidentialGasConfig(input = {}) {
   const sourceRoot = getObject(input.config) ?? getObject(input);
-  const confidentialRoot = getObject(sourceRoot?.confidential) ?? null;
-  let gasSection = confidentialRoot ? getObject(confidentialRoot.gas) : null;
-  if (!gasSection) {
-    gasSection = getObject(sourceRoot?.confidential_gas);
-  }
-  if (!gasSection) {
-    return null;
-  }
-  const proofBase = coerceOptionalNumber(
-    gasSection.proof_base,
-    "confidential.gas.proof_base",
-  );
-  const perPublicInput = coerceOptionalNumber(
-    gasSection.per_public_input,
-    "confidential.gas.per_public_input",
-  );
-  const perProofByte = coerceOptionalNumber(
-    gasSection.per_proof_byte,
-    "confidential.gas.per_proof_byte",
-  );
-  const perNullifier = coerceOptionalNumber(
-    gasSection.per_nullifier,
-    "confidential.gas.per_nullifier",
-  );
-  const perCommitment = coerceOptionalNumber(
-    gasSection.per_commitment,
-    "confidential.gas.per_commitment",
-  );
-  if (
-    proofBase === null ||
-    perPublicInput === null ||
-    perProofByte === null ||
-    perNullifier === null ||
-    perCommitment === null
-  ) {
-    return null;
-  }
-  return {
-    proofBase,
-    perPublicInput,
-    perProofByte,
-    perNullifier,
-    perCommitment,
+  const confidential = getObject(sourceRoot?.confidential);
+  const gas = getObject(confidential?.gas) ?? getObject(sourceRoot?.confidential_gas);
+  if (!gas) return null;
+
+  const read = (key) => coerceNumber(gas[key], `confidential.gas.${key}`);
+  const schedule = {
+    proofBase: read("proof_base"),
+    perPublicInput: read("per_public_input"),
+    perProofByte: read("per_proof_byte"),
+    perNullifier: read("per_nullifier"),
+    perCommitment: read("per_commitment"),
   };
+  return Object.values(schedule).includes(null) ? null : schedule;
 }
 
 function normalizeIsoBridgeConfig(section) {
@@ -635,11 +446,7 @@ function normalizeIsoBridgeConfig(section) {
     : [];
   return {
     enabled: Boolean(section.enabled),
-    dedupeTtlSecs: coerceNumberWithDefault(
-      section.dedupe_ttl_secs,
-      "IsoBridge.dedupe_ttl_secs",
-      0,
-    ),
+    dedupeTtlSecs: coerceNumber(section.dedupe_ttl_secs, "IsoBridge.dedupe_ttl_secs") ?? 0,
     defaultProfile: requireString(section.default_profile),
     profiles: Array.isArray(section.profiles)
       ? section.profiles.filter((entry) => getObject(entry)).map((entry) => ({ ...entry }))
@@ -676,70 +483,23 @@ function normalizeConnectConfig(section) {
   if (!section) {
     return null;
   }
+  const read = (key) => coerceNumber(section[key], `connect.${key}`) ?? 0;
   return {
     enabled: Boolean(section.enabled),
-    wsMaxSessions: coerceNumberWithDefault(
-      section.ws_max_sessions,
-      "connect.ws_max_sessions",
-      0,
-    ),
-    wsPerIpMaxSessions: coerceNumberWithDefault(
-      section.ws_per_ip_max_sessions,
-      "connect.ws_per_ip_max_sessions",
-      0,
-    ),
-    wsRatePerIpPerMin: coerceNumberWithDefault(
-      section.ws_rate_per_ip_per_min,
-      "connect.ws_rate_per_ip_per_min",
-      0,
-    ),
-    sessionTtlMs: coerceNumberWithDefault(
-      section.session_ttl_ms,
-      "connect.session_ttl_ms",
-      0,
-    ),
-    frameMaxBytes: coerceNumberWithDefault(
-      section.frame_max_bytes,
-      "connect.frame_max_bytes",
-      0,
-    ),
-    sessionBufferMaxBytes: coerceNumberWithDefault(
-      section.session_buffer_max_bytes,
-      "connect.session_buffer_max_bytes",
-      0,
-    ),
-    pingIntervalMs: coerceNumberWithDefault(
-      section.ping_interval_ms,
-      "connect.ping_interval_ms",
-      0,
-    ),
-    pingMissTolerance: coerceNumberWithDefault(
-      section.ping_miss_tolerance,
-      "connect.ping_miss_tolerance",
-      0,
-    ),
-    pingMinIntervalMs: coerceNumberWithDefault(
-      section.ping_min_interval_ms,
-      "connect.ping_min_interval_ms",
-      0,
-    ),
-    dedupeTtlMs: coerceNumberWithDefault(
-      section.dedupe_ttl_ms,
-      "connect.dedupe_ttl_ms",
-      0,
-    ),
-    dedupeCap: coerceNumberWithDefault(
-      section.dedupe_cap,
-      "connect.dedupe_cap",
-      0,
-    ),
+    wsMaxSessions: read("ws_max_sessions"),
+    wsPerIpMaxSessions: read("ws_per_ip_max_sessions"),
+    wsRatePerIpPerMin: read("ws_rate_per_ip_per_min"),
+    sessionTtlMs: read("session_ttl_ms"),
+    frameMaxBytes: read("frame_max_bytes"),
+    sessionBufferMaxBytes: read("session_buffer_max_bytes"),
+    pingIntervalMs: read("ping_interval_ms"),
+    pingMissTolerance: read("ping_miss_tolerance"),
+    pingMinIntervalMs: read("ping_min_interval_ms"),
+    dedupeTtlMs: read("dedupe_ttl_ms"),
+    dedupeCap: read("dedupe_cap"),
     relayEnabled: Boolean(section.relay_enabled),
     relayStrategy: String(section.relay_strategy ?? ""),
-    p2pTtlHops: coerceNumberWithDefault(
-      section.p2p_ttl_hops,
-      "connect.p2p_ttl_hops",
-      0,
-    ),
+    p2pTtlHops: read("p2p_ttl_hops"),
   };
 }
 
@@ -759,26 +519,4 @@ function requireString(value, _name) {
     return null;
   }
   return trimmed;
-}
-
-function coerceNumberWithDefault(value, name, defaultValue) {
-  if (value === null || value === undefined || value === "") {
-    return defaultValue;
-  }
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) {
-    throw new TypeError(`${name} must be a finite number`);
-  }
-  return numeric;
-}
-
-function coerceOptionalNumber(value, name) {
-  if (value === null || value === undefined || value === "") {
-    return null;
-  }
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) {
-    throw new TypeError(`${name} must be a finite number`);
-  }
-  return numeric;
 }

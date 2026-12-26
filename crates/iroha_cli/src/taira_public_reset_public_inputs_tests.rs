@@ -766,6 +766,26 @@ fn public_bundle_refuses_a_network_that_cannot_seat_the_parliament() {
     prepare(&args, &mut Vec::new()).unwrap();
 }
 
+/// The complete reset input check, on an executed genesis that founds referenda and a court.
+#[cfg(unix)]
+#[test]
+fn public_bundle_checks_the_ballot_custody_of_a_network_founded_with_referenda() {
+    let directory = private_custody_test_dir("public-referenda-");
+    let args = Fixture::seated_with_referenda().write(directory.path());
+    // `write` names the seated profile, whose ballot stakes still go to a published key.
+    let error = format!("{:#}", prepare(&args, &mut Vec::new()).unwrap_err());
+    for requirement in ["ballot_escrow_is_custodial", "slash_receiver_is_custodial"] {
+        assert!(error.contains(requirement), "{requirement}: {error}");
+    }
+    assert!(!args.output_dir.exists());
+    fs::write(
+        args.localnet_dir.join("peer0.toml"),
+        crate::taira::parliament_seating::referendum_seating_config_toml(),
+    )
+    .unwrap();
+    prepare(&args, &mut Vec::new()).unwrap();
+}
+
 #[test]
 fn fixture_staking_policy_matches_executed_npos_fees_and_deployment_custody() {
     use iroha_data_model::block::consensus::{PublicLaneStakingPolicy, RootFeePolicy};

@@ -2,7 +2,7 @@
 //! [`startup::apply_genesis`], blocks built by the leader's payload builder, executed, prepared,
 //! stored and applied through the node's executor and block store, and every block certified by a
 //! `CommitQC` of the exact authenticated four-validator committee with real validator signatures. The
-//! [`certified_chain`](super::certified_chain) reader accepts its blocks as it accepts a running
+//! [`certified_chain`] reader accepts its blocks as it accepts a running
 //! node's.
 //!
 //! The only shortcut is who produces the certificate: the fixture signs the Commit votes itself
@@ -11,6 +11,8 @@
 //! fixture's cadence is one millisecond, and [`CertifiedTestChain::commit_at`] reaches an exact
 //! block time with a `Log` transaction of its own clock account when the block's transactions do
 //! not.
+//!
+//! [`CertifiedTestChain::commit_at`]: crate::sumeragi::test_chain::CertifiedTestChain::commit_at
 
 mod native_fixture;
 /// Genuine native signatures over synthetic execution results for integration tests.
@@ -20,6 +22,11 @@ pub use native_fixture::NativeFinalityFixture;
 mod native_publication;
 /// Original funded native publication owner for certified lane fixtures.
 pub use native_publication::NativeLanePublication;
+
+#[cfg(windows)]
+pub(crate) mod windows_archive;
+#[cfg(windows)]
+pub use windows_archive::with_unavailable_windows_archive;
 
 #[path = "test_chain/lane_authority.rs"]
 mod lane_authority;
@@ -1477,6 +1484,40 @@ impl CertifiedTestChain {
     #[must_use]
     pub fn kura(&self) -> &Arc<Kura> {
         &self.kura
+    }
+
+    /// Restart a keyed fixture from its current snapshot on its original temporary Kura.
+    /// Copy the certified suffix into Kura first. Replay must still authenticate the
+    /// decoded claim against its first successor before executing that suffix.
+    ///
+    /// # Errors
+    /// Returns the capture, restore, or configuration failure of the fixture.
+    pub fn into_snapshot_replay_state(self) -> Result<Arc<State>, String> {
+        let original = self.state();
+        let snapshot = crate::snapshot::CapturedStateSnapshot::capture(original)
+            .map_err(|error| format!("capture original replay snapshot: {error:?}"))?;
+        let mut restored = crate::state::deserialize::KuraSeed {
+            execution_budget: original.ivm_execution_budget(),
+            kura: Arc::clone(self.kura()),
+            lane_manifests: original.lane_manifests.read().clone(),
+            query_handle: LiveQueryStore::start_test(),
+            #[cfg(feature = "telemetry")]
+            telemetry: crate::telemetry::StateTelemetry::default(),
+        }
+        .into_state_from_json_str_with_configured_nexus(
+            snapshot.as_json(),
+            original.nexus_snapshot(),
+        )
+        .map_err(|error| format!("restore original replay snapshot: {error:?}"))?;
+        restored
+            .install_node_zk(original.installed_zk().clone())
+            .map_err(|error| format!("install original ZK configuration: {error:?}"))?;
+        restored.install_crypto_snapshot_for_isolated_replay((*original.crypto()).clone());
+        restored.set_oracle(original.oracle.clone());
+        restored.install_node_fraud_monitoring(original.fraud_monitoring.clone());
+        restored.set_gov(original.gov.clone());
+        let _ = restored.install_node_content(original.content.clone());
+        Ok(Arc::from(restored))
     }
 
     /// Original block store used to reconstruct the native kernel's startup history.

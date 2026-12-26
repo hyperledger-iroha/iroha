@@ -41,28 +41,33 @@ origin may be visible.
 covers the three anonymous Parliament routes
 (`specs/parliament_private_ballot_design.md` sections 6 and 12.3).
 `submitAnonymousBallot` posts a wallet-produced canonical envelope frame
-(at most 262,144 bytes) to `/v1/gov/anonymous-ballots` over HTTPS with only
+(at most 262,144 bytes) to `/v1/gov/anonymous-ballots` over HTTPS with
 `Content-Type: application/x-norito`. It omits all configured headers and
 canonical authentication and bypasses account observers and telemetry.
 An empty `202` means the node handled the ballot. Check the public board
 for inclusion. `getAnonymousBallotBoard` (64-byte scope,
 1 MiB bound) and `getAnonymousParliamentAttempt` (32-byte id, 16 MiB bound) are
-public reads returning raw canonical Norito bytes. Both use only the Norito
+public reads returning raw canonical Norito bytes. Both use the Norito
 media type in `Accept` and omit all configured headers. All three requests
-require HTTPS unless the client explicitly permits local development HTTP.
-The factory requires a separate executor and rejects the account executor.
+set `Accept-Encoding: identity`. Development HTTP requires explicit opt-in
+and exact `localhost`, a loopback literal or an RFC 1918 IPv4 literal.
+The factory rejects the account executor and shared OkHttp connection pools.
 Use `AnonymousBallotToriiClientV1.builder()` for a client with its own default
 executor. An injected executor must use a separate connection pool and
-omit cookies, credentials and identifying telemetry. Refusals are
-`AnonymousBallotToriiExceptionV1` with the status and stable code. The SDK does
-not prove, stamp or decode ballots.
+omit cookies, credentials and identifying telemetry. A borrowed OkHttp
+client must also have no cookie jar or cache. Executors must honor the
+65,536-byte `maximumErrorResponseBytes` cap. An unreadable or oversized
+refusal keeps its status and any valid `Retry-After` with no code. Only
+intact UTF-8 JSON served as `application/json` or a valid Norito error
+envelope can supply a stable code to `AnonymousBallotToriiExceptionV1`.
 
 `ValidatorStakingNoritoV1` decodes first-release authority generations, epoch
 authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
-`fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, empty or all-zero signatures,
+`fixtures/validator_staking/norito_v1.tsv`, with generations and authorizations of
+BLS-normal and ML-DSA-65 committees; the consumer tests refuse its `refused_*` rows
+and also reject truncated records, malformed peer bindings, empty or all-zero signatures,
 invalid withdrawal hash widths or markers,
 retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
 and noncanonical quantity decimals. Monetary plans require a positive activation
@@ -255,6 +260,67 @@ wallet using operating-system randomness. Native JNI checks are
 missing exports fail. JVM host evidence does not qualify an Android device or
 replace the native AAR packaging/provenance checks below.
 
+## Private Kaigi calls
+
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native bridge derives the public outputs, proves the action and verifies the proof
+before the builder returns. Proving blocks, so run it on a background executor.
+
+```kotlin
+KaigiBlindingV1.generate().use { blinding ->
+    savePrivately(blinding.exportCopy()) // leaving needs the same opening
+    val participation = torii.getKaigiCallParticipation(callId, canonicalAuth).join()
+    val join = KaigiPrivateCallsV1.join(participation.callState(hostId), blinding)
+}
+```
+
+`torii` is an `HttpClientTransport`. Its read is signed by the account and returns only
+that account's standing. A missing call fails with `ToriiApiException` status 404 and a
+refused signature with 401 or 403. An account that was rekeyed also passes the identity
+it was created with. Without it the read is refused, and the exception carries the
+account that the answer named as `namedAccountId`: the call knows this member as that
+account; pass it as the original account if it is a former ID of yours.
+
+`create`, `leave`, `end` and `recordUsage` work the same way; only a first join needs the
+`hostId` from the invitation. When `KaigiStaleStateV1.fromRejection` recognizes a
+rejection, the call changed after the proof was made: read the participation again
+and build a new instruction. Every other refusal is a `KaigiProofExceptionV1` with a
+stable `KaigiProofErrorCodeV1`.
+
+## Typed Kaigi calls
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `setMediaKey`,
+`withdrawMediaKey`, `setTariff`, `fundUsage`, `topUpUsage`, `claimUsage`, `refundUsage`
+and `prune`. A member pays by opening a deposit and signing vouchers for the service it
+received; the host claims with the newest voucher. A closed call stays readable for its
+members for seven days; the ledger refuses `prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person, open a
+deposit with exactly that tariff and instance, then read the serial number that the vouchers
+name.
+
+```kotlin
+val view = torii.getKaigiCall(callId).join()
+val tariff = requireNotNull(view.tariff) // null until the host has set it
+confirmPrice(tariff) // the person agrees to exactly this tariff
+val call = view.callInstance()
+KaigiVoucherKeyV1.generate().use { key ->
+    savePrivately(key.exportCopy()) // every voucher of this deposit needs the same key
+    submit(KaigiSessionCallsV1.fundUsage(call, tariff, key, "12.5"))
+
+    val paying = torii.getKaigiCallParticipation(callId, canonicalAuth).join()
+    val serial = requireNotNull(paying.deposit).serial
+    val voucher = key.sign(KaigiUsageVoucherBodyV1(call, paying.originalAccountId, serial, servedMs))
+    sendToHost(voucher.frame())
+}
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or instance
+differs from the stored one. A voucher with a wrong serial or instance pays nothing.
+`callInstance()` refuses a call that is not typed. `setMediaKey(callId,
+KaigiMediaKeyIdV1.of(mediaPublicKey))` names a member's media key. This SDK does not carry
+encrypted media: it has no handshakes, rooms or certified roster reads.
+
 ## Artifacts
 
 Not published to Maven Central yet. Build locally and consume via `mavenLocal()`.
@@ -398,8 +464,11 @@ The wallet module has separate managed platform, payment-key and backup-rule tes
 and `:kagemusha-wallet-android:testDebugHostNative`, using the same explicit host
 library requirement. Its native checks cover malformed intake, closed handles,
 exact failure results and refusal to open without authenticated proof artifacts.
-They do not establish a working monetary provider, successful wallet operation,
-Android native artifact or physical-device qualification.
+They also verify ML-DSA-65 exchanges end to end: genuine issuer authorizations,
+requests and payments are accepted for the enrolled role, and a wrong signer,
+policy, role, length or preceding request is refused. They do not establish a
+working monetary provider, successful wallet operation, Android native artifact or
+physical-device qualification.
 
 Trusted embedding-app native startup calls the Rust bridge's `start_native_wallet`
 with independently provisioned installation pins, authenticated genesis, the signed
@@ -422,10 +491,14 @@ public inputs `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
 Android encodes the BOI v2 authority with tag 5 and retains the v1 manifest signature domain.
 Only the selected public key is used at installation. The key is the independently selected,
 nonzero lowercase Ed25519 public-key hex. Provenance retains
-`wallet_runtime_authority` and `wallet_runtime_trust_ed25519_hex`. Authenticated
-artifact builds require both and the embedding app verifies its exact product
-selection. Partial or unknown selections fail. With both absent, managed-only
-configuration remains possible and Native original installation is unavailable.
+`wallet_runtime_authority` and `wallet_runtime_trust_ed25519_hex`, and the embedding
+app verifies its exact product selection. Every task that compiles the Android native
+bridge requires both, for example `:client-android:buildNativeLibs` and
+`:client-android:assembleRelease`. Without them Gradle stops before compiling because
+`walletRuntimeAuthority` and `walletRuntimeTrustPublicKeyHex` have no configured value.
+Supplying one alone, or an empty or unknown value, fails at configuration. Managed unit tests need
+neither input. A host bridge built directly with Cargo may omit both; Native original
+installation is then unavailable in that library.
 This build selection supplies no runtime or monetary authority by itself;
 installation still verifies the product's genuine signed originals and complete
 proof inventory through the same wallet engine.
@@ -741,7 +814,8 @@ and buffered responses at 8 MiB.
 
 ### Native Sumeragi status
 
-`HttpClientTransport.getSumeragiStatus()` reads `GET /v1/sumeragi/status` into
+`HttpClientTransport.getSumeragiStatus()` signs an operator request for
+`GET /v1/sumeragi/status` and decodes the result into
 the closed protocol-1 `SumeragiStatus` model. Its current-round, footprint and
 same-applied-cut beacon observations do not confer finality authority.
 
@@ -769,7 +843,10 @@ The experimental [Spartan ML-DSA exchange](../specs/kagemusha_spartan_pq.md)
 uses `KagemushaSpartanPqWalletV1` with an installed Spartan owner and
 hardware-backed Android endorsement key. Both endpoints must explicitly
 select its bounded Norito records. It does not change the ordinary wallet
-transport or the cryptographic assumptions of the monetary proof.
+transport or the cryptographic assumptions of the monetary proof. Every
+endorsement and issuer signature is verified by the native
+`connect_norito_bridge`, also in a pure JVM issuer service. Without that library
+verification throws `IllegalStateException`.
 
 `KagemushaWalletWorkerMetricsV1.snapshot()` exposes an immutable, oldest-first
 32-record diagnostic ring with cumulative completion and eviction counts. Its
@@ -1643,43 +1720,55 @@ finish with `norito-rpc-verify`.
 
 ## Build Instructions
 
-Rust/Kotlin parity tests require a freshly built `kotlin-fixture-gen`
-executable supplied explicitly through `IROHA_KOTLIN_FIXTURE_GEN_BIN`. Relative
-paths are resolved from the repository root. The test runner rejects an unset,
-blank, missing, non-file, or non-executable value and never invokes Cargo:
+The full `:core-jvm:test` suite needs both a same-source ABI-34 host bridge
+and the Rust `kotlin-fixture-gen` executable. Gradle does not build these
+inputs. From the repository root, using Cargo's default host target directory
+on macOS or Linux, run
 
 ```bash
-export IROHA_KOTLIN_FIXTURE_GEN_BIN=/absolute/path/to/kotlin-fixture-gen
+cargo build -p connect_norito_bridge --lib --no-default-features --features privacy-production-enabled
+cargo build -p kotlin-fixture-gen --features dev-tools
+export IROHA_NATIVE_LIBRARY_PATH="$PWD/target/debug"
+export IROHA_KOTLIN_FIXTURE_GEN_BIN="$PWD/target/debug/kotlin-fixture-gen"
+cd kotlin
 ./gradlew :core-jvm:test --console=plain
 ```
+
+If your target directory differs, use the directory containing the host
+library and the path to the executable from that build. The fixture runner
+resolves relative paths from the repository root and rejects a missing or
+non-executable file. Run subsequent Gradle commands from `kotlin/`.
 
 ### Prerequisites
 
 | Tool | Version | Required For |
 |------|---------|-------------|
 | JDK | 21 | All modules |
-| Android SDK | compileSdk 37 | `client-android` |
-| Rust | exactly 1.99.1 | Native `.so` build |
+| Android SDK | compileSdk 37 | `client-android` and `kagemusha-wallet-android` |
+| Rust | exactly 1.99.1 | Host test inputs and Android native libraries |
+| Python | 3.12 | Android native build and source checks |
 | Android NDK | exactly 30.0.16248370 (r30) | Native `.so` build |
 | `cargo-ndk` | exactly 4.1.2 | Native `.so` build |
 
 ### Step 1: Build core-jvm
 
-The pure JVM module has no native dependency and builds immediately. Android
-variant assembly is covered in the next step because AGP is causally wired to
-the generated native bridge task.
+Use `:core-jvm:assemble` to compile and package the JVM library without running
+tests. Both `:core-jvm:build` and `:core-jvm:test` need the host inputs above.
 
 ```bash
-# Build and run tests
-./gradlew :core-jvm:build --quiet
+# Package the JVM library
+./gradlew :core-jvm:assemble --quiet
 
-# Run core-jvm unit tests
-./gradlew :core-jvm:test --console=plain
+# Build and run checks, including the JVM tests
+./gradlew :core-jvm:build --quiet
 ```
 
 ### Step 2: Build native libraries (for `client-android`)
 
-The `libconnect_norito_bridge.so` files are **not tracked in git** — they are built from the Rust crate at `crates/connect_norito_bridge` in the same iroha repository. The Gradle task now lives on `client-android`, which owns the shared native bridge used for ML-DSA-65 signing. It defaults to `../..` as the iroha root (override via `iroha.dir` in `local.properties` if needed).
+`client-android` builds `libconnect_norito_bridge.so` from
+`crates/connect_norito_bridge`. The default Iroha root is the parent of the
+Gradle root (`kotlin/..`). Override it with `iroha.dir` in `kotlin/local.properties`
+if needed. Generated libraries stay outside version control.
 
 **One-time setup:**
 
@@ -1694,12 +1783,18 @@ cargo install cargo-ndk --version 4.1.2 --locked
 export ANDROID_NDK_HOME=/absolute/path/to/android-ndk/30.0.16248370
 export MOBILE_SDK_ANDROID_ARTIFACT_DIR=/absolute/non-symlink/path/to/android-artifacts
 mkdir -p "$MOBILE_SDK_ANDROID_ARTIFACT_DIR"
+
+# Select the product's wallet runtime authority and its public signer key. Both are
+# required: boi-taira-v1, boi-taira-v2, cbsi-release-v1 or application-release-v1, and
+# 64 lowercase hex digits of the nonzero Ed25519 public key.
+export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY="<authority>"
+export MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX="<public-key-hex>"
 ```
 
 **Build the .so files:**
 
 ```bash
-# Build the capability-only native bridge.
+# Build and strip the native bridge for all three Android ABIs.
 ./gradlew :client-android:buildNativeLibs
 ```
 
@@ -1712,7 +1807,7 @@ Kotlin path takes precedence over caller properties; normal developer builds
 without the artifact directory retain their existing Kotlin cache selection.
 
 This Gradle task (and every `client-android` release assembly):
-1. Reads `iroha.dir` from `local.properties`
+1. Resolves the repository root using the optional `iroha.dir` override
 2. Captures the exact Android-target dependency-closure source seal, then runs
    locked `cargo ndk` separately for `arm64-v8a`, `armeabi-v7a` and `x86_64`, checking that
    seal after every ABI build. Each cargo-ndk destination is transient because
@@ -1886,7 +1981,11 @@ mutation routes fail before network I/O when it is absent. The draft parser
 binds the exact canonical genesis-derived `NetworkId` and rejects
 non-canonical Norito, another network or authority, extra/substituted
 instructions, any mismatch in the complete verifying-key record, and signing
-messages that do not match the payload prehash:
+messages that do not match the payload prehash.
+
+Use `vkBytes` and `publicInputsSchemaHashHex` from the compiled
+confidential-transfer relation. Registration and withdrawal are separate
+examples. Request withdrawal only for an existing registration.
 
 ```kotlin
 val networkId = NetworkId.parse("<canonical_network_id_hash_literal>")
@@ -1895,17 +1994,17 @@ val config = ClientConfig.builder()
     // Configure the Torii endpoint and other client policy here.
     .build()
 val transport = HttpClientTransport(executor, config)
-val vkBytes = byteArrayOf(1, 2, 3)
 
 val registerDraft = transport.registerVerifyingKey(
     VerifyingKeyRegisterRequest(
         authority = "<authority_i105>",
-        backend = "halo2/ipa",
+        backend = "pipa-r/pasta",
         name = "vk_main",
         version = 1,
-        circuitId = "halo2/ipa::transfer_v1",
-        publicInputsSchemaHashHex = "a".repeat(64),
-        gasScheduleId = "halo2_default",
+        circuitId = "pipa-r/pasta/confidential-transfer-v1",
+        publicInputsSchemaHashHex = publicInputsSchemaHashHex,
+        gasScheduleId = "native_pipa_r_default",
+        curve = "vesta",
         verifyingKeyBytes = vkBytes,
         status = "Active",
     )
@@ -1914,11 +2013,14 @@ val registerDraft = transport.registerVerifyingKey(
 val updateDraft = transport.updateVerifyingKey(
     VerifyingKeyUpdateRequest(
         authority = "<authority_i105>",
-        backend = "halo2/ipa",
+        backend = "pipa-r/pasta",
         name = "vk_main",
         version = 2,
-        circuitId = "halo2/ipa::transfer_v1",
-        publicInputsSchemaHashHex = "a".repeat(64),
+        circuitId = "pipa-r/pasta/confidential-transfer-v1",
+        publicInputsSchemaHashHex = publicInputsSchemaHashHex,
+        gasScheduleId = "native_pipa_r_default",
+        curve = "vesta",
+        verifyingKeyBytes = vkBytes,
         status = "Withdrawn",
     )
 ).join()
@@ -2079,18 +2181,18 @@ cursor. It is intentionally independent of dependency resolution.
 the response to the requested identities and optional finalized snapshot before
 returning any prune classification.
 
-`MusubiInstructionsV1` supplies typed field-to-Norito constructors for immutable
-namespace registration; package-maintainer invitation, acceptance, revocation,
-role replacement, and removal; archive registration, signed pin-outbox inventory
-advance, location addition or renewal, and location retirement; release publication,
-yank, and unyank;
-permanent alias registration; exact release-digest assertion; package metadata
-replacement; and Parliament-enacted package ownership recovery,
-permanent-alias retargeting, artifact takedown, and registry-policy replacement.
-Each builder exposes `barePayload()`, `concreteFrame()`, and
-`toInstructionBox()`; transaction encoding preserves the dynamic pair inline,
-while standalone boxes use Rust's exact tuple schema. All twenty cases and
-their four wire layers are checked against
+`MusubiInstructionsV1` provides typed Norito builders for registry mutations.
+They cover namespace and alias registration, maintainer invitations and roles,
+package metadata, archive locations, provider bundle attestations, and signed
+pin-outbox inventory updates and checks. Release builders support publication,
+yanking, unyanking, and exact digest assertions. Parliament can enact ownership
+recovery, permanent alias retargeting, artifact takedown, and policy replacement.
+
+Each builder extends `MusubiInstructionsV1.Mutation` and supplies its own
+`barePayload()`. The shared `concreteFrame()` and `toInstructionBox()` methods
+use the builder's schema name and wire ID. Transaction encoding preserves the
+dynamic pair inline, while standalone boxes use Rust's exact tuple schema.
+The fixture tests check each case at all four wire layers against
 [`fixtures/musubi/instructions_v1.json`](../fixtures/musubi/instructions_v1.json).
 
 ## Motivation

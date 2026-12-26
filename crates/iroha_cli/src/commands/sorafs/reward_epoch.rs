@@ -91,11 +91,11 @@ impl Run for IncentivesFinalizeArgs {
 }
 
 pub(super) fn require_submission_authority<C: RunContext>(
-    state: &IncentivesState,
+    budget: &RewardConfig,
     context: &C,
 ) -> Result<()> {
-    require_chain(&state.reward_config.epoch_policy, context)?;
-    if context.config().account != state.treasury_account
+    require_chain(&budget.epoch_policy, context)?;
+    if context.config().account != budget.treasury_account
         || context.input_instructions()
         || context.output_instructions()
     {
@@ -122,6 +122,23 @@ pub(super) fn epoch_filename(relay: RelayId, epoch: u32) -> String {
     format!("relay-{}-epoch-{epoch}.to", hex::encode(relay))
 }
 
+/// Only `.to` files are payout inputs. Staging and log files are ignored.
+pub(super) fn is_epoch_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("to"))
+}
+
+/// Inverse of [`epoch_filename`]. `None` for every other spelling.
+pub(super) fn parse_epoch_filename(name: &str) -> Option<(RelayId, u32)> {
+    let (relay, epoch) = name
+        .strip_prefix("relay-")?
+        .strip_suffix(".to")?
+        .split_once("-epoch-")?;
+    let relay = relay_id_from_hex(relay).ok()?;
+    let epoch = epoch.parse().ok()?;
+    (name == epoch_filename(relay, epoch)).then_some((relay, epoch))
+}
+
 fn read_epoch_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut file =
         fs::File::open(path).wrap_err_with(|| format!("opening epoch file {}", path.display()))?;
@@ -138,4 +155,31 @@ fn read_epoch_bytes(path: &Path) -> Result<Vec<u8>> {
 pub(super) fn read_finalized_epoch(path: &Path) -> Result<FinalizedRelayEpochV1> {
     let bytes = read_epoch_bytes(path)?;
     norito::decode_canonical(&bytes).wrap_err("expected a canonical signed FinalizedRelayEpochV1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incentives_epoch_names_have_one_spelling() {
+        let relay = [0xAB; 32];
+        let name = epoch_filename(relay, 7);
+        assert_eq!(parse_epoch_filename(&name), Some((relay, 7)));
+        let hex = "ab".repeat(32);
+        for other in [
+            format!("relay-{hex}-epoch-07.to"),
+            format!("relay-{hex}-epoch-+7.to"),
+            format!("relay-{}-epoch-7.to", hex.to_uppercase()),
+            format!("relay-{hex}-epoch-7.123.to"),
+            format!("relay-{hex}-epoch-7.TO"),
+            format!("relay-{hex}-epoch-4294967296.to"),
+            format!("relay-{}-epoch-7.to", "ab".repeat(31)),
+            "epoch-7.to".to_owned(),
+        ] {
+            assert_eq!(parse_epoch_filename(&other), None, "{other}");
+        }
+        assert!(is_epoch_file(Path::new("a.to")) && is_epoch_file(Path::new("a.TO")));
+        assert!(!is_epoch_file(Path::new("a.to.log")) && !is_epoch_file(Path::new("a")));
+    }
 }

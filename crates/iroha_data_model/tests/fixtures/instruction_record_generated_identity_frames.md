@@ -6,7 +6,7 @@ type rows preserve 397 populated values and 1,588 complete root, vector, option
 and map frames.
 
 The current fixture SHA-256 is
-`4de9b0f3cac20c446b13d9e0841cd76e14ffffbf088a0abb4c214944ecdae045`.
+`9542a3ca00f5d7587e7c00a16273d008c9425a33ad365d1cc1e4f302a7e46afd`.
 
 The populated `FinalizePublicLaneUnbond` instruction commits to the original
 liability starts and retained principal in every pending lot. Its four frame
@@ -20,6 +20,10 @@ The optional ordinary-account plan and its digest are absent in these cases.
 `AbortAtomicPrivateSettlementV1` commits to the same deltas through its
 manifest. `AttestRuntimeSupportV1` omits the committee digest. The other
 348 baseline rows are byte-identical to the account commitment capture.
+
+Committee certificates carry suite-tagged signatures (`bls_normal` or
+`ml_dsa65`, `specs/private_settlement.md`). Recapturing with that producer
+changes the atomic Register, Finalize and Abort rows.
 
 The same run builds all five rows of
 `instruction_record_private_swap_identity_frames.json` from the priced fixture.

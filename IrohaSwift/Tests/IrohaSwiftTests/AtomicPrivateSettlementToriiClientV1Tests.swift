@@ -745,7 +745,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
                 $0["responder"] = ""
             }
         )
-        invalidCapsules.append(changingAttestationSignature(capsule, to: "AQ=="))
+        invalidCapsules.append(contentsOf: try malformedMemberSignatureCandidates(capsule))
         for invalid in invalidCapsules {
             install(invalid)
             do {
@@ -831,7 +831,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
                 $0["responder"] = ""
             }
         )
-        invalidApprovals.append(changingAttestationSignature(approval, to: "AQ=="))
+        invalidApprovals.append(contentsOf: try malformedMemberSignatureCandidates(approval))
 
         for invalid in invalidApprovals {
             install(invalid)
@@ -896,6 +896,43 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
                 nativePreparedJSON: Data(#"{"approval":{"fractional":1e0}}"#.utf8)
             )
         )
+    }
+
+    func testRestrictedAttestationsAdmitMlDsa65MemberSignatureFromMlDsa65Responder() async throws {
+        let root = try fixture()
+        let ids = try XCTUnwrap(root["identifiers"] as? [String: Any])
+        let responses = try XCTUnwrap(root["responses"] as? [String: Any])
+        let payload = try AtomicPrivateSettlementIdentifierV1(
+            try XCTUnwrap(ids["payload_hex"] as? String)
+        )
+        let role = try ToriiOperatorSigningContext(
+            networkId: TestNetworkIds.canonical,
+            signingKey: .ed25519(privateKey: Data(repeating: 0x76, count: 32))
+        )
+        let signature = memberSignature("ml_dsa65", length: 3_309)
+        XCTAssertEqual(
+            ((signature["signature"] as? [String: Any])?["bytes"] as? String)?.count,
+            4_412
+        )
+        XCTAssertTrue(ToriiCanonicalWire.isCanonicalMlDsa65PeerId(mlDsa65Responder()))
+        XCTAssertFalse(ToriiCanonicalWire.isCanonicalMlDsa65PeerId(mlDsa65Responder(fill: 0)))
+        let capsule = try XCTUnwrap(responses["auditor_capsule"] as? [String: Any])
+        let approval = try XCTUnwrap(responses["audit_approval"] as? [String: Any])
+        for responder in [mlDsa65Responder(), mlDsa65Responder(prefix: "")] {
+            install(withResponder(capsule, responder: responder, signature: signature))
+            _ = try await makeClient().getAuditorCapsule(
+                payloadDigest: payload,
+                request: try auditorCapsuleRequest(root),
+                auditorSigningContext: role
+            )
+            install(withResponder(approval, responder: responder, signature: signature))
+            _ = try await makeClient().submitAuditApproval(
+                payloadDigest: payload,
+                request: try auditApprovalRequest(root),
+                auditorSigningContext: role
+            )
+        }
+        XCTAssertEqual(AtomicPrivateSettlementStubURLProtocolV1.dispatchCount, 4)
     }
 
     func testPublicReceiptIsUnsignedAndSubstitutionFailsClosed() async throws {
@@ -1292,7 +1329,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
 
     private func changingAttestationSignature(
         _ object: [String: Any],
-        to signature: String
+        to signature: Any
     ) -> [String: Any] {
         var candidate = object
         guard var attestation = candidate["responder_attestation"] as? [String: Any] else {
@@ -1301,6 +1338,120 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
         attestation["signature"] = signature
         candidate["responder_attestation"] = attestation
         return candidate
+    }
+
+    private func leb128Hex(_ value: Int) -> String {
+        var remaining = value
+        var bytes: [UInt8] = []
+        repeat {
+            let low = UInt8(remaining & 0x7f)
+            remaining >>= 7
+            bytes.append(remaining == 0 ? low : low | 0x80)
+        } while remaining != 0
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Canonical ML-DSA-65 PeerId: multicodec `0xee` and the payload length as lowercase
+    /// LEB128 hex, then the 1952-byte key in uppercase hex.
+    private func mlDsa65Responder(prefix: String = "ml-dsa:", fill: UInt8 = 0x5a) -> String {
+        let payload = String(repeating: String(format: "%02X", fill), count: 1_952)
+        return prefix + leb128Hex(0xee) + leb128Hex(1_952) + payload
+    }
+
+    private func taggedSignature(_ suite: Any, _ signature: Any) -> [String: Any] {
+        ["suite": suite, "signature": signature]
+    }
+
+    private func memberSignature(_ suite: String, length: Int) -> [String: Any] {
+        taggedSignature(
+            suite,
+            ["bytes": Data(repeating: 1, count: length).base64EncodedString()]
+        )
+    }
+
+    private func withResponder(
+        _ object: [String: Any],
+        responder: String,
+        signature: Any
+    ) -> [String: Any] {
+        changingAttestationSignature(
+            changingAttestationBody(object) { $0["responder"] = responder },
+            to: signature
+        )
+    }
+
+    /// Suite-tagged signatures the syntax preflight refuses before native verification.
+    private func malformedMemberSignatureCandidates(
+        _ valid: [String: Any]
+    ) throws -> [[String: Any]] {
+        let attestation = try XCTUnwrap(valid["responder_attestation"] as? [String: Any])
+        let body = try XCTUnwrap(attestation["body"] as? [String: Any])
+        let blsResponder = try XCTUnwrap(body["responder"] as? String)
+        let tagged = try XCTUnwrap(attestation["signature"] as? [String: Any])
+        let blsBytes = try XCTUnwrap(
+            (tagged["signature"] as? [String: Any])?["bytes"] as? String
+        )
+        let mlDsa = memberSignature("ml_dsa65", length: 3_309)
+        let mlDsaBytes = try XCTUnwrap(
+            (mlDsa["signature"] as? [String: Any])?["bytes"] as? String
+        )
+        let blsSignatures: [Any] = [
+            // The bare base64 string used before suite tags.
+            blsBytes,
+            "AQ==",
+            NSNull(),
+            [Any](),
+            taggedSignature("ml_dsa87", ["bytes": blsBytes]),
+            taggedSignature("BLS_NORMAL", ["bytes": blsBytes]),
+            taggedSignature(1, ["bytes": blsBytes]),
+            ["suite": "bls_normal", "signature": ["bytes": blsBytes], "extra": 1] as [String: Any],
+            ["suite": "bls_normal"],
+            ["signature": ["bytes": blsBytes]],
+            taggedSignature("bls_normal", ["bytes": blsBytes, "extra": 1] as [String: Any]),
+            taggedSignature("bls_normal", [String: Any]()),
+            taggedSignature("bls_normal", blsBytes),
+            memberSignature("bls_normal", length: 95),
+            memberSignature("bls_normal", length: 97),
+            memberSignature("bls_normal", length: 3_309),
+            // Non-canonical alphabets and spellings of 96 bytes.
+            taggedSignature("bls_normal", ["bytes": String(blsBytes.dropLast()) + "-"]),
+            taggedSignature("bls_normal", ["bytes": String(blsBytes.dropLast()) + "_"]),
+            taggedSignature("bls_normal", ["bytes": " " + String(blsBytes.dropFirst())]),
+            taggedSignature("bls_normal", ["bytes": String(blsBytes.dropLast(4)) + "AQE="]),
+        ]
+        let mlDsaSignatures: [Any] = [
+            memberSignature("ml_dsa65", length: 3_308),
+            memberSignature("ml_dsa65", length: 3_310),
+            memberSignature("ml_dsa65", length: 96),
+            taggedSignature("ml_dsa65", ["bytes": String(mlDsaBytes.dropLast()) + "_"]),
+            taggedSignature("ml_dsa65", ["bytes": String(mlDsaBytes.dropLast(4)) + "AQE="]),
+        ]
+        var candidates = blsSignatures.map {
+            withResponder(valid, responder: blsResponder, signature: $0)
+        }
+        candidates += mlDsaSignatures.map {
+            withResponder(valid, responder: mlDsa65Responder(), signature: $0)
+        }
+        // The responder key must be in the signature's suite.
+        candidates.append(withResponder(valid, responder: blsResponder, signature: mlDsa))
+        candidates.append(
+            withResponder(
+                valid,
+                responder: mlDsa65Responder(),
+                signature: memberSignature("bls_normal", length: 96)
+            )
+        )
+        for responder in [
+            mlDsa65Responder(prefix: "ml-dsa-87:"),
+            mlDsa65Responder(prefix: "bls_normal:"),
+            mlDsa65Responder(fill: 0),
+            mlDsa65Responder().lowercased(),
+            String(mlDsa65Responder().dropLast(2)),
+            " " + mlDsa65Responder(),
+        ] {
+            candidates.append(withResponder(valid, responder: responder, signature: mlDsa))
+        }
+        return candidates
     }
 
     private func requestBody(_ request: URLRequest) throws -> Data {

@@ -1,5 +1,144 @@
 # Maximum X509 on Apple Silicon
 
+## Profile `bcec5f69`, final image `5d439742`, 2026-12-22 and 23 JST
+
+**All four runs were rejected.** Each proved and replayed the full 9,436,144-byte
+X5S1, with 1,040 bytes to spare. Proving exceeded 300 seconds and the largest
+undivided operation exceeded 10,000 ppm. Each run met the separate 10,000 ppm
+unattributed limit and the 12 GiB RSS ceiling. Darwin reported neither an
+enforced soft nor an enforced hard address-space limit. Linux still requires
+both limits set to 34,359,738,368 bytes on the qualifying host.
+
+The release tests ran on a shared 20-core Apple M1 Ultra with 128 GiB RAM,
+macOS 27.3, Rust 1.99.1 and default SIMD features. All four runs used the
+same q136 domains, 49 MAIN registrations, compact CA, three certificates,
+64 revoked entries, a 20-byte serial, four disclosures and a fresh 32-byte nonce.
+The test module is `privacy_engines::zk_x509::engine::prover_diagnostic`.
+`maximum_structural_credential_proof_with_retained_public_receipt` self-verified
+each proof, checked it again and rejected wrong genesis, all 32 individual
+nonce-byte changes and corruption. A fresh process ran
+`retained_public_maximum_candidate_replays_without_prover` over the identical
+retained bytes. Every replay succeeded. Each proving test exited 101 on the
+resource assertion. The observation manifests validated and reproduced the
+rejected verdicts.
+
+| Measurement | Baseline 16 | Trial 16 | Final 4 | Final 16 |
+|---|---:|---:|---:|---:|
+| Proving with self-check, s | 1330.752712 | 2114.800709 | 1747.572385 | 1477.782614 |
+| Additional verification, s | 5.696190 | 9.870165 | 6.921962 | 6.227437 |
+| Kernel child lifetime, s | 1346.708301458 | 2132.878562208 | 1760.992508000 | 1492.045948583 |
+| Harness wall time, s | 1350.560308208 | 2141.492957125 | 1765.306436708 | 1496.288592167 |
+| Verification inside the fresh process, s | 23.194793 | 25.884735 | 30.385081 | 29.371742 |
+| Child CPU time, s | 1,412.591734 | 1,397.476196 | 1,189.783953 | 1,220.733821 |
+| Kernel peak RSS, bytes | 5,415,321,600 | 5,363,957,760 | 6,649,004,032 | 7,297,171,456 |
+| Sampled peak RSS, bytes | 5,415,321,600 | 5,333,843,968 | 6,648,987,648 | 7,297,171,456 |
+| Native observations | 11,864 | 18,827 | 15,443 | 13,283 |
+| Maximum sample gap, ns | 2,205,984,541 | 824,976,375 | 282,932,250 | 551,136,583 |
+| Tree nodes | 264 | 317 | 317 | 317 |
+| Nodes above 1% | 28 | 31 | 29 | 31 |
+| Unattributed, ppm | 558 | 497 | 324 | 252 |
+| Largest exclusive share, ppm | 73,180 | 55,957 | 64,448 | 57,687 |
+| Largest operation | `DeepAndFri` | `DeepClaimCheckAndWeight` | `AirSha256CallBus` | `DeepClaimCheckAndWeight` |
+| One-minute load before and after the harness | 399.92 → 367.64 | 445.86 → 603.72 | 277.44 → 240.56 | 217.35 → 283.30 |
+
+The requested sample interval was 100 ms. The kernel lifetime uses the child birth and
+exit ticks. It excludes the separate replay process. The harness wall interval
+includes observation work. For each tree the JSON and Norito records matched
+the retained artifacts, each child completed under its recorded parent and the
+sum of exclusive wall times equalled the root. The table below shows inclusive
+times. Only the named top-level stages are shown.
+
+| Stage, s | Baseline 16 | Trial 16 | Final 4 | Final 16 |
+|---|---:|---:|---:|---:|
+| Base sampling and commitment | 205.071 | 177.335 | 257.465 | 172.066 |
+| Auxiliary sampling and commitment | 223.853 | 216.078 | 234.840 | 167.457 |
+| Composition | 442.462 | 978.720 | 753.788 | 632.207 |
+| DEEP and FRI | 126.271 | 253.749 | 175.244 | 196.743 |
+| Query openings | 226.552 | 302.193 | 204.413 | 215.356 |
+| MAIN proof encoding | 6.460 | 59.447 | 2.836 | 5.428 |
+
+Composition alone exceeded the full 300-second limit in every run. In the
+final image, the SHA call bus took 228.24 s at four workers and 167.98 s at
+sixteen across the five measured composition operations. P-256 arithmetic
+took 136.20 and 109.41 s respectively. In the four-worker tree the largest
+exclusive cost was the SHA residues and fold. At sixteen workers it was
+checking and weighting DEEP claims across 733 batches.
+
+The baseline used the pre-edit prover. The trial removed repeated coefficient
+validation during one immutable mixed DEEP batch and retained 128-leaf
+subtree digests for composition and paired FRI. It added coordinator timing
+for DEEP, FRI and openings and measured auxiliary and query commitments under
+their actual parents. The q136 scalar control reduced the maximum replay
+leaf count from 2,718,720 to 171,008 while charging 3,045,936 additional
+digest bytes. Root, transcript, field and multiproof comparisons remained
+mandatory.
+
+The trial also admitted read-only Metal output for complete masked batches
+at native logs 18 and 19 with device widths four or eight. In alternating
+tests of four batches of eight columns and 272 selected rows, width eight
+had the lowest median at both worker counts and native sizes. At native
+log 19 the four-worker medians were 1.435 s for CPU pruning, 1.148 s at
+width four and 0.665 s at width eight. At sixteen workers they were 1.213,
+1.248 and 0.655 s. Outputs matched the complete scalar FFT. The final
+selector uses this route only when it can dispatch all eight columns
+together. Timing includes cleanup. The host was heavily contended, with
+substantial swapping. These data cannot isolate a change in end-to-end
+speed or establish stable peak memory under controlled load.
+
+### Additional controls
+
+On image `5d439742`, the maximum signed transaction with sixteen ML-DSA-87
+signers round-tripped through Norito and the decoded proof verified against
+the signed intent. The action charged 9,437,041 bytes. The frame occupied
+9,637,027 bytes against a computed bound of 9,637,390. This local test
+provides no four-validator or resource qualification. Another control
+checked 2,845 native boundary edges across all 49 registrations. The
+standalone log19 DER proof matched its pinned 1,527,952 bytes and digest,
+verified twice and rejected the mutations. That test failed its 300-second
+proving assertion at 987.63 seconds.
+
+The weighted terminal Metal control originally supplied only the staging
+budget. Reserving the private owners forced CPU fallback at log19 and
+the four-column device assertion failed. A test-only change uses the
+existing full-profile assembly budget and checks both backends, the
+independent coefficient calculation and the next RNG word after each run.
+On image `60ea7fa4` all eleven weighted controls passed. The inverse
+policy admitted two batches of two at log19 and a batch of four at
+logs 5, 8 and 16. The separate prepared Metal comparison passed on
+both images with its required 20 workers. All maximum measurements above
+retain their original image identities.
+
+### Input and artifact identities
+
+The review started at `ba47c243eee7ee7fdf25a14c9b691aafe41e4c80`
+with concurrent edits. The three builds used the same frozen dependencies,
+including six local Copy derives needed by an unrelated Kaigi module in
+that snapshot. The 27 final scoped files matched the corresponding files
+in `3baa5781cb5a6f7e47026737af0db915261cccc6`. That later commit also
+contains unrelated changes. These are private diagnostic builds. The
+compiler input digests cover the privacy crate's dependency-file inventory
+including embedded inputs. The compiled profile for all three images is
+`bcec5f69230c0430337629e4934458536d39ac37022dec2c3eb6d1034c5a23fc`.
+
+| Object | SHA-256 |
+|---|---|
+| Baseline compiler input manifest | `e9ba7d0e18b8858dfd36bfa1700763ce9567180e1ca700665e2891a1369a8d84` |
+| Baseline executable | `66d273f6fcd6e0b6586641a7a67184a651d92fde36219fdce7d30a538e4be2bc` |
+| Trial compiler input manifest | `a621cd1bbe85c3f73c65b5bab869dc22315246ba7b249c8af77fd0475d653597` |
+| Trial executable | `b25a63f6de9a97529f6c117b2f084e1244e0100648621f0eaed78cf261f65049` |
+| Final compiler input manifest | `c3e5d564db5aa012fe19f5c1924147a6b7db6fc244d71a155158abbb2b9b90ab` |
+| Final executable | `5d439742fba9df2d631949a162f83903f06542eaf592a276dec24af6cd0e48e6` |
+| Test-only follow-up compiler input manifest | `daab14bcaa9e138ef09759517b6a59b275874f37a04010076f732f4cdba0931f` |
+| Test-only follow-up executable | `60ea7fa49f61c8a157c5ad7e25a7dd830f2736f034ca491a01e249e06e92f31d` |
+| Baseline 16 proof | `22930730c0dc097632ee8d5014c4e8a3ed1dd7000b714e6c6327de25b7840ce1` |
+| Baseline 16 observation manifest | `99c4c19be16df57379c2b18c7074a2610e049dc770354291f36f9f12da9d9300` |
+| Trial 16 proof | `e50b5e1bb941e5fb612f8f2e1dadb12385d9fba96329e5d9581c92d59daac46f` |
+| Trial 16 observation manifest | `27227ad64076d246f47ee69bad2fe5b24321254b0ea359d0b3792ea3a4c449a0` |
+| Final 4 proof | `822617e1afdae02f1d69e99895272c4b46c715cba88522a2468fe9e3fc95bd08` |
+| Final 4 observation manifest | `53b1e39f71c78d9aaab1b605c6ed48d6f3d8aa541aa86f563af0fbaec00cf4a3` |
+| Final 16 proof | `b384019cd431c603cc198e2750d739c4526f767beff2ed7b2f68714fa687094d` |
+| Final 16 observation manifest | `bb718f3247dd38c3151d54a688995e5144ffe9079b8f3f4db0b905159f04b37d` |
+
 ## Profile `bcec5f69`, image `36a4b77e` on 2026-12-19 JST
 
 **Both maximum runs were rejected.** The complete q136 proof verified in

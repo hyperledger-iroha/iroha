@@ -75,7 +75,7 @@ impl CarrierProgress {
                 self.settled += usize::from(settle);
                 if expiry {
                     self.expired_at
-                        .get_or_insert((block.height(), block.header().creation_time_ms));
+                        .get_or_insert_with(|| (block.height(), block.header().creation_time_ms));
                 }
             }
         }

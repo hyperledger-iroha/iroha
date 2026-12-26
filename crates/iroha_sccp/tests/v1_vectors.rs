@@ -21,8 +21,8 @@ use iroha_sccp::v1::{
     history::{HistoryAccumulatorV1, history_path, history_root},
     merkle::{PromoteOddTree, merkle_root},
     network::{
-        ALL_NETWORKS, EXTERNAL_NETWORKS, account_codec, domain, identity_word, network_bytes,
-        route_id, tag,
+        ALL_NETWORKS, EXTERNAL_NETWORKS, account_codec, asset_id, domain, identity_word,
+        network_bytes, route_id, tag,
     },
     payload::{PayloadAccountV1, SccpTransferPayloadV1},
     proof::DestinationV1,
@@ -114,7 +114,7 @@ fn external_account(network: SccpNetworkV1, seed: u8) -> Vec<u8> {
     let body = keccak256(&[b"SCCP/FIXTURE/EXTERNAL/V1", &[seed]]);
     match network {
         SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => body[12..].to_vec(),
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             let mut bytes = vec![0; 4];
             bytes.extend_from_slice(&body);
             bytes
@@ -126,7 +126,9 @@ fn external_account(network: SccpNetworkV1, seed: u8) -> Vec<u8> {
 /// The destination word of the fixed deployment on `network` (§3.4).
 fn destination_word(network: SccpNetworkV1) -> [u8; 32] {
     match network {
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => [0x44; 32],
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
+            [0x44; 32]
+        }
         _ => word_address(&[0x22; 20]),
     }
 }
@@ -198,8 +200,8 @@ fn direction_payload(
         1_500_000_000 + u128::from(index)
     };
     if source == SccpNetworkV1::SoraTaira {
-        // Core records this exact testnet vector from an account that can hold XOR.
-        let sender = if target == SccpNetworkV1::TonTestnet {
+        // Core records these exact testnet vectors from an account that can hold the asset.
+        let sender = if target.source_chain() == SccpNetworkV1::TonTestnet {
             taira_account(1)
         } else {
             taira_account(u8::try_from(index).expect("small index"))
@@ -402,6 +404,26 @@ fn rejected_payloads() -> Vec<Value> {
         "ton_zero_account",
         ton_mutate(&|payload| payload.recipient.bytes[4..].fill(0)),
     ));
+    // Each route carries exactly its own asset: the two routes of the TON testnet chain with
+    // the other's asset id.
+    let asset_swapped = |target, from: &[u8], to: &[u8]| {
+        let bytes = direction_payload(SccpNetworkV1::SoraTaira, target, 0)
+            .encode()
+            .expect("valid payload");
+        assert_eq!(&bytes[35..37 + from.len()], from_len_prefixed(from));
+        let mut swapped = bytes[..35].to_vec();
+        swapped.extend(from_len_prefixed(to));
+        swapped.extend_from_slice(&bytes[37 + from.len()..]);
+        swapped
+    };
+    cases.push((
+        "xor_on_the_kusd_route",
+        asset_swapped(SccpNetworkV1::TonTestnetKusd, b"kusd", b"xor"),
+    ));
+    cases.push((
+        "kusd_on_the_xor_route",
+        asset_swapped(SccpNetworkV1::TonTestnet, b"xor", b"kusd"),
+    ));
     cases
         .into_iter()
         .map(|(label, bytes)| {
@@ -415,6 +437,16 @@ fn rejected_payloads() -> Vec<Value> {
         .collect()
 }
 
+/// A canonical text as the payload writes it: `be16(len)` and the bytes.
+fn from_len_prefixed(value: &[u8]) -> Vec<u8> {
+    let mut bytes = u16::try_from(value.len())
+        .expect("short text")
+        .to_be_bytes()
+        .to_vec();
+    bytes.extend_from_slice(value);
+    bytes
+}
+
 fn payload_fixture() -> Value {
     let networks = ALL_NETWORKS
         .iter()
@@ -426,6 +458,7 @@ fn payload_fixture() -> Value {
                 ("identity_word", hex(&identity_word(*network, &TAIRA))),
                 ("network_bytes", hex(&network_bytes(*network, &TAIRA))),
                 ("route_id", route_id(*network).map_or(Value::Null, text)),
+                ("asset_id", asset_id(*network).map_or(Value::Null, text)),
                 ("account_codec", num(u64::from(account_codec(*network)))),
             ])
         })

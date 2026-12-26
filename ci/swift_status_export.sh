@@ -157,40 +157,31 @@ record_meta() {
 
 parity_path="${SWIFT_PARITY_FEED_PATH:-}"
 ci_path="${SWIFT_CI_FEED_PATH:-}"
-pipeline_metadata_path="${SWIFT_PIPELINE_METADATA_FEED_PATH:-${SWIFT_PIPELINE_METADATA_FEED:-${SWIFT_PIPELINE_METADATA_PATH:-${SWIFT_PIPELINE_METADATA:-${MOBILE_PARITY_PIPELINE_METADATA:-}}}}}"
-parity_checksum_path="${SWIFT_PARITY_FEED_SHA256_PATH:-${SWIFT_PARITY_FEED_CHECKSUM_PATH:-}}"
-ci_checksum_path="${SWIFT_CI_FEED_SHA256_PATH:-${SWIFT_CI_FEED_CHECKSUM_PATH:-}}"
+pipeline_metadata_path="${SWIFT_PIPELINE_METADATA_FEED_PATH:-${MOBILE_PARITY_PIPELINE_METADATA:-}}"
+parity_checksum_path="${SWIFT_PARITY_FEED_SHA256_PATH:-}"
+ci_checksum_path="${SWIFT_CI_FEED_SHA256_PATH:-}"
 
 parity_url=""
 if parity_url_resolved="$(resolve_secret "SWIFT_PARITY_FEED_URL")"; then
   parity_url="${parity_url_resolved}"
 fi
 parity_checksum_url=""
-for candidate in SWIFT_PARITY_FEED_SHA256_URL SWIFT_PARITY_FEED_CHECKSUM_URL; do
-  if parity_checksum_url_resolved="$(resolve_secret "${candidate}")"; then
-    parity_checksum_url="${parity_checksum_url_resolved}"
-    break
-  fi
-done
+if parity_checksum_url_resolved="$(resolve_secret "SWIFT_PARITY_FEED_SHA256_URL")"; then
+  parity_checksum_url="${parity_checksum_url_resolved}"
+fi
 ci_url=""
 if ci_url_resolved="$(resolve_secret "SWIFT_CI_FEED_URL")"; then
   ci_url="${ci_url_resolved}"
 fi
 ci_checksum_url=""
-for candidate in SWIFT_CI_FEED_SHA256_URL SWIFT_CI_FEED_CHECKSUM_URL; do
-  if ci_checksum_url_resolved="$(resolve_secret "${candidate}")"; then
-    ci_checksum_url="${ci_checksum_url_resolved}"
-    break
-  fi
-done
+if ci_checksum_url_resolved="$(resolve_secret "SWIFT_CI_FEED_SHA256_URL")"; then
+  ci_checksum_url="${ci_checksum_url_resolved}"
+fi
 
 pipeline_metadata_url=""
-for candidate in SWIFT_PIPELINE_METADATA_FEED_URL SWIFT_PIPELINE_METADATA_URL; do
-  if pipeline_metadata_url_resolved="$(resolve_secret "${candidate}")"; then
-    pipeline_metadata_url="${pipeline_metadata_url_resolved}"
-    break
-  fi
-done
+if pipeline_metadata_url_resolved="$(resolve_secret "SWIFT_PIPELINE_METADATA_FEED_URL")"; then
+  pipeline_metadata_url="${pipeline_metadata_url_resolved}"
+fi
 
 if [[ -n "${parity_url}" ]]; then
   parity_filename="${parity_url%%\?*}"
@@ -258,12 +249,12 @@ declare -a telemetry_args=()
 declare -a collector_args=()
 parity_export_path="${SWIFT_PARITY_FEED_EXPORT_PATH:-}"
 ci_export_path="${SWIFT_CI_FEED_EXPORT_PATH:-}"
-pipeline_metadata_export_path="${SWIFT_PIPELINE_METADATA_EXPORT_PATH:-${SWIFT_PIPELINE_METADATA_FEED_EXPORT_PATH:-}}"
+pipeline_metadata_export_path="${SWIFT_PIPELINE_METADATA_EXPORT_PATH:-}"
 parity_export_meta="${SWIFT_PARITY_FEED_PATH_META_KEY:-}"
 ci_export_meta="${SWIFT_CI_FEED_PATH_META_KEY:-}"
-pipeline_metadata_export_meta="${SWIFT_PIPELINE_METADATA_PATH_META_KEY:-${SWIFT_PIPELINE_METADATA_FEED_PATH_META_KEY:-}}"
-health_output_path="${SWIFT_STATUS_HEALTH_OUTPUT_PATH:-${SWIFT_STATUS_HEALTHZ_PATH:-}}"
-health_output_meta="${SWIFT_STATUS_HEALTH_OUTPUT_META_KEY:-${SWIFT_STATUS_HEALTHZ_META_KEY:-}}"
+pipeline_metadata_export_meta="${SWIFT_PIPELINE_METADATA_PATH_META_KEY:-}"
+health_output_path="${SWIFT_STATUS_HEALTH_OUTPUT_PATH:-}"
+health_output_meta="${SWIFT_STATUS_HEALTH_OUTPUT_META_KEY:-}"
 if [[ -z "${health_output_path}" && -z "${SWIFT_STATUS_DISABLE_HEALTH_OUTPUT:-}" ]]; then
   health_output_path="${repo_root}/artifacts/swift_status/healthz.json"
 fi

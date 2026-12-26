@@ -158,8 +158,7 @@ with `--chunker-profile-id=<id>`. The flag maps to the numeric identifiers in
 the emitted manifest reference the same `(namespace, name, semver)` tuple.
 Prefer the canonical handle form in automation (`--chunker-profile=sorafs.sf1@1.0.0`),
 which avoids hard-coding numeric IDs. Run `sorafs_manifest_chunk_store --list-profiles`
-to view the current registry entries (the output mirrors the listing provided
-by `sorafs_manifest_chunk_store`), or use `--promote-profile=<handle>` to export
+to view the current registry entries or use `--promote-profile=<handle>` to export
 the canonical handle and alias metadata when preparing a registry update.
 
 Auditors can request the full Proof-of-Retrievability tree via
@@ -191,7 +190,7 @@ ingestion continues. Retired bare arrays are rejected.
 
 ### Local orchestration smoke-test
 
-The `sorafs_car` crate now ships `sorafs-fetch`, a developer CLI that consumes the
+The `sorafs_car` crate now ships `sorafs_fetch`, a developer CLI that consumes the
 strict payload-bound V1 envelope and simulates multi-provider retrieval from
 local files. Point it at the JSON emitted by `--chunk-fetch-plan-out`, provide one or more
 provider payload paths (optionally with `#N` to increase concurrency), and it will
@@ -199,8 +198,9 @@ verify chunks, reassemble the payload, and print a JSON report summarising provi
 success/failure counts and per-chunk receipts:
 
 ```
-cargo run -p sorafs_car --bin sorafs_fetch -- \
+cargo run -p sorafs_car --features cli --bin sorafs_fetch -- \
   --plan=chunk_fetch_plan.json \
+  --allow-implicit-provider-metadata \
   --provider=alpha=./providers/alpha.bin \
   --provider=beta=./providers/beta.bin#4@3 \
   --output=assembled.bin \
@@ -209,17 +209,20 @@ cargo run -p sorafs_car --bin sorafs_fetch -- \
   --scoreboard-out=scoreboard.json
 ```
 
-Use this flow to validate orchestrator behaviour or to compare provider payloads
-before wiring actual network transports into the SoraFS node.
+Both local provider files must contain the same raw payload used for the plan.
+The implicit metadata option is for local replay. Use authenticated provider
+adverts for deployment checks.
 
-When you need to hit a live Torii gateway instead of local files, swap the
-`--provider=/path` flags for the new HTTP-oriented options:
+For a live gateway, supply the provider ID in hex, the trusted Ed25519
+gateway public key in hex, the issued base64 stream token and the final
+manifest digest (`MANIFEST_ID`) in lowercase hex.
 
 ```
-sorafs-fetch \
+sorafs_fetch \
   --plan=chunk_fetch_plan.json \
-  --gateway-provider=name=gw-a,provider-id=<hex>,gateway-key=<ed25519-public-key-hex>,base-url=https://gw-a.example/,stream-token=<base64> \
-  --gateway-manifest-id=<manifest_id_hex> \
+  --manifest=docs.manifest \
+  --gateway-provider="name=gw-a,provider-id=$PROVIDER_ID,gateway-key=$GATEWAY_KEY_HEX,base-url=https://gw-a.example/,stream-token=$STREAM_TOKEN" \
+  --gateway-manifest-id="$MANIFEST_ID" \
   --gateway-chunker-handle=sorafs.sf1@1.0.0 \
   --gateway-client-id=ci-orchestrator \
   --json-out=gateway_fetch_report.json
@@ -231,10 +234,10 @@ records the gateway metadata alongside the usual provider receipts so operators
 can archive the report as rollout evidence (see the deployment handbook for the
 full blue/green flow).
 
-If you pass `--provider-advert=name=/path/to/advert.to`, the CLI now decodes the
+With `--network-id=<network-id>` and `--provider-advert=name=/path/to/advert.to`, the CLI now decodes the
 Norito envelope, verifies the Ed25519 signature, and enforces that the provider
 advertises the `chunk_range_fetch` capability. This keeps the multi-source fetch
-simulation aligned with the governance admission policy and prevents accidental
+simulation aligned with the governance admission policy and prevents use of incompatible adverts.
 
 The `#N` suffix increases the provider’s concurrency limit, while `@W` sets its
 scheduling weight (defaults to 1 when omitted). When adverts or gateway

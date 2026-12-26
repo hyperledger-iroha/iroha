@@ -972,13 +972,9 @@ fn event_path_refuses_out_of_range_missing_and_noncanonical_padding() {
 /// creates or removes, and it does not require a prepared qualification output tree.
 fn private_test_root() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
     // Private custody refuses symlinked ancestry such as the macOS `/var` alias.
-    let root = temp.path().canonicalize().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("private");
+    private_dir(&root);
     (temp, root)
 }
 #[test]

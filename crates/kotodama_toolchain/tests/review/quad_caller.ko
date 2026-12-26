@@ -1,0 +1,10 @@
+seiyaku Caller {
+    import seiyaku "./pool.to" as Pool;
+    view fn quad(bytes address, int amount) authorize(anyone) -> int
+        ensures(result == amount * 4)
+    {
+        let pool = Pool::at(address: address);
+        let doubled = pool.double(amount: amount);
+        doubled * 2
+    }
+}

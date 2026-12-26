@@ -128,7 +128,22 @@ isi "iroha.upgrade" where
     "crates/iroha_core/src/executor.rs::pub fn migrate(",
     "crates/iroha_core/src/state.rs::pub fn apply_executor_data_model(",
     "crates/iroha_core/src/state.rs::fn prepare_parameters_from_executor(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn is_consensus_owned_custom_parameter("]
+    "crates/iroha_core/src/state.rs::pub(crate) fn is_consensus_owned_custom_parameter(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const PRIVATE_SWAP: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SORAFS_RELIABILITY: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const CITIZEN_REFERENDA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_CITIZEN_REFERENDA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const NPOS_ELECTION: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const STAKING_COMMISSION: Recipe",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const NPOS_ELECTION: Addition",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const STAKING_COMMISSION: Addition",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const RECIPES",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn names_global_foundation(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(super) fn compile_global_foundations(",
+    "crates/iroha_core/src/runtime/lifecycle_activation.rs::pub(crate) fn owns_global_foundation(",
+    "crates/iroha_core/src/runtime/lifecycle_activation.rs::fn globally_founded(",
+    "crates/iroha_core/src/runtime/lifecycle_activation.rs::fn originally_published("]
   model := upgrade
   characterization := [upgrade_ok]
   effects := [upgrade_within]

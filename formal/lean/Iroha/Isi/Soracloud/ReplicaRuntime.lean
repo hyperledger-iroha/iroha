@@ -14,7 +14,7 @@ structure Args where
 /-- `SoraInrouReplicaRuntimeStateV1::validate`. -/
 def Args.valid (x : Args) : Bool :=
   x.fmtOk && decide (0 < x.state.slot) && decide (x.state.loadBps ≤ 10000) &&
-  decide (0 < x.state.updatedAt) && decide (0 < x.state.epoch)
+  decide (0 < x.state.updatedAt) && decide (0 < x.state.epoch) && decide (0 < x.state.process)
 
 def Checkpoint.of (c : Checkpoint) (r : ReplicaRuntime) (a : AccountId) : Bool :=
   c.epoch == r.epoch && c.version == r.version && c.placement.slot == r.slot &&
@@ -28,6 +28,13 @@ def servingOk (l : Lease) (r : ReplicaRuntime) (a : AccountId) : Bool :=
 
 def matchesPlacement (r : ReplicaRuntime) (p : Placement) : Bool :=
   r.incarnation == p.incarnation && r.validator == p.validator && r.peer == p.peer && r.isa == p.isa
+
+/-- The observation is not from the future and is newer than the retained one. -/
+def newer (s : State) (r : ReplicaRuntime) : Bool :=
+  decide (r.updatedAt ≤ s.env.nowMs) &&
+  match s.inrou.runtime (r.service, r.version, r.slot) with
+  | none => true
+  | some prev => decide (prev.updatedAt < r.updatedAt) && decide (prev.configGen ≤ r.configGen)
 
 def after (s : State) (r : ReplicaRuntime) : State :=
   { s with inrou := { s.inrou with
@@ -48,6 +55,9 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require (d.active.isNone && d.version == x.state.version) .malformed
   let l ← expect d.lease .notFound
   require (x.state.epoch == l.epoch) .malformed
+  require (x.state.process == d.process) .malformed
+  require (decide (x.state.configGen ≤ d.configGen)) .malformed
+  require (newer w.fam x.state) .malformed
   require (p.leaseStarted == l.started) .malformed
   require (servingOk l x.state a) .policy
   let b ← expect (w.fam.svc.revisions x.state.service x.state.version) .notFound
@@ -61,6 +71,7 @@ def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   w.fam.env.peerBound a p.peer = true ∧ matchesPlacement x.state p = true ∧ p.available = true ∧
   ∃ d, w.fam.deployment x.state.service = some d ∧ d.active.isNone = true ∧
   d.version = x.state.version ∧ ∃ l, d.lease = some l ∧ x.state.epoch = l.epoch ∧
+  x.state.process = d.process ∧ x.state.configGen ≤ d.configGen ∧ newer w.fam x.state = true ∧
   p.leaseStarted = l.started ∧ servingOk l x.state a = true ∧
   ∃ b, w.fam.svc.revisions x.state.service x.state.version = some b ∧
   x.state.bundleHash = b.bundleHash ∧ w' = { w with fam := after w.fam x.state }
@@ -84,7 +95,8 @@ theorem serving {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
     (hs : x.state.serving = true) : ∃ d l c, w.fam.deployment x.state.service = some d ∧
       d.lease = some l ∧ c ∈ l.checkpoints ∧ c.placement.validator = a ∧ c.final = false ∧
       c.bytes = x.state.bytes := by
-  obtain ⟨_, _, _, _, p, rfl, _, _, _, _, _, d, hd, _, _, l, hl, _, _, hserve, _⟩ := (ok ..).1 h
+  obtain ⟨_, _, _, _, p, rfl, _, _, _, _, _, d, hd, _, _, l, hl, _, _, _, _, _, hserve, _⟩ :=
+    (ok ..).1 h
   unfold servingOk at hserve
   rw [hs] at hserve
   simp only [Bool.not_true, Bool.false_or] at hserve
@@ -95,6 +107,20 @@ theorem serving {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
     have hk := List.find?_some hc
     simp only [Checkpoint.of, Bool.and_eq_true, beq_iff_eq] at hk
     exact ⟨d, l, c, hd, hl, List.mem_of_find?_eq_some hc, hk.2, hserve.1, hserve.2.symm⟩
+
+/-- An observation describes the running process, never claims a configuration that the service does
+not have, and is strictly newer than the row that it replaces. -/
+theorem monotone {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    (∃ d, w.fam.deployment x.state.service = some d ∧ x.state.process = d.process ∧
+      x.state.configGen ≤ d.configGen) ∧ x.state.updatedAt ≤ w.fam.env.nowMs ∧
+      ∀ r, w.fam.inrou.runtime (x.state.service, x.state.version, x.state.slot) = some r →
+        r.updatedAt < x.state.updatedAt ∧ r.configGen ≤ x.state.configGen := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, d, hd, _, _, l, _, _, hp, hc, hn, _⟩ := (ok ..).1 h
+  simp only [newer, Bool.and_eq_true, decide_eq_true_eq] at hn
+  refine ⟨⟨d, hd, hp, hc⟩, hn.1, fun r hr => ?_⟩
+  have h2 := hn.2
+  rw [hr] at h2
+  simpa using h2
 end SetRuntime
 
 namespace ClearRuntime
@@ -103,6 +129,9 @@ structure Args where
   version : Nat
   slot : Nat
   incarnation : Nat
+  /-- Process and time of the observation to clear. -/
+  process : Nat
+  updatedAt : Nat
   nonblank : Bool
 
 def Args.key (x : Args) : Nat × Nat × Nat := (x.service, x.version, x.slot)
@@ -117,14 +146,15 @@ def clear (a : AccountId) (x : Args) : Prog State Unit := do
   | none => pure ()
   | some r =>
     require (r.validator == a) .unauthorized
-    require (r.incarnation == x.incarnation) .malformed
+    require (r.incarnation == x.incarnation && r.process == x.process &&
+      r.updatedAt == x.updatedAt) .malformed
     setFam (after w.fam x.key)
 
 def Cleared (a : AccountId) (x : Args) (w w' : W) : Prop :=
   match w.fam.inrou.runtime x.key with
   | none => w' = w
-  | some r => r.validator = a ∧ r.incarnation = x.incarnation ∧
-      w' = { w with fam := after w.fam x.key }
+  | some r => r.validator = a ∧ r.incarnation = x.incarnation ∧ r.process = x.process ∧
+      r.updatedAt = x.updatedAt ∧ w' = { w with fam := after w.fam x.key }
 
 theorem clear_ok (a x) (w w' : W) {u : Unit} :
     (clear a x).run w = .ok (u, w') ↔ Cleared a x w w' := by
@@ -152,15 +182,17 @@ theorem within (a x) : (exec a x).Within Effects.tables := by
 theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
     w.authz.holds a manage = true ∨ w.fam.env.activeValidator a = true := ((ok ..).1 h).1
 
-/-- A row is removed only by its own validator and only at the expected incarnation. -/
+/-- A row is removed only by its own validator and only when the instruction names that exact
+observation: its placement incarnation, process and time. -/
 theorem owner_only {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) {r : ReplicaRuntime}
     (hr : w.fam.inrou.runtime x.key = some r) :
-    r.validator = a ∧ r.incarnation = x.incarnation ∧ w'.fam.inrou.runtime x.key = none := by
+    r.validator = a ∧ r.incarnation = x.incarnation ∧ r.process = x.process ∧
+      r.updatedAt = x.updatedAt ∧ w'.fam.inrou.runtime x.key = none := by
   have hc := ((ok ..).1 h).2.2.2
   unfold Cleared at hc
   rw [hr] at hc
-  obtain ⟨h1, h2, rfl⟩ := hc
-  exact ⟨h1, h2, upd_same _ _ _⟩
+  obtain ⟨h1, h2, h3, h4, rfl⟩ := hc
+  exact ⟨h1, h2, h3, h4, upd_same _ _ _⟩
 end ClearRuntime
 
 isi "soracloud::SetSoracloudInrouReplicaRuntimeState" where
@@ -177,7 +209,7 @@ isi "soracloud::SetSoracloudInrouReplicaRuntimeState" where
   characterization := [SetRuntime.ok]
   effects := [SetRuntime.within]
   authority := [SetRuntime.authority]
-  invariant := [SetRuntime.serving]
+  invariant := [SetRuntime.serving, SetRuntime.monotone]
 
 isi "soracloud::ClearSoracloudInrouReplicaRuntimeState" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::ClearSoracloudInrouReplicaRuntimeState {",

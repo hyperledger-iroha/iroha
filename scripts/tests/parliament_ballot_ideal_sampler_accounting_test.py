@@ -131,11 +131,28 @@ class VectorTests(unittest.TestCase):
     def test_current_logical_counts_match_retained_cases_without_provider_qualification(self):
         historical = json.loads((ROOT / "docs/validation/parliament_ballot_ideal_sampler_accounting/report.json").read_text())
         current = M.report(ROOT)
-        self.assertEqual(current["cases"], historical["cases"])
-        self.assertEqual(current["all_opening_lifetime_envelope"], historical["all_opening_lifetime_envelope"])
+        # The verifier rewrite changed how the arithmetic is batched and which buffers hold the
+        # columns. Every cipher block, hash call, random draw and opening is the retained one.
+        batching = {"reconstruction_loop_work", "relation_operation_upper_bounds", "source_arithmetic_upper_bounds"}
+        buffers = {"fold_scratch", "lifted_columns", "lift_partial_sums"}
+        self.assertEqual(len(current["cases"]), len(historical["cases"]))
+        for new, old in zip(current["cases"], historical["cases"]):
+            self.assertEqual(new.keys(), old.keys())
+            self.assertEqual({k: v for k, v in new.items() if k not in batching | {"named_request_payload_envelope_bytes"}},
+                             {k: v for k, v in old.items() if k not in batching | {"named_request_payload_envelope_bytes"}})
+            sizes = [case["named_request_payload_envelope_bytes"] for case in (new, old)]
+            kept = [{k: v for k, v in size["parts"].items() if k not in buffers} for size in sizes]
+            self.assertEqual(kept[0], kept[1])
+            self.assertEqual(sizes[0]["total"] - sum(v for k, v in sizes[0]["parts"].items() if k in buffers),
+                             sizes[1]["total"] - sum(v for k, v in sizes[1]["parts"].items() if k in buffers))
+            self.assertLess(sizes[0]["total"], sizes[1]["total"])
+        new, old = (value["all_opening_lifetime_envelope"] for value in (current, historical))
+        changed = {"reconstruction_loop_totals_upper_bound", "source_arithmetic_totals_upper_bound",
+                   "request_payload_bytes_not_multiplied_by_lifetime"}
+        self.assertEqual(new.keys(), old.keys())
+        self.assertEqual({k: v for k, v in new.items() if k not in changed}, {k: v for k, v in old.items() if k not in changed})
         self.assertNotEqual(current["source_manifest_sha256"], historical["source_manifest_sha256"])
-        # The provider-layout receipt and Rust allocation pins were refreshed;
-        # imported logical formula ASTs and the exact cases above are unchanged.
+        # The source and formula pins belong to the present verifier.
         self.assertEqual(current["loaded_model_sha256"], M.MODEL_DIGEST)
         self.assertNotEqual(current["loaded_model_sha256"], historical["loaded_model_sha256"])
         self.assertIn("diagnostics", current["row_build_scope"]["comparator"])
@@ -212,24 +229,31 @@ class VectorTests(unittest.TestCase):
         self.assertEqual(loops["opening_padding_byte_tests_upper_bound"], (229 - 11) * 32)
         self.assertNotIn("final_challenge_byte_comparisons_upper_bound", loops)
 
-    def test_fold_merge_count_matches_binary_stack_walk(self):
+    def test_fold_workspace_holds_every_waiting_partial_sum(self):
         for row in M.ROWS:
             shape = M.geometry(row)
-            merges, copies = 0, 0
-            for depth, size in zip(shape["depths"], shape["sizes"]):
-                for leaf in range(size):
-                    level = 0
-                    while (leaf >> level) & 1:
-                        merges += 1
+            waiting = 0
+            for depth in shape["depths"]:
+                # Two levels run on four strings at once. One partial sum of each further level can wait.
+                levels = [False] * depth
+                for quarter in range(1 << (depth - 2)):
+                    level = 2
+                    while level < depth and levels[level]:
+                        levels[level] = False
                         level += 1
-                    copies += level < depth
-            n = shape["leaves"] - shape["tau"]
-            self.assertEqual(merges, n)
-            self.assertEqual(copies, n)
+                    if level < depth:
+                        levels[level] = True
+                    waiting = max(waiting, sum(levels))
+            self.assertEqual(waiting, max(shape["depths"]) - 2)
             case = self.case(row)
             width = (case["ell_hat_bits"] + 7) // 8
-            self.assertEqual(case["reconstruction_loop_work"]["conversion_fold_byte_xors"], 2 * merges * width)
-            self.assertEqual(case["reconstruction_loop_work"]["conversion_stack_copy_bytes"], copies * width)
+            parts = case["named_request_payload_envelope_bytes"]["parts"]
+            self.assertEqual(parts["fold_scratch"], (4 + waiting) * width)
+            self.assertEqual(parts["lift_partial_sums"], 8 * 16 * 64 + 256 * 64)
+
+    def test_loader_uses_the_pinned_field_product_helper(self):
+        self.assertIn(M.PRODUCTS, M.verify_sources(ROOT))
+        self.assertEqual(self.model.field_products().__name__, "ideal_sampler_reviewed_field_products")
 
     def test_success_output_overlaps_fields_exhaustion_has_none(self):
         success = self.case(a=M.MAX_TRIALS)

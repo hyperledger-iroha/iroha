@@ -420,6 +420,21 @@ final class ToriiFilterBuilderTests: XCTestCase {
         XCTAssertEqual(built, a && c)
     }
 
+    func testBulkJunctionsFlattenOnlyTheMatchingOuterGroups() {
+        let a = ToriiField("a") == 1
+        let b = ToriiField("b") == 2
+        let c = ToriiField("c") == 3
+        let both = ToriiFilter.and([a, b])
+        let either = ToriiFilter.or([a, b])
+        XCTAssertNil(ToriiFilter.all([]))
+        XCTAssertEqual(ToriiFilter.any([either]), either)
+        XCTAssertEqual(ToriiFilter.all([.and([both, c])]), .and([both, c]))
+        XCTAssertEqual(ToriiFilter.all([both, either, .and([both, c])]), .and([a, b, either, both, c]))
+        XCTAssertEqual(ToriiFilter.any([either, both, .or([either, c])]), .or([a, b, both, either, c]))
+        XCTAssertEqual(ToriiFilter.all([.and([]), a]), .and([a]))
+        XCTAssertEqual(ToriiFilter.any([a, .or([])]), .or([a]))
+    }
+
     func testJSONDecodingAppliesToriiLiteralRules() throws {
         let filter = try ToriiFilter(jsonData: Data(#"{"op":"in","args":["tier",[1,-2,"3.5"]]}"#.utf8))
         XCTAssertEqual(filter, .in("tier", [1, -2, "3.5"]))
@@ -554,6 +569,13 @@ final class ToriiListQueryTests: XCTestCase {
         XCTAssertEqual(try query.queryItems().first?.value, text)
         XCTAssertThrowsError(try ToriiListQuery(filterText: "  ").requestBody()) { error in
             XCTAssertEqual((error as? ToriiListQueryError)?.code, "invalid_filter")
+        }
+    }
+
+    func testSortSpecificationAndFieldPathsUseTheSameIdentifierRules() throws {
+        for field in ["_a2", "A.b3_c", "3rd", "or.and", "metadata.café", "meta.x-y"] {
+            let path = ToriiFieldPath(field)
+            XCTAssertEqual(try ToriiSortKey.parseList("-" + path.description), [.descending(path)])
         }
     }
 

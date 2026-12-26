@@ -2460,6 +2460,33 @@ fn newly_admitted_manifest_verification_enters_logical_quarantine() {
     );
 }
 #[test]
+fn a_store_without_room_is_not_a_failed_attempt() {
+    for error in [
+        StorageError::DiskSpaceExhausted {
+            required: 2,
+            available: 1,
+        },
+        StorageError::CapacityExceeded {
+            required: 2,
+            available: 1,
+        },
+        StorageError::PinLimitReached { limit: 1 },
+        StorageError::PdpTreeMemoryExceeded {
+            required: 2,
+            available: 1,
+        },
+        StorageError::Io(io::ErrorKind::StorageFull.into()),
+        StorageError::ChunkStore(ChunkStoreError::Io(io::ErrorKind::QuotaExceeded.into())),
+    ] {
+        let class = classify_storage_backend_error(&error);
+        assert_eq!(class, ProviderIngestLocalStorageErrorV1::Full, "{error}");
+        assert_eq!(
+            finish_newly_admitted_manifest_verification("exact-manifest", Err(class)),
+            Err(class)
+        );
+    }
+}
+#[test]
 fn deadline_bounded_reader_authenticates_terminal_eof_once() {
     let payload = b"authenticated provider payload".to_vec();
     let expected_len = u64::try_from(payload.len()).expect("payload length fits u64");
@@ -2640,6 +2667,25 @@ fn deadline_bounded_reader_checks_deadline_after_terminal_probe() {
     );
 }
 #[test]
+fn a_full_pin_scheduler_does_not_use_up_the_retry_budget() {
+    for (error, expected) in [
+        (
+            SchedulerAdmissionError::PinSaturated { limit: 32 },
+            ProviderIngestLocalStorageErrorV1::SourceInterrupted,
+        ),
+        // This one does not end by waiting.
+        (
+            SchedulerAdmissionError::StateUnavailable { component: "pin" },
+            ProviderIngestLocalStorageErrorV1::Retryable,
+        ),
+    ] {
+        assert_eq!(
+            classify_storage_error(&NodeStorageError::Scheduler(error)),
+            expected
+        );
+    }
+}
+#[test]
 fn archive_binding_storage_failures_are_permanent() {
     for error in [
         StorageError::ManifestChunkPlanDigestMismatch,
@@ -2678,6 +2724,19 @@ fn archive_binding_storage_failures_are_permanent() {
             ProviderIngestLocalStorageErrorV1::Permanent
         );
     }
+}
+#[test]
+fn a_tick_is_fresh_for_the_readiness_window_only() {
+    let interval_ms = 1_000;
+    let window = Duration::from_millis(interval_ms) * READINESS_STALE_TICK_MULTIPLIER_V1;
+    let ago = |age: Duration| Instant::now().checked_sub(age);
+    assert!(!tick_is_fresh(None, interval_ms));
+    assert!(tick_is_fresh(ago(Duration::ZERO), interval_ms));
+    assert!(tick_is_fresh(ago(window / 2), interval_ms));
+    assert!(!tick_is_fresh(
+        Some(ago(window + Duration::from_secs(1)).expect("the machine has run longer")),
+        interval_ms
+    ));
 }
 #[test]
 fn admitted_musubi_verification_classifies_storage_failures() {
@@ -2864,13 +2923,30 @@ fn provider_attestation_journal_policy_maps_exactly_and_revalidates_actual_confi
     );
 }
 #[test]
-fn only_temporary_finalized_ledger_loss_is_a_retryable_tick_error() {
-    assert!(provider_ingest_tick_error_is_transient(
-        &ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable
-    ));
-    assert!(!provider_ingest_tick_error_is_transient(
-        &ProviderIngestRuntimeErrorV1::InvalidFinalizedPage
-    ));
+fn a_transfer_gets_time_in_proportion_to_its_length() {
+    let timeout = Duration::from_secs(300);
+    assert_eq!(transfer_budget(timeout, 1), timeout);
+    assert_eq!(
+        transfer_budget(timeout, 100 << 30),
+        Duration::from_secs(300 + 100 * 1024)
+    );
+    assert!(transfer_budget(Duration::MAX, u64::MAX) == Duration::MAX);
+}
+#[test]
+fn a_tick_reports_failed_and_deferred_rows() {
+    let counters = ProviderIngestDaemonCountersV1::default();
+    record_tick_outcome(
+        &counters,
+        ProviderIngestTickOutcomeV1 {
+            rows_scanned: 5,
+            rows_failed: 2,
+            rows_deferred: 1,
+            ..ProviderIngestTickOutcomeV1::default()
+        },
+    );
+    assert_eq!(counters.rows_scanned.load(Ordering::Relaxed), 5);
+    assert_eq!(counters.rows_failed.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.rows_deferred.load(Ordering::Relaxed), 1);
 }
 
 #[test]

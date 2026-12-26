@@ -50,7 +50,7 @@ fn assert_hex(schema: &Value, value: &Value, bytes: usize) {
 
 #[test]
 fn sccp_external_network_contract_matches_the_registered_profiles() {
-    use iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1;
+    use iroha_data_model::sccp::registry::{SCCP_ROUTE_NETWORKS_V1, SCCP_SOURCE_CHAINS_V1};
 
     let document = canonical_document();
     let schemas = &document["components"]["schemas"];
@@ -67,7 +67,7 @@ fn sccp_external_network_contract_matches_the_registered_profiles() {
     for field in ["profiles", "light_client_profiles"] {
         assert_eq!(
             schemas["SccpCapabilitiesV1"]["properties"][field]["maxItems"].as_u64(),
-            Some(keys.len() as u64)
+            Some(SCCP_SOURCE_CHAINS_V1.len() as u64)
         );
     }
     let parameters =

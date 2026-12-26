@@ -5,8 +5,7 @@ first-release Sumeragi core, node integration and application consumers.
 Implementation completion and network/release qualification are separate gates.
 Regression and fault diagnostics do not authorize or block deployment; on-chain governance
 owns deployment policy for testnet and production (§13.5).
-Required working directory: `/Users/takemiyamakoto/dev/iroha`. Required branch:
-`optimizations`.
+Run the repository commands from the workspace root on `optimizations`.
 
 Protocol contract: [specs/sumeragi.md](sumeragi.md). Implementation:
 [`crates/iroha_sumeragi`](../crates/iroha_sumeragi) (sans-IO core and deterministic
@@ -17,12 +16,12 @@ the cutover.
 
 | Decision | Choice |
 | --- | --- |
-| Voting | Execute before vote. Prepare and Commit votes sign `(instance, height, view, block, result)`; a CommitQC finalizes order and result. |
+| Voting | Execute before Prepare. Commit voting requires the current view’s PrepareQC and can precede local execution. Both votes bind `(instance, height, view, block, result)`. A CommitQC finalizes order and result. |
 | Topology | B-Chain overlay per round: leader, set A (first `n − f`), proxy tail (last of set A), set B (standby `f`). Only set A works in the normal case. |
 | Collector | Proxy tail aggregates; graded fallback (retransmit, set B via the proxy tail, then broadcast voting) when it or a set-A member fails. |
 | Finality | An independently signed data space root owns its State and local finality (spec §11). A catalog entry alone grants no independent root. Public lanes certify batches for execution on the global chain, which also coordinates AMX between data spaces through two-phase commit. |
 | Provenance | In-house protocol and code; no external consensus library. |
-| Compatibility | None. Fresh wire, storage and genesis; Taira is reset. |
+| Compatibility | The first release has one wire and storage format. Occupied Taira deployments preserve their ledger on incompatibility. See the [release procedure](../docs/source/taira_release.md) for the separately authorized replacement and cutover rules. |
 | Scale | The global production committee is exactly `3f + 1` with `1 <= f <= 10` (4 through 31), and every certificate contains exactly `2f + 1` equal validator votes. Candidate and observer pools do not contribute voting seats. The generic simulator exercises additional sizes; those runs do not qualify global production committees. |
 
 ## Goals

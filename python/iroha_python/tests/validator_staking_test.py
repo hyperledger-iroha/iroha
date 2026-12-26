@@ -22,12 +22,14 @@ from iroha_python.validator_staking import (
     StakingAssetIdV1,
     StakingAssetScopeV1,
     StakingEpochAuthorizationV1,
+    StakingInstalledBeaconV1,
     StakingMonetaryBondV1,
     StakingMonetaryPlanV1,
     StakingMonetaryRegistrationV1,
     StakingMonetarySlashV1,
     StakingMonetaryUnbondV1,
     StakingPeerIdV1,
+    StakingPqBeaconV1,
     StakingRewardClaimPlanV1,
     StakingValidatorGenerationV1,
 )
@@ -56,7 +58,46 @@ _TYPES = {
     "monetary_unbond_plan": StakingMonetaryPlanV1,
     "monetary_slash_plan": StakingMonetaryPlanV1,
     "fee_reward_claim_plan": StakingRewardClaimPlanV1,
+    "pq_validator_generation": StakingValidatorGenerationV1,
+    "pq_epoch_authorization": StakingEpochAuthorizationV1,
+    "pq_retention_authorization": StakingEpochAuthorizationV1,
+    "voting_upgrade_authorization": StakingEpochAuthorizationV1,
 }
+_VERSION = "invalid epoch authorization: version"
+_BEACON = "invalid epoch authorization: beacon"
+# Every row that Rust refuses, with this codec's text for the reason that the Rust generator
+# pins. The native module ends its message about a short BLS key with text of a third-party
+# library.
+_REFUSED = {
+    "validator_generation_mixed_suites": "validator generation requires one signing suite",
+    "validator_generation_ed25519_suite": "validator generation requires BLS-normal or ML-DSA-65 keys",
+    "validator_generation_short_bls_normal_key": "failed to parse public key: ",
+    "validator_generation_short_ml_dsa_key": (
+        "failed to parse public key: invalid ML-DSA public key length"
+    ),
+    "epoch_authorization_version_0": _VERSION,
+    "epoch_authorization_version_3": _VERSION,
+    "epoch_authorization_upgrade_before_epoch_3": _VERSION,
+    "epoch_authorization_upgrade_by_retention": _VERSION,
+    "epoch_authorization_upgrade_by_cancellation": _VERSION,
+    "epoch_authorization_upgrade_by_genesis": _VERSION,
+    "epoch_authorization_upgrade_with_pq_beacon": _VERSION,
+    "epoch_authorization_upgrade_with_bootstrap_beacon": _BEACON,
+    "epoch_authorization_retention_with_bootstrap_beacon": _BEACON,
+    # Rust names the genesis field here; both SDK codecs name the beacon.
+    "epoch_authorization_genesis_with_installed_beacon": _BEACON,
+    "epoch_authorization_pq_beacon_with_body": "unknown or noncanonical beacon binding",
+    "epoch_authorization_unknown_beacon": "unknown or noncanonical beacon binding",
+    "epoch_authorization_unknown_decision": "unknown or noncanonical epoch decision",
+}
+
+
+def _row(name):
+    if name not in _ROWS:
+        pytest.fail(
+            f"missing Rust fixture {name}; regenerate fixtures/validator_staking/norito_v1.tsv"
+        )
+    return _ROWS[name]
 
 
 def _plan(name="monetary_plan"):
@@ -85,12 +126,29 @@ def _fields(payload):
 
 @pytest.mark.parametrize("name,model", _TYPES.items())
 def test_staking_shared_rust_rows_are_exact(name, model):
-    value = model.from_norito(_ROWS[name])
-    assert value.to_norito() == _ROWS[name]
+    row = _row(name)
+    value = model.from_norito(row)
+    assert value.to_norito() == row
     with pytest.raises((ValueError, TypeError, DecodeError)):
-        model.from_norito(_ROWS[name][:-1])
+        model.from_norito(row[:-1])
     with pytest.raises((ValueError, TypeError, DecodeError)):
-        model.from_norito(_ROWS[name] + b"\0")
+        model.from_norito(row + b"\0")
+
+
+@pytest.mark.parametrize("name,reason", _REFUSED.items())
+def test_staking_codecs_refuse_every_row_that_rust_refuses_for_the_same_reason(name, reason):
+    generation = name.startswith("validator_generation_")
+    model = StakingValidatorGenerationV1 if generation else StakingEpochAuthorizationV1
+    with pytest.raises(ValueError) as refusal:
+        model.from_norito(_row("refused_" + name))
+    assert type(refusal.value) is ValueError
+    assert str(refusal.value).startswith(reason)
+
+
+def test_every_row_that_rust_refuses_has_its_reason_here():
+    assert {name for name in _ROWS if name.startswith("refused_")} == {
+        "refused_" + name for name in _REFUSED
+    }
 
 
 def test_staking_preconditions_bind_real_xor_and_exact_tenure():
@@ -258,12 +316,97 @@ def test_staking_reward_exact_layout_and_immutable_identity_are_preserved():
     )
 
 
+def _retained(epoch):
+    return replace(
+        epoch,
+        epoch=42,
+        first_height=4201,
+        last_height=4300,
+        beacon=StakingInstalledBeaconV1(bytes([1]) * 32, bytes([2]) * 32),
+        previous_authorization_id=bytes([3]) * 32,
+        transition_id=bytes(32),
+        decision="retain",
+    )
+
+
+def test_pq_rows_carry_one_ml_dsa_suite_and_both_scheduled_authorizations():
+    authority = StakingValidatorGenerationV1.from_norito(_row("pq_validator_generation"))
+    assert len(authority.validators) == 4
+    from iroha_python.crypto import parse_public_key_multihash
+
+    for peer in authority.validators:
+        algorithm, key = parse_public_key_multihash(peer.public_key)
+        assert (algorithm, len(key)) == ("ml-dsa", 1952)
+    bls = StakingValidatorGenerationV1.from_norito(_ROWS["validator_generation"])
+    with pytest.raises(ValueError, match="one signing suite"):
+        replace(authority, validators=bls.validators[:1] + authority.validators[1:])
+    with pytest.raises(ValueError, match="ordered"):
+        replace(authority, validators=tuple(reversed(authority.validators)))
+
+    epoch = StakingEpochAuthorizationV1.from_norito(_row("pq_epoch_authorization"))
+    assert (epoch.version, epoch.decision, epoch.beacon) == (1, "genesis", StakingPqBeaconV1())
+    retention = StakingEpochAuthorizationV1.from_norito(_row("pq_retention_authorization"))
+    assert (retention.version, retention.epoch, retention.decision) == (1, 1, "retain")
+    assert retention.beacon == StakingPqBeaconV1()
+    upgrade = StakingEpochAuthorizationV1.from_norito(_row("voting_upgrade_authorization"))
+    assert (upgrade.version, upgrade.epoch, upgrade.decision) == (2, 3, "activate")
+    assert type(upgrade.beacon) is StakingInstalledBeaconV1
+    for change in (
+        {"epoch": 2},
+        {"beacon": StakingPqBeaconV1()},
+        {"decision": "retain_and_cancel"},
+        {"version": 3},
+    ):
+        with pytest.raises(ValueError, match="invalid epoch authorization: version"):
+            replace(upgrade, **change)
+
+
+def test_epoch_authorization_mirrors_every_rust_validation_rule():
+    genesis = StakingEpochAuthorizationV1.from_norito(_ROWS["epoch_authorization"])
+    retained = _retained(genesis)
+    zero, one = bytes(32), bytes([1]) * 32
+    installed = StakingInstalledBeaconV1(one, one)
+    # The PQ beacon is a unit variant that either a genesis or a later epoch may carry.
+    for epoch in (genesis, retained):
+        pq = replace(epoch, beacon=StakingPqBeaconV1())
+        assert StakingEpochAuthorizationV1.from_norito(pq.to_norito()) == pq
+        assert _fields(pq.to_norito())[7] == b"\2\0\0\0"
+        fields = _fields(pq.to_norito())
+        for malformed in (b"\2\0\0\0\0", b"\3\0\0\0"):
+            fields[7] = malformed
+            with pytest.raises(ValueError, match="noncanonical beacon binding"):
+                StakingEpochAuthorizationV1.from_norito(_record(fields))
+    for epoch, change, field in (
+        (genesis, {"version": 0}, "version"),
+        (genesis, {"version": 2}, "version"),
+        (genesis, {"authority_id": zero}, "authority_id"),
+        (genesis, {"last_height": 0}, "height interval"),
+        (genesis, {"beacon": installed}, "beacon"),
+        (genesis, {"epoch": 1}, "genesis"),
+        (genesis, {"authority_generation": 1}, "genesis"),
+        (genesis, {"first_height": 2}, "genesis"),
+        (genesis, {"previous_authorization_id": one}, "genesis"),
+        (genesis, {"transition_id": one}, "genesis"),
+        (retained, {"beacon": None}, "beacon"),
+        (retained, {"beacon": StakingInstalledBeaconV1(zero, one)}, "beacon"),
+        (retained, {"beacon": StakingInstalledBeaconV1(one, zero)}, "beacon"),
+        (retained, {"epoch": 0}, "predecessor"),
+        (retained, {"first_height": 1}, "predecessor"),
+        (retained, {"previous_authorization_id": zero}, "predecessor"),
+        (retained, {"transition_id": one}, "transition_id"),
+        (retained, {"decision": "activate"}, "transition_id"),
+        (retained, {"decision": "retain_and_cancel"}, "transition_id"),
+    ):
+        with pytest.raises(ValueError, match=f"invalid epoch authorization: {field}"):
+            replace(epoch, **change)
+
+
 def test_staking_generation_epoch_bindings_do_not_couple_signing_lifetime():
     authority = StakingValidatorGenerationV1.from_norito(_ROWS["validator_generation"])
     epoch = StakingEpochAuthorizationV1.from_norito(_ROWS["epoch_authorization"])
     assert authority.generation == epoch.authority_generation == 0
     assert authority.network_id.to_bytes() == epoch.network_id.to_bytes()
-    later = replace(epoch, epoch=42, first_height=4201, last_height=4300, decision="retain")
+    later = _retained(epoch)
     assert StakingEpochAuthorizationV1.from_norito(later.to_norito()).authority_generation == 0
     for count in (3, 5, 32):
         with pytest.raises(ValueError):
@@ -277,7 +420,7 @@ def test_staking_generation_epoch_bindings_do_not_couple_signing_lifetime():
     from iroha_python.crypto import public_key_multihash
 
     non_bls = StakingPeerIdV1(public_key_multihash("ed25519", _RFC8032_ED25519_KEY))
-    with pytest.raises(ValueError, match="BLS-normal"):
+    with pytest.raises(ValueError, match="BLS-normal or ML-DSA-65"):
         replace(authority, validators=(non_bls,) + authority.validators[1:])
     # The retired generation frame prepended a version and carried paired keys.
     with pytest.raises((ValueError, TypeError, DecodeError)):

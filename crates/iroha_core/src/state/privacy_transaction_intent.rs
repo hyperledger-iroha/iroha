@@ -548,6 +548,63 @@ mod tests {
         );
     }
 
+    /// Deriving the intent of a signed privacy action and executing it re-encode the action. A
+    /// refusal of this node must reach the retry owner. A refused source is a verdict.
+    #[test]
+    fn privacy_intent_and_submission_encoding_refusals_stay_retryable() {
+        use crate::{execution_attempt::sweep_encode_work, smartcontracts::Execute as _};
+        let state = state();
+        let (original, submission, _index) = signed(&state, 0);
+        let mut block = state.block(BlockHeader::new(
+            core::num::NonZeroU64::MIN,
+            None,
+            None,
+            0,
+            0,
+        ));
+        sweep_encode_work(|limits| {
+            let mut transaction = block.transaction();
+            bind(&mut transaction, &original);
+            let mut attempt = None;
+            let completed = norito::core::with_bounded_encode_work(limits, || {
+                let derived =
+                    crate::privacy::signed_privacy_transaction_intent_binding_v1(&original);
+                let accepted = derived.is_ok()
+                    && submission
+                        .clone()
+                        .execute(&ALICE_ID, &mut transaction)
+                        .is_ok();
+                attempt = Some((accepted, transaction.ensure_execution_ready()));
+                Ok(())
+            });
+            let (accepted, ready) = attempt.expect("the submission ran");
+            assert!(!accepted, "the sample proof is not valid");
+            assert_eq!(
+                ready.err().map(|retained| retained.reason()),
+                completed
+                    .is_err()
+                    .then_some(ivm::error::ExecutionDeferral::ActiveMemoryCapacity)
+            );
+            completed.is_err()
+        });
+
+        let mut transaction = block.transaction();
+        let unlimited = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: usize::MAX,
+        };
+        let refused = norito::core::with_bounded_encode_work(unlimited, || {
+            let _ = norito::core::refuse_encode_source();
+            transaction
+                .ensure_execution_ready()
+                .expect("a refused source completes the attempt");
+            Ok(())
+        });
+        assert!(refused.is_err());
+    }
+
     #[test]
     fn privacy_direct_occurrence_preserves_sealed_reveal_source_identity() {
         use iroha_data_model::transaction::signed::{

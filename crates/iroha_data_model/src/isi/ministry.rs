@@ -27,22 +27,9 @@ pub struct SubmitAgendaProposal {
     pub proposal: AgendaProposalV1,
 }
 impl crate::seal::Instruction for SubmitAgendaProposal {}
-impl<'a> norito::core::DecodeFromSlice<'a> for SubmitAgendaProposal {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let proposal = super::decode_aos_canonical_field::<AgendaProposalV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { proposal }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(SubmitAgendaProposal {
+    proposal: AgendaProposalV1,
+});
 #[cfg(test)]
 mod tests {
     use super::*;

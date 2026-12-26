@@ -38,8 +38,11 @@ const RELAY_TOKEN: &str = "relay-token-vector";
 const CLOSE_REASON: &str = "connect_transport_closed";
 const CLOSE_CODE: u16 = 4002;
 
+/// A fixture file name with its contents.
+type Document = (&'static str, Vec<u8>);
+
 /// Render both documents from a single session, without reading any captures.
-fn render() -> Result<[(&'static str, Vec<u8>); 2], Box<dyn Error>> {
+fn render() -> Result<[Document; 2], Box<dyn Error>> {
     let _chain = ChainDiscriminantGuard::enter(0x02F1);
     let network_id: NetworkId =
         "hash:4141414141414141414141414141414141414141414141414141414141414141#7023".parse()?;

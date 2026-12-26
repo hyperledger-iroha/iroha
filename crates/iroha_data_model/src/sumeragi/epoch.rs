@@ -429,9 +429,9 @@ mod verified_pops {
     }
 }
 
-/// Rank one already custody-eligible candidate for one exact E-to-E+2 election.
+/// Break a Phragmén score tie for one exact E-to-E+2 election.
 ///
-/// Stake gates eligibility and does not multiply votes. Rank collisions are broken by the
+/// Stake affects selection only. Each elected peer has one vote. Rank collisions are broken by the
 /// canonical peer identity by the selector; changing network, epoch, seed or peer changes the
 /// domain-separated input. The caller authenticates all supplied inputs from the B prestate.
 ///

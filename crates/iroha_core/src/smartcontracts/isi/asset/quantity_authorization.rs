@@ -674,9 +674,12 @@ mod tests {
             P::GameSessionFunding,
             P::FxEscrowDeposit,
             P::NativeEscrowCustody,
+            P::NativeAmxFunding,
+            P::NativeAmxSettlement,
             P::SorafsReserveCustody,
             P::KagemushaReserveCustody,
             P::FxEscrowRelease,
+            P::FeeSponsorFunding,
             P::FeeSponsorCustody,
             P::OracleReward,
             P::OraclePenalty,
@@ -718,7 +721,11 @@ mod tests {
                 transcript_authority: source.account().clone(),
                 transcript,
                 source_policy,
-                control_policy: NumericAssetTransferControlPolicy::Enforce,
+                control_policy: if source_policy == P::NativeAmxSettlement {
+                    NumericAssetTransferControlPolicy::NativeAmxSettlement
+                } else {
+                    NumericAssetTransferControlPolicy::Enforce
+                },
                 destination_admission: if index % 2 == 0 {
                     NumericAssetDestinationAdmissionPolicy::ExistingAccount
                 } else {

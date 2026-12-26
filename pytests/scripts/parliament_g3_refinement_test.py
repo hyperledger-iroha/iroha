@@ -34,6 +34,15 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
     changes = g3.lower({**source, "world": missing})
     assert "let world := { world with terminal := tx.terminal }" not in changes
 
+    # Neither a nonempty transfer nor a second commit hidden in a scratch branch
+    # is a permitted, unprojected effect after table publication.
+    for mutation in ("self.event_scratch.internal = self.external_event_buf;",
+                     "self.parliament_anonymous_runtime_enactments.apply();"):
+        recycling = "self.event_scratch.internal = self.internal_event_buf;"
+        assert source["world"].count(recycling) == 1
+        with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+            g3.lower({**source, "world": source["world"].replace(recycling, mutation)})
+
     missing_catalog = source["world"].replace("self.dataspace_catalog.apply();", "")
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
         g3.lower({**source, "world": missing_catalog})
@@ -48,6 +57,23 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
     substituted = source["prepared"].replace(handoff, ".append(other_observations);")
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
         g3.lower({**source, "prepared": substituted})
+
+
+@pytest.mark.parametrize(("item", "before", "after"), [
+    ("recognized", "TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1",
+     "TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1"),
+    ("recognized", "self.plan != [0; 32]", "true"),
+    ("prepare", "!= Some(*bootstrap)", ".map(|b| b.plan) != Some(bootstrap.plan)"),
+    ("prepare", "tx.network_id,", "other_network,"),
+])
+def test_bootstrap_requires_both_recognition_and_the_deployments_exact_authority(
+        monkeypatch, item, before, after):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+    g3 = importlib.import_module("parliament_g3_refinement")
+    source = g3.source_items(g3.ROOT)
+    assert source[item].count(before) == 1
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, item: source[item].replace(before, after)})
 
 
 @pytest.mark.parametrize(("item", "before", "after"), [

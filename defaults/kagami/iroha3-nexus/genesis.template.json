@@ -270,12 +270,12 @@
         },
         "transaction": {
           "ivm_bytecode_size": 4194304,
-          "max_decompressed_bytes": 1048576,
+          "max_decompressed_bytes": 10485760,
           "max_instructions": 4096,
           "max_metadata_depth": 8,
           "max_signatures": 16,
           "max_time_to_live_ms": 86400000,
-          "max_tx_bytes": 1048576,
+          "max_tx_bytes": 10485760,
           "require_height_ttl": false,
           "require_sequence": false
         }

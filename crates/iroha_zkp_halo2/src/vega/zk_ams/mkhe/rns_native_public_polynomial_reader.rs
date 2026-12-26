@@ -11,7 +11,7 @@
 //! `u32(131072)-big-endian || 131072*u64-big-endian`, in ascending coefficient
 //! order and in the coefficient domain. Every encoded residue must be strictly
 //! less than its position's corrected 40-limb modulus; reduction of malformed
-//! input, an NTT-domain interpretation, and a legacy 38-limb truncation are all
+//! input, an NTT-domain interpretation, and truncated limb sets are all
 //! forbidden.
 //!
 //! The reader owns its provider, captures one provider/snapshot pair, and is
@@ -71,7 +71,6 @@ const POLYNOMIALS_PER_LIMB_V1: usize =
 const PUBLIC_POLYNOMIAL_OBJECTS_V1: usize =
     ZK_AMS_MKHE_RNS_NATIVE_LIMBS_V1 * POLYNOMIALS_PER_LIMB_V1;
 const PUBLIC_CIPHERTEXT_LIMB_OBJECTS_V1: usize = RECORDS_V1 * ZK_AMS_MKHE_RNS_NATIVE_LIMBS_V1;
-const LEGACY_RNS_LIMBS_V1: usize = 38;
 const LIMB_COUNT_PREFIX_BYTES_V1: usize = 4;
 const RESIDUE_BYTES_V1: usize = core::mem::size_of::<u64>();
 const COEFFICIENTS_PER_READ_V1: usize = ZK_AMS_MKHE_DIRECT_OBJECT_READ_BYTES_V1 / RESIDUE_BYTES_V1;
@@ -146,7 +145,6 @@ pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_PRODUCTION_READY_V1: bool = false;
 
 const _: () = {
     assert!(ZK_AMS_MKHE_RNS_NATIVE_LIMBS_V1 == 40);
-    assert!(LEGACY_RNS_LIMBS_V1 == 38);
     assert!(QPCS_SCHEDULE_POINT_BYTES_V1 == 2_400);
     assert!(core::mem::size_of::<QpcsScheduleIdentityV1>() == 224);
     assert!(ZK_AMS_MKHE_RELEASE_RING_DEGREE_V1 == 131_072);

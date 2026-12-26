@@ -230,6 +230,31 @@
         },
         {
           "Register": {
+            "AssetDefinition": {
+              "alias": null,
+              "description": null,
+              "balance_scope_policy": "Global",
+              "id": "4wunkFvKZdcBcHKFCQ9QHfAMy3p4",
+              "logo": null,
+              "metadata": {},
+              "mintable": "Infinitely",
+              "owning_domain": null,
+              "spec": {
+                "scale": 9
+              },
+              "name": "kusd"
+            }
+          }
+        },
+        {
+          "SetAssetDefinitionAlias": {
+            "alias": "kusd#universal",
+            "asset_definition_id": "4wunkFvKZdcBcHKFCQ9QHfAMy3p4",
+            "lease_expiry_ms": null
+          }
+        },
+        {
+          "Register": {
             "Domain": {
               "id": "sora.universal",
               "logo": null,
@@ -661,6 +686,14 @@
             "Asset": {
               "destination": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv#testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
               "object": "1000000000.00"
+            }
+          }
+        },
+        {
+          "Mint": {
+            "Asset": {
+              "destination": "4wunkFvKZdcBcHKFCQ9QHfAMy3p4#testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+              "object": "1000000000"
             }
           }
         },

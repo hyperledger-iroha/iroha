@@ -1,0 +1,89 @@
+--- a/src/recursive/packed/endpoint.rs
++++ b/src/recursive/packed/endpoint.rs
+@@ -127,6 +127,7 @@
+ /// with one weighted answer. Both instances use the same seven axes.
+ pub(super) struct Terminal<T> {
+     pub coeff: Vec<T>,
++    pub axes: [T; 8],
+     pub u: T,
+     pub v: T,
+     pub answer: T,
+@@ -146,10 +147,17 @@
+     c.inverse(nz)?;
+     let delta = c.sub(d, s);
+     let mut answer = c.mac(tau, delta, s);
++    let mut axes = [tau; 8];
+     let mut coeff = vec![one];
+-    for m in y[SENT + 1..SENT + WORDS].as_chunks::<2>().0 {
++    for (axis, m) in y[SENT + 1..SENT + WORDS]
++        .as_chunks::<2>()
++        .0
++        .iter()
++        .enumerate()
++    {
+         let [a, q] = *m;
+         let r = challenge(c, m);
++        axes[axis] = r;
+         let twice = c.add(a, a);
+         let tmp = c.sub(answer, twice);
+         let b = c.sub(tmp, q);
+@@ -174,6 +182,7 @@
+     c.inverse(nz)?;
+     Ok(Terminal {
+         coeff,
++        axes,
+         u,
+         v,
+         answer,
+--- a/src/recursive/packed/mod.rs
++++ b/src/recursive/packed/mod.rs
+@@ -31,6 +31,7 @@
+ mod circuit;
+ mod endpoint;
+ mod fri;
++mod line;
+ mod linear;
+ #[cfg(test)]
+ mod mask_test;
+--- a/src/recursive/packed/opening.rs
++++ b/src/recursive/packed/opening.rs
+@@ -230,6 +230,9 @@
+     let f = f.private(c, &y);
+     endpoint::prove(c, k, &f, &mut y, &polys)?;
+     let t = endpoint::bind(c, &f, &y)?;
++    let [_, wire, products, quotient_panel] = tables;
++    let roots = [wire.root(), products.root(), quotient_panel.root()];
++    line::audit(c, k, &t, &polys, [wire, products, quotient_panel], roots)?;
+     let source = transpose(&t.coeff, E::ZERO);
+     let (residue, q) = quotient(&polys[12..], [k.z, k.next], &source);
+     y.extend_from_slice(&residue[..3]);
+--- a/src/recursive/packed/table.rs
++++ b/src/recursive/packed/table.rs
+@@ -200,6 +200,27 @@
+         }
+     }
+
++    /// Reproduce only the salt columns of the first aligned coset.
++    /// The caller uses them inside a local root check, never on the wire.
++    pub(super) fn first_salts(&self) -> Result<Vec<[F; SALT]>> {
++        let key = self
++            .key
++            .as_ref()
++            .context("public panel has no salt stream")?;
++        let mut salts = vec![[F::ZERO; SALT]; D];
++        salts
++            .par_chunks_exact_mut(GROUP)
++            .enumerate()
++            .for_each(|(i, group)| {
++                let mut rng = ChaCha20Rng::from_seed(key.get_seed());
++                rng.set_stream(i as u64);
++                for row in group {
++                    *row = std::array::from_fn(|_| F::sample(&mut rng));
++                }
++            });
++        Ok(salts)
++    }
++
+     pub(super) fn open(&self, i: usize) -> Result<Opening> {
+         let mut row = vec![];
+         let Binding::Private(tree) = &self.binding else {

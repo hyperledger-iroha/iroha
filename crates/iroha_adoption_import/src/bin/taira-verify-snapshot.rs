@@ -3,7 +3,7 @@
 //! verifies application balances or grants the manifest authority over State.
 //! Remove this predecessor-format tool after the one-time adoption.
 //!
-//! Pass HEIGHT BLOCK_HEX PAYLOAD_SHA256 BYTES [SNAPSHOT_DATA]. Supply four
+//! Pass `HEIGHT BLOCK_HEX PAYLOAD_SHA256 BYTES [SNAPSHOT_DATA]`. Supply four
 //! ASCII rows on stdin, in deployment seat order, each containing the seat
 //! number, Kura marker hex, fast manifest hex and signature hex.
 

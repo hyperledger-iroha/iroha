@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - "formal/lean/**"
+      - "formal/fastpq_ark/**"
       - "ci/install_pinned_lean.sh"
       - "ci/provision_hosted_build_swap.py"
       - "scripts/tests/hosted_build_swap_test.py"
@@ -14,6 +15,7 @@ on:
       - ".github/workflows/nightly_sumeragi_soak.yml"
       - "scripts/formal/isi_catalog.py"
       - "scripts/formal/isi_conformance.py"
+      - "scripts/formal/note_adaptive_openings.py"
       - "scripts/formal/parliament_*.py"
       - "scripts/formal/parliament_ballot_probe.rs"
       - "pytests/scripts/parliament_*_test.py"
@@ -92,11 +94,18 @@ on:
       - "scripts/formal/fastpq_amx_contract.py"
       - "scripts/formal/fastpq_public_replay.py"
       - "scripts/formal/fastpq_degree_replay.py"
+      - "scripts/formal/fastpq_challenge_replay.py"
+      - "scripts/formal/fastpq_*_refinement.py"
+      - "scripts/zk_semantic_profile_reference.py"
+      - "specs/zk_primitive_workloads.json"
+      - "fixtures/fastpq/q77-transcript-profile.json"
       - "scripts/formal/fastpq_transform_replay.py"
       - "scripts/formal/amx_reservation_replay.py"
       - "scripts/formal/amx_decision_replay.py"
       - "scripts/formal/amx_relay_replay.py"
       - "pytests/scripts/fastpq_amx_contract_test.py"
+      - "pytests/scripts/fastpq_export_test.py"
+      - "pytests/scripts/fastpq_*_refinement_test.py"
       - "crates/fastpq_isi/src/**"
       - "crates/fastpq_prover/src/**"
       - "crates/iroha_payment/src/workflow/engine.rs"
@@ -117,6 +126,7 @@ on:
       - "crates/iroha_allocation/Cargo.toml"
       - "crates/norito/src/**"
       - "crates/norito_derive/src/**"
+      - "crates/norito_derive_syntax/src/**"
       - "crates/iroha_primitives/Cargo.toml"
       - "crates/iroha_primitives/src/lib.rs"
       - "crates/iroha_primitives/src/erasure/mod.rs"
@@ -125,6 +135,7 @@ on:
       - "specs/sumeragi.md"
       - "specs/sumeragi_lanes.md"
       - "crates/iroha_core/src/**"
+      - "crates/iroha_core_privacy/src/privacy_engines/**"
       - "crates/iroha_data_model/src/**"
       - "crates/iroha_executor_data_model/src/**"
       - "crates/ivm_abi/src/metadata/program_header.rs"
@@ -172,6 +183,11 @@ jobs:
           lake build ParliamentUpgrade
           lake env leanchecker ParliamentUpgrade
           lake env lean --run tools/ParliamentUpgradeVectors.lean --check
+      - name: Check the window arithmetic of the runtime upgrade rehearsal
+        working-directory: formal/lean
+        run: |
+          lake build --wfail UpgradeRehearsal
+          lake env leanchecker UpgradeRehearsal
       - name: Check source anchors for SORA Parliament and runtime upgrades
         run: python3 -B scripts/formal/parliament_upgrade_contract.py --check
       - name: Check Sumeragi safety and liveness
@@ -235,6 +251,7 @@ jobs:
         run: |
           lake build Fastpq
           lake env leanchecker Fastpq
+          lake env lean tools/FastpqSecurityAudit.lean
           lake env lean --run tools/FastpqFieldVectors.lean --check
       - name: Check native AMX safety and liveness
         working-directory: formal/lean
@@ -244,10 +261,18 @@ jobs:
           lake env lean --run tools/FastpqAmxVectors.lean --check
       - name: Check the FASTPQ and AMX models against their reviewed Rust sources
         run: python3 -B scripts/formal/fastpq_amx_contract.py --check
+      - name: Check the FASTPQ decoder, schedule, Merkle traversal and FRI walk
+        run: |
+          python3 -B scripts/formal/fastpq_decoder_refinement.py --check
+          python3 -B scripts/formal/fastpq_schedule_refinement.py --check
+          python3 -B scripts/formal/fastpq_merkle_refinement.py --check
+          python3 -B scripts/formal/fastpq_walk_refinement.py --check
       - name: Check the Sumeragi models against their reviewed Rust sources
         run: python3 -B scripts/formal/sumeragi_contract.py --check
       - name: Check the catalog and its Rust anchors
         run: python3 -B scripts/formal/isi_catalog.py --check
+      - name: Replay the adaptive note openings and their Rust constants
+        run: python3 -B scripts/formal/note_adaptive_openings.py
       - name: Check that the conformance vectors are what the models compute
         run: python3 -B scripts/formal/isi_conformance.py --check
       - name: Build the proof kernel mirror
@@ -276,6 +301,7 @@ jobs:
           python3 -B -m pytest -q pytests/scripts/sumeragi_kernel_refinement_test.py pytests/scripts/sumeragi_kernel_lookup_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_field_refinement_test.py pytests/scripts/sumeragi_field_arithmetic_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_replay_test.py pytests/scripts/sumeragi_contract_test.py pytests/scripts/fastpq_amx_contract_test.py
+          python3 -B -m pytest -q pytests/scripts/fastpq_*_refinement_test.py pytests/scripts/fastpq_export_test.py
   conformance:
     runs-on: ubuntu-24.04
     timeout-minutes: 120

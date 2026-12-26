@@ -2,7 +2,8 @@
 //! bytecode remains immutable. A metadata view is never installation authority.
 use super::super::hash;
 use super::{
-    Addresses, Checked, Image, TAIRA_DISCRIMINANT, canonical, fields, manifest, member, storage,
+    Addresses, Checked, Image, TAIRA_DISCRIMINANT, canonical, fields, manifest, member, projection,
+    storage,
 };
 use iroha_crypto::Hash;
 use iroha_data_model::{
@@ -20,16 +21,17 @@ const IMAGE_PINS: [&str; 3] = [
 
 /// Private input to an isolated cold read. The code and signed manifests
 /// remain authenticated over their original images, including the undo maps.
-pub(in super::super) struct Inspection {
+pub(in super::super) struct Inspection<T = projection::Projection> {
     pub(in super::super) metadata: String,
     pub(in super::super) commitment: [u8; 32],
     pub(in super::super) referenced: usize,
     pub(in super::super) pending: usize,
+    pub(in super::super) projection: Checked<T>,
 }
 
 // Fixed artifact formats from the pinned archive. Bind the raw ABI to its
 // historical header length. This path cannot register an ABI with the VM.
-fn identity(key: ContractArtifactId, code: &[u8]) -> Checked<Hash> {
+fn identity(key: ContractArtifactId, code: &[u8]) -> Checked<(Hash, usize)> {
     if code.len() < 58
         || code.get(..6) != Some(b"IVM\0\x01\x01")
         || contract_code_hash(code) != key.code_hash
@@ -68,7 +70,10 @@ fn identity(key: ContractArtifactId, code: &[u8]) -> Checked<Hash> {
         {
             return Err(1272);
         }
-        return Ok(Hash::prehashed(abi.try_into().map_err(|_| 1272u32)?));
+        return Ok((
+            Hash::prehashed(abi.try_into().map_err(|_| 1272u32)?),
+            offset,
+        ));
     }
     Err(1272)
 }
@@ -76,12 +81,12 @@ fn identity(key: ContractArtifactId, code: &[u8]) -> Checked<Hash> {
 fn scoped_instances(
     raw: &str,
     artifacts: &BTreeMap<ContractArtifactId, Hash>,
-) -> Checked<BTreeSet<ContractArtifactId>> {
+) -> Checked<BTreeMap<ContractAddress, ContractArtifactId>> {
     let top = fields(raw, 0..raw.len())?;
     if top.len() != 2 || &raw[member(&top, "revert")?] != "{}" {
         return Err(1277);
     }
-    let mut referenced = BTreeSet::new();
+    let mut referenced = BTreeMap::new();
     let rows = fields(raw, member(&top, "blocks")?)?;
     if rows.len() != 13 {
         return Err(1277);
@@ -93,22 +98,65 @@ fn scoped_instances(
         }
         let code: Hash = canonical(&raw[span], 1277)?;
         let key = ContractArtifactId::for_address(&address, code).map_err(|_| 1277u32)?;
-        if !artifacts.contains_key(&key) {
+        if !artifacts.contains_key(&key) || referenced.insert(address, key).is_some() {
             return Err(1278);
         }
-        referenced.insert(key);
     }
     Ok(referenced)
 }
 
-/// Verify immutable originals and bind the complete projected readback. There
-/// is no approval, dispatch, or publication API in this module.
+/// Verify immutable originals and bind the complete projected readback.
 pub(in super::super) fn inspect(
     codes: &str,
     manifests: &str,
     instances: &str,
     addresses: &Addresses,
 ) -> Checked<Inspection> {
+    read(codes, manifests, instances, addresses, |audit| {
+        Ok(audit.summary)
+    })
+}
+
+/// Generate private signing requests or verify a complete detached response.
+/// The exact same source and projection checks run in both directions.
+pub(in super::super) fn authors(
+    codes: &str,
+    manifests: &str,
+    instances: &str,
+    addresses: &Addresses,
+    expected: [u8; 32],
+    approvals: Option<&str>,
+) -> Checked<String> {
+    read(codes, manifests, instances, addresses, |audit| {
+        audit.authors(expected, approvals, None)
+    })?
+    .projection
+}
+
+/// Verify signed target stores against the reviewed origin bindings. This
+/// checks code and provenance only, never execution or transition authority.
+pub(in super::super) fn verify_author_target(
+    codes: &str,
+    manifests: &str,
+    instances: &str,
+    addresses: &Addresses,
+    expected: [u8; 32],
+    approvals: &str,
+    target: [&str; 3],
+) -> Checked<String> {
+    read(codes, manifests, instances, addresses, |audit| {
+        audit.authors(expected, Some(approvals), Some(target))
+    })?
+    .projection
+}
+
+fn read<T>(
+    codes: &str,
+    manifests: &str,
+    instances: &str,
+    addresses: &Addresses,
+    consume: impl FnOnce(projection::Audit) -> Checked<T>,
+) -> Checked<Inspection<T>> {
     let _guard = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
     let mut seal = Sha256::new();
     seal.update(b"iroha:taira:contract-custody-review:v1\0");
@@ -119,6 +167,7 @@ pub(in super::super) fn inspect(
         seal.update(hash(text.as_bytes()));
     }
     let mut artifacts = BTreeMap::new();
+    let mut originals = BTreeMap::new();
     let mut size = 0usize;
     let read = storage(codes, |image, key: ContractArtifactId, row| {
         if !matches!(image, Image::Current) {
@@ -127,7 +176,8 @@ pub(in super::super) fn inspect(
         let raw = row.ok_or(1271u32)?;
         let code: Vec<u8> = canonical(raw, 1271)?;
         size = size.checked_add(code.len()).ok_or(1271u32)?;
-        let abi = identity(key, &code)?;
+        let (abi, header) = identity(key, &code)?;
+        originals.insert(key, (header, code));
         if artifacts.insert(key, abi).is_some() {
             return Err(1271);
         }
@@ -136,7 +186,9 @@ pub(in super::super) fn inspect(
     if read != codes || artifacts.len() != 13 || size != 1_282_230 {
         return Err(1273);
     }
-    let referenced = scoped_instances(instances, &artifacts)?;
+    let bindings = scoped_instances(instances, &artifacts)?;
+    let referenced: BTreeSet<_> = bindings.values().copied().collect();
+    let mut signed = BTreeMap::new();
     let mut detached = BTreeSet::new();
     let mut unbound = artifacts;
     let metadata = storage(manifests, |image, key: ContractArtifactId, row| {
@@ -144,7 +196,17 @@ pub(in super::super) fn inspect(
             return Err(1273);
         }
         let abi = unbound.remove(&key).ok_or(1273u32)?;
-        let (view, changed) = manifest::inspect_metadata(row.ok_or(1273u32)?, key, abi, addresses)?;
+        let raw = row.ok_or(1273u32)?;
+        let (view, changed, frame, signer) = manifest::inspect_metadata(raw, key, abi, addresses)?;
+        signed.insert(
+            key,
+            projection::Signed {
+                row: hash(raw.as_bytes()),
+                signer,
+                frame,
+                view: canonical(&view, 1275)?,
+            },
+        );
         if changed {
             detached.insert(key);
         }
@@ -158,9 +220,13 @@ pub(in super::super) fn inspect(
         return Err(1279);
     }
     seal.update(hash(metadata.as_bytes()));
+    let commitment = seal.finalize().into();
+    let projection =
+        projection::inspect(commitment, originals, signed, bindings, addresses).and_then(consume);
     Ok(Inspection {
         metadata,
-        commitment: seal.finalize().into(),
+        commitment,
+        projection,
         referenced: referenced.len(),
         pending: detached.len(),
     })

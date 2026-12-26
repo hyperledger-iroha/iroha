@@ -99,13 +99,170 @@ fn visit_with_options(
         run_delivery(
             &handle,
             &Driver,
-            boundary,
+            if boundary {
+                Delivery::Boundary
+            } else {
+                Delivery::Ordinary
+            },
             Duration::from_secs(5),
             world.as_ref(),
         ),
     )
     .unwrap();
     (result, world.take_trace())
+}
+
+#[test]
+fn reopened_settlement_uses_unspent_visit_only_for_unchanged_ambiguous_dispatch() {
+    let unavailable = || CommittedOutcome::ReadFailed {
+        detail: "busy".into(),
+    };
+    let applied = || CommittedOutcome::Applied {
+        block_height: Some(9),
+    };
+    let ambiguous = || DispatchOutcome::Ambiguous {
+        detail: "response lost".into(),
+    };
+    for (latency, first, next, dispatch, expected_count) in [
+        (
+            1,
+            unavailable(),
+            Some(CommittedOutcome::ExactAbsence),
+            true,
+            2,
+        ),
+        (1, unavailable(), Some(applied()), false, 1),
+        (1, unavailable(), Some(unavailable()), false, 1),
+        (
+            1,
+            unavailable(),
+            Some(CommittedOutcome::Rejected {
+                detail: "rejected".into(),
+            }),
+            false,
+            1,
+        ),
+        (1, CommittedOutcome::ObservedNotFinal, None, false, 1),
+        (1, CommittedOutcome::ExactAbsence, None, true, 2),
+        (5000, unavailable(), None, false, 1),
+    ] {
+        let world = Arc::new(FakeWorkflowWorld::new(WorkflowBindingV1 {
+            network: "settle-test-network".into(),
+            authority: "settle-test-owner".into(),
+        }));
+        let engine = WorkflowEngine::new(
+            Arc::new(MemoryWorkflowStorage::new()),
+            world.clone(),
+            world.clone(),
+            world.clone(),
+        );
+        let plan = WorkflowPlanV1 {
+            kind: WorkflowKindV1::AmxRelay,
+            instance: "delayed-settlement".into(),
+            driver: driver_identity(),
+            request_context_digest: [1; 32],
+            steps: vec![
+                StepDescriptorV1::transaction("relay", [1; 32])
+                    .with_max_transaction_identities(MAX_CARRIER_IDENTITIES),
+            ],
+        };
+        let visit = || {
+            let handle = engine.workflow(plan.clone()).unwrap();
+            run_until_interrupted(
+                &world,
+                run_delivery(
+                    &handle,
+                    &Driver,
+                    Delivery::Settle,
+                    Duration::from_secs(5),
+                    world.as_ref(),
+                ),
+            )
+            .unwrap()
+        };
+        let clock = Arc::downgrade(&world);
+        world.set_effect_hook(Some(Arc::new(move |effect| {
+            if effect == "status:relay" {
+                let clock = clock.upgrade().unwrap();
+                run_until_interrupted(&clock, clock.sleep(Duration::from_millis(latency))).unwrap();
+            }
+        })));
+        world.script(
+            vec![FakeSign::Ok],
+            vec![FakeDispatch::Outcome(ambiguous())],
+            vec![FakeStatus::Outcome(unavailable())],
+        );
+        let initial = visit().unwrap_err().downcast::<WorkflowError>().unwrap();
+        assert_eq!(initial.code, WorkflowErrorCode::SubmissionOutcomeUnknown);
+        let original = initial.transaction.unwrap();
+        let mut exhausted = initial.progress.unwrap();
+        assert_eq!(uncertain_settlement(&exhausted), Some((*original, 1)));
+        exhausted.steps[0].identities[0].dispatch_ordinal = MAX_DISPATCHES_PER_IDENTITY_V1;
+        assert_eq!(uncertain_settlement(&exhausted), None);
+        assert_eq!(
+            world.take_trace().len(),
+            4,
+            "no early retry of a first send"
+        );
+
+        let retry = next.is_some();
+        let expected_error = match (&first, &next) {
+            (_, Some(CommittedOutcome::Applied { .. } | CommittedOutcome::ExactAbsence)) => None,
+            (_, Some(CommittedOutcome::Rejected { .. })) => Some(WorkflowErrorCode::Rejected),
+            (CommittedOutcome::ObservedNotFinal, _) => Some(WorkflowErrorCode::FinalityPending),
+            _ => Some(WorkflowErrorCode::SubmissionOutcomeUnknown),
+        };
+        let mut statuses = vec![FakeStatus::Outcome(first)];
+        statuses.extend(next.map(FakeStatus::Outcome));
+        if dispatch {
+            statuses.push(FakeStatus::Outcome(if retry {
+                applied()
+            } else {
+                unavailable()
+            }));
+        }
+        world.script(
+            vec![],
+            dispatch
+                .then(|| FakeDispatch::Outcome(ambiguous()))
+                .into_iter()
+                .collect(),
+            statuses,
+        );
+        let result = visit();
+        let trace = world.take_trace();
+        assert_eq!(
+            world.unconsumed(),
+            0,
+            "an unresolved settlement lookup must use the original remaining cadence"
+        );
+        assert_eq!(
+            trace.iter().filter(|s| *s == "sleep:4999").count(),
+            usize::from(retry)
+        );
+        assert_eq!(
+            trace.iter().filter(|s| *s == "dispatch:relay").count(),
+            usize::from(dispatch)
+        );
+        assert_eq!(
+            result
+                .as_ref()
+                .err()
+                .map(|e| e.downcast_ref::<WorkflowError>().unwrap().code),
+            expected_error
+        );
+        let progress = result
+            .unwrap_or_else(|error| *error.downcast::<WorkflowError>().unwrap().progress.unwrap());
+        let [attempt] = progress.steps[0].identities.as_slice() else {
+            panic!("a delayed lookup cannot replace the original settlement")
+        };
+        assert_eq!(attempt.identity.as_ref(), Some(original.as_ref()));
+        assert_eq!(attempt.dispatch_ordinal, expected_count);
+        if expected_error.is_none() {
+            assert_eq!(progress.status, WorkflowStatusV1::Completed);
+            assert_eq!(attempt.evidence.as_ref().unwrap().block_height, Some(9));
+        }
+    }
 }
 
 #[test]

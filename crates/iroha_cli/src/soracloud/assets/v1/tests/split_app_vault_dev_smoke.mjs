@@ -100,12 +100,48 @@ async function jsonRequest(port, method, route, body) {
   };
 }
 
+// Send one request line as it stands. `fetch` would correct it. Returns the status line.
+async function rawRequest(port, target) {
+  return await new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1", () => {
+      socket.write(`GET ${target} HTTP/1.1\r\nHost: [\r\nConnection: close\r\n\r\n`);
+    });
+    let answer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      answer += chunk;
+    });
+    socket.once("error", reject);
+    socket.once("close", () => resolve(answer.split("\r\n")[0]));
+  });
+}
+
+// No request may end the server, whatever its target and Host header are.
+async function assertMalformedRequestsAreAnswered(port, healthPath) {
+  for (const [target, status] of [
+    ["//", "404"],
+    ["http://[/", "400"],
+    ["*", "400"],
+    [healthPath, "200"]
+  ]) {
+    const answer = await rawRequest(port, target);
+    assert(answer.includes(` ${status} `), `${target} was answered with "${answer}"`);
+  }
+}
+
 async function main() {
   let server = null;
   try {
     const port = await freePort();
     server = startServer(port);
     await waitForHealth(port);
+
+    await assertMalformedRequestsAreAnswered(port, "/health");
+    for (const text of ["x".repeat(3 * 1024 * 1024), "é".repeat(512 * 1024)]) {
+      const oversized = await jsonRequest(port, "PUT", "/v1/user/preferences", { text });
+      assert(oversized.status === 400, `an oversized body got ${oversized.status}`);
+      assert(oversized.body.error === "request body exceeds 1 MiB", oversized.body.error);
+    }
 
     const me = await jsonRequest(port, "GET", "/auth/me");
     assert(me.status === 200, `auth me failed: ${JSON.stringify(me)}`);

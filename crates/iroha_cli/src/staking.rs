@@ -19,7 +19,7 @@ use iroha::data_model::{
     prelude::AccountId,
 };
 use iroha_crypto::{Hash, SignatureOf};
-use iroha_data_model::nexus::DelegationTerms;
+use iroha_data_model::nexus::DelegationContract;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::topology::LaneId;
@@ -40,6 +40,29 @@ const STAKING_PLAN_DECODE_LIMITS: norito::DecodeLimits = norito::DecodeLimits::n
     4 * MAX_STAKING_PLAN_BYTES,
     32,
 );
+/// Longest release horizon accepted without an explicit override.
+const MAX_RELEASE_HORIZON_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+
+/// Core applies no upper bound when a validator schedules its own withdrawal or exit, and a
+/// committed release time cannot be moved earlier. Refuse a value in the wrong unit, such as
+/// microseconds, before it can lock the stake for thousands of years.
+fn checked_release(release_at_ms: u64, allow_distant: bool, now_ms: u64) -> Result<u64> {
+    eyre::ensure!(
+        allow_distant || release_at_ms <= now_ms.saturating_add(MAX_RELEASE_HORIZON_MS),
+        "--release-at-ms {release_at_ms} is more than 366 days after the local clock ({now_ms} ms); \
+         the committed time cannot be moved earlier. Check that it is in milliseconds, or pass \
+         --allow-distant-release"
+    );
+    Ok(release_at_ms)
+}
+
+fn local_clock_ms() -> Result<u64> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .wrap_err("local clock precedes the Unix epoch")?;
+    u64::try_from(elapsed.as_millis()).wrap_err("local clock exceeds the protocol clock")
+}
+
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Collect original history pages and authenticate committee preparation evidence offline
@@ -101,48 +124,30 @@ impl Run for PrepareArgs {
         context.print_data(&observation)
     }
 }
-/// Terms shared by candidate registration and nomination. Sign one exact pair.
+/// Commission shared by candidate registration and nomination.
 #[derive(clap::Args, Debug, Default)]
 pub struct DelegationArgs {
-    /// Total nomination capacity in decimal XOR, including pending withdrawals.
-    #[arg(long, requires = "operator_commission_bps", value_name = "XOR")]
-    pub delegation_limit_xor: Option<iroha_primitives::numeric::Quantity>,
-    /// Operator payment before stake sharing, in basis points from 0 to 9999.
-    #[arg(long, requires = "delegation_limit_xor", value_name = "BPS", value_parser = clap::value_parser!(u16).range(0..=9999))]
+    /// Commission in basis points (0 to 10000). Omit at registration for self-stake only.
+    #[arg(long, value_name = "BPS", value_parser = clap::value_parser!(u16).range(0..=10000))]
     pub operator_commission_bps: Option<u16>,
 }
 impl DelegationArgs {
-    fn signed_metadata(self, path: Option<&Path>) -> Result<(Metadata, Option<DelegationTerms>)> {
-        use iroha_primitives::numeric::XOR_QUANTITY_SCALE;
-
+    fn signed_metadata(
+        self,
+        path: Option<&Path>,
+    ) -> Result<(Metadata, Option<DelegationContract>)> {
         let mut metadata = match path {
             Some(path) => load_staking_json::<Metadata>(path, "--metadata")?,
             None => Metadata::default(),
         };
-        match (self.delegation_limit_xor, self.operator_commission_bps) {
-            (Some(limit), Some(rate)) => {
-                eyre::ensure!(
-                    metadata.get(DelegationTerms::LIMIT).is_none()
-                        && metadata.get(DelegationTerms::COMMISSION).is_none(),
-                    "provide delegation terms either as flags or in --metadata, not both"
-                );
-                let minor = XOR_QUANTITY_SCALE
-                    .checked_sub(limit.scale())
-                    .and_then(|shift| {
-                        limit.as_numeric().try_mantissa_u128()?.checked_mul(10_u128.pow(shift))
-                    })
-                    .and_then(|value| u64::try_from(value).ok())
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| eyre!("--delegation-limit-xor requires 0.000000001 to 18446744073.709551615 XOR with at most nine decimal places"))?;
-                metadata.insert(DelegationTerms::LIMIT.parse()?, minor);
-                metadata.insert(DelegationTerms::COMMISSION.parse()?, u32::from(rate));
-            }
-            (None, None) => {}
-            _ => eyre::bail!(
-                "--delegation-limit-xor and --operator-commission-bps must be supplied together"
-            ),
+        if let Some(rate) = self.operator_commission_bps {
+            eyre::ensure!(
+                metadata.get(DelegationContract::COMMISSION).is_none(),
+                "provide the commission once via --operator-commission-bps or --metadata"
+            );
+            metadata.insert(DelegationContract::COMMISSION.parse()?, u32::from(rate));
         }
-        let terms = DelegationTerms::read(&metadata).map_err(|reason| eyre!("{reason}"))?;
+        let terms = DelegationContract::read(&metadata).map_err(|reason| eyre!("{reason}"))?;
         Ok((metadata, terms))
     }
 }
@@ -163,7 +168,7 @@ pub struct RegisterArgs {
     /// Exact initial self-bond quantity.
     #[arg(long, value_name = "QUANTITY")]
     pub initial_stake: iroha_primitives::numeric::Quantity,
-    /// Additional metadata JSON. Omitting both delegation terms admits self-stake only.
+    /// Additional metadata JSON. Omitting the commission admits self-stake only.
     #[arg(long, value_name = "PATH")]
     pub metadata: Option<PathBuf>,
     #[command(flatten)]
@@ -378,15 +383,23 @@ pub struct ExitArgs {
     /// Release timestamp in milliseconds (must not precede current block timestamp)
     #[arg(long, value_name = "MILLIS")]
     pub release_at_ms: u64,
+    /// Accept a release more than 366 days away, which cannot be shortened later
+    #[arg(long)]
+    pub allow_distant_release: bool,
 }
 impl Run for ExitArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let lane_id = LaneId::new(self.lane_id);
         let validator = parse_account_id(context, &self.validator, "--validator")?;
+        let release_at_ms = checked_release(
+            self.release_at_ms,
+            self.allow_distant_release,
+            local_clock_ms()?,
+        )?;
         let instruction: InstructionBox = ExitPublicLaneValidator {
             lane_id,
             validator,
-            release_at_ms: self.release_at_ms,
+            release_at_ms,
         }
         .into();
         context.finish(vec![instruction])
@@ -434,12 +447,9 @@ impl Run for BondArgs {
         );
         let (metadata, terms) = self.delegation.signed_metadata(self.metadata.as_deref())?;
         if staker != validator {
-            let terms = terms.ok_or_else(|| eyre!(
-                "nomination requires the validator's signed delegation terms via --delegation-limit-xor and --operator-commission-bps or --metadata"
-            ))?;
             eyre::ensure!(
-                terms.covers(&self.amount),
-                "nomination exceeds the signed delegation limit"
+                terms.is_some(),
+                "nomination requires the registered commission via --operator-commission-bps or --metadata"
             );
         } else {
             eyre::ensure!(
@@ -479,10 +489,18 @@ pub struct ScheduleUnbondArgs {
     /// Unix timestamp in milliseconds respecting the configured unbonding delay
     #[arg(long, value_name = "MILLIS")]
     pub release_at_ms: u64,
+    /// Accept a release more than 366 days away, which cannot be shortened later
+    #[arg(long)]
+    pub allow_distant_release: bool,
 }
 impl Run for ScheduleUnbondArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         eyre::ensure!(!self.amount.is_zero(), "--amount must be positive");
+        let release_at_ms = checked_release(
+            self.release_at_ms,
+            self.allow_distant_release,
+            local_clock_ms()?,
+        )?;
         let validator = parse_account_id(context, &self.validator, "--validator")?;
         let staker = parse_account_or_authority(context, self.staker.as_deref(), "--staker")?;
         let instruction: InstructionBox = SchedulePublicLaneUnbond {
@@ -491,7 +509,7 @@ impl Run for ScheduleUnbondArgs {
             staker,
             request_id: self.request_id,
             amount: self.amount,
-            release_at_ms: self.release_at_ms,
+            release_at_ms,
         }
         .into();
         context.finish(vec![instruction])
@@ -915,8 +933,6 @@ mod tests {
             &peer_id.to_string(),
             "--initial-stake",
             "25000.000000001",
-            "--delegation-limit-xor",
-            "9007199.254740993",
             "--operator-commission-bps",
             "525",
             "--activation-height",
@@ -942,10 +958,7 @@ mod tests {
             peer_id,
             stake_account: ALICE_ID.clone(),
             initial_stake: "25000.000000001".parse().expect("exact amount"),
-            metadata: norito::json::from_str(
-                r#"{"delegation_limit_xor_minor":9007199254740993,"operator_commission_bps":525}"#,
-            )
-            .unwrap(),
+            metadata: norito::json::from_str(r#"{"operator_commission_bps":525}"#).unwrap(),
             monetary_plan: plan,
         };
         assert_eq!(instruction.registration, expected_registration);
@@ -1092,7 +1105,7 @@ mod tests {
         assert_eq!(context.submitted, Some(vec![expected]));
     }
     #[test]
-    fn delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides() {
+    fn commission_flag_accepts_zero_and_refuses_metadata_overrides() {
         let file = plan_file(&bond_plan(BOB_ID.clone(), "1"));
         let validator = alice_literal();
         let delegate = BOB_ID.canonical_i105().unwrap();
@@ -1113,23 +1126,14 @@ mod tests {
             args.extend_from_slice(flags);
             parse_command(&args)
         };
-        let limit = "--delegation-limit-xor";
         let rate = "--operator-commission-bps";
-        assert!(parse(&[limit, "1"]).is_err());
-        assert!(parse(&[rate, "0"]).is_err());
-        assert!(parse(&[limit, "1", rate, "10000"]).is_err());
-        for invalid in ["0", "0.0000000001", "18446744073.709551616", "0.999999999"] {
-            let mut context = TestContext::new();
-            let command = parse(&[limit, invalid, rate, "0"]).unwrap();
-            assert!(command.run(&mut context).is_err());
-            assert!(context.submitted.is_none());
-        }
+        assert!(parse(&[rate, "10000"]).is_ok());
+        assert!(parse(&[rate, "10001"]).is_err());
+        assert!(parse(&["--delegation-limit-xor", "1", rate, "0"]).is_err());
         let conflicting = tempfile::NamedTempFile::new().unwrap();
         fs::write(conflicting.path(), r#"{"operator_commission_bps":75}"#).unwrap();
         let mut context = TestContext::new();
         let command = parse(&[
-            limit,
-            "1",
             rate,
             "0",
             "--metadata",
@@ -1138,7 +1142,7 @@ mod tests {
         .unwrap();
         assert!(command.run(&mut context).is_err());
         assert!(context.submitted.is_none());
-        let command = parse(&[limit, "18446744073.709551615", rate, "0"]).unwrap();
+        let command = parse(&[rate, "0"]).unwrap();
         command.run(&mut context).unwrap();
         let submitted = context.submitted.unwrap();
         let bond = submitted[0]
@@ -1146,12 +1150,40 @@ mod tests {
             .downcast_ref::<BondPublicLaneStake>()
             .unwrap();
         assert_eq!(
-            DelegationTerms::read(&bond.metadata).unwrap(),
-            Some(DelegationTerms {
-                limit_xor_minor: u64::MAX,
-                commission_bps: 0
+            DelegationContract::read(&bond.metadata).unwrap(),
+            Some(DelegationContract {
+                commission_bps: 0,
+                limit_xor_minor: None
             })
         );
+    }
+
+    #[test]
+    fn signed_metadata_preserves_bounded_nomination_consent() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            file.path(),
+            r#"{"delegation_limit_xor_minor":100000000000}"#,
+        )
+        .unwrap();
+        let args = |rate| DelegationArgs {
+            operator_commission_bps: rate,
+        };
+        assert!(args(None).signed_metadata(Some(file.path())).is_err());
+        assert!(
+            args(Some(10_000))
+                .signed_metadata(Some(file.path()))
+                .is_err()
+        );
+        let (metadata, terms) = args(Some(500)).signed_metadata(Some(file.path())).unwrap();
+        assert_eq!(
+            terms,
+            Some(DelegationContract {
+                commission_bps: 500,
+                limit_xor_minor: Some(100_000_000_000),
+            })
+        );
+        assert_eq!(DelegationContract::read(&metadata).unwrap(), terms);
     }
 
     #[test]
@@ -1174,7 +1206,7 @@ mod tests {
         .unwrap();
         let mut context = TestContext::new();
         let error = command.run(&mut context).unwrap_err();
-        assert!(error.to_string().contains("delegation terms"));
+        assert!(error.to_string().contains("registered commission"));
         assert!(context.submitted.is_none());
     }
 
@@ -1182,7 +1214,11 @@ mod tests {
     fn bond_preserves_explicit_staker_and_metadata() {
         let delegator = BOB_ID.canonical_i105().expect("canonical delegator I105");
         let metadata_file = tempfile::NamedTempFile::new().expect("metadata file");
-        fs::write(metadata_file.path(), r#"{"purpose":"delegation","delegation_limit_xor_minor":1000000000,"operator_commission_bps":500}"#).expect("write metadata");
+        fs::write(
+            metadata_file.path(),
+            r#"{"purpose":"delegation","operator_commission_bps":500}"#,
+        )
+        .expect("write metadata");
         let plan = bond_plan(BOB_ID.clone(), "0.125");
         let file = plan_file(&plan);
         let command = parse_command(&[
@@ -1208,8 +1244,10 @@ mod tests {
             staker: BOB_ID.clone(),
             monetary_plan: plan,
             amount: "0.125".parse().expect("exact amount"),
-            metadata: norito::json::from_str(r#"{"purpose":"delegation","delegation_limit_xor_minor":1000000000,"operator_commission_bps":500}"#)
-                .expect("expected metadata"),
+            metadata: norito::json::from_str(
+                r#"{"purpose":"delegation","operator_commission_bps":500}"#,
+            )
+            .expect("expected metadata"),
         }
         .into();
         command
@@ -1218,7 +1256,46 @@ mod tests {
         assert_eq!(context.submitted, Some(vec![expected]));
     }
     #[test]
+    fn release_times_in_the_wrong_unit_are_refused_before_signing() {
+        let now = 1_798_000_000_000;
+        for release in [0, now, now + MAX_RELEASE_HORIZON_MS] {
+            assert_eq!(checked_release(release, false, now).unwrap(), release);
+        }
+        for release in [now + MAX_RELEASE_HORIZON_MS + 1, now * 1_000, u64::MAX] {
+            let error = checked_release(release, false, now)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("milliseconds"), "{error}");
+            assert_eq!(checked_release(release, true, now).unwrap(), release);
+        }
+        let microseconds = (local_clock_ms().unwrap() * 1_000).to_string();
+        let request = Hash::new(b"wrong-unit").to_string();
+        let validator = alice_literal();
+        let release = ["--release-at-ms", microseconds.as_str()];
+        let target = ["--lane-id", "0", "--validator", validator.as_str()];
+        let unbond = ["--request-id", request.as_str(), "--amount", "1"];
+        for command in [
+            [&["exit"][..], &target, &release].concat(),
+            [&["schedule-unbond"][..], &target, &unbond, &release].concat(),
+        ] {
+            let mut context = TestContext::new();
+            let error = parse_command(&command)
+                .unwrap()
+                .run(&mut context)
+                .expect_err("a release thousands of years away needs an explicit override");
+            assert!(
+                error.to_string().contains("--allow-distant-release"),
+                "{error:#}"
+            );
+            assert!(context.submitted.is_none());
+            let explicit = [command.as_slice(), &["--allow-distant-release"]].concat();
+            parse_command(&explicit).unwrap().run(&mut context).unwrap();
+            assert_eq!(context.submitted.map(|sent| sent.len()), Some(1));
+        }
+    }
+    #[test]
     fn schedule_unbond_preserves_request_amount_and_release() {
+        let release_at_ms = local_clock_ms().unwrap() + 1_814_400_000;
         let request_id = Hash::new(b"staking-cli-unbond");
         let command = parse_command(&[
             "schedule-unbond",
@@ -1233,7 +1310,7 @@ mod tests {
             "--amount",
             "0.000000001",
             "--release-at-ms",
-            "2000000000000",
+            &release_at_ms.to_string(),
         ])
         .expect("schedule-unbond command should parse");
         let mut context = TestContext::new();
@@ -1243,7 +1320,7 @@ mod tests {
             staker: ALICE_ID.clone(),
             request_id,
             amount: "0.000000001".parse().expect("exact amount"),
-            release_at_ms: 2_000_000_000_000,
+            release_at_ms,
         }
         .into();
         command.run(&mut context).expect("unbond should succeed");

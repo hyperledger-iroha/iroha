@@ -1263,7 +1263,7 @@ fun vecUpstreamBlsDecode(index: int): VecUpstreamBlsDecode {
 }
 
 /// A §3.4 control leaf of a TON lane (`controls` of `control_v1.json`
-/// with target ton-mainnet or ton-testnet, destination word
+/// with a TON profile as target, destination word
 /// `VEC_MINTER_ACCOUNT_ID`): its fields, the two `HASHEXT` builders of the
 /// 199-byte preimage (125 and 74 bytes) and the leaf.
 struct VecControlLeaf {
@@ -1653,20 +1653,220 @@ fun vecTestnetControlLeaf(index: int): VecControlLeaf {
     throw VecErrors.BadIndex;
 }
 
+const VEC_KUSD_CONTROL_LEAF_COUNT = 12
+
+/// Row `index` of the control leaves of the ton-testnet-kusd lane.
+fun vecKusdControlLeaf(index: int): VecControlLeaf {
+    // nonce 1, track 1, paused 1, until 0
+    if (index == 0) {
+        return {
+            routeRevision: 1,
+            controlNonce: 1,
+            track: 1,
+            parliamentPaused: true,
+            fastPauseUntilMs: 0,
+            certificateId: 0xd991774d61b2eaa8c5022eb4ccbdefe9c83d7c5b161aa0bc925e12848b1a1e39,
+            effectHash: 0xa87f262432bbc73595cc9922a0c3d8e6df866db26ca462b6c6802209edc362ef,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000010000000000000001".hexToSlice(),
+            b2: "01010000000000000000d991774d61b2eaa8c5022eb4ccbdefe9c83d7c5b161aa0bc925e12848b1a1e39a87f262432bbc73595cc9922a0c3d8e6df866db26ca462b6c6802209edc362ef".hexToSlice(),
+            leaf: 0x579244a0c3e3db3ca56b6b6c08f092f41b6d987246e865b973bc60523da69cb3,
+        };
+    }
+    // nonce 1, track 1, paused 0, until 0
+    if (index == 1) {
+        return {
+            routeRevision: 1,
+            controlNonce: 1,
+            track: 1,
+            parliamentPaused: false,
+            fastPauseUntilMs: 0,
+            certificateId: 0x103934f7166139460082ce50ca93872b44e9f483dc289aca86a8d7a6bd7c589c,
+            effectHash: 0x1590f7f9c989f9da78b25cc06a89a2afaaed75dadcc32eaa2f47615f191d9298,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000010000000000000001".hexToSlice(),
+            b2: "01000000000000000000103934f7166139460082ce50ca93872b44e9f483dc289aca86a8d7a6bd7c589c1590f7f9c989f9da78b25cc06a89a2afaaed75dadcc32eaa2f47615f191d9298".hexToSlice(),
+            leaf: 0xc525d1a54961fdc0ef1316a0a502c17c9d8407fa55fb09835fa59c19621efb6d,
+        };
+    }
+    // nonce 1, track 1, paused 1, until 1800864000000
+    if (index == 2) {
+        return {
+            routeRevision: 1,
+            controlNonce: 1,
+            track: 1,
+            parliamentPaused: true,
+            fastPauseUntilMs: 1800864000000,
+            certificateId: 0xd991774d61b2eaa8c5022eb4ccbdefe9c83d7c5b161aa0bc925e12848b1a1e39,
+            effectHash: 0xa87f262432bbc73595cc9922a0c3d8e6df866db26ca462b6c6802209edc362ef,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000010000000000000001".hexToSlice(),
+            b2: "0101000001a34bdbe800d991774d61b2eaa8c5022eb4ccbdefe9c83d7c5b161aa0bc925e12848b1a1e39a87f262432bbc73595cc9922a0c3d8e6df866db26ca462b6c6802209edc362ef".hexToSlice(),
+            leaf: 0x3840b1c6c5620f9f09c3b0f636ab02f268b30aa5a20bac501708e404a7eaa94e,
+        };
+    }
+    // nonce 1, track 1, paused 0, until 1800864000000
+    if (index == 3) {
+        return {
+            routeRevision: 1,
+            controlNonce: 1,
+            track: 1,
+            parliamentPaused: false,
+            fastPauseUntilMs: 1800864000000,
+            certificateId: 0x103934f7166139460082ce50ca93872b44e9f483dc289aca86a8d7a6bd7c589c,
+            effectHash: 0x1590f7f9c989f9da78b25cc06a89a2afaaed75dadcc32eaa2f47615f191d9298,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000010000000000000001".hexToSlice(),
+            b2: "0100000001a34bdbe800103934f7166139460082ce50ca93872b44e9f483dc289aca86a8d7a6bd7c589c1590f7f9c989f9da78b25cc06a89a2afaaed75dadcc32eaa2f47615f191d9298".hexToSlice(),
+            leaf: 0xc9ead6e6336c2a38787ba45cb0b088cd57e2378e3d6af2a4a682042c56008e47,
+        };
+    }
+    // nonce 1, track 2, paused 0, until 1800864000000
+    if (index == 4) {
+        return {
+            routeRevision: 1,
+            controlNonce: 1,
+            track: 2,
+            parliamentPaused: false,
+            fastPauseUntilMs: 1800864000000,
+            certificateId: 0xde7997e276b9c06c05096e187fee1d28eef1e8f088b690b1f7e466963a4eb69,
+            effectHash: 0x196bfdcf80d6adce6278890e70761b80423df042d9de3141065f8747663390f8,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000010000000000000001".hexToSlice(),
+            b2: "0200000001a34bdbe8000de7997e276b9c06c05096e187fee1d28eef1e8f088b690b1f7e466963a4eb69196bfdcf80d6adce6278890e70761b80423df042d9de3141065f8747663390f8".hexToSlice(),
+            leaf: 0x581d1735c7b3db31c609d42af5fb1cd6e50dbe9de8b8038b978a5334d2afbe6e,
+        };
+    }
+    // nonce 1, track 2, paused 1, until 1800864000000
+    if (index == 5) {
+        return {
+            routeRevision: 1,
+            controlNonce: 1,
+            track: 2,
+            parliamentPaused: true,
+            fastPauseUntilMs: 1800864000000,
+            certificateId: 0xa07f90bc3147d202eb7cc707adccedd3038b744ce29aaf6b49ce7b6f0f8e06d6,
+            effectHash: 0x9b1149c162aa8df39d071307c6577a4c1d5cf2dded4ed00c223d2ead456f5d9a,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000010000000000000001".hexToSlice(),
+            b2: "0201000001a34bdbe800a07f90bc3147d202eb7cc707adccedd3038b744ce29aaf6b49ce7b6f0f8e06d69b1149c162aa8df39d071307c6577a4c1d5cf2dded4ed00c223d2ead456f5d9a".hexToSlice(),
+            leaf: 0x5b487f8e92f58acb2707ab092df66d232a0ee6f6992759f69b8506fb4cfefd90,
+        };
+    }
+    // nonce 4294967301, track 1, paused 1, until 0
+    if (index == 6) {
+        return {
+            routeRevision: 7,
+            controlNonce: 4294967301,
+            track: 1,
+            parliamentPaused: true,
+            fastPauseUntilMs: 0,
+            certificateId: 0x419fca4f4167b67877d732d70864434ce5e17d6a20a01262d1ab6947ab778443,
+            effectHash: 0x3bdb48e462b5ca733cf690a95443b3a84eb95a1ea1ed1dc3f04a8c1166047411,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000070000000100000005".hexToSlice(),
+            b2: "01010000000000000000419fca4f4167b67877d732d70864434ce5e17d6a20a01262d1ab6947ab7784433bdb48e462b5ca733cf690a95443b3a84eb95a1ea1ed1dc3f04a8c1166047411".hexToSlice(),
+            leaf: 0x84746de3e537f2e3d2cf9e5eaa78e9bc1aed938bbb71e8d648db53da1a802e73,
+        };
+    }
+    // nonce 4294967301, track 1, paused 0, until 0
+    if (index == 7) {
+        return {
+            routeRevision: 7,
+            controlNonce: 4294967301,
+            track: 1,
+            parliamentPaused: false,
+            fastPauseUntilMs: 0,
+            certificateId: 0xb606ba13d6cd53f2d74fc106e58e43f45848a32b657e957525b8dc228c1b75bb,
+            effectHash: 0xc3e856fa07e10a5cf1bd0645b26b8fff50c1f3404cbbf03aeda727d0a8d8e8ff,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000070000000100000005".hexToSlice(),
+            b2: "01000000000000000000b606ba13d6cd53f2d74fc106e58e43f45848a32b657e957525b8dc228c1b75bbc3e856fa07e10a5cf1bd0645b26b8fff50c1f3404cbbf03aeda727d0a8d8e8ff".hexToSlice(),
+            leaf: 0x89118a1ac9e4744a4bfca443bbf8dcb006e1a3f7826216d5a468de995088881d,
+        };
+    }
+    // nonce 4294967301, track 1, paused 1, until 1800864000000
+    if (index == 8) {
+        return {
+            routeRevision: 7,
+            controlNonce: 4294967301,
+            track: 1,
+            parliamentPaused: true,
+            fastPauseUntilMs: 1800864000000,
+            certificateId: 0x419fca4f4167b67877d732d70864434ce5e17d6a20a01262d1ab6947ab778443,
+            effectHash: 0x3bdb48e462b5ca733cf690a95443b3a84eb95a1ea1ed1dc3f04a8c1166047411,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000070000000100000005".hexToSlice(),
+            b2: "0101000001a34bdbe800419fca4f4167b67877d732d70864434ce5e17d6a20a01262d1ab6947ab7784433bdb48e462b5ca733cf690a95443b3a84eb95a1ea1ed1dc3f04a8c1166047411".hexToSlice(),
+            leaf: 0x185366efb223d4e33949e5f2e97dcddc588c6cf28ae0675be302097d06cbe863,
+        };
+    }
+    // nonce 4294967301, track 1, paused 0, until 1800864000000
+    if (index == 9) {
+        return {
+            routeRevision: 7,
+            controlNonce: 4294967301,
+            track: 1,
+            parliamentPaused: false,
+            fastPauseUntilMs: 1800864000000,
+            certificateId: 0xb606ba13d6cd53f2d74fc106e58e43f45848a32b657e957525b8dc228c1b75bb,
+            effectHash: 0xc3e856fa07e10a5cf1bd0645b26b8fff50c1f3404cbbf03aeda727d0a8d8e8ff,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000070000000100000005".hexToSlice(),
+            b2: "0100000001a34bdbe800b606ba13d6cd53f2d74fc106e58e43f45848a32b657e957525b8dc228c1b75bbc3e856fa07e10a5cf1bd0645b26b8fff50c1f3404cbbf03aeda727d0a8d8e8ff".hexToSlice(),
+            leaf: 0xe3c54d7b473ebd02cb2a1dde2bd7fc04b0fa443da45e8ff8dbac226a92bf0667,
+        };
+    }
+    // nonce 4294967301, track 2, paused 0, until 1800864000000
+    if (index == 10) {
+        return {
+            routeRevision: 7,
+            controlNonce: 4294967301,
+            track: 2,
+            parliamentPaused: false,
+            fastPauseUntilMs: 1800864000000,
+            certificateId: 0x8cdc88109ecd3d316278f7718769149746ef9d3b0df247663d183263a3ee92bf,
+            effectHash: 0xea0d4cd2f01c62a648e7905a929fe5e915129c3bb0dd4d2bd0d0bc91ea42525,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000070000000100000005".hexToSlice(),
+            b2: "0200000001a34bdbe8008cdc88109ecd3d316278f7718769149746ef9d3b0df247663d183263a3ee92bf0ea0d4cd2f01c62a648e7905a929fe5e915129c3bb0dd4d2bd0d0bc91ea42525".hexToSlice(),
+            leaf: 0x239843a3ca09d14bcf6895b5ae84cd8488a983a57a0667e7ca351b848e67e534,
+        };
+    }
+    // nonce 4294967301, track 2, paused 1, until 1800864000000
+    if (index == 11) {
+        return {
+            routeRevision: 7,
+            controlNonce: 4294967301,
+            track: 2,
+            parliamentPaused: true,
+            fastPauseUntilMs: 1800864000000,
+            certificateId: 0x109bea20b307b9fa6289702d1e6784153c96fe7c3a19b7551bb8aa4f8e70c7bb,
+            effectHash: 0x7a41dbade3ae051ac37e4103f2f2dcf44c01e7a95bcbca6aab47866ec5051d0d,
+            b1: "534343502f434f4e54524f4c2f563140111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3535353535353535353535353535353535353535353535353535353535353535000000070000000100000005".hexToSlice(),
+            b2: "0201000001a34bdbe800109bea20b307b9fa6289702d1e6784153c96fe7c3a19b7551bb8aa4f8e70c7bb7a41dbade3ae051ac37e4103f2f2dcf44c01e7a95bcbca6aab47866ec5051d0d".hexToSlice(),
+            leaf: 0xf655f481c17e86fc3d52db0723d419dd08b70b019b2f9c4090c64d9b629f8a35,
+        };
+    }
+    throw VecErrors.BadIndex;
+}
+
 // The TON profiles (`networks` of `payload_v1.json`): tag, SCCP domain,
-// identity word and route id (ASCII as a big-endian integer, with its length).
+// identity word, route id and asset id (ASCII as a big-endian integer, with
+// its length).
 
 const VEC_TON_MAINNET_TAG = 68
 const VEC_TON_MAINNET_DOMAIN = 4
 const VEC_TON_MAINNET_IDENTITY_WORD = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff11
 const VEC_TON_MAINNET_ROUTE_ID = 0x74616972615f746f6e5f786f72
 const VEC_TON_MAINNET_ROUTE_ID_LEN = 13
+const VEC_TON_MAINNET_ASSET_ID = 0x786f72
+const VEC_TON_MAINNET_ASSET_ID_LEN = 3
 
 const VEC_TON_TESTNET_TAG = 69
 const VEC_TON_TESTNET_DOMAIN = 6
 const VEC_TON_TESTNET_IDENTITY_WORD = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd
 const VEC_TON_TESTNET_ROUTE_ID = 0x74616972615f746f6e5f746573746e65745f786f72
 const VEC_TON_TESTNET_ROUTE_ID_LEN = 21
+const VEC_TON_TESTNET_ASSET_ID = 0x786f72
+const VEC_TON_TESTNET_ASSET_ID_LEN = 3
+
+const VEC_TON_KUSD_TAG = 70
+const VEC_TON_KUSD_DOMAIN = 7
+const VEC_TON_KUSD_IDENTITY_WORD = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd
+const VEC_TON_KUSD_ROUTE_ID = 0x74616972615f746f6e5f746573746e65745f6b757364
+const VEC_TON_KUSD_ROUTE_ID_LEN = 22
+const VEC_TON_KUSD_ASSET_ID = 0x6b757364
+const VEC_TON_KUSD_ASSET_ID_LEN = 4
 
 // The §3.2 payloads of the ton-mainnet lane (`directions` of `payload_v1.json`).
 
@@ -1747,6 +1947,46 @@ const VEC_TESTNET_OUTBOUND_AMOUNT = 79228162514264337593543950335
 const VEC_TESTNET_OUTBOUND_SENDER = 0x7410695710c9c300755ba39cfa4486b48000cdc88c5bbb62487ca71e47837fdd
 const VEC_TESTNET_OUTBOUND_PAYLOAD_HASH = 0x4b480a2d8b3ca9d3506fa45f48cb1db058a5ae038edff3807a6b1dd12802a417
 const VEC_TESTNET_OUTBOUND_MESSAGE_ID = 0x7fa00c82586df370668e8040aab57e1394d49cdddfc87fe42b94c663b043b535
+
+// The §3.2 payloads of the ton-testnet-kusd lane (`directions` of `payload_v1.json`).
+
+/// The Taira→TON payload of ton-testnet-kusd in 127-byte pieces.
+fun vecKusdInboundPayloadPieces(): array<slice> {
+    return [
+        "02010000000000000007000000000000000b00000001000001a31d82ac00000000000100046b75736400000000ffffffffffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b4607002400000000358d800b5bbd68025fa0".hexToSlice(),
+        "4519afd9118e44b201be55e0e0029b7b0cbe3b8f017001001674616972615f746f6e5f746573746e65745f6b757364".hexToSlice(),
+    ];
+}
+
+const VEC_KUSD_INBOUND_NONCE = 11
+const VEC_KUSD_INBOUND_REVISION = 1
+const VEC_KUSD_INBOUND_DEADLINE_MS = 1800086400000
+const VEC_KUSD_INBOUND_AMOUNT = 79228162514264337593543950335
+const VEC_KUSD_INBOUND_RECIPIENT = 0x358d800b5bbd68025fa04519afd9118e44b201be55e0e0029b7b0cbe3b8f0170
+const VEC_KUSD_INBOUND_PAYLOAD_HASH = 0xcb02aadb61ff1ca999cc3e6449f125854e5f6609223b39a5791b4be65bc84b7d
+const VEC_KUSD_INBOUND_MESSAGE_ID = 0x25858ac91b87d93eeb27e9a80b16ac250ffbab795f80724b1551805c5c3a5725
+
+/// The TON→Taira payload of a ton-testnet-kusd burn in 127-byte pieces.
+fun vecKusdOutboundPayloadPieces(): array<slice> {
+    return [
+        "020100000007000000000000000000000007000000020000000000000000000000000100046b75736400000000ffffffffffffffffffffffff07002400000000358d800b5bbd68025fa04519afd9118e44b201be55e0e0029b7b0cbe3b8f01700300320401deb96d58fcbf0967aff63f60a00298bea737b2a183ad9bdfd0b5".hexToSlice(),
+        "528bc6f21748cc5bb6fda455acdb305d936ef9fee57101001674616972615f746f6e5f746573746e65745f6b757364".hexToSlice(),
+    ];
+}
+
+/// The `taira_account` recipient bytes of that burn.
+fun vecKusdOutboundRecipientPieces(): array<slice> {
+    return [
+        "0401deb96d58fcbf0967aff63f60a00298bea737b2a183ad9bdfd0b5528bc6f21748cc5bb6fda455acdb305d936ef9fee571".hexToSlice(),
+    ];
+}
+
+const VEC_KUSD_OUTBOUND_NONCE = 7
+const VEC_KUSD_OUTBOUND_REVISION = 2
+const VEC_KUSD_OUTBOUND_AMOUNT = 79228162514264337593543950335
+const VEC_KUSD_OUTBOUND_SENDER = 0x358d800b5bbd68025fa04519afd9118e44b201be55e0e0029b7b0cbe3b8f0170
+const VEC_KUSD_OUTBOUND_PAYLOAD_HASH = 0x8132481a1563e98eba046ce4786887fd6bdec100836f61960aeae77736f32373
+const VEC_KUSD_OUTBOUND_MESSAGE_ID = 0xd1fa0d7ce37bf67573c6f6959fa75959e3ece053cabfae576e7856fe9c0e60f5
 
 // Promote-odd commitment trees of §3.4 (`commitment_tree_v1.json`). The leaf
 // values are opaque 32-byte words here.
@@ -1979,15 +2219,15 @@ fun vecInitBoundExits(): array<int> {
 
 import "@acton/fmt"
 
-const VEC_ALL_PAYLOAD_DIRECTIONS = 4
-const VEC_ALL_PAYLOAD_REJECTIONS = 33
+const VEC_ALL_PAYLOAD_DIRECTIONS = 6
+const VEC_ALL_PAYLOAD_REJECTIONS = 35
 const VEC_ALL_TREE_ROOTS = 18
 const VEC_ALL_TREE_PATHS = 665
 const VEC_ALL_TREE_NEGATIVES = 6
 const VEC_ALL_HISTORY_ROOTS = 40
 const VEC_ALL_HISTORY_PATHS = 820
 const VEC_ALL_HISTORY_LEAVES = 40
-const VEC_ALL_NATIVE_TRANSFERS = 2
+const VEC_ALL_NATIVE_TRANSFERS = 3
 const VEC_ALL_BLS_VERIFICATIONS = 187
 const VEC_ALL_FAST_PAUSE_CONTROLS = 4
 const VEC_ALL_FORGERY_EVIDENCE = 19
@@ -3053,6 +3293,26 @@ fun vecRejectedPayload(index: int): VecRejectedPayload {
                 "00000000000000000000000000000000000000000001000d74616972615f746f6e5f786f72".hexToSlice(),
             ],
             exit: 412,
+        };
+    }
+    // xor_on_the_kusd_route: source BadAsset; TON BadPayload
+    if (index == 33) {
+        return {
+            pieces: [
+                "02010000000000000007000000000000000700000001000001a31d82ac0000000000010003786f7200000000ffffffffffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b460700240000000064b8b8391d1701a1708b2e".hexToSlice(),
+                "39024450030e979200516ea974cd1cbef36a5a019b01001674616972615f746f6e5f746573746e65745f6b757364".hexToSlice(),
+            ],
+            exit: 408,
+        };
+    }
+    // kusd_on_the_xor_route: source BadAsset; TON BadPayload
+    if (index == 34) {
+        return {
+            pieces: [
+                "02010000000000000006000000000000000700000001000001a31d82ac00000000000100046b75736400000000ffffffffffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b460700240000000064b8b8391d1701a1708b".hexToSlice(),
+                "2e39024450030e979200516ea974cd1cbef36a5a019b01001574616972615f746f6e5f746573746e65745f786f72".hexToSlice(),
+            ],
+            exit: 408,
         };
     }
     throw VecErrors.BadIndex;
@@ -5395,7 +5655,7 @@ fun vecBlsVerification(index: int): VecBlsVerification {
 }
 
 struct VecNativeTransfer {
-    globalId: int
+    profileTag: int
     minter: int
     networkId: int
     revision: int
@@ -5411,7 +5671,7 @@ fun vecNativeTransfer(index: int): VecNativeTransfer {
     // ton-mainnet native transfer nonce 7
     if (index == 0) {
         return {
-            globalId: -239,
+            profileTag: 68,
             minter: 0x4444444444444444444444444444444444444444444444444444444444444444,
             networkId: 0x1111111111111111111111111111111111111111111111111111111111111111,
             revision: 1,
@@ -5427,7 +5687,7 @@ fun vecNativeTransfer(index: int): VecNativeTransfer {
     // ton-testnet native transfer nonce 7
     if (index == 1) {
         return {
-            globalId: -3,
+            profileTag: 69,
             minter: 0x4444444444444444444444444444444444444444444444444444444444444444,
             networkId: 0x1111111111111111111111111111111111111111111111111111111111111111,
             revision: 1,
@@ -5438,6 +5698,22 @@ fun vecNativeTransfer(index: int): VecNativeTransfer {
                 "040142a8303d16ca5ee8c2472e4806cb56c6dc55b72fbcd8bfc3243ba5f8bfa2081c0ac3d9b6034f673e96c0097c637f0235".hexToSlice(),
             ],
             body: parseCellFromHex("b5ee9c72010203010001060001a353435454ad9e5e0c4932bd2b9616af9df98a7981f3f3bb9146b71649a75b93e576b8ded00000000000000007801224f0df12e58ed1166825d28beec6b0437b435431eedcaf40df708d7fef43eee8773594010101fe02010000000600000000000000000000000700000001000000000000000000000000010003786f720000000000000000000000003b9aca0007002400000000912786f8972c7688b3412e945f7635821bda1aa18f76e57a06fb846bff7a1f77030032040142a8303d16ca5ee8c2472e4806cb56c6dc55b72fbcd8bfc3243ba502005af8bfa2081c0ac3d9b6034f673e96c0097c637f023501001574616972615f746f6e5f746573746e65745f786f72"),
+        };
+    }
+    // ton-testnet-kusd native transfer nonce 7
+    if (index == 2) {
+        return {
+            profileTag: 70,
+            minter: 0x4444444444444444444444444444444444444444444444444444444444444444,
+            networkId: 0x1111111111111111111111111111111111111111111111111111111111111111,
+            revision: 1,
+            nonce: 7,
+            owner: 0x88ac84d18a7ed0dc1a57a78ca6d713c4772f8dc08c55b6bd6e2c6a3f9a27e72c,
+            amount: 1000000000,
+            recipient: [
+                "040142a8303d16ca5ee8c2472e4806cb56c6dc55b72fbcd8bfc3243ba5f8bfa2081c0ac3d9b6034f673e96c0097c637f0235".hexToSlice(),
+            ],
+            body: parseCellFromHex("b5ee9c72010203010001080001a35343545413e27a75c2082883dad2db8694e36211c71126b9e919d78db383381c6cd0dd670000000000000007801115909a314fda1b834af4f194dae2788ee5f1b8118ab6d7adc58d47f344fce588773594010101fe020100000007000000000000000000000007000000010000000000000000000000000100046b7573640000000000000000000000003b9aca000700240000000088ac84d18a7ed0dc1a57a78ca6d713c4772f8dc08c55b6bd6e2c6a3f9a27e72c030032040142a8303d16ca5ee8c2472e4806cb56c6dc55b72fbcd8bfc3243b02005ea5f8bfa2081c0ac3d9b6034f673e96c0097c637f023501001674616972615f746f6e5f746573746e65745f6b757364"),
         };
     }
     throw VecErrors.BadIndex;

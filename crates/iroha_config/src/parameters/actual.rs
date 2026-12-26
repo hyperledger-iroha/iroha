@@ -70,8 +70,6 @@ use std::{
 mod actual_soranet_handshake_debug;
 mod amx_relay;
 pub use amx_relay::{AmxRelay, AmxRelayRoute};
-mod legacy_genesis;
-pub use legacy_genesis::{LegacyGenesisCryptoV1, LegacyGenesisStakingV1, LegacyGenesisV1};
 mod kagemusha_enrollment;
 pub use kagemusha_enrollment::{
     KagemushaEnrollmentIssuer, KagemushaEnrollmentProvider, KagemushaEnrollmentWorker,
@@ -653,8 +651,6 @@ pub struct SoracloudRuntime {
     pub inrou: SoracloudRuntimeInrou,
     /// Runtime-originated transaction submission settings.
     pub submission: SoracloudRuntimeSubmission,
-    /// Outbound egress policy enforced by the embedded runtime manager.
-    pub egress: SoracloudRuntimeEgress,
 }
 impl_default!(SoracloudRuntime => {
         Self {
@@ -669,7 +665,6 @@ impl_default!(SoracloudRuntime => {
             cache_budgets: SoracloudRuntimeCacheBudgets::default(),
             inrou: SoracloudRuntimeInrou::default(),
             submission: SoracloudRuntimeSubmission::default(),
-            egress: SoracloudRuntimeEgress::default(),
         }
 });
 impl SoracloudRuntime {
@@ -699,18 +694,6 @@ impl SoracloudRuntime {
         if !self.production_mode {
             return;
         }
-        assert!(
-            !self.egress.default_allow,
-            "soracloud_runtime.production_mode requires soracloud_runtime.egress.default_allow = false"
-        );
-        assert!(
-            self.egress.rate_per_minute.is_some(),
-            "soracloud_runtime.production_mode requires soracloud_runtime.egress.rate_per_minute"
-        );
-        assert!(
-            self.egress.max_bytes_per_minute.is_some(),
-            "soracloud_runtime.production_mode requires soracloud_runtime.egress.max_bytes_per_minute"
-        );
         assert!(
             self.submission.signer.is_some(),
             "soracloud_runtime.production_mode requires soracloud_runtime.submission.signer"
@@ -786,6 +769,12 @@ pub struct SoracloudRuntimeInrou {
     ///
     /// The effective worker grace is the maximum of this value and the workload manifest value.
     pub stop_grace: Duration,
+    /// How long the host keeps the disks of an ended lease before it removes them.
+    ///
+    /// This is time of the committed ledger, so a wrong clock of the host removes nothing early.
+    /// No later lease can use them. They exist only for recovery by the operator, and only while
+    /// they together use at most `max_storage_bytes`.
+    pub ended_lease_retention: Duration,
 }
 impl_default!(SoracloudRuntimeInrou => {
         Self {
@@ -810,6 +799,9 @@ impl_default!(SoracloudRuntimeInrou => {
                 defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES,
             start_grace: Duration::from_millis(defaults::soracloud_runtime::INROU_START_GRACE_MS),
             stop_grace: Duration::from_millis(defaults::soracloud_runtime::INROU_STOP_GRACE_MS),
+            ended_lease_retention: Duration::from_millis(
+                defaults::soracloud_runtime::INROU_ENDED_LEASE_RETENTION_MS,
+            ),
         }
 });
 impl SoracloudRuntimeInrou {
@@ -962,28 +954,6 @@ impl SoracloudRuntimeSubmission {
         }
     }
 }
-/// Outbound egress policy for embedded Soracloud runtimes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SoracloudRuntimeEgress {
-    /// Whether egress is allowed by default when a destination is not explicitly listed.
-    pub default_allow: bool,
-    /// Explicit destination allowlist applied when `default_allow` is false.
-    pub allowed_hosts: Vec<String>,
-    /// Optional outbound request-rate cap per service/minute.
-    pub rate_per_minute: Option<NonZeroU32>,
-    /// Optional outbound byte budget per service/minute.
-    pub max_bytes_per_minute: Option<NonZeroU64>,
-}
-impl_default!(SoracloudRuntimeEgress => {
-        Self {
-            default_allow: defaults::soracloud_runtime::EGRESS_DEFAULT_ALLOW,
-            allowed_hosts: defaults::soracloud_runtime::egress_allowed_hosts(),
-            rate_per_minute: defaults::soracloud_runtime::EGRESS_RATE_PER_MINUTE
-                .and_then(NonZeroU32::new),
-            max_bytes_per_minute: defaults::soracloud_runtime::EGRESS_MAX_BYTES_PER_MINUTE
-                .and_then(NonZeroU64::new),
-        }
-});
 /// See [`Root::from_toml_source`]
 #[derive(thiserror::Error, Debug, Copy, Clone)]
 #[error("Failed to read configuration from a given TOML source")]
@@ -1699,22 +1669,10 @@ impl_default!(SoranetPrivacy => {
 pub struct SoranetVpn {
     /// Whether the VPN surface is enabled.
     pub enabled: bool,
-    /// Fixed cell size (bytes).
-    pub cell_size_bytes: u16,
     /// Flow label width (bits).
     pub flow_label_bits: u8,
-    /// Cover-to-data ratio (permille).
-    pub cover_to_data_per_mille: u16,
-    /// Maximum burst of consecutive cover cells.
-    pub max_cover_burst: u16,
-    /// Heartbeat cadence for keepalive cells (milliseconds).
-    pub heartbeat_ms: u16,
-    /// Maximum jitter applied to scheduled slots (milliseconds).
-    pub jitter_ms: u16,
     /// Padding budget carried in cell headers (milliseconds).
     pub padding_budget_ms: u16,
-    /// Guard/exit refresh cadence.
-    pub guard_refresh: Duration,
     /// Control-plane lease duration.
     pub lease: Duration,
     /// DNS push interval.
@@ -1729,7 +1687,7 @@ pub struct SoranetVpn {
     pub operator_key_pair: Option<KeyPair>,
     /// Fixed prepaid XOR lease fee.
     pub lease_fee: Quantity,
-    /// Grace window after disconnect before unearned escrow can be refunded.
+    /// Time after the lease expiry in which only the operator can settle it. Then anyone can refund it.
     pub settlement_grace: Duration,
     /// Routes pushed to VPN clients.
     pub route_pushes: Vec<String>,
@@ -1755,14 +1713,8 @@ impl fmt::Debug for SoranetVpn {
         formatter
             .debug_struct("SoranetVpn")
             .field("enabled", &self.enabled)
-            .field("cell_size_bytes", &self.cell_size_bytes)
             .field("flow_label_bits", &self.flow_label_bits)
-            .field("cover_to_data_per_mille", &self.cover_to_data_per_mille)
-            .field("max_cover_burst", &self.max_cover_burst)
-            .field("heartbeat_ms", &self.heartbeat_ms)
-            .field("jitter_ms", &self.jitter_ms)
             .field("padding_budget_ms", &self.padding_budget_ms)
-            .field("guard_refresh", &self.guard_refresh)
             .field("lease", &self.lease)
             .field("dns_push_interval", &self.dns_push_interval)
             .field("exit_class", &self.exit_class)
@@ -1786,14 +1738,8 @@ impl fmt::Debug for SoranetVpn {
 impl_default!(SoranetVpn => {
         Self {
             enabled: defaults::soranet::vpn::ENABLED,
-            cell_size_bytes: defaults::soranet::vpn::CELL_SIZE_BYTES,
             flow_label_bits: defaults::soranet::vpn::FLOW_LABEL_BITS,
-            cover_to_data_per_mille: defaults::soranet::vpn::COVER_TO_DATA_PER_MILLE,
-            max_cover_burst: defaults::soranet::vpn::MAX_COVER_BURST,
-            heartbeat_ms: defaults::soranet::vpn::HEARTBEAT_MS,
-            jitter_ms: defaults::soranet::vpn::JITTER_MS,
             padding_budget_ms: defaults::soranet::vpn::PADDING_BUDGET_MS,
-            guard_refresh: defaults::soranet::vpn::guard_refresh_secs(),
             lease: defaults::soranet::vpn::lease_secs(),
             dns_push_interval: defaults::soranet::vpn::dns_push_interval_secs(),
             exit_class: defaults::soranet::vpn::EXIT_CLASS.to_string(),
@@ -1914,7 +1860,9 @@ impl SoranetPow {
             ticket_ttl: Duration::from_secs(300),
             outbound_mint_capacity: Self::DEFAULT_PUZZLE_WORK_CAPACITY_PER_DIRECTION,
             inbound_verify_capacity: Self::DEFAULT_PUZZLE_WORK_CAPACITY_PER_DIRECTION,
-            revocation_store_capacity: 8_192,
+            // A smaller store lets an attacker who solves puzzles fill it and shut out every peer.
+            revocation_store_capacity:
+                iroha_crypto::soranet::pow::TICKET_REVOCATION_STORE_MAX_ENTRIES_V1,
             revocation_max_ttl: Duration::from_mins(15),
             revocation_store_path: Cow::Borrowed("./storage/soranet/ticket_revocations.norito"),
             puzzle: SoranetPuzzle::default_const(),
@@ -2160,7 +2108,7 @@ pub struct Network {
     /// Request QUIC transport (feature-gated).
     ///
     /// Runtime startup rejects `true` before binding pending transport requalification
-    /// with locked `quinn 0.11.12` / `quinn-proto 0.11.18`. TLS-over-TCP remains available.
+    /// with locked `quinn` and `quinn-proto`. TLS-over-TCP remains available.
     pub quic_enabled: bool,
     /// Request QUIC DATAGRAM support for best-effort topics (gossip/health).
     ///
@@ -2738,12 +2686,6 @@ pub struct Governance {
     pub parliament_timed_ovn: ParliamentTimedOvn,
     /// Consensus-critical activation, expiry, and fresh-use policy for TLE keys.
     pub parliament_tle_key_lifecycle: ParliamentTleKeyLifecycle,
-    /// Public deployment binding for the runtime-only Parliament TLE release-share signer.
-    pub parliament_tle_partial_release_signer_provider_handle: Option<String>,
-    /// Exact non-zero provider contract revision paired with the TLE signer handle.
-    pub parliament_tle_partial_release_signer_provider_revision: Option<u64>,
-    /// Exact non-zero public policy commitment paired with the TLE signer binding.
-    pub parliament_tle_partial_release_signer_provider_policy_digest: Option<[u8; 32]>,
     /// Rules Committee size.
     pub rules_committee_size: usize,
     /// Agenda Council size.
@@ -2825,9 +2767,6 @@ impl_default!(Governance => {
                 defaults::governance::PARLIAMENT_PUBLIC_FINDING_PHASE_BLOCKS,
             parliament_timed_ovn: ParliamentTimedOvn::default(),
             parliament_tle_key_lifecycle: ParliamentTleKeyLifecycle::default(),
-            parliament_tle_partial_release_signer_provider_handle: None,
-            parliament_tle_partial_release_signer_provider_revision: None,
-            parliament_tle_partial_release_signer_provider_policy_digest: None,
             rules_committee_size: defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
             agenda_council_size: defaults::governance::PARLIAMENT_AGENDA_COUNCIL_SIZE,
             interest_panel_size: defaults::governance::PARLIAMENT_INTEREST_PANEL_SIZE,
@@ -3454,9 +3393,6 @@ pub struct Nexus {
     pub commit: Commit,
     /// Data-availability sampling configuration.
     pub da: Da,
-    /// Configured terms of a signed genesis that predates genesis-authored policy; see
-    /// [`LegacyGenesisV1`]. `None` on every network whose genesis signs its policies.
-    pub legacy_genesis: Option<LegacyGenesisV1>,
 }
 impl_default!(#[allow(clippy::derivable_impls)] Nexus => {
         Self {
@@ -3481,7 +3417,6 @@ impl_default!(#[allow(clippy::derivable_impls)] Nexus => {
             autoscale: Autoscale::default(),
             commit: Commit::default(),
             da: Da::default(),
-            legacy_genesis: None,
         }
 });
 impl Nexus {
@@ -4119,13 +4054,6 @@ pub fn nexus_consensus_policy_preimage_with_runtime_policies(
             )?,
         },
     };
-    if let Some(legacy) = nexus.legacy_genesis.as_ref() {
-        return Ok(legacy_genesis::nexus_policy_preimage(
-            preimage,
-            legacy,
-            original_fees.unwrap_or(&nexus.fees),
-        ));
-    }
     Ok(preimage.encode())
 }
 #[derive(Encode)]
@@ -4166,6 +4094,23 @@ impl ExecutionPolicyFieldsV1 {
         );
     }
 
+    /// Keep the three signed V1 slots of the deleted Parliament TLE signer binding at the
+    /// absent value that a node without that signer always committed.
+    fn push_frozen_parliament_tle_signer_binding_v1(&mut self) {
+        self.push(
+            "governance.parliament_tle_partial_release_signer_provider_handle",
+            &None::<String>,
+        );
+        self.push(
+            "governance.parliament_tle_partial_release_signer_provider_revision",
+            &None::<u64>,
+        );
+        self.push(
+            "governance.parliament_tle_partial_release_signer_provider_policy_digest",
+            &None::<[u8; 32]>,
+        );
+    }
+
     /// Bind the quarantine lane's per-transaction budget under its signed V1 slot name.
     /// The budget is now a gas cap, but every genesis signed before that rename, Taira's
     /// included, binds it as `pipeline.quarantine_tx_max_cycles`; the value keeps its u64
@@ -4189,7 +4134,7 @@ fn execution_policy_canonical_set<'a, T: Encode + 'a>(
     encoded.dedup();
     encoded
 }
-/// Compute the canonical first-release identity of process-local execution policy.
+/// Compute the first-release digest of effective execution policy.
 ///
 /// The digest covers every boot-snapshot value which can change transaction admission,
 /// deterministic execution effects, trigger behavior, or block replay. Loaded policy bundles are
@@ -4203,13 +4148,11 @@ fn execution_policy_canonical_set<'a, T: Encode + 'a>(
 /// host time.
 #[must_use]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-// The pipeline execution limits hashed here are the committed `pipeline_validity_policy_v1`
-// parameter or its protocol default; pipeline fee fields are also a validated
-// committed projection (State passes its effective settings).
-// TODO(F.4): the other fields are still read from node configuration ([gov], oracle, content, settlement router and the Nexus policy digest).
-// Move each family into a typed committed parameter, as `zk_validity_policy_v1` and
-// `pipeline_validity_policy_v1` did (census entries `cfg.*` of
-// specs/zk_runtime_validity_census.json), then remove this digest from genesis metadata.
+// State supplies the effective pipeline, fraud, ZK, content and settlement policies.
+// Pipeline fees come from the validated committed projection.
+// TODO(F.4): Move the remaining node-sourced governance, oracle and Nexus settings
+// to governed parameters before removing this digest from genesis metadata.
+// See the cfg.* entries in specs/zk_runtime_validity_census.json.
 pub fn execution_policy_digest_v1(
     chain_id: &ChainId,
     pipeline: &Pipeline,
@@ -4220,7 +4163,6 @@ pub fn execution_policy_digest_v1(
     settlement: &Settlement,
     nexus_policy_digest: [u8; 32],
     zk_policy_digest: [u8; 32],
-    legacy_crypto: Option<&LegacyGenesisCryptoV1>,
 ) -> [u8; 32] {
     const DOMAIN: &[u8] = b"iroha:execution-policy:v1\0";
     const VERSION: u16 = 1;
@@ -4315,10 +4257,6 @@ pub fn execution_policy_digest_v1(
     policy.push("pipeline.amx_per_syscall_ns", &pipeline.amx_per_syscall_ns);
     // Ordinary crypto admission belongs exclusively to committed Parameters.
     // Local generation defaults and implementation selection carry no execution authority.
-    // A pre-policy genesis instead bound its configured crypto terms at this position.
-    if let Some(crypto) = legacy_crypto {
-        legacy_genesis::push_execution_crypto(&mut policy, crypto);
-    }
     // Oracle state transitions, economics, governance, and binding admission.
     policy.push(
         "oracle.history_depth",
@@ -4718,8 +4656,6 @@ pub fn execution_policy_digest_v1(
         "governance.parliament_timed_ovn.max_corpus_entries",
         &timed_ovn.max_corpus_entries,
     );
-    // The public signer-provider binding is part of the governance projection,
-    // including the absence of a provider. Private signing material stays local.
     policy.push(
         "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
         &governance
@@ -4732,18 +4668,7 @@ pub fn execution_policy_digest_v1(
             .parliament_tle_key_lifecycle
             .max_fresh_ballots_per_session,
     );
-    policy.push(
-        "governance.parliament_tle_partial_release_signer_provider_handle",
-        &governance.parliament_tle_partial_release_signer_provider_handle,
-    );
-    policy.push(
-        "governance.parliament_tle_partial_release_signer_provider_revision",
-        &governance.parliament_tle_partial_release_signer_provider_revision,
-    );
-    policy.push(
-        "governance.parliament_tle_partial_release_signer_provider_policy_digest",
-        &governance.parliament_tle_partial_release_signer_provider_policy_digest,
-    );
+    policy.push_frozen_parliament_tle_signer_binding_v1();
     for (name, size) in [
         (
             "governance.rules_committee_size",
@@ -5749,26 +5674,16 @@ pub fn sumeragi_nexus_amx_context_preimage(
         tag::STAKING_RESTRICTED_VALIDATOR_MODE,
         &restricted_validator_mode,
     );
-    if let Some(legacy) = nexus.legacy_genesis.as_ref() {
-        // A pre-policy genesis committed its configured staking terms and each fee term.
-        legacy_genesis::write_amx_staking_and_fees(
-            &mut preimage,
-            nexus,
-            legacy,
-            original_fees.unwrap_or(&nexus.fees),
-        );
-    } else {
-        preimage.field(
-            tag::STAKING_MAX_VALIDATORS,
-            &nexus.staking.max_validators.get(),
-        );
-        // The exact caller-owned original policy is encoded once as a typed option.
-        // No node-local fee defaults, account rendering or monetary mirror is consulted.
-        preimage.field(
-            tag::ROOT_FEE_POLICY,
-            &original_fees.map(norito::core::PayloadRef),
-        );
-    }
+    preimage.field(
+        tag::STAKING_MAX_VALIDATORS,
+        &nexus.staking.max_validators.get(),
+    );
+    // The exact caller-owned original policy is encoded once as a typed option.
+    // No node-local fee defaults, account rendering or monetary mirror is consulted.
+    preimage.field(
+        tag::ROOT_FEE_POLICY,
+        &original_fees.map(norito::core::PayloadRef),
+    );
     preimage.field(
         tag::DATASPACE_FEE_SPONSOR_PROGRAM_IDS,
         &nexus.dataspace_fee_sponsor_program_ids,
@@ -7095,10 +7010,12 @@ pub struct Torii {
     pub soracloud_public_rate_per_ip_per_sec: Option<NonZeroU32>,
     /// Optional public Soracloud local-read burst capacity per remote IP (tokens).
     pub soracloud_public_burst_per_ip: Option<NonZeroU32>,
-    /// Maximum concurrent public Soracloud local-read executions.
+    /// Maximum concurrent public Soracloud requests over all services.
     pub soracloud_public_max_inflight: NonZeroUsize,
-    /// Maximum hosted Soracloud response body buffered for P2P proxy forwarding.
+    /// Largest hosted Soracloud response body, whichever node hosts the replica.
     pub soracloud_public_max_response_bytes: Bytes,
+    /// Bounds of the hosted Soracloud HTTP lane (`[torii.soracloud_hosted_http]`).
+    pub soracloud_hosted_http: SoracloudHostedHttp,
     /// Optional signed Soracloud mutation rate per account+origin (tokens/sec).
     pub soracloud_mutation_rate_per_account_origin_per_sec: Option<NonZeroU32>,
     /// Optional signed Soracloud mutation burst per account+origin (tokens).
@@ -8017,6 +7934,49 @@ impl Default for AnonymousBallotIngress {
             submissions_per_sec:
                 super::defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSIONS_PER_SEC,
             submission_burst: super::defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSION_BURST,
+        }
+    }
+}
+/// Bounds of the hosted Soracloud HTTP lane (`[torii.soracloud_hosted_http]`).
+///
+/// Tenant traffic has its own permits, so a slow tenant or client cannot hold the slots that
+/// carry transactions, queries and reads between peers.
+#[derive(Debug, Clone, Copy)]
+pub struct SoracloudHostedHttp {
+    /// Largest public request body, whichever node hosts the replica.
+    pub max_request_bytes: Bytes,
+    /// Public requests one service may hold at once under the global limit.
+    pub max_inflight_per_service: NonZeroUsize,
+    /// Requests one client address may hold at once at the gateway and in each direction between
+    /// nodes. It is smaller than every other limit of the lanes.
+    pub max_inflight_per_client: NonZeroUsize,
+    /// Absolute deadline for reading one public request body.
+    pub body_read_timeout: Duration,
+    /// Longest time one public response body, streams included, may hold its admission.
+    pub body_hold_timeout: Duration,
+    /// Hosted requests this node exchanges with peers at once, separately in each direction.
+    pub proxy_max_inflight: NonZeroUsize,
+    /// Hosted peer requests one service may hold at once in each direction.
+    pub proxy_max_inflight_per_service: NonZeroUsize,
+    /// Hosted requests this node exchanges with one peer at once in each direction.
+    pub proxy_max_inflight_per_peer: NonZeroUsize,
+    /// Time a tenant has to finish a body that this node returns to a peer in one message.
+    pub proxy_body_timeout: Duration,
+}
+impl Default for SoracloudHostedHttp {
+    fn default() -> Self {
+        use super::defaults::torii;
+        Self {
+            max_request_bytes: torii::SORACLOUD_HOSTED_HTTP_MAX_REQUEST_BYTES,
+            max_inflight_per_service: torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE,
+            max_inflight_per_client: torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT,
+            body_read_timeout: torii::SORACLOUD_HOSTED_HTTP_BODY_READ_TIMEOUT,
+            body_hold_timeout: torii::SORACLOUD_HOSTED_HTTP_BODY_HOLD_TIMEOUT,
+            proxy_max_inflight: torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT,
+            proxy_max_inflight_per_service:
+                torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE,
+            proxy_max_inflight_per_peer: torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER,
+            proxy_body_timeout: torii::SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT,
         }
     }
 }
@@ -9695,7 +9655,7 @@ pub struct SorafsProviderIngestRuntime {
     pub max_page_rows: usize,
     /// Maximum finalized pages reconciled in one tick.
     pub max_pages_per_tick: usize,
-    /// Maximum source jobs performed in one tick.
+    /// Maximum source jobs started in one tick, and the most that transfer at one time.
     pub max_source_jobs_per_tick: usize,
     /// Maximum governed source providers passed to one authenticated fetch.
     pub max_source_providers: usize,

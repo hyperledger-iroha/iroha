@@ -61,6 +61,8 @@ pub mod resource_names_state;
 pub mod route_catalog;
 /// Typed absence response for authoritative SNS registration lookups.
 pub mod sns;
+/// Public parts of the Soracloud status response.
+pub mod soracloud_status;
 /// Exact Parliament-owned SoraFS authority proposal and head reads.
 pub mod sorafs_authority_api;
 /// Canonical gateway-compliance control projections and exact request bindings.
@@ -90,6 +92,22 @@ pub const SORACLOUD_SERVED_PROCESS_GENERATION_HEADER: &str =
 /// Response header binding a hosted Soracloud response to the materialized bundle hash.
 pub const SORACLOUD_SERVED_MATERIALIZED_BUNDLE_HASH_HEADER: &str =
     "x-iroha-soracloud-served-materialized-bundle-hash";
+/// Request header by which a hosted Soracloud client declares its replica affinity.
+///
+/// Torii maps equal values for one service to the same replica slot. The value only
+/// chooses among replicas the request may already reach, so it grants nothing. Torii
+/// consumes it and never forwards it to the guest. Without it, Torii uses the
+/// effective client address.
+pub const SORACLOUD_AFFINITY_HEADER: &str = "x-iroha-soracloud-affinity";
+/// Maximum byte length of a [`SORACLOUD_AFFINITY_HEADER`] value.
+pub const SORACLOUD_AFFINITY_MAX_BYTES: usize = 128;
+/// Whether `value` is an admissible [`SORACLOUD_AFFINITY_HEADER`] value: 1 to
+/// [`SORACLOUD_AFFINITY_MAX_BYTES`] visible ASCII characters.
+#[must_use]
+pub fn is_valid_soracloud_affinity(value: &[u8]) -> bool {
+    (1..=SORACLOUD_AFFINITY_MAX_BYTES).contains(&value.len())
+        && value.iter().all(u8::is_ascii_graphic)
+}
 /// Required WebSocket subprotocol for canonical Norito event and block streams.
 pub const NORITO_V1_WEBSOCKET_SUBPROTOCOL: &str = "iroha-norito-v1";
 /// Canonical request body for account-signed `POST /v1/fees/quote`.
@@ -152,7 +170,12 @@ pub struct FeeQuoteComponent {
     /// Maximum deterministic charge at the observed state.
     pub max_amount: Quantity,
 }
-/// Remaining sponsor-program capacity for one fee asset.
+/// Sponsor capacity disclosed to the signing authority for one fee asset.
+///
+/// Global quotes show the program's observed balances and windows. A private
+/// data space root discloses only the amount covered for this transaction.
+/// Its capacity is a projection of the quoted maxima, never a treasury read
+/// or a reservation for this or any subsequent transaction.
 #[derive(
     JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize, Debug, Clone, PartialEq, Eq,
 )]
@@ -162,16 +185,41 @@ pub struct FeeQuoteComponent {
 pub struct FeeQuoteCapacity {
     /// Asset definition governed by this capacity snapshot.
     pub asset_definition_id: AssetDefinitionId,
-    /// Current isolated program-vault balance.
+    /// Current Global vault balance or the private quote's covered amount.
     pub vault_balance: Quantity,
-    /// Balance that must remain after settlement.
+    /// Global reserve floor. A private quote already excludes reserves and reports zero.
     pub reserve_floor: Quantity,
-    /// Remaining program capacity in the observed block window.
+    /// Remaining Global block capacity or the private quote's covered amount.
     pub block_remaining: Quantity,
-    /// Remaining program capacity in the observed program epoch.
+    /// Remaining Global program epoch capacity or the private quote's covered amount.
     pub program_epoch_remaining: Quantity,
-    /// Remaining beneficiary capacity in the observed beneficiary epoch.
+    /// Remaining Global beneficiary epoch capacity or the private quote's covered amount.
     pub beneficiary_epoch_remaining: Quantity,
+}
+impl FeeQuoteCapacity {
+    /// Project an accepted private sponsor decision using only its fee components.
+    ///
+    /// Each window covers exactly this transaction's single Nexus fee.
+    /// No vault or budget data enters this projection.
+    ///
+    /// # Errors
+    /// Returns an error if the quote has anything other than one positive Nexus fee.
+    pub fn for_private_quote(components: &[FeeQuoteComponent]) -> Result<Vec<Self>, String> {
+        let [fee] = components else {
+            return Err("private sponsorship requires exactly one Nexus fee".to_owned());
+        };
+        if fee.kind != FeeChargeKind::Nexus || fee.max_amount.is_zero() {
+            return Err("private sponsorship requires a positive Nexus fee".to_owned());
+        }
+        Ok(vec![Self {
+            asset_definition_id: fee.asset_definition_id.clone(),
+            vault_balance: fee.max_amount.clone(),
+            reserve_floor: Quantity::zero(),
+            block_remaining: fee.max_amount.clone(),
+            program_epoch_remaining: fee.max_amount.clone(),
+            beneficiary_epoch_remaining: fee.max_amount.clone(),
+        }])
+    }
 }
 /// Successful deterministic fee-admission decision.
 #[derive(
@@ -213,7 +261,8 @@ pub struct FeeQuoteResponse {
     pub observation: FeeQuoteObservation,
     /// Canonically ordered maximum charge components.
     pub components: Vec<FeeQuoteComponent>,
-    /// Canonically ordered sponsor capacities; empty for authority payment.
+    /// Canonically ordered sponsor capacities, empty for authority payment.
+    /// Private quotes disclose only the amount covered by this decision.
     pub capacities: Vec<FeeQuoteCapacity>,
     /// Successful admission decision and selected debit source.
     pub decision: FeeQuoteDecision,
@@ -1335,6 +1384,26 @@ mod tests {
     use iroha_model_base::topology::DataSpaceId;
     use std::num::NonZeroU64;
 
+    #[test]
+    fn soracloud_affinity_is_bounded_visible_ascii() {
+        use super::{SORACLOUD_AFFINITY_MAX_BYTES, is_valid_soracloud_affinity};
+        for valid in ["a", "session-42", "!~"] {
+            assert!(is_valid_soracloud_affinity(valid.as_bytes()), "{valid}");
+        }
+        assert!(is_valid_soracloud_affinity(
+            &[b'x'; SORACLOUD_AFFINITY_MAX_BYTES]
+        ));
+        assert!(!is_valid_soracloud_affinity(
+            &[b'x'; SORACLOUD_AFFINITY_MAX_BYTES + 1]
+        ));
+        for invalid in ["", " ", "two words", "tab\t", "caf\u{e9}", "\u{7f}"] {
+            assert!(
+                !is_valid_soracloud_affinity(invalid.as_bytes()),
+                "{invalid:?}"
+            );
+        }
+    }
+
     fn checked_test_keypair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("Torii shared test fixture key derivation should succeed")
@@ -2016,6 +2085,32 @@ mod tests {
             "an authority-paid capacity",
         );
     }
+    #[test]
+    fn private_quote_capacity_covers_only_one_positive_nexus_fee() {
+        let (_, quote, _, _) = sponsored_fee_quote_fixture();
+        let nexus = &quote.components[..1];
+        let capacities = FeeQuoteCapacity::for_private_quote(nexus).unwrap();
+        let [covered] = capacities.as_slice() else {
+            panic!("expected one private capacity");
+        };
+        assert_eq!(covered.asset_definition_id, nexus[0].asset_definition_id);
+        assert_eq!(covered.vault_balance, nexus[0].max_amount);
+        assert!(covered.reserve_floor.is_zero());
+        assert_eq!(covered.block_remaining, nexus[0].max_amount);
+        assert_eq!(covered.program_epoch_remaining, nexus[0].max_amount);
+        assert_eq!(covered.beneficiary_epoch_remaining, nexus[0].max_amount);
+        let mut zero = nexus[0].clone();
+        zero.max_amount = Quantity::zero();
+        for invalid in [
+            &[][..],
+            &quote.components[..],
+            &quote.components[1..],
+            &[zero][..],
+        ] {
+            assert!(FeeQuoteCapacity::for_private_quote(invalid).is_err());
+        }
+    }
+
     #[test]
     fn fee_quote_validation_rejects_capacity_mutation_matrix() {
         let (payload, quote, _, assets) = sponsored_fee_quote_fixture();

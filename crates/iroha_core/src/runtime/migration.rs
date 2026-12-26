@@ -43,6 +43,7 @@ use mv::storage::StorageReadOnly as _;
 use super::{catalog::additions::RUNTIME_LIFECYCLE, release_catalog};
 use crate::state::{WorldBlock, WorldTransaction};
 
+pub mod installed;
 mod scratch;
 pub mod storage;
 

@@ -146,6 +146,78 @@ fn bond_preparation_checks_the_deposit_lane_for_registration_and_top_ups() {
 }
 
 #[test]
+fn registration_preparation_refuses_what_current_tenures_exclude() {
+    use iroha_data_model::nexus::{
+        PublicLanePreparationOperationV1, PublicLanePreparationRequestV1,
+        PublicLanePrepareRegistrationV1,
+    };
+
+    let (chain, _, escrow) =
+        signed_incumbent_with_limits(Metadata::default(), 1_000, nonzero!(256_u32));
+    let incumbent = escrow.account();
+    let state = chain.state();
+    let mut block = state.block(original_staking_header(state));
+    let mut tx = block.transaction_for_callback_testing();
+    Mint::asset_quantity(
+        1_000_u64,
+        AssetId::new(escrow.definition().clone(), ALICE_ID.clone()),
+    )
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    let key = validator_storage_key(LaneId::SINGLE, incumbent);
+    let original = tx.world.public_lane_validators.get(&key).unwrap().clone();
+    let fresh = PeerId::new(
+        KeyPair::from_seed(vec![0x79; 32], Algorithm::BlsNormal)
+            .public_key()
+            .clone(),
+    );
+    let prepare = |tx: &StateTransaction<'_, '_>, validator: &AccountId, peer_id: &PeerId| {
+        preparation::prepare_public_lane_plan(
+            tx,
+            PublicLanePreparationRequestV1 {
+                lane_id: LaneId::SINGLE,
+                valid_for_blocks: 1,
+                operation: PublicLanePreparationOperationV1::Registration(
+                    PublicLanePrepareRegistrationV1 {
+                        validator: validator.clone(),
+                        peer_id: peer_id.clone(),
+                        amount: 1_000_u64.into(),
+                        candidate: true,
+                    },
+                ),
+            },
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    };
+    for status in [
+        PublicLaneValidatorStatus::Active,
+        PublicLaneValidatorStatus::PendingActivation(original.activation_height),
+        PublicLaneValidatorStatus::AwaitingReadiness(1),
+    ] {
+        let mut record = original.clone();
+        record.status = status;
+        tx.world.public_lane_validators.insert(key.clone(), record);
+        let refused = prepare(&tx, incumbent, &fresh).unwrap_err();
+        assert!(refused.contains("already registered for lane"), "{refused}");
+        let refused = prepare(&tx, &ALICE_ID, &original.peer_id).unwrap_err();
+        assert!(refused.contains("already retained for lane"), "{refused}");
+        prepare(&tx, &ALICE_ID, &fresh).expect("a free slot admits a fresh candidate");
+        let configured = tx.nexus.staking.max_validators;
+        tx.nexus.staking.max_validators = nonzero!(1_u32);
+        let refused = prepare(&tx, &ALICE_ID, &fresh).unwrap_err();
+        assert!(refused.contains("maximum validator capacity"), "{refused}");
+        tx.nexus.staking.max_validators = configured;
+    }
+    // Execution may retire an exit before it counts the lane, so this record excludes nobody.
+    let mut record = original;
+    record.status = PublicLaneValidatorStatus::Exiting(0);
+    tx.world.public_lane_validators.insert(key, record);
+    tx.nexus.staking.max_validators = nonzero!(1_u32);
+    prepare(&tx, &ALICE_ID, &fresh).expect("a released exit can free its slot");
+}
+
+#[test]
 fn bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity() {
     let (chain, _, escrow) =
         signed_incumbent_with_limits(delegation_fixture_terms(), 1, nonzero!(1_u32));
@@ -198,7 +270,64 @@ fn bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity() 
 }
 
 #[test]
-fn bond_preparation_counts_pending_nominations_only_toward_capacity() {
+fn commission_only_activation_preserves_the_incumbents_signed_capacity() {
+    let (chain, _, escrow) = signed_incumbent_custody(delegation_fixture_terms());
+    let state = chain.state();
+    activate_commission_only_registrations(state);
+    let mut block = state.block(original_staking_header(state));
+    let mut tx = block.transaction_for_callback_testing();
+    let owner = escrow.account();
+    let lane = LaneId::SINGLE;
+    let source = AssetId::new(escrow.definition().clone(), ALICE_ID.clone());
+    Mint::asset_quantity(1_001_u64, source.clone())
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap();
+
+    // A pending operator withdrawal is still held, but consumes no nomination capacity.
+    SchedulePublicLaneUnbond {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: owner.clone(),
+        amount: 100_u64.into(),
+        request_id: Hash::new("operator withdrawal"),
+        release_at_ms: tx.block_unix_timestamp_ms(),
+    }
+    .execute(owner, &mut tx)
+    .unwrap();
+    let plan = prepare_bond_at_cut(&tx, owner, &ALICE_ID, Quantity::from(1_000_u64)).unwrap();
+    let mut nomination = BondPublicLaneStake {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: ALICE_ID.clone(),
+        amount: plan.amount.clone(),
+        monetary_plan: plan,
+        metadata: commission_only_fixture_terms(),
+    };
+    let err = nomination.clone().execute(&ALICE_ID, &mut tx).unwrap_err();
+    assert!(err.to_string().contains("exact delegation terms"), "{err}");
+    nomination.metadata = delegation_fixture_terms();
+    nomination.execute(&ALICE_ID, &mut tx).unwrap();
+    let err = prepare_bond_at_cut(&tx, owner, &ALICE_ID, Quantity::one()).unwrap_err();
+    assert!(err.to_string().contains("signed capacity"), "{err}");
+    let err = BondPublicLaneStake {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: ALICE_ID.clone(),
+        amount: Quantity::one(),
+        monetary_plan: fixture_bond_plan(&tx, lane, owner, &ALICE_ID, Quantity::one()),
+        metadata: delegation_fixture_terms(),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap_err();
+    assert!(err.to_string().contains("signed capacity"), "{err}");
+    assert_eq!(
+        tx.world.assets.get(&source).unwrap().as_ref(),
+        &Quantity::one()
+    );
+}
+
+#[test]
+fn pending_only_nomination_keeps_its_slot_but_does_not_meet_the_floor() {
     let (chain, _, escrow) =
         signed_incumbent_with_limits(delegation_fixture_terms(), 0, nonzero!(2_u32));
     let state = chain.state();

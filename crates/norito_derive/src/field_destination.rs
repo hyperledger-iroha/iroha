@@ -6,28 +6,27 @@ pub(super) fn derive(
     ident: &syn::Ident,
     generics: &Generics,
     fields: &Fields,
-    attributes: &[Attribute],
     attrs: &ContainerAttr,
-) -> TokenStream2 {
+) -> syn::Result<TokenStream2> {
     if matches!(fields, Fields::Unit) {
-        return syn::Error::new_spanned(ident, "decode_fields requires a closed positional record")
-            .to_compile_error();
+        return Err(syn::Error::new_spanned(
+            ident,
+            "decode_fields requires a closed positional record",
+        ));
     }
     if !generics.params.is_empty() || generics.where_clause.is_some() {
-        return syn::Error::new_spanned(
+        return Err(syn::Error::new_spanned(
             generics,
             "decode_fields requires a closed positional record without generic parameters",
-        )
-        .to_compile_error();
+        ));
     }
-    let parsed = struct_fields(fields);
+    let parsed = struct_fields(fields)?;
     for field in &parsed {
         if field.attrs.flatten {
-            return syn::Error::new_spanned(
+            return Err(syn::Error::new_spanned(
                 field.field,
                 "decode_fields does not support flattened positional fields",
-            )
-            .to_compile_error();
+            ));
         }
     }
     let wire_fields: Vec<_> = parsed
@@ -86,13 +85,13 @@ pub(super) fn derive(
     } else {
         slice_decode::DecodeBody::Prefix
     };
-    let slice = slice_decode::derive(ident, generics, attributes, slice_body);
+    let slice = slice_decode::derive(ident, generics, attrs, slice_body);
     if let Some(hook) = &attrs.validate {
         // A consuming hook may normalize Self. Returning () field results would
         // let a destination keep the unvalidated/unnormalized storage while the
         // caller ignored the hook's actual return. Only materialization of the
         // concrete declared fields can enter this validated value path.
-        return quote! {
+        return Ok(quote! {
             impl<__Destination> norito::core::DecodeValueFields<__Destination> for #ident
             where
                 __Destination: norito::core::FieldDestination,
@@ -123,9 +122,9 @@ pub(super) fn derive(
                 }
             }
             #slice
-        };
+        });
     }
-    quote! {
+    Ok(quote! {
         impl<__Destination> norito::core::DecodeRecordFields<__Destination> for #ident
         where
             __Destination: norito::core::FieldDestination,
@@ -156,7 +155,7 @@ pub(super) fn derive(
             }
         }
         #slice
-    }
+    })
 }
 
 mod enum_destination;

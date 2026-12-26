@@ -37,7 +37,7 @@ pub fn model(attr: MacroTokenStream, input: MacroTokenStream) -> MacroTokenStrea
     let Some(input) = emitter.handle(syn::parse(input)) else {
         return emitter.finish_token_stream().into();
     };
-    let result = model::impl_model(&mut emitter, &input);
+    let result = model::impl_model(&mut emitter, input);
     emitter.finish_token_stream_with(result).into()
 }
 /// Same as [`model()`] macro, but only processes a single item.

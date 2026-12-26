@@ -199,8 +199,8 @@ fn decoder_refusal(record: bool) {
             retried
                 .kaigi_account_dependencies
                 .view()
-                .get(&ALICE_ID)
-                .is_some()
+                .iter()
+                .any(|((account, _), ())| account == &*ALICE_ID)
         );
     } else {
         assert_eq!(

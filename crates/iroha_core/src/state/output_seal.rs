@@ -998,9 +998,7 @@ impl StateBlock<'_> {
             let ((transcripts, envelopes, policy, transitions, limits), measured) =
                 recount_during_inventory(&retained.rows, pool.as_deref(), || {
                     state.finalize_owned_fastpq_source_inventory_with_pending(&sources, pending)?;
-                    // The inventory has verified or filled every singleton on this same
-                    // exclusive owner. Hand those exact transcripts to the witness.
-                    crate::exec_witness::synchronize_fastpq_transcripts(&state.fastpq_transcripts);
+                    // The completed inventory has installed its exact recorder copy.
                     let transcripts = std::mem::take(&mut state.fastpq_transcripts);
                     let envelopes = state.drain_axt_envelopes();
                     let policy = state.axt_policy_snapshot();

@@ -13,12 +13,14 @@
 //! Only a block whose pass ran Parliament's items executes signerless ballot inputs
 //! ([`StateBlock::parliament_pass_ran`]): every other block has no board to decide them.
 //!
-//! TODO(design §12.3, slices 3 and 4): no real-peer test drives this dispatch. The pass and
-//! the ballots it opens windows for are exercised on seeded World rows
-//! (`governance::parliament_anonymous::world_pass` and `ballot_input` tests) and never
-//! through `integration_tests/tests/`. The four-validator corridor (seal, opening,
-//! successor-block clock, ballots and closure with identical committed rows on every peer
-//! and across a restart) is still open.
+//! `governance::parliament_anonymous::world_pass` and `ballot_input` exercise the pass and the
+//! ballots it opens windows for on seeded World rows. The four-validator case
+//! `four_validators_activate_the_anonymous_ballot_candidate_and_replay`
+//! (`integration_tests/tests/governed_activation.rs`) drives this dispatch from the governed
+//! activation through the seal, the opening, the successor-block clock, signerless ballots,
+//! the closure and full restarts, and replays the certified rows independently.
+//!
+//! TODO(design §12.3, slice 5): no real-peer test drives a G3 enactment through this dispatch.
 
 use iroha_data_model::{
     block::consensus::SumeragiRootScope,

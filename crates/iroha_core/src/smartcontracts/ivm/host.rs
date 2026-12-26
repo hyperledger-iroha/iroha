@@ -984,8 +984,10 @@ pub struct CoreHostImpl<'run, 'tx, QS> {
     nested_contract_call_journals: Vec<NestedContractCallJournal>,
     // Active atomic cross-transaction (AXT) envelope state.
     axt_state: Option<Arc<axt::HostAxtState>>,
+    // Retain the exact leaf that staged the first spend across nested calls.
+    axt_spend_authorization: Option<Arc<ContractEntrypointAuthorizationSnapshot>>,
     // Completed AXT envelopes awaiting export into WSV/block artifacts.
-    completed_axt: Vec<axt::HostAxtState>,
+    completed_axt: Vec<CompletedAxt>,
     // Snapshots of streaming session capabilities advertised by the VM.
     transport_caps_snapshot: Option<TransportCapabilityResolutionSnapshot>,
     negotiated_caps_snapshot: Option<CapabilityFlags>,
@@ -3126,6 +3128,14 @@ impl AmxBudgetViolation {
         })
     }
 }
+/// A completed envelope and the immutable deployment that staged its spends.
+/// Kept outside the wire so a caller cannot supply its own authorization snapshot.
+#[derive(Clone, Debug)]
+pub(crate) struct CompletedAxt {
+    state: axt::HostAxtState,
+    pub(crate) authorization: Option<Arc<ContractEntrypointAuthorizationSnapshot>>,
+}
+
 /// Execution artifacts extracted from a host run that can be applied to state later.
 pub(crate) struct HostExecutionArtifacts {
     queued: Vec<QueuedEffect>,
@@ -3134,7 +3144,7 @@ pub(crate) struct HostExecutionArtifacts {
     x509_queue_backing: Option<x509_attachment::X509QueueBacking>,
     entrypoint_authorization: Option<ContractEntrypointAuthorizationSnapshot>,
     confidential_gas_delta: u64,
-    completed_axt: Vec<axt::HostAxtState>,
+    completed_axt: Vec<CompletedAxt>,
     durable_state_overlay: DurableStateOverlay,
     durable_state_authorizations:
         BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,
@@ -3255,6 +3265,8 @@ struct NestedContractCallHostSnapshot {
     journal_depth: usize,
     durable_read_paths_complete: bool,
     axt_state: Option<Arc<axt::HostAxtState>>,
+    // Retain the exact leaf that staged the first spend across nested calls.
+    axt_spend_authorization: Option<Arc<ContractEntrypointAuthorizationSnapshot>>,
     completed_axt_len: usize,
     zk_verified_ballot: Arc<VecDeque<[u8; 32]>>,
     zk_verified_tally: Arc<VecDeque<[u8; 32]>>,
@@ -3482,22 +3494,50 @@ impl HostExecutionArtifacts {
     /// silently discard an AXT envelope or derive different persistence metadata.
     pub(crate) fn record_completed_axt_states(
         tx: &mut StateTransaction<'_, '_>,
-        completed_axt: Vec<axt::HostAxtState>,
+        completed_axt: Vec<CompletedAxt>,
+        root: Option<&ContractEntrypointAuthorizationSnapshot>,
+        authority: &AccountId,
     ) -> Result<(), ValidationFail> {
         if completed_axt.is_empty() {
             return Ok(());
         }
+        // Recheck after queued instructions. A revoked caller or a new binding
+        // must refuse the entire set before recording even a proof-only envelope.
+        let mut projected = Default::default();
+        for envelope in &completed_axt {
+            if envelope.state.spends().is_empty() {
+                continue;
+            }
+            let Some((root, leaf)) = root.zip(envelope.authorization.as_deref()) else {
+                return Err(ValidationFail::NotPermitted(
+                    "AXT remote spend lacks its deployed contract invocation".into(),
+                ));
+            };
+            if !root.is_root() || &root.authority != authority || !leaf.descends_from(root) {
+                return Err(ValidationFail::NotPermitted(
+                    "AXT remote spend does not belong to the signed invocation".into(),
+                ));
+            }
+            for spend in envelope.state.spends() {
+                tx.check_axt_source_selector_v1(&spend.authorization.anchor)
+                    .map_err(|error| ValidationFail::NotPermitted(error.to_string()))?;
+                tx.verify_current_axt_spend_authority_v1(
+                    spend,
+                    AxtBinding::new(envelope.state.binding()),
+                    &leaf.authority,
+                    leaf,
+                    &mut projected,
+                )
+                .map_err(|error| tx.attempt_error_to_validation_fail(error))?;
+            }
+        }
         let lane = tx.current_lane_id.unwrap_or_else(|| LaneId::new(0));
         let commit_height = tx.block_height();
-        for state in completed_axt {
-            tx.record_axt_envelope(CoreHostImpl::<NoQueryState>::materialize_axt_record(
-                &state,
-                lane,
-                commit_height,
-            ))
-            .map_err(ValidationFail::InstructionFailed)?;
-        }
-        Ok(())
+        let records = completed_axt.into_iter().map(|CompletedAxt { state, .. }| {
+            CoreHostImpl::<NoQueryState>::materialize_axt_record(&state, lane, commit_height)
+        });
+        tx.record_axt_envelopes(records)
+            .map_err(ValidationFail::InstructionFailed)
     }
     pub(crate) fn apply_to_transaction(
         self,
@@ -3524,6 +3564,10 @@ impl HostExecutionArtifacts {
             return self.apply_carrier(tx, authority);
         }
         let has_contract_effect = lifecycle_completion.is_some()
+            || self
+                .completed_axt
+                .iter()
+                .any(|record| record.authorization.is_some())
             || self.queued.iter().any(|queued| {
                 queued.contract_runtime_context.is_some()
                     || queued.entrypoint_authorization.is_some()
@@ -3551,6 +3595,11 @@ impl HostExecutionArtifacts {
                 .queued
                 .iter()
                 .filter_map(|queued| queued.entrypoint_authorization.as_ref())
+                .chain(
+                    self.completed_axt
+                        .iter()
+                        .filter_map(|record| record.authorization.as_deref()),
+                )
                 .chain(
                     self.durable_state_authorizations
                         .values()
@@ -3710,7 +3759,12 @@ impl HostExecutionArtifacts {
             &self.durable_state_authorizations,
         )
         .map_err(|error| tx.attempt_error_to_validation_fail(error))?;
-        Self::record_completed_axt_states(tx, self.completed_axt)?;
+        Self::record_completed_axt_states(
+            tx,
+            self.completed_axt,
+            self.entrypoint_authorization.as_ref(),
+            authority,
+        )?;
         if !self.durable_state_overlay.is_empty() {
             for (path, value) in self.durable_state_overlay {
                 if let Some(authorization) = self
@@ -3914,6 +3968,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             point_state: None,
             nested_contract_call_journals: Vec::new(),
             axt_state: None,
+            axt_spend_authorization: None,
             completed_axt: Vec::new(),
             transport_caps_snapshot: None,
             negotiated_caps_snapshot: None,
@@ -4058,6 +4113,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             point_state: None,
             nested_contract_call_journals: Vec::new(),
             axt_state: None,
+            axt_spend_authorization: None,
             completed_axt: Vec::new(),
             transport_caps_snapshot: None,
             negotiated_caps_snapshot: None,
@@ -4148,6 +4204,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             point_state: None,
             nested_contract_call_journals: Vec::new(),
             axt_state: None,
+            axt_spend_authorization: None,
             completed_axt: Vec::new(),
             transport_caps_snapshot: None,
             negotiated_caps_snapshot: None,
@@ -4722,6 +4779,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// mixed-policy envelope to commit.
     fn abort_active_axt_envelope_for_policy_change(&mut self) {
         self.axt_state = None;
+        self.axt_spend_authorization = None;
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Refresh the active AXT policy snapshot without rebuilding the host.
@@ -6098,7 +6156,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// Extract completed AXT states for test overlays that compare proof replay with
     /// raw execution using the same lane and height materialization.
     #[cfg(any(test, feature = "iroha-core-tests"))]
-    pub(crate) fn drain_completed_axt_states(&mut self) -> Vec<axt::HostAxtState> {
+    pub(crate) fn drain_completed_axt_states(&mut self) -> Vec<CompletedAxt> {
         mem::take(&mut self.completed_axt)
     }
     /// Test helper: seed the ballot verification latch with a known envelope hash.
@@ -6284,6 +6342,8 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.durable_state_overlay.clear();
         self.durable_state_authorizations.clear();
         self.completed_axt.clear();
+        self.axt_state = None;
+        self.axt_spend_authorization = None;
         self.fastpq_batch_entries = None;
         self.state_access_log.write_keys.clear();
         self.state_access_log.state_writes.clear();
@@ -7799,6 +7859,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             journal_depth,
             durable_read_paths_complete: self.state_access_log.durable_read_paths_complete,
             axt_state: self.axt_state.clone(),
+            axt_spend_authorization: self.axt_spend_authorization.clone(),
             completed_axt_len: self.completed_axt.len(),
             zk_verified_ballot: self.zk_verified_ballot.clone(),
             zk_verified_tally: self.zk_verified_tally.clone(),
@@ -7833,6 +7894,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             journal_depth,
             durable_read_paths_complete,
             axt_state,
+            axt_spend_authorization,
             completed_axt_len,
             zk_verified_ballot,
             zk_verified_tally,
@@ -7949,6 +8011,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             self.state_access_log.durable_read_paths_complete = durable_read_paths_complete;
         }
         self.axt_state = axt_state;
+        self.axt_spend_authorization = axt_spend_authorization;
         self.completed_axt.truncate(completed_axt_len);
         native_assign!(self.zk_verified_ballot, zk_verified_ballot);
         native_assign!(self.zk_verified_tally, zk_verified_tally);
@@ -9820,6 +9883,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
         self.axt_state = Some(Arc::new(axt::HostAxtState::new(descriptor, binding)));
+        self.axt_spend_authorization = None;
         Ok(gas)
     }
     fn handle_axt_touch(
@@ -10025,14 +10089,39 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             );
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
-        // This is only a producer for the signed wire. State remains the sole
-        // owner of finalized-source, issuer-key, nonce, budget and effect
-        // admission, and currently rejects every nonempty spend before effects.
-        if !self.try_reserve_output(1, tlv.payload.len().saturating_add(128)) {
+        // A nested call may leave an open envelope in its caller. Bind all
+        // spends to the first staging invocation, including its parent chain.
+        let first = state_view.spends().is_empty();
+        let leaf = self.current_entrypoint_authorization.as_ref();
+        if !first && self.axt_spend_authorization.as_deref() != leaf {
+            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+        }
+        let mut output_bytes = tlv.payload.len().saturating_add(128);
+        if first && let Some(leaf) = leaf {
+            let Some(context) = self.current_contract_runtime_context.as_ref() else {
+                return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+            };
+            if context.contract_address != leaf.contract_address
+                || context.entrypoint != leaf.entrypoint
+                || context.contract_subject != leaf.contract_address.subject_id()
+            {
+                return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+            }
+            crate::executor::add_clone_bytes(
+                &mut output_bytes,
+                std::mem::size_of::<ContractEntrypointAuthorizationSnapshot>(),
+            )?;
+            crate::executor::add_clone_bytes(&mut output_bytes, leaf.queued_clone_bytes()?)?;
+        }
+        if !self.try_reserve_output(1, output_bytes) {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
         Arc::make_mut(self.axt_state.as_mut().expect("active envelope checked"))
             .record_spend(spend)?;
+        if first {
+            self.axt_spend_authorization =
+                self.current_entrypoint_authorization.clone().map(Arc::new);
+        }
         Ok(gas)
     }
     fn handle_axt_commit(
@@ -10116,8 +10205,19 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             self.axt_state = Some(state);
             return Err(error);
         }
+        if !state.spends().is_empty()
+            && (self.axt_spend_authorization.is_none()
+                || self.axt_spend_authorization.as_deref()
+                    != self.current_entrypoint_authorization.as_ref())
+        {
+            self.axt_state = Some(state);
+            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+        }
         let state = Arc::try_unwrap(state).unwrap_or_else(|state| (*state).clone());
-        self.completed_axt.push(state);
+        self.completed_axt.push(CompletedAxt {
+            state,
+            authorization: self.axt_spend_authorization.take(),
+        });
         Ok(gas)
     }
     fn materialize_axt_record(
@@ -13526,8 +13626,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
             norito::decode_from_bytes(tlv.payload).expect("decode wrapped raw state value");
         assert_eq!(decoded, expected);
     }
-    #[test]
-    fn axt_stage_anchored_spend_preserves_exact_signed_wire_in_call_order() {
+    fn signed_axt_fixture() -> (axt::AxtDescriptor, Vec<AxtAnchoredSpendV1>) {
         let descriptor_fixture: norito::json::Value =
             norito::json::from_str(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -13555,6 +13654,11 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
             spend.draft.handle.axt_binding == AxtBinding::new(binding)
                 && spend.issuer_payload_v1().is_ok()
         }));
+        (descriptor, spends)
+    }
+    #[test]
+    fn axt_stage_anchored_spend_preserves_exact_signed_wire_in_call_order() {
+        let (descriptor, spends) = signed_axt_fixture();
         let mut host = CoreHost::new(ALICE_ID.clone());
         let mut vm = IVM::new(1_000_000);
         begin_axt_envelope(&mut host, &mut vm, &descriptor);
@@ -13573,6 +13677,107 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let materialized = CoreHost::materialize_axt_record(active, LaneId::new(0), 1);
         assert_eq!(materialized.spends, spends);
         assert!(host.completed_axt.is_empty());
+    }
+    #[test]
+    fn axt_spends_keep_the_original_contract_through_nested_rollback_and_apply() {
+        let (descriptor, spends) = signed_axt_fixture();
+        let sender = ALICE_ID.clone();
+        let address = ContractAddress::derive(
+            &spends[0].authorization.anchor.network_id,
+            &sender,
+            14,
+            DataSpaceId::UNIVERSAL,
+        )
+        .unwrap();
+        let root = ContractEntrypointAuthorizationSnapshot::new(
+            sender.clone(),
+            "pay".to_owned(),
+            iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
+            &crate::smartcontracts::code::BoundContractIdentity {
+                lifecycle_revision: 1,
+                contract_address: address.clone(),
+                contract_alias: None,
+                contract_alias_binding: None,
+                code_hash: Hash::new(b"AXT issuer contract"),
+            },
+        );
+        let mut host = CoreHost::new(sender.clone());
+        let mut vm = IVM::new(1_000_000);
+        host.bind_contract_runtime_context(address.subject_id(), root.clone());
+        begin_axt_envelope(&mut host, &mut vm, &descriptor);
+        for spec in &descriptor.touches {
+            Arc::make_mut(host.axt_state.as_mut().unwrap())
+                .record_touch(
+                    spec.dsid,
+                    axt::TouchManifest {
+                        read: vec![],
+                        write: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        let stage = |host: &mut CoreHost, vm: &mut IVM, spend: &AxtAnchoredSpendV1| {
+            let ptr = store_tlv(vm, PointerType::AxtAnchoredSpendV1, &norito_blob(spend));
+            vm.set_register(10, ptr);
+            host.syscall(ivm_sys::SYSCALL_AXT_STAGE_ANCHORED_SPEND, vm)
+        };
+        stage(&mut host, &mut vm, &spends[0]).unwrap();
+        let snapshot = host.snapshot_nested_contract_call();
+        let mut other = root.clone();
+        other.entrypoint = "other".to_owned();
+        host.bind_contract_runtime_context(address.subject_id(), other.clone());
+        assert!(stage(&mut host, &mut vm, &spends[1]).is_err());
+        assert_eq!(host.axt_state.as_ref().unwrap().spends(), &spends[..1]);
+        begin_axt_envelope(&mut host, &mut vm, &descriptor);
+        assert!(host.axt_spend_authorization.is_none());
+        host.finish_nested_contract_call(
+            snapshot,
+            NestedContractCallOutcome::RollbackPreservingReads,
+        )
+        .unwrap();
+        assert_eq!(host.axt_spend_authorization.as_deref(), Some(&root));
+        stage(&mut host, &mut vm, &spends[1]).unwrap();
+        host.bind_contract_runtime_context(address.subject_id(), other.clone());
+        assert!(host.syscall(ivm_sys::SYSCALL_AXT_COMMIT, &mut vm).is_err());
+        assert!(host.completed_axt.is_empty());
+        assert_eq!(host.axt_state.as_ref().unwrap().spends(), spends);
+        host.bind_contract_runtime_context(address.subject_id(), root.clone());
+        host.syscall(ivm_sys::SYSCALL_AXT_COMMIT, &mut vm).unwrap();
+        assert!(host.axt_spend_authorization.is_none());
+        let completed = host.drain_completed_axt_states();
+        assert_eq!(completed[0].authorization.as_deref(), Some(&root));
+
+        let state = State::new_for_testing(
+            World::new(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(
+            iroha_primitives::nonzero!(1_u64),
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut tx = block.transaction();
+        for candidate in [None, Some(&other), Some(&root)] {
+            // Even the genuine caller cannot use an uncommitted source.
+            assert!(
+                HostExecutionArtifacts::record_completed_axt_states(
+                    &mut tx,
+                    completed.clone(),
+                    candidate,
+                    &sender,
+                )
+                .is_err()
+            );
+        }
+        let record = CoreHost::materialize_axt_record(&completed[0].state, LaneId::new(0), 1);
+        let mut empty = record.clone();
+        empty.spends.clear();
+        assert!(tx.record_axt_envelopes([empty, record]).is_err());
+        tx.apply();
+        assert!(block.axt_envelopes().is_empty());
     }
     #[test]
     fn axt_verify_ds_proof_rejects_unanchored_fastpq_without_state_or_cache_mutation() {

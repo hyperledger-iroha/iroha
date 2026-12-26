@@ -19,7 +19,7 @@ struct XmlFieldSource {
     start: usize,
     end: usize,
 }
-/// Extremely small ISO 20022 message representation used for testing.
+/// Parsed or constructed message on the thread-local stack.
 #[derive(Clone, Default)]
 struct IsoMessage {
     /// Identifier such as `pacs.008`.
@@ -41,11 +41,7 @@ thread_local! {
     static LAST_VALIDATION_FAILURE: RefCell<Option<ValidationFailure>> =
         const { RefCell::new(None) };
 }
-/// Return the list of fields that must be present for the given message type.
-///
-/// This is a tiny stand-in for schema driven validation. Only a handful of message types are
-/// recognised and each lists a couple of representative mandatory fields. The map can be extended
-/// over time as more messages are supported.
+/// Whether the schema requires a matching field during validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Requirement {
     Required,
@@ -2665,8 +2661,8 @@ const fn build_b64_decode_table() -> [u8; 256] {
 const BASE64_DECODE_TABLE: [u8; 256] = build_b64_decode_table();
 /// Encode binary data as a Base64 ASCII string.
 ///
-/// This lightweight helper is sufficient for tests and prototypes and uses
-/// constant-time table lookups.
+/// Each three-byte chunk produces four characters, with `=` padding for
+/// the final partial chunk.
 pub fn encode_base64(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -2692,8 +2688,10 @@ pub fn encode_base64(data: &[u8]) -> Vec<u8> {
 ///
 /// The caller supplies the destination [`Vec`] which is extended with the decoded bytes. This
 /// allows large payloads to be processed without allocating a fresh buffer for every call.
+/// Bytes already appended remain in the buffer if a later check fails.
 ///
-/// Returns `None` if the input contains invalid characters or has the wrong padding.
+/// Returns `None` on an incomplete quartet, unknown character or detected
+/// padding error. This helper does not enforce canonical padding.
 pub fn decode_base64_into(data: &[u8], out: &mut Vec<u8>) -> Option<()> {
     if !data.len().is_multiple_of(4) {
         return None;
@@ -2725,7 +2723,8 @@ pub fn decode_base64_into(data: &[u8], out: &mut Vec<u8>) -> Option<()> {
 }
 /// Decode a Base64 ASCII string back into binary data.
 ///
-/// Returns `None` if the input contains invalid characters or has the wrong padding.
+/// Returns `None` on an incomplete quartet, unknown character or detected
+/// padding error. This helper does not enforce canonical padding.
 pub fn decode_base64(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len().div_ceil(4) * 3);
     decode_base64_into(data, &mut out)?;
@@ -2789,7 +2788,7 @@ pub fn msg_add(field: &str) {
         }
     });
 }
-/// Remove a field or sub-structure from the current message.
+/// Remove one matching field key from the current message.
 pub fn msg_remove(field: &str) {
     MESSAGE_STACK.with(|stack| {
         if let Some(m) = stack.borrow_mut().last_mut() {
@@ -2837,9 +2836,9 @@ pub fn msg_parse(message_type: &str, data: &[u8]) -> Result<(), MsgError> {
     }
     result
 }
-/// Serialize the current ISO 20022 message into a simple key=value format.
-///
-/// Fields are written one per line in lexicographic order of their keys.
+/// Serialize the current message as internal XML (`XML`) or key/value lines
+/// (`KV`, `KEYVALUE`, or the empty format). Format names are case-insensitive.
+/// Fields follow schema order, with ties sorted by key.
 pub fn msg_serialize(format: &str) -> Result<Vec<u8>, MsgError> {
     MESSAGE_STACK.with(|stack| {
         let borrow = stack.borrow();
@@ -2859,9 +2858,9 @@ pub fn msg_serialize(format: &str) -> Result<Vec<u8>, MsgError> {
 }
 /// Validate the current ISO 20022 message against schema rules.
 ///
-/// Rather than a full schema engine we keep a tiny table of mandatory fields
-/// for a handful of message types. Validation succeeds when the current message
-/// exists **and** all required fields for its type are present.
+/// Returns false without a current message or a recognized schema. For a
+/// recognized schema, checks required fields, occurrence limits and value
+/// formats. [`take_validation_error`] reports the recorded field failure.
 pub fn msg_validate() -> bool {
     clear_validation_failure();
     MESSAGE_STACK.with(|stack| {

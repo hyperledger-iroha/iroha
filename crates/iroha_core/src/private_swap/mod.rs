@@ -22,6 +22,11 @@
 //! The protocol refines `formal/private_settlement/PricedSettlementV1.tla`.
 //! There is no abort of a registered priced bundle before its expiry; after
 //! expiry anyone may release exactly the registered locks.
+//!
+//! [`carrier`]: crate::private_swap::carrier
+//! [`protocol`]: crate::private_swap::protocol
+//! [`planner`]: crate::private_swap::planner
+//! [`recovery`]: crate::private_swap::recovery
 
 pub mod auditor;
 pub mod availability;

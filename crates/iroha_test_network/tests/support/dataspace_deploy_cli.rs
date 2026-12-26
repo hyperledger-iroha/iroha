@@ -1,6 +1,7 @@
 //! Clean-client deployment uses the shipping CLI, three durable transactions and four peers.
 //! Fixture-owned genesis/configuration establish trust before any proof response is read.
 use super::production_beacon_bootstrap::epoch_retention::{CADENCE_MS, PULSE_PARENT};
+use super::runtime_catalog_transition::real_custody::paid::{Deployment, Rent};
 use super::*;
 use iroha_config::base::read::ConfigReader;
 use iroha_core::release_identity::BuildIdentity;
@@ -16,7 +17,7 @@ use iroha_data_model::{
         NexusCatalogTransitionV1, RuntimeLaneManifestV1,
     },
     parameter::Parameter,
-    transaction::{Executable, SignedTransaction, TransactionEntrypoint},
+    transaction::{Executable, SignedTransaction},
 };
 use iroha_model_base::{peer::PeerId, topology::LaneId};
 use iroha_test_network::ResolvedProgram;
@@ -951,7 +952,7 @@ fn assert_completed(report: &Value, operation: &Path, trust: &Trust) -> Result<(
 pub(super) async fn run_paid_deployment<F>(
     fixture: PaidDeploymentFixture<'_>,
     activate_providers: F,
-) -> Result<HashOf<TransactionEntrypoint>>
+) -> Result<Deployment>
 where
     F: AsyncFnOnce(HashOf<SignedTransaction>, Instant) -> Result<()>,
 {
@@ -1017,6 +1018,7 @@ where
     let definition = toml::Table::from_iter([("dataspace".into(), toml::Value::Table(section))]);
     write_private(&cli.definition, toml::to_string(&definition)?.as_bytes())?;
     let idle_before = drained(fixture.clients, startup).await?;
+    let rent = Rent::before(&fixture.clients[0], DEPLOYMENT_ALIAS, owner.account.clone()).await?;
     let deadline = Instant::now() + FUNCTIONAL_FINALITY_TIMEOUT;
     let summary = cli.run("plan", deadline).await?;
     use iroha_primitives::numeric::Quantity;
@@ -1245,11 +1247,16 @@ where
     eprintln!(
         "clean client completed three paid deployment phases on all four peers; repeats and idle remained unchanged"
     );
-    // Return the exact catalog identity already checked against owner, network,
-    // instructions, dispatch claim and all-four authenticated completion above.
-    let catalog: Value = json::from_slice(&retained["catalog.prepared.json"])?;
-    let wire = unhex(text_field(&catalog, "signed_transaction_wire_hex")?)?;
-    Ok(SignedTransaction::decode_all_versioned(&wire)?.hash_as_entrypoint())
+    // Keep the original signed phases for comparison against each peer's
+    // independently verified Kura prefix after both restarts.
+    let phase = |name: &str| -> Result<SignedTransaction> {
+        let prepared: Value = json::from_slice(&retained[&format!("{name}.prepared.json")])?;
+        let wire = unhex(text_field(&prepared, "signed_transaction_wire_hex")?)?;
+        Ok(SignedTransaction::decode_all_versioned(&wire)?)
+    };
+    let [catalog, bootstrap, aliases] = PHASES.map(phase);
+    rent.completed(fixture.clients, [catalog?, bootstrap?, aliases?])
+        .await
 }
 
 #[test]

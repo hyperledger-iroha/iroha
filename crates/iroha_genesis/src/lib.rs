@@ -2458,7 +2458,8 @@ pub struct GenesisBuilder {
     consensus_fingerprint: Option<ConsensusFingerprint>,
     sumeragi_context: Option<SumeragiGenesisContextParameters>,
 }
-/// Domain editing mode of the [`GenesisBuilder`] to register accounts and assets under the domain.
+/// A [`GenesisBuilder`] with a domain selected for deriving asset definition IDs.
+/// Account registrations remain domainless.
 #[must_use]
 pub struct GenesisDomainBuilder {
     fee_source: GenesisFeeSource,
@@ -2575,11 +2576,11 @@ impl GenesisBuilder {
             .last_mut()
             .expect("at least one transaction exists")
     }
-    /// Entry a domain registration and transition to [`GenesisDomainBuilder`].
+    /// Register a domain and select it for subsequent asset definitions.
     pub fn domain(self, domain_id: DomainId) -> GenesisDomainBuilder {
         self.domain_with_metadata(domain_id, Metadata::default())
     }
-    /// Same as [`GenesisBuilder::domain`], but attach a metadata to the domain.
+    /// Register and select a domain with the supplied metadata.
     pub fn domain_with_metadata(
         mut self,
         domain_id: DomainId,
@@ -2842,18 +2843,18 @@ impl GenesisDomainBuilder {
             sumeragi_context: self.sumeragi_context,
         }
     }
-    /// Add an account to this domain.
+    /// Register a domainless account with empty metadata and no alias.
     pub fn account(self, signatory: PublicKey) -> Self {
         self.account_with_metadata(signatory, Metadata::default())
     }
-    /// Add an account (having provided `metadata`) to this domain.
+    /// Register a domainless account with the supplied metadata and no alias.
     pub fn account_with_metadata(mut self, signatory: PublicKey, metadata: Metadata) -> Self {
         let account_id = AccountId::new(signatory);
         let register = Register::account(Account::new(account_id.clone()).with_metadata(metadata));
         self.current_tx_mut().instructions.push(register.into());
         self
     }
-    /// Add [`AssetDefinition`] to this domain.
+    /// Register an [`AssetDefinition`] with an ID derived from this domain and `asset_name`.
     pub fn asset(mut self, asset_name: Name, asset_spec: NumericSpec) -> Self {
         let asset_display_name = asset_name.to_string();
         let asset_definition_id =
@@ -4234,6 +4235,72 @@ mod tests {
                     manifest_path.display()
                 ));
             }
+        }
+        Ok(())
+    }
+    #[test]
+    fn soranexus_taira_genesis_defines_every_sccp_route_asset() -> Result<()> {
+        use iroha_data_model::sccp::{
+            escrow::{sccp_route_asset_definition_id, sccp_route_asset_id_text},
+            registry::SCCP_ROUTE_NETWORKS_V1,
+        };
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../configs/soranexus/taira/genesis.template.json");
+        let value = norito::json::parse_value(&std::fs::read_to_string(&manifest_path)?)?;
+        let transactions = value
+            .get("transactions")
+            .and_then(norito::json::Value::as_array)
+            .ok_or_else(|| eyre!("{} missing transactions array", manifest_path.display()))?;
+        let instructions: Vec<_> = transactions
+            .iter()
+            .filter_map(|tx| tx.get("instructions"))
+            .filter_map(norito::json::Value::as_array)
+            .flatten()
+            .collect();
+        for network in SCCP_ROUTE_NETWORKS_V1 {
+            let id = sccp_route_asset_definition_id(network)
+                .expect("route asset")
+                .to_string();
+            let text = sccp_route_asset_id_text(network).expect("route asset text");
+            let definitions: Vec<_> = instructions
+                .iter()
+                .filter_map(|instruction| instruction.get("Register")?.get("AssetDefinition"))
+                .filter(|definition| {
+                    definition.get("id").and_then(norito::json::Value::as_str) == Some(id.as_str())
+                })
+                .collect();
+            let [definition] = definitions.as_slice() else {
+                return Err(eyre!(
+                    "Taira genesis must define {network:?} asset `{id}` once"
+                ));
+            };
+            assert_eq!(
+                definition
+                    .get("spec")
+                    .and_then(|spec| spec.get("scale"))
+                    .and_then(norito::json::Value::as_u64),
+                Some(9),
+                "{network:?}"
+            );
+            assert_eq!(
+                definition
+                    .get("balance_scope_policy")
+                    .and_then(norito::json::Value::as_str),
+                Some("Global"),
+                "{network:?}"
+            );
+            let alias = format!("{text}#universal");
+            let targets: Vec<_> = instructions
+                .iter()
+                .filter_map(|instruction| instruction.get("SetAssetDefinitionAlias"))
+                .filter(|binding| {
+                    binding.get("alias").and_then(norito::json::Value::as_str)
+                        == Some(alias.as_str())
+                })
+                .filter_map(|binding| binding.get("asset_definition_id"))
+                .filter_map(norito::json::Value::as_str)
+                .collect();
+            assert_eq!(targets, [id.as_str()], "{network:?}");
         }
         Ok(())
     }

@@ -53,9 +53,9 @@ class UnregisterInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): UnregisterInstruction {
-            val action = require(arguments, "action")
+            val action = arguments.requiredArgument("action")
             val target = Target.fromAction(action)
-            val objectId = require(arguments, target.argumentKey)
+            val objectId = arguments.requiredArgument(target.argumentKey)
             return UnregisterInstruction(
                 target = target,
                 objectId = objectId,
@@ -84,12 +84,6 @@ class UnregisterInstruction private constructor(
 
         @JvmStatic
         fun trigger(triggerId: String): UnregisterInstruction = UnregisterInstruction(Target.TRIGGER, triggerId)
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
 
         private fun validatedObjectId(value: String): String {
             require(value.isNotBlank()) { "target identifier must be provided" }

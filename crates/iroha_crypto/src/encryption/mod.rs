@@ -17,7 +17,7 @@
 //! as it is the only one used by the Iroha p2p transport protocol.
 //!
 //! The portable [`crate::encryption::Cipher`] kernels are monomorphic functions of this
-//! crate. With `p2p-accel`, [`SymmetricEncryptor::new_for_transport`] uses the TLS
+//! crate. With `p2p-accel`, `SymmetricEncryptor::new_for_transport` uses the TLS
 //! provider's in-place implementation of the same algorithm. A consumer executes the code
 //! this crate generates for the cipher whatever its own build profile is. A generic
 //! [`aead::AeadInOut`] call is instead instantiated in the crate that makes it: a node built

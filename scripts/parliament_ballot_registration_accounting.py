@@ -41,9 +41,19 @@ SOURCES = (
     "crates/norito/src/core/encoder.rs",
     "crates/norito_derive/src/binary_decode.rs",
     "crates/norito/src/core/encode_frames.rs",
+    "crates/norito_derive/Cargo.toml",
+    "crates/norito_derive/src/decode_validation.rs",
+    "crates/norito_derive/src/field_destination.rs",
+    "crates/norito_derive/src/field_destination/enum_destination.rs",
+    "crates/norito_derive/src/slice_decode.rs",
+    "crates/norito_derive_syntax/Cargo.toml",
+    "crates/norito_derive_syntax/src/attributes.rs",
+    "crates/norito_derive_syntax/src/enum_index.rs",
+    "crates/norito_derive_syntax/src/lib.rs",
+    "crates/norito_derive_syntax/src/rename.rs",
 )
 # Review the corresponding field layout and admission rule before updating.
-REVIEWED_SOURCE_SHA256 = "477177546bf648fd83b258d1898263e69bcd77011fc0f59327742bec5b277efe"
+REVIEWED_SOURCE_SHA256 = "ab20dd8e1bd87c077a5dba1581a179a06cd14ec5c0676e149e19659805df0ed7"
 HEADER = 40
 COUNT = 8
 ENUM = 4

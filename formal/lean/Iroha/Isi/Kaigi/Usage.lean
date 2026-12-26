@@ -158,6 +158,7 @@ theorem setManifest_expiry {ctx : Ctx} {f : State} {l : Ledger} {m : Manifest}
 isi "iroha.instruction.v1::kaigi::SetKaigiRelayManifest" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for SetKaigiRelayManifest",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_route_relays_registered",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_relay_manifest"]
   model := setManifest
   characterization := [setManifest_ok]

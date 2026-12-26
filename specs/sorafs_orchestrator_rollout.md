@@ -47,8 +47,10 @@ on by default across binaries/SDKs and to gate releases when a regression forces
 
 SNNet-16E ties downgrade telemetry, the relay `/policy/proxy-toggle` stream, and
 local proxy controls together so PQ regressions can be mitigated without waiting
-for a human downgrade. Operators must wire the automation before declaring the
-multi-source rollout “default-on”.
+for a human downgrade. The automation is off by default. A relay reports a
+downgrade when a client offers it too little, so any client can trigger the
+switch. Decide whether a proxy that anybody can move to `metadata-only` is
+acceptable before you enable it.
 
 - **Telemetry feed.** Relays expose downgrade-only events at
   `/policy/proxy-toggle`; the orchestrator polls the endpoint and forwards

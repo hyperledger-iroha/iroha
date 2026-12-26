@@ -1,6 +1,10 @@
-import Iroha.Isi.Privacy.WalletRedemption
 import Iroha.Isi.Privacy.WalletNativePayout
 
+/-! Native `Unload`: pay a proved Unload to its public account once from the reserve.
+
+The stored redemption rows (outstanding principal, positive count and payout attribution) are not
+part of the model state. On a producer that indexes them, `redemption.rs::stage` can refuse a claim
+that this model accepts. -/
 namespace Iroha.Isi.Privacy.Wallet.Native.Unloading
 open WorldChecks
 
@@ -76,17 +80,6 @@ theorem authority (h : (exec c selected a s b d).run w = .ok ((),v)) :
 theorem conservation (h : (exec c selected a s b d).run w = .ok ((),v)) :
     v.ledger.supply = w.ledger.supply := (within _ _ _ _ _ _).supply_eq rfl rfl rfl h
 
-/-- The indexed producer publishes the movement and accounting atomically.
-A successful attempt identifies its precise plan. The additional stage may
-refuse, and every accepted stage preserves principal and the root count. -/
-theorem indexed_principal (h : (exec c selected a s b d).run w = .ok ((),v)) :
-    ∃ u, admitted c s b d w = some u ∧ ∃ p,
-      Spartan.plan (payoutCodec c false) (projected w false) u.registration u.claim = .ok p ∧
-      Settled c false a (charged w u.package) v p ∧
-      Redemption.Conserves false (p.map fun row => row.payout.amount) := by
-  obtain ⟨_,u,hu,p,hp,settled⟩ := (ok_iff ..).1 h
-  exact ⟨u,hu,p,hp,settled,Redemption.conserves _ _⟩
-
 isi "iroha.kagemusha.wallet.ledger.v1" / "Unload" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for KagemushaWalletLedgerV1",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn execute_with_verifier(",
@@ -102,6 +95,6 @@ isi "iroha.kagemusha.wallet.ledger.v1" / "Unload" where
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  conservation := [indexed_principal,conservation]
+  conservation := [conservation]
 
 end Iroha.Isi.Privacy.Wallet.Native.Unloading

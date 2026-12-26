@@ -1,12 +1,8 @@
-//! Deterministic settlement and liquidity primitives shared across Nexus lanes.
+//! XOR quote calculation, buffer classification and swap-line health checks.
 //!
-//! This crate provides the building blocks required by the unified settlement
-//! router outlined in `roadmap.md`.  The goal is to keep all arithmetic and
-//! accounting logic deterministic so the same inputs always produce the same
-//! XOR liability regardless of hardware or thread scheduling.  It packages the
-//! shadow-price calculator, buffer guard rails, volatility handling, swap-line health checks, and
-//! receipt helpers consumed by `iroha_core`'s `SettlementEngine`; treasury automation and AMM/RFQ
-//! execution hook into these deterministic primitives.
+//! Core's `SettlementEngine` quotes from caller-supplied prices and timestamps.
+//! These helpers leave balances and reserves unchanged. For reproducible
+//! receipts, use [`SettlementReceipt::new_with_timestamp_ms`].
 #![deny(
     missing_docs,
     clippy::all,
@@ -51,7 +47,7 @@ pub use price::{ShadowPrice, ShadowPriceCalculator, ShadowPriceError};
 pub use receipt::{SettlementReceipt, SettlementReceiptError};
 pub use swapline::{CollateralKind, SwapLineConfig, SwapLineError, SwapLineExposure, SwapLineId};
 pub use volatility::VolatilityBucket;
-/// UTC timestamp rounded to milliseconds since Unix epoch.
+/// Timestamp serialized as whole milliseconds since the Unix epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, norito::NoritoSchema)]
 #[norito_schema(name = "settlement_router::TimestampMs")]
 pub struct TimestampMs(OffsetDateTime);
@@ -63,7 +59,7 @@ impl TimestampMs {
             .map(Self)
             .map_err(|err| format!("timestamp out of range: {err}"))
     }
-    /// Extract milliseconds since Unix epoch.
+    /// Clamp to the unsigned millisecond range and discard submillisecond precision.
     #[must_use]
     pub fn as_unix_millis(self) -> u64 {
         let nanos = self.0.unix_timestamp_nanos();
@@ -123,7 +119,7 @@ impl JsonDeserialize for TimestampMs {
         Self::from_unix_millis(millis).map_err(json::Error::Message)
     }
 }
-/// Duration stored as whole seconds.
+/// Duration serialized as signed whole seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, norito::NoritoSchema)]
 #[norito_schema(name = "settlement_router::DurationSeconds")]
 pub struct DurationSeconds(Duration);

@@ -123,10 +123,11 @@ def evidenceBudget (s : State) (l : Ledger) (b : Binding) : Except Err Unit := d
   let f ← get (← s.numeric.custody.funding)
   let spec ← get (l.spec f.treasury.definition)
   let ts ← get spec.scale
-  let treasury ← minorUnits l f.treasury ts
+  let amx := s.numeric.maintenance.amx
+  let treasury ← minorUnits l (amx.paymentAsset f.treasury.account f.treasury.definition) ts
   let spec ← get (l.spec b.xor)
   let xs ← get spec.scale
-  let balance ← minorUnits l ⟨b.pool,b.xor,.global⟩ xs
+  let balance ← minorUnits l (amx.paymentAsset b.pool b.xor) xs
   check (s.height > 0 && xs <= 18 && f.pendingSbd <= treasury && f.reservedXor <= balance)
   let r := s.rewards
   let prior ← r.priorEvidence

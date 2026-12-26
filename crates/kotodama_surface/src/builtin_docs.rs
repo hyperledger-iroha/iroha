@@ -497,15 +497,15 @@ pub const BUILTIN_DOCS: &[(&str, &str)] = &[
     ),
     (
         "ledger::query::parameter",
-        "Query a named ledger parameter.",
+        "Query a ledger parameter by its Name.",
     ),
     (
         "ledger::query::seiyaku_instance",
-        "Query a named seiyaku instance.",
+        "Query a seiyaku instance by a Name alias or canonical Norito bytes for a ContractAddress.",
     ),
     (
         "ledger::query::seiyaku_manifest",
-        "Query an encoded seiyaku manifest.",
+        "Query a seiyaku manifest by canonical Norito bytes for a ContractArtifactId containing the data space ID and code hash.",
     ),
     ("ledger::role::grant", "Grant a role to an account."),
     (

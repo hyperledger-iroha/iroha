@@ -3188,7 +3188,7 @@ def test_zk_verifying_key_helpers_reject_labels_outside_exact_registry() -> None
                 "unsupported production verifier backend"
             ),
         ):
-            client.submit_zk_verifying_key_registration(
+            client.request_zk_verifying_key_registration_draft(
                 {"backend": backend, "name": "vk_false_positive_guard"}
             )
 
@@ -3291,7 +3291,7 @@ def test_zk_verifying_key_registration_rejects_unsupported_backends_before_reque
                 "unsupported production verifier backend"
             ),
         ):
-            client.submit_zk_verifying_key_registration(
+            client.request_zk_verifying_key_registration_draft(
                 {"backend": backend, "name": "vk_transfer"}
             )
     assert session.calls == []
@@ -3303,7 +3303,7 @@ def test_zk_verifying_key_registration_rejects_bad_names_before_request() -> Non
 
     for bad_name in ("", "   ", "\t", " vk_transfer", "vk_transfer ", None, 7):
         with pytest.raises((TypeError, ValueError), match="register_zk_verifying_key.name"):
-            client.submit_zk_verifying_key_registration(
+            client.request_zk_verifying_key_registration_draft(
                 {"backend": "pipa-r/pasta", "name": bad_name}
             )
 
@@ -3336,7 +3336,7 @@ def test_zk_verifying_key_registration_rejects_padded_selector_metadata_before_r
             ValueError,
             match=rf"register_zk_verifying_key\.{field}.*surrounding whitespace",
         ):
-            client.submit_zk_verifying_key_registration({**base, field: value})
+            client.request_zk_verifying_key_registration_draft({**base, field: value})
 
     assert session.calls == []
 
@@ -3347,7 +3347,7 @@ def test_zk_verifying_key_registration_rejects_missing_authority_and_private_key
 
     for authority in (None, "", "   ", 7):
         with pytest.raises((TypeError, ValueError), match="register_zk_verifying_key.authority"):
-            client.submit_zk_verifying_key_registration(
+            client.request_zk_verifying_key_registration_draft(
                 {
                     "authority": authority,
                     "backend": "pipa-r/pasta",
@@ -3366,7 +3366,7 @@ def test_zk_verifying_key_registration_rejects_missing_authority_and_private_key
             ValueError,
             match="does not accept private-key fields.*sign the returned transaction draft locally",
         ):
-            client.submit_zk_verifying_key_registration(
+            client.request_zk_verifying_key_registration_draft(
                 {
                     "authority": "alice",
                     "backend": "pipa-r/pasta",
@@ -3391,7 +3391,7 @@ def test_zk_verifying_key_registration_rejects_mismatched_inline_commitment() ->
     matching_commitment = zk_verifying_key_commitment("pipa-r/pasta", vk_bytes)
 
     with pytest.raises(ValueError, match="commitment_hex must match domain-separated SHA-256"):
-        client.submit_zk_verifying_key_registration(
+        client.request_zk_verifying_key_registration_draft(
             {
                 "authority": "alice",
                 "backend": "pipa-r/pasta",
@@ -3406,7 +3406,7 @@ def test_zk_verifying_key_registration_rejects_mismatched_inline_commitment() ->
         )
 
     assert session.calls == []
-    response_obj = client.submit_zk_verifying_key_registration(
+    response_obj = client.request_zk_verifying_key_registration_draft(
         {
             "authority": "alice",
             "backend": "pipa-r/pasta",
@@ -3429,7 +3429,7 @@ def test_zk_verifying_key_registration_rejects_withdraw_height_before_activation
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises(ValueError, match="withdraw_height"):
-        client.submit_zk_verifying_key_registration(
+        client.request_zk_verifying_key_registration_draft(
             {
                 "authority": "alice",
                 "backend": "pipa-r/pasta",
@@ -3443,7 +3443,7 @@ def test_zk_verifying_key_registration_rejects_withdraw_height_before_activation
             }
         )
     with pytest.raises(ValueError, match="activation_height"):
-        client.submit_zk_verifying_key_registration(
+        client.request_zk_verifying_key_registration_draft(
             {
                 "authority": "alice",
                 "backend": "pipa-r/pasta",
@@ -3712,12 +3712,12 @@ def test_zk_verifying_key_local_signing_fails_closed_without_network_context() -
         ValueError,
         match="requires immutable ToriiClient local_signing_context",
     ):
-        client.submit_zk_verifying_key_registration(payload)
+        client.request_zk_verifying_key_registration_draft(payload)
     with pytest.raises(
         ValueError,
         match="requires immutable ToriiClient local_signing_context",
     ):
-        client.submit_zk_verifying_key_update(payload)
+        client.request_zk_verifying_key_update_draft(payload)
     assert session.calls == []
     with pytest.raises(AttributeError):
         client.local_signing_context = LocalSigningContext(  # type: ignore[misc]
@@ -3795,11 +3795,11 @@ def test_zk_verifying_key_update_rejects_bad_inputs_before_request() -> None:
         "mock/dev",
     ):
         with pytest.raises(ValueError, match="update_zk_verifying_key.backend"):
-            client.submit_zk_verifying_key_update(payload(backend=backend))
+            client.request_zk_verifying_key_update_draft(payload(backend=backend))
 
     for bad_name in ("", "   ", "\t", " vk_transfer", "vk_transfer ", None, 7):
         with pytest.raises((TypeError, ValueError), match="update_zk_verifying_key.name"):
-            client.submit_zk_verifying_key_update(payload(name=bad_name))
+            client.request_zk_verifying_key_update_draft(payload(name=bad_name))
 
     for field, value in (
         ("circuit_id", " halo2/ipa::transfer_v2"),
@@ -3811,11 +3811,11 @@ def test_zk_verifying_key_update_rejects_bad_inputs_before_request() -> None:
             ValueError,
             match=rf"update_zk_verifying_key\.{field}.*surrounding whitespace",
         ):
-            client.submit_zk_verifying_key_update(payload(**{field: value}))
+            client.request_zk_verifying_key_update_draft(payload(**{field: value}))
 
     for authority in (None, "", "   ", 7):
         with pytest.raises((TypeError, ValueError), match="update_zk_verifying_key.authority"):
-            client.submit_zk_verifying_key_update(payload(authority=authority))
+            client.request_zk_verifying_key_update_draft(payload(authority=authority))
 
     for field, private_key in (
         ("private_key", None),
@@ -3828,27 +3828,29 @@ def test_zk_verifying_key_update_rejects_bad_inputs_before_request() -> None:
             ValueError,
             match="does not accept private-key fields.*sign the returned transaction draft locally",
         ):
-            client.submit_zk_verifying_key_update(payload(**{field: private_key}))
+            client.request_zk_verifying_key_update_draft(payload(**{field: private_key}))
 
     with pytest.raises(TypeError, match="update_zk_verifying_key.vk_bytes"):
-        client.submit_zk_verifying_key_update(payload(vk_bytes=7))
+        client.request_zk_verifying_key_update_draft(payload(vk_bytes=7))
 
     with pytest.raises(ValueError, match="update_zk_verifying_key.vk_bytes"):
-        client.submit_zk_verifying_key_update(payload(vk_bytes="not base64!"))
+        client.request_zk_verifying_key_update_draft(payload(vk_bytes="not base64!"))
 
     with pytest.raises(ValueError, match="commitment_hex must match domain-separated SHA-256"):
-        client.submit_zk_verifying_key_update(payload(commitment_hex="00" * 32))
+        client.request_zk_verifying_key_update_draft(payload(commitment_hex="00" * 32))
 
     with pytest.raises(ValueError, match="commitment_hex"):
-        client.submit_zk_verifying_key_update(
+        client.request_zk_verifying_key_update_draft(
             payload(vk_bytes=None, vk_len=3, commitment_hex=None)
         )
 
     with pytest.raises(ValueError, match="withdraw_height"):
-        client.submit_zk_verifying_key_update(payload(activation_height=10, withdraw_height=9))
+        client.request_zk_verifying_key_update_draft(
+            payload(activation_height=10, withdraw_height=9)
+        )
 
     with pytest.raises(ValueError, match="activation_height"):
-        client.submit_zk_verifying_key_update(payload(activation_height=-1))
+        client.request_zk_verifying_key_update_draft(payload(activation_height=-1))
 
     assert session.calls == []
 

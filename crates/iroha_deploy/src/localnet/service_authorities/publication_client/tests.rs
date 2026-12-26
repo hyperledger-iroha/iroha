@@ -536,6 +536,7 @@ fn standard_and_private_profiles_keep_publication_absent_and_reject_inserted_sec
         parent_network_id: standard.context.network_id.parse().unwrap(),
         dataspace_id: DataSpaceId::from_hash(&selector.name_hash()),
         dataspace_alias: name.into(),
+        child_admin_policy: None,
     };
     let ports = crate::managed::LocalnetPorts::reserve().unwrap();
     let private = crate::sora_network::prepare_private_root(

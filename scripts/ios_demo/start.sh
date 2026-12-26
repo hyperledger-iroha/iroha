@@ -33,7 +33,7 @@ while [[ $# -gt 0 ]]; do
             CONFIG_PATH="$2"
             shift 2
             ;;
-        --artifacts|--artifacts-dir)
+        --artifacts)
             [[ $# -ge 2 ]] || {
                 echo "$1 requires a value" >&2
                 usage >&2
@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
             ARTIFACTS_DIR="$2"
             shift 2
             ;;
-        --telemetry-profile|--profile)
+        --telemetry-profile)
             [[ $# -ge 2 ]] || {
                 echo "$1 requires a value" >&2
                 usage >&2

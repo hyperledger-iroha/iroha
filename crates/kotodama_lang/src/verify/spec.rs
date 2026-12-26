@@ -35,6 +35,8 @@ pub(super) struct SpecContext<'a> {
     facts: Vec<Vec<FormulaId>>,
     depth: usize,
     assume_outer: bool,
+    /// A settlement scenario includes rejection. It cannot assume queued effects applied.
+    pub(super) settlement: bool,
 }
 
 impl<'a> SpecContext<'a> {
@@ -48,6 +50,7 @@ impl<'a> SpecContext<'a> {
             facts: vec![Vec::new()],
             depth: 0,
             assume_outer: false,
+            settlement: false,
         }
     }
 
@@ -420,6 +423,8 @@ impl Machine<'_> {
         let mut scope = BTreeMap::new();
         let mut domain = Vec::new();
         for (name, ty) in binders {
+            // Shaper recognizes each fresh bound leaf and adds exact decimal
+            // representability to this binder's domain, even in a nested payload.
             let value = Shaper {
                 arena: &mut self.arena,
                 facts: &mut domain,
@@ -470,6 +475,9 @@ impl Machine<'_> {
         cx: &mut SpecContext<'_>,
     ) -> Modelled<Value> {
         match op {
+            SpecOp::Unchanged | SpecOp::UnchangedExcept => {
+                Err(Unsupported::new("unexpanded state frame"))
+            }
             SpecOp::Implies => {
                 let a = self.spec(&args[0], cx)?.boolean()?;
                 let b = self.spec(&args[1], cx)?.boolean()?;
@@ -495,17 +503,57 @@ impl Machine<'_> {
                 Ok(Value::Scalar(total))
             }
             SpecOp::LedgerBalance => {
-                if args.len() > 2 {
-                    return Err(Unsupported::new(
-                        "balances of data space partitions are not modelled",
-                    ));
-                }
                 let account = self.spec(&args[0], cx)?.scalar()?.clone();
                 let definition = self.spec(&args[1], cx)?.scalar()?.clone();
-                let balance = cx.state().durable.ledger.balance;
-                Ok(Value::Scalar(
-                    self.arena.select(balance, vec![account, definition]),
-                ))
+                let ledger = &cx.state().durable.ledger;
+                let global = self
+                    .arena
+                    .select(ledger.balance, vec![account.clone(), definition.clone()]);
+                let Some(space) = args.get(2) else {
+                    return Ok(Value::Scalar(global));
+                };
+                let space = self.spec(space, cx)?.scalar()?.clone();
+                let ledger = &cx.state().durable.ledger;
+                let restricted = ledger.restricted(&mut self.arena, &definition);
+                let partition = self
+                    .arena
+                    .select(ledger.partition, vec![account, definition, space]);
+                Ok(Value::Scalar(self.arena.ite(restricted, partition, global)))
+            }
+            SpecOp::SettlementBalance | SpecOp::SettlementSupply => {
+                cx.settlement = true;
+                let (first, account) = if op == SpecOp::SettlementBalance {
+                    let who = self.spec(&args[0], cx)?.scalar()?.clone();
+                    let payer = self.spec(&args[1], cx)?.scalar()?.clone();
+                    (2, Some((who, payer)))
+                } else {
+                    (0, None)
+                };
+                let asset = self.spec(&args[first], cx)?.scalar()?.clone();
+                let fee_asset = self.spec(&args[first + 1], cx)?.scalar()?.clone();
+                let applied = self.spec(&args[first + 2], cx)?.boolean()?;
+                let charge = self.spec(&args[first + 3], cx)?.scalar()?.clone();
+                let charged = self.arena.eq(&asset, &fee_asset);
+                let prior = &cx.entry.durable.ledger;
+                let current = &cx.now.durable.ledger;
+                let (before, after, key, charged) = if let Some((who, payer)) = account {
+                    let same = self.arena.eq(&who, &payer);
+                    (
+                        prior.balance,
+                        current.balance,
+                        vec![who, asset],
+                        self.arena.and(vec![same, charged]),
+                    )
+                } else {
+                    (prior.supply, current.supply, vec![asset], charged)
+                };
+                // An outer Result::err already restored the entry ledger. A business
+                // rejection can still burn a fee in the separate settlement overlay.
+                let prior = self.arena.select(before, key.clone());
+                let projected = self.arena.select(after, key);
+                let principal = self.arena.ite(applied, projected, prior);
+                let debit = self.arena.ite(charged, charge, Poly::zero());
+                Ok(Value::Scalar(principal.sub(&debit)))
             }
             SpecOp::LedgerTotalSupply => {
                 let definition = self.spec(&args[0], cx)?.scalar()?.clone();

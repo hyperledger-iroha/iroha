@@ -78,23 +78,7 @@ macro_rules! controlled_lock_instruction {
             pub const WIRE_ID: &'static str = $wire;
         }
         impl crate::seal::Instruction for $ty {}
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = norito::core::effective_decode_flags()
-                    .unwrap_or_else(norito::core::default_encode_flags);
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?, flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field,)+ }, offset))
-            }
-        }
+        super::impl_aos_decode_from_slice!($ty { $($field: $field_ty),+ });
     };
 }
 

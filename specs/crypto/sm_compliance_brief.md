@@ -49,8 +49,8 @@ GM/T algorithm family moves from verify-only preview to broader enablement.
 - [ ] Confirm legal counsel reviewed the target deployment regions.
 - [ ] Capture deterministic build instructions, dependency manifests, and SBOM
       exports for inclusion with filings.
-- [ ] Align `crypto.allowed_signing`, `crypto.default_hash`, and admission
-      policy manifests with the rollout ticket.
+- [ ] Compare the committed `crypto_admission_policy_v1` and the local
+      generation defaults with the rollout ticket.
 - [ ] Produce operator communications describing SM feature scope,
       enablement prerequisites, and fallback plans for disablement.
 - [ ] Export telemetry dashboards covering SM verification/signature counters,
@@ -93,7 +93,9 @@ GM/T algorithm family moves from verify-only preview to broader enablement.
 ## Operator Checklist
 - [ ] Confirm the canonical `iroha3` release identity + SM feature flag.
 - [ ] Review `sm_program.md` and this brief; ensure legal filings are recorded.
-- [ ] Enable SM features by compiling with `sm`, updating `crypto.allowed_signing` to include `sm2`, and switching `crypto.default_hash` to `sm3-256` only after determinism safeguards are in place and audit status is green.
+- [ ] Verify that each node implements SM2 verification before the signing
+      pilot. Check that the network permits SM2 in the committed signing
+      policy and that the audit and determinism checks have passed.
 - [ ] Update telemetry dashboards/alerts to include SM counters (verification failures,
       signing requests, perf metrics).
 - [ ] Keep manifests, hash/signature proofs, and filing confirmations attached to
@@ -122,7 +124,7 @@ log or export it to PDF as required by local authorities.
 - **RFC 8998** — SM2 key exchange and signature use in TLS; cite when documenting interop with OpenSSL/Tongsuo.
 - **Cryptography Law of the People’s Republic of China (2019)**, **Cybersecurity Law (2017)**, **Data Security Law (2021)** — Legal basis for the filing workflow noted above.
 - **US EAR Category 5 Part 2** and **EU Regulation 2021/821 Annex 1 (5D002)** — Export-control regimes governing SM-enabled binaries.
-- **Iroha artefacts:** `scripts/sm_interop_matrix.sh` and `scripts/sm_openssl_smoke.sh` provide deterministic interop transcripts that auditors can replay before signing compliance reports.
+- **Iroha artefacts:** `scripts/sm_interop_matrix.sh` checks fixed SM2 and SM3 inputs against the OpenSSL and Tongsuo tools installed on the machine, and `scripts/sm_openssl_smoke.sh` compares the OpenSSL-backed SM3, SM4-GCM and SM4-CCM with the Rust implementation and exits 2 when the provider lacks one of them. Auditors can rerun both before signing compliance reports. A matrix transcript covers only the tools it names as compared and does not cover SM4 interoperability.
 
 ## References
 - `specs/crypto/sm_program.md` — technical architecture and policy.

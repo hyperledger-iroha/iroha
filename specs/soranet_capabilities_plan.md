@@ -86,8 +86,8 @@ summary: First-release SNNet-1c capability TLVs and downgrade detection.
   - Repeated KEM/signature IDs are rejected even if their flags differ;
     duplicated GREASE types remain allowed.
 - Telemetry:
-  - Emit `soranet_capability_override` metric when required types are missing or when GREASE TLVs are stripped.
-  - Downgrade alarms include the offending TLVs for debugging.
+  - The relay counts refused negotiations in `sn16_handshake_downgrade_total{mode,reason}`.
+    The reason is a closed set of slugs; the offending TLVs are not recorded.
 
 These additions complete the capability negotiation plan by specifying the TLV structure, registry mechanics,
 reference capability sets, and GREASE handling expectations.

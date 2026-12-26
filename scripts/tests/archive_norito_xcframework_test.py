@@ -382,6 +382,43 @@ else:
             payload["source_fingerprint_sha256"],
         )
 
+    def test_demo_source_drift_log_always_refuses_an_archive(self) -> None:
+        log = self.root / "drift.jsonl"
+        output = self.output_root / "demo-drift.zip"
+        for dirty in (False, True):
+            with self.subTest(allow_dirty_source=dirty):
+                refused = self._run(
+                    output, expect_success=False, owner_cli=True, allow_dirty_source=dirty,
+                    environment_updates={"MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG": str(log)},
+                )
+                self.assertIn("never release evidence", refused.stderr)
+                self.assertFalse(output.exists())
+        self.assertFalse(log.exists())
+        self._run(output, owner_cli=True, environment_updates={"MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG": ""})
+        self.assertTrue(output.exists())
+
+    def test_builder_accepts_demo_source_drift_only_for_a_non_release_build(self) -> None:
+        source = (ROOT / "scripts/build_norito_xcframework.sh").read_text(encoding="utf-8")
+        start = source.index('if [[ -n "${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" ]] \\\n    && ')
+        fragment = source[start:source.index("\nfi\n", start) + 4]
+        self.assertLess(source.index('while [[ $# -gt 0 ]]; do'), start)
+        self.assertLess(start, source.index('SOURCE_COMMIT_START=$('))
+        for log, dirty, local, archive, accepted in (
+            ("", "0", "0", "/out/a.zip", True),
+            ("/log", "0", "0", "", False),
+            ("/log", "1", "0", "", True),
+            ("/log", "0", "1", "", True),
+            ("/log", "1", "0", "/out/a.zip", False),
+        ):
+            with self.subTest(log=log, dirty=dirty, local=local, archive=archive):
+                result = subprocess.run(
+                    ["/bin/bash", "-euc", fragment],
+                    env={"PATH": "/usr/bin:/bin", "MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG": log,
+                         "ALLOW_DIRTY_SOURCE": dirty, "LOCAL_INTEGRATION": local, "ARCHIVE_OUTPUT": archive},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+
     def test_local_integration_scope_cannot_be_archived_even_with_dirty_allowance(self) -> None:
         """Actual archive generation admission rejects scope before provenance."""
         owner = load_owner_module()

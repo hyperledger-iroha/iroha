@@ -112,7 +112,7 @@ where
                         memory,
                     )? <= now
                 }
-                SccpNetworkV1::SoraTaira => false,
+                SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => false,
             };
             if !stale {
                 return Err(SccpLcError::UnexpectedLightClientState { network, expected }.into());
@@ -135,7 +135,7 @@ where
             SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
                 ton::aged_supersession_native(view, &installed, memory)?
             }
-            SccpNetworkV1::SoraTaira => None,
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         };
         if let Some(row) = supersession {
             output

@@ -43,9 +43,13 @@ structure State where
   referenceClosure : Nat
   implicitMetadata : AccountId → Bool
   permissionCacheDirty : AccountId → Bool
+  /-- `ensure_receiving_id_was_not_given_up`: the persisted rekey history names the ID as a predecessor.
+  History that cannot be read is an error. Constant `false` until the root selects typed Kaigi calls. -/
+  givenUp : AccountId → Except Err Bool := fun _ => .ok false
 
 def prepare (s : State) (authz : Authz) (destination : AccountId)
     (hint : Option (AssetDefId × Nat)) : Except Err Policy := do
+  check (!(← s.givenUp destination))
   let p := (← s.policy).getD {}
   check p.implicitReceive
   if let some (d,q) := hint then check ((p.minimum d).all (· ≤ q))
@@ -61,6 +65,12 @@ def prepare (s : State) (authz : Authz) (destination : AccountId)
     let algorithm ← lookup key .malformed
     check (allowed.contains algorithm)
   return p
+
+/-- Nobody can register an ID that a rekey gave up by sending it something, once the root selects typed
+Kaigi calls. -/
+theorem given_up_refused {s : State} {z : Authz} {d : AccountId} {hint : Option (AssetDefId × Nat)}
+    (h : s.givenUp d = .ok true) : prepare s z d hint = .error .policy := by
+  simp [prepare, h, check, Bind.bind, Except.bind]
 
 def protectedToken (p : Perm) : Bool :=
   ["CanCompleteSorafsReplicationOrder","CanSetSorafsReservePolicy",

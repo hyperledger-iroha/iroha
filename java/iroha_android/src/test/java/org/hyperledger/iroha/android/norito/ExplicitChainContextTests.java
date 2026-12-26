@@ -292,7 +292,8 @@ public final class ExplicitChainContextTests {
         payload,
         fill(0x55, 64),
         AuthorityWitness.single(
-            org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.ED25519, fill(0x66, 32)),
+            org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.ED25519,
+            TestEd25519Keys.publicKey(0x46)),
         schemaName);
   }
 
@@ -315,7 +316,8 @@ public final class ExplicitChainContextTests {
 
   private static byte[] replaceSizedField(
       final byte[] encoded, final int fieldIndex, final byte[] replacement) {
-    final byte[][] fields = decodeSizedFields(encoded, 3);
+    // signature, payload, multisig signatures, authority witness
+    final byte[][] fields = decodeSizedFields(encoded, 4);
     fields[fieldIndex] = replacement.clone();
     return encodeSizedFields(fields);
   }

@@ -112,7 +112,7 @@ fn final_promotion_check_export_keeps_the_public_request_and_original_record_own
         .find(|field| field.name == "request")
         .unwrap()
         .ty;
-    let (_, request) = schemas.iter().find(|(id, _)| **id == request_type).unwrap();
+    let request = schemas.get_entry(request_type).unwrap();
     assert_eq!(request.type_name, "SignerFinalPromotionRequestV1");
     let Metadata::Enum(subject) = schemas.get::<FinalPromotionCheckSubjectV1>().unwrap() else {
         panic!("Check must retain a closed phase enum");

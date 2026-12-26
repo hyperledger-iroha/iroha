@@ -1,15 +1,9 @@
 //! Iroha-specific syscall number definitions.
 //!
-//! The VM uses the `SCALL` instruction to invoke host-provided ledger operations. Section 7 of the
-//! IVM specification assigns concrete numeric codes to those operations. The constants below mirror
-//! that table so that VM users can refer to the syscalls symbolically. Actual behaviour and gas
-//! charges are implemented by the host. These calls are collectively known as **Iroha Special
-//! Instructions** (ISI).
-//!
-//! The table below includes helper syscalls used for cryptographic proof
-//! generation and verification, Merkle path queries and hardware feature
-//! discovery. Additional concurrency primitives may be added in future core
-//! releases without changing the fixed ABI v1 surface in this release.
+//! The low 24 bits of `SCALL` identify a host operation. These include ledger
+//! operations, memory and state access, proof verification and Merkle queries.
+//! [`syscalls_for_policy`] selects the numbers admitted by a host profile.
+//! The host implements the operations and reports their deterministic charges.
 mod semantic_surface;
 use semantic_surface::semantic_abi_surface_v1;
 
@@ -320,7 +314,6 @@ pub const SYSCALL_VRF_VERIFY_BATCH: u32 = 0x67;
 /// Return: `r10 = &Blob(seed[32])`, or zero when that exact epoch is absent.
 /// `r11` is unchanged. There is no latest-epoch fallback or guest status channel.
 pub const SYSCALL_VRF_EPOCH_SEED: u32 = 0x7E;
-/// Hardware and proof generation helpers.
 /// Return a deterministic, self-reported Norito-encoded execution summary.
 pub const SYSCALL_EXECUTION_SUMMARY: u32 = 0xF4;
 /// Increase heap size by the number of bytes in `x10`.
@@ -1542,41 +1535,54 @@ pub fn render_syscalls_min_list() -> String {
     }
     out
 }
-/// Structured doc row for a syscall.
+/// Syscall descriptor and gas metadata generated from `spec/syscalls.toml`.
+/// The ABI hash binds `args` and `ret` verbatim. Use [`render_syscall_markdown_row`]
+/// to document the pointer types accepted by Core.
 pub struct SyscallDoc {
     pub number: u32,
     pub args: &'static str,
     pub ret: &'static str,
     pub gas: &'static str,
 }
-// Use the generated syscall docs table if present (preferred). This file is
-// produced by the `gen_syscalls_doc` helper. It must define
-// `pub static DOCS: &[SyscallDoc]`.
+// The descriptor and documentation renderer share this generated table.
 #[path = "syscalls_doc_gen.rs"]
 mod syscalls_doc_gen;
-// Use the generated gas asset table if present (preferred). This file is
-// produced by the `gen_syscalls_doc` helper. It must define `GasAsset` and
-// `pub static GAS_ASSETS: &[GasAsset]`.
+// `gen_syscalls_doc` also generates the gas asset table.
 #[path = "gas_spec.rs"]
 pub mod gas_spec;
-/// Render a markdown table with columns: Number, Name, Args, Return, Gas.
+
+/// Render one caller-facing Markdown row from a syscall descriptor.
+///
+/// Supply the caller arguments from `args` in the syscall specification.
+/// `descriptor_args` is reserved for constructing the immutable hash input.
+#[must_use]
+pub fn render_syscall_markdown_row(number: u32, args: &str, ret: &str, gas: &str) -> String {
+    let name = syscall_name(number).unwrap_or("");
+    // Keep union and concatenation operators inside their cells and prevent
+    // generic arguments such as `<Name>` from being parsed as HTML tags.
+    let cell = |value: &str| {
+        value
+            .replace('|', "&#124;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let args = cell(args);
+    let ret = cell(ret);
+    format!("| 0x{number:02X} | {name} | {args} | {ret} | {gas} |\n")
+}
+
+/// Render the caller-facing syscall table from the compiled ABI V1 registry.
 pub fn render_syscalls_markdown_table() -> String {
-    let mut nums: Vec<u32> = abi_syscall_list().to_vec();
-    nums.sort_unstable();
-    let docs = syscalls_doc_gen::DOCS;
     let mut out = String::new();
     out.push_str("| Number | Name | Args | Return | Gas |\n");
     out.push_str("|---|---|---|---|---|\n");
-    for n in nums {
-        let name = syscall_name(n).unwrap_or("");
-        let (mut args, mut ret, mut gas) = ("-", "-", "-");
-        if let Some(d) = docs.iter().find(|d| d.number == n) {
-            args = d.args;
-            ret = d.ret;
-            gas = d.gas;
-        }
-        out.push_str(&format!(
-            "| 0x{n:02X} | {name} | {args} | {ret} | {gas} |\n"
+    for doc in syscalls_doc_gen::DOCS {
+        let args = syscalls_doc_gen::CALLER_ARGS
+            .iter()
+            .find_map(|&(number, args)| (number == doc.number).then_some(args))
+            .unwrap_or(doc.args);
+        out.push_str(&render_syscall_markdown_row(
+            doc.number, args, doc.ret, doc.gas,
         ));
     }
     out
@@ -3590,6 +3596,40 @@ mod tests {
         let hash = compute_abi_hash(crate::SyscallPolicy::AbiV1);
         assert_ne!(hash, INVALID_ABI_SURFACE_HASH);
         assert_eq!(hash[hash.len() - 1] & 1, 1, "valid Iroha hash marker");
+    }
+    #[test]
+    fn core_query_name_keys_have_typed_docs_and_frozen_descriptor_arguments() {
+        let markdown = render_syscalls_markdown_table();
+        let ordinary = canonical_surface();
+        let lifecycle = collect_abi_surface(crate::SyscallPolicy::AbiV1RuntimeLifecycle)
+            .expect("runtime lifecycle surface");
+        for (number, descriptor_args, caller_args) in [
+            (
+                SYSCALL_QUERY_GET_PARAMETER,
+                "r10=&NoritoBytes(Name)",
+                "r10=&Name",
+            ),
+            (
+                SYSCALL_QUERY_GET_CONTRACT_INSTANCE,
+                "r10=&NoritoBytes(ContractAddress | Name)",
+                "r10=&NoritoBytes(ContractAddress) or &Name(alias)",
+            ),
+        ] {
+            for surface in [&ordinary, &lifecycle] {
+                let syscall = surface
+                    .syscalls
+                    .iter()
+                    .find(|row| row.number == number)
+                    .expect("query descriptor");
+                assert_eq!(syscall.args, descriptor_args);
+            }
+            let prefix = format!("| 0x{number:02X} | {} | ", syscall_name(number).unwrap());
+            let row = markdown
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .expect("documented query");
+            assert_eq!(row.split_once(" | ").unwrap().0, caller_args);
+        }
     }
     #[test]
     fn abi_hash_binds_atomic_invocation_outcomes_and_reentry_rules() {

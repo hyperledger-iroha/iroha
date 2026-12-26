@@ -83,6 +83,38 @@ theorem one_rounding (n d : Nat) (denom : 0 < d) :
 theorem small_pin_exact :
     byteSeconds 512 3 100 200 60 = some 153600 := by decide
 
+/-- The parts of a provider's native admission that can change after the transition that stored
+it. `honoured` says that every later council revision preserved the admissions made before it.
+Decoding, predecessor digests and the original signatures are premises. -/
+structure Admission where
+  owner : AccountId
+  revoked : Bool
+  issuedAt : Nat
+  retention : Nat
+  honoured : Bool
+
+/-- Read at the deterministic time of the executing block. A missing record admits nobody. -/
+def admitted (record : Option Admission) (owner : AccountId) (now : Nat) : Bool :=
+  match record with
+  | none => false
+  | some a => !a.revoked && decide (a.owner = owner) && decide (a.issuedAt ≤ now) &&
+      decide (now < a.retention) && a.honoured
+
+theorem admitted_current {r owner now} (h : admitted r owner now = true) :
+    ∃ a, r = some a ∧ a.revoked = false ∧ a.owner = owner ∧
+      a.issuedAt ≤ now ∧ now < a.retention ∧ a.honoured = true := by
+  cases r with
+  | none => simp [admitted] at h
+  | some a =>
+    simp only [admitted, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+    exact ⟨a, rfl, h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
+
+/-- Time alone ends an admission, for every later block. -/
+theorem ended_admission (a : Admission) (owner : AccountId) {now later : Nat}
+    (ended : a.retention ≤ now) (time : now ≤ later) : admitted (some a) owner later = false := by
+  have : ¬ later < a.retention := by omega
+  simp [admitted, this]
+
 structure Candidate where
   provider : Nat
   owner : AccountId
@@ -90,12 +122,14 @@ structure Candidate where
   pool : Nat
   domain : Option Nat
   validUntil : Nat
+  admission : Option Admission
 
 def independent (x y : Candidate) : Prop :=
   x.owner ≠ y.owner ∧ x.signer ≠ y.signer ∧ x.owner ≠ y.signer ∧ x.signer ≠ y.owner ∧
   x.pool ≠ y.pool ∧ (y.domain = none ∨ x.domain ≠ y.domain)
 
-/-- A successful insertion into the greedy ranked scan. -/
+/-- Term and independence of a set of copies, built one candidate at a time. A slot that the
+ledger already charged must keep both, whether or not its provider is still admitted. -/
 inductive Placement (termEnd : Nat) : List Candidate → Prop where
   | empty : Placement termEnd []
   | add {prior : List Candidate} {c : Candidate} : Placement termEnd prior → termEnd ≤ c.validUntil →
@@ -109,6 +143,22 @@ theorem placement_sound {t selected} (h : Placement t selected) :
   | empty => simp
   | add _ term sep ih =>
     exact ⟨by simpa using And.intro term ih.1, List.pairwise_cons.mpr ⟨sep, ih.2⟩⟩
+
+/-- A successful insertion into the greedy ranked scan of automatic placement. Every copy is
+new, so every provider needs a current admission at the executing block's time `now`. -/
+inductive Selection (now termEnd : Nat) : List Candidate → Prop where
+  | empty : Selection now termEnd []
+  | add {prior : List Candidate} {c : Candidate} : Selection now termEnd prior →
+      termEnd ≤ c.validUntil → (∀ p ∈ prior, independent p c) →
+      admitted c.admission c.owner now = true → Selection now termEnd (c :: prior)
+
+/-- Automatic placement is a sound placement on providers that are admitted when charged. -/
+theorem selection_sound {now t selected} (h : Selection now t selected) :
+    Placement t selected ∧ ∀ c ∈ selected, admitted c.admission c.owner now = true := by
+  induction h with
+  | empty => exact ⟨.empty, by simp⟩
+  | add _ term sep current ih =>
+    exact ⟨.add ih.1 term sep, by simpa using And.intro current ih.2⟩
 
 def releaseCount (u : Pin.Usage) : Pin.Usage := { u with count := u.count - 1 }
 
@@ -181,6 +231,18 @@ open Capacity
 
 def meterPerm : Perm := unitPerm "CanSubmitSorafsTelemetry"
 
+/-- The gap to the last window starts no earlier than the current term, because no window
+could be metered between a lapsed declaration and its renewal. -/
+def followsTerm (g : Config) (r : Report) (validFrom : Nat) (l : FeeLedger) : Bool :=
+  decide (l.lastEnd = 0) || (decide (l.lastEnd ≤ r.windowStart) && decide (l.lastEnd < r.windowEnd) &&
+    decide (r.windowStart - max l.lastEnd validFrom ≤ g.maxGap))
+
+/-- Every window that the original rule accepts is still accepted. -/
+theorem followsTerm_of_follows {g r validFrom l} (h : follows g r l = true) :
+    followsTerm g r validFrom l = true := by
+  simp only [follows, followsTerm, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h ⊢
+  omega
+
 /-- All identities and the permission come from the same pre-state as the last nonce. -/
 structure Metered (w : World Capacity.State) (meter : AccountId) (r : Report)
     (row : Pin.Capacity) (decl : Decl) : Prop where
@@ -192,7 +254,7 @@ structure Metered (w : World Capacity.State) (meter : AccountId) (r : Report)
   other : meter ≠ decl.ownerMeta
   independentSigner : w.fam.completionSigner r.provider ≠ some meter
   fresh : (w.fam.ledger r.provider).nonce < r.nonce
-  sequence : follows w.fam.cfg r (w.fam.ledger r.provider) = true
+  sequence : followsTerm w.fam.cfg r row.validFrom (w.fam.ledger r.provider) = true
   window : row.validFrom ≤ r.windowStart ∧ r.windowStart < r.windowEnd ∧
     r.windowEnd ≤ row.validUntil ∧ r.windowEnd ≤ w.fam.pin.epoch
   committed : r.declared = row.committed
@@ -210,10 +272,47 @@ theorem signed_measurement {w meter r row decl} (h : Metered w meter r row decl)
   rw [← h.committed]
   exact Nat.le_trans h.load.1 h.load.2
 
-/-- Disable only the demand floor for the strike calculation. The original policy stays
-in the successor state. With u64 GiB inputs the utilisation ratio fits Rust's u128. -/
-def meteringState (st : Capacity.State) : Capacity.State :=
-  { st with cfg := { st.cfg with utilFloor := 0 } }
+/-- A renewal under the original rules may have left less declared than used. -/
+def healed (l : FeeLedger) : FeeLedger := { l with declared := max l.declared l.utilised }
+
+/-- Charging `debit` against this balance leaves `available - debit`, or nothing if the balance
+is too small. Rust charges the smaller of both amounts, which gives the same balance. -/
+def covering (debit : Nat) (c : Credit) : Credit := { c with available := max c.available debit }
+
+/-- The state from which one window is settled. The demand floor of the strike calculation is
+zero, the totals are healed and the charge never exceeds the credit. The original policy
+stays in the successor state. With u64 GiB inputs the utilisation ratio fits Rust's u128. -/
+def meteringState (st : Capacity.State) (k : Pricing.Cls) (r : Report) : Capacity.State :=
+  let debit := ((fees st.pin.schedule k r).map (fun f => f.storage + f.egress)).getD 0
+  { st with
+    cfg := { st.cfg with utilFloor := 0 }
+    ledgers := Pin.upd st.ledgers r.provider (some (healed (st.ledger r.provider)))
+    credit := Pin.upd st.credit r.provider ((st.credit r.provider).map (covering debit)) }
+
+theorem metering_ledger (st : Capacity.State) (k : Pricing.Cls) (r : Report) :
+    (meteringState st k r).ledger r.provider = healed (st.ledger r.provider) := by
+  simp [meteringState, State.ledger]
+
+/-- Settlement replaces the provider's ledger, so the healed one is never stored by itself. -/
+theorem recorded_ledger (st : Capacity.State) (k : Pricing.Cls) (r : Report)
+    (x : FeeLedger × Option Credit) (p : Nat) :
+    (recorded (meteringState st k r) r x).ledger p = (recorded st r x).ledger p := by
+  by_cases hp : p = r.provider <;> simp [recorded, meteringState, State.ledger, hp]
+
+/-- A total left behind by an earlier renewal cannot refuse a bounded report. -/
+theorem healed_admits (l : FeeLedger) (r : Report) (load : r.utilised ≤ r.declared) :
+    (healed l).utilised + r.utilised ≤ (healed l).declared + r.declared := by
+  simp only [healed]
+  omega
+
+/-- Exhausted credit pays what is left. It cannot refuse the window and its penalties. -/
+theorem covering_charge {c : Credit} {debit epoch : Nat} (time : c.lastSettlement < epoch)
+    (fits : representable (c.available - debit) = true) :
+    (covering debit c).charge debit epoch =
+      some { c with available := c.available - debit, lastSettlement := epoch } := by
+  have left : max c.available debit - debit = c.available - debit := by omega
+  have enough : debit ≤ max c.available debit := by omega
+  simp [covering, Credit.charge, time, left, fits, enough]
 
 /-- `RecordCapacityTelemetry` under the reliability selection. Exact commitment and the
 load chain imply all common upper bounds. A strict nonce increase rules out zero and the
@@ -237,15 +336,15 @@ def recordTelemetry (meter : AccountId) (r : Report) : Prog Capacity.State Unit 
   require (decide (r.utilised ≤ r.effective ∧ r.effective ≤ r.declared)) .policy
   require (decide (r.windowStart < r.windowEnd)) .policy
   require (decide ((s.ledger r.provider).nonce < r.nonce)) .policy
-  require (follows s.cfg r (s.ledger r.provider)) .policy
+  require (followsTerm s.cfg r row.validFrom (s.ledger r.provider)) .policy
   let k ← expect row.cls .malformed
-  let x ← expect (settle (meteringState s) k r) .arithmetic
+  let x ← expect (settle (meteringState s k r) k r) .arithmetic
   setFam (recorded s r x)
 
 theorem recordTelemetry_ok_iff (meter : AccountId) (r : Report) (w w' : World Capacity.State) :
     (recordTelemetry meter r).run w = .ok ((), w') ↔
       ∃ row decl, Metered w meter r row decl ∧
-        ∃ k x, row.cls = some k ∧ settle (meteringState w.fam) k r = some x ∧
+        ∃ k x, row.cls = some k ∧ settle (meteringState w.fam k r) k r = some x ∧
           w' = { w with fam := recorded w.fam r x } := by
   isi_ok [recordTelemetry]
   constructor
@@ -284,7 +383,7 @@ theorem selectedTelemetry_ok_iff (count total : Nat) (same : Bool) (a : AccountI
   · simp [selectedTelemetry, selection, zero, full, fail, Prog.run]
 
 theorem no_repeat_meter {w : World Capacity.State} {meter r row decl k x}
-    (paid : settle (meteringState w.fam) k r = some x) :
+    (paid : settle (meteringState w.fam k r) k r = some x) :
     ¬ Metered { w with fam := recorded w.fam r x } meter r row decl := by
   obtain ⟨f, _, l, hl, _, _, _, _, _, _, _, nonce, _⟩ := settle_some paid
   obtain ⟨_, eq, _⟩ := accrue_some hl
@@ -314,15 +413,23 @@ theorem metered_fees {w w' meter r} (h : (recordTelemetry meter r).run w = .ok (
   obtain ⟨_, eq, _⟩ := accrue_some hl
   have hx : (recorded w.fam r x).ledger r.provider = x.1 := by simp [recorded, State.ledger]
   refine ⟨row, decl, k, f, m, hk, hf, ?_, ?_, rfl⟩
-  · rw [hx, amount, eq]; rfl
+  · rw [hx, amount, eq, metering_ledger]; rfl
   · rw [hx, nonce, eq]
 
 theorem metered_custody {w w' meter r} (h : (recordTelemetry meter r).run w = .ok ((), w'))
     {p : Nat} {c : Credit} (hc : w.fam.credit p = some c) :
     ∃ c', w'.fam.credit p = some c' ∧ c'.bonded + c'.slashed = c.bonded + c.slashed ∧
       c.slashed ≤ c'.slashed := by
-  obtain ⟨_, _, _, _, _, _, paid, rfl⟩ := (recordTelemetry_ok_iff ..).1 h
-  exact recorded_custody paid hc
+  obtain ⟨_, _, _, k, x, _, paid, rfl⟩ := (recordTelemetry_ok_iff ..).1 h
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, settled, _⟩ := settle_some paid
+  by_cases hp : p = r.provider
+  · subst hp
+    obtain ⟨c', h1, h2, h3⟩ := settled _ (by simp only [meteringState, Pin.upd_apply, hc]; rfl)
+    exact ⟨c', by simp [recorded, h1], h2, h3⟩
+  · refine ⟨c, ?_, rfl, Nat.le_refl _⟩
+    cases hx : x.2 with
+    | none => simp [recorded, hx, hc]
+    | some c' => simp [recorded, hx, hp, hc]
 
 theorem healthy_idle_no_strike (cfg : Config) (r : Report) (c : Credit)
     (pdp : r.pdpFailures ≤ cfg.maxPdp) (potr : r.potrBreaches ≤ cfg.maxPotr)

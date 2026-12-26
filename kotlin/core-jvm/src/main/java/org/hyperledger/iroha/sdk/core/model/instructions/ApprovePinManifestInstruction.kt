@@ -65,7 +65,7 @@ class ApprovePinManifestInstruction private constructor(
             require(mandatoryArgumentKeys.all(arguments::containsKey)) {
                 "ApprovePinManifest arguments are missing required fields"
             }
-            val digestHex = require(arguments, "digest_hex")
+            val digestHex = arguments.requiredArgument("digest_hex")
             val envelope = arguments["council_envelope_base64"]?.takeIf { it.isNotBlank() }
             val envelopeDigest = arguments["council_envelope_digest_hex"]?.takeIf { it.isNotBlank() }
             return ApprovePinManifestInstruction(
@@ -102,12 +102,6 @@ class ApprovePinManifestInstruction private constructor(
                 args["council_envelope_digest_hex"] = councilEnvelopeDigestHex
             }
             return args
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun requireBase64(value: String, fieldName: String): String {

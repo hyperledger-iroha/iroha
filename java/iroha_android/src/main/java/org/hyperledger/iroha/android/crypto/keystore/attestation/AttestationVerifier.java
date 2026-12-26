@@ -55,7 +55,7 @@ public final class AttestationVerifier {
     this.evaluationTimeEpochMillis = builder.evaluationTimeEpochMillis;
   }
 
-  /** Creates a verifier that trusts the supplied root certificates. */
+  /** Creates a builder requiring trusted roots, a revocation policy and an evaluation time. */
   public static Builder builder() {
     return new Builder();
   }
@@ -67,13 +67,6 @@ public final class AttestationVerifier {
     return new Builder()
         .setRevocationPolicy(revocationPolicy)
         .setEvaluationTimeEpochMillis(evaluationTimeEpochMillis);
-  }
-
-  /** Retained for binary compatibility; always fails closed because a challenge is required. */
-  public AttestationResult verify(final KeyAttestation attestation)
-      throws AttestationVerificationException {
-    throw new AttestationVerificationException(
-        "Expected attestation challenge must be non-empty");
   }
 
   /**

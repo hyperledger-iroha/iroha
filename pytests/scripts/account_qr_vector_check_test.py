@@ -151,20 +151,28 @@ def test_the_vectors_cover_named_and_numeric_sentinels_for_every_case():
 @pytest.mark.parametrize("sentinel", ["dev", "n1", "n65535"])
 def test_a_network_under_another_sentinel_compares_with_its_own_symbol(sentinel):
     raw = _raw(_body("V7", sentinel))
-    _, facts, problems = check.check_responses([raw], FIXTURE, "V7", None, sentinel)
+    _, facts, problems = check.check_responses([raw] * 2, FIXTURE, "V7", None, sentinel)
     assert problems == [] and facts["vector"] == f"V7/{sentinel}"
     # The sora symbol of the same case is not accepted for that network.
     sora_body = _body("V7", "sora", network_prefix=_prefix(sentinel))
-    _, _, problems = check.check_responses([_raw(sora_body)], FIXTURE, "V7")
+    _, _, problems = check.check_responses([_raw(sora_body)] * 2, FIXTURE, "V7")
     assert f"the literal does not start with the sentinel {sentinel!r}" in problems
     assert f"the literal is not the V7/{sentinel} vector literal" in problems
 
 
 def test_the_expected_sentinel_is_required():
     raw = _raw(_body("V2", "test"))
-    assert check.check_responses([raw], FIXTURE, None, None, "test")[2] == []
-    _, _, problems = check.check_responses([raw], FIXTURE, None, None, "sora")
+    assert check.check_responses([raw] * 2, FIXTURE, None, None, "test")[2] == []
+    _, _, problems = check.check_responses([raw] * 2, FIXTURE, None, None, "sora")
     assert problems == ["the network prefix 369 has the sentinel 'test', not the expected 'sora'"]
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_fewer_than_two_peers_prove_no_agreement(count):
+    bodies = [_raw(_body("V4", "sora"))] * count
+    symbol, _, problems = check.check_responses(bodies, FIXTURE, "V4")
+    assert symbol is None
+    assert problems == [f"two or more peers' responses are required, got {count}"]
 
 
 def test_peers_that_answer_differently_are_reported():
@@ -175,30 +183,30 @@ def test_peers_that_answer_differently_are_reported():
 
 
 def test_level_and_version_disagreements_are_reported():
-    _, _, problems = check.check_responses([_raw(_body("V6", "sora", error_correction="H"))], FIXTURE)
+    _, _, problems = check.check_responses([_raw(_body("V6", "sora", error_correction="H"))] * 2, FIXTURE)
     assert "the response says level 'H', not M" in problems
     version = _symbol("V6", "sora")["version"]
     _, _, problems = check.check_responses(
-        [_raw(_body("V6", "sora", qr_version=version + 1))], FIXTURE
+        [_raw(_body("V6", "sora", qr_version=version + 1))] * 2, FIXTURE
     )
     assert any("need version" in problem for problem in problems)
     assert any("the response says" in problem for problem in problems)
-    _, _, problems = check.check_responses([_raw(_body("V6", "sora"))], {**FIXTURE, "error_correction": "Q"})
+    _, _, problems = check.check_responses([_raw(_body("V6", "sora"))] * 2, {**FIXTURE, "error_correction": "Q"})
     assert problems == ["the vectors state level 'Q', not M"]
 
 
 def test_a_literal_under_another_sentinel_is_reported():
-    _, _, problems = check.check_responses([_raw(_body("V1", "sora", network_prefix=369))], FIXTURE)
+    _, _, problems = check.check_responses([_raw(_body("V1", "sora", network_prefix=369))] * 2, FIXTURE)
     assert problems == ["the literal does not start with the sentinel 'test'"]
 
 
 def test_the_case_check_requires_the_vector_symbol():
     raw = _raw(_body("V3", "test"))
-    _, _, problems = check.check_responses([raw], FIXTURE, "V4")
+    _, _, problems = check.check_responses([raw] * 2, FIXTURE, "V4")
     assert "the literal is not the V4/test vector literal" in problems
     assert "the module matrix differs from the V4/test vector symbol" in problems
     _, _, problems = check.check_responses(
-        [_raw(_body("V3", "test", network_prefix=4242))], FIXTURE, "V3"
+        [_raw(_body("V3", "test", network_prefix=4242))] * 2, FIXTURE, "V3"
     )
     assert (
         "the vectors hold no symbol for V3 under the sentinel 'n4242' "
@@ -208,17 +216,17 @@ def test_the_case_check_requires_the_vector_symbol():
 
 def test_the_controller_check_recomputes_the_commitment():
     raw = _raw(_body("V5", "sora"))
-    _, facts, problems = check.check_responses([raw], FIXTURE, None, POSITIVE["V5"]["controller"])
+    _, facts, problems = check.check_responses([raw] * 2, FIXTURE, None, POSITIVE["V5"]["controller"])
     assert problems == [] and facts["controller"] == "multisig"
     # Members in any order commit to the same policy.
     shuffled = dict(POSITIVE["V5"]["controller"])
     shuffled["members"] = list(reversed(shuffled["members"]))
-    assert check.check_responses([raw], FIXTURE, None, shuffled)[2] == []
-    _, _, problems = check.check_responses([raw], FIXTURE, None, POSITIVE["V1"]["controller"])
+    assert check.check_responses([raw] * 2, FIXTURE, None, shuffled)[2] == []
+    _, _, problems = check.check_responses([raw] * 2, FIXTURE, None, POSITIVE["V1"]["controller"])
     assert problems == [
         "the literal is not the commitment of the expected controller (69 characters, expected 69)"
     ]
-    _, _, problems = check.check_responses([raw], FIXTURE, None, {"kind": "protocol"})
+    _, _, problems = check.check_responses([raw] * 2, FIXTURE, None, {"kind": "protocol"})
     assert problems == [
         "the expected controller is malformed: controller kind 'protocol' is neither single nor multisig"
     ]
@@ -226,19 +234,18 @@ def test_the_controller_check_recomputes_the_commitment():
 
 def test_malformed_responses_are_reported():
     repeated = b'{"literal":"a","literal":"b"}'
-    assert "duplicate" in check.check_responses([repeated], FIXTURE)[2][0]
-    assert check.check_responses([b"null"], FIXTURE)[2] == ["response 0 is not an object"]
+    assert "duplicate" in check.check_responses([repeated] * 2, FIXTURE)[2][0]
+    assert check.check_responses([b"null"] * 2, FIXTURE)[2] == ["response 0 is not an object"]
     # A string prefix alone cannot distinguish n6 from n65535.
     raw = _raw(_body("V3", "n65535", network_prefix=6))
-    assert check.check_responses([raw], FIXTURE)[2] == ["invalid I105 commitment for sentinel 'n6'"]
-    assert check.check_responses([], FIXTURE)[2] == ["no response was given"]
-    assert check.check_responses([b"\xff"], FIXTURE)[2][0].startswith("response 0 is not JSON")
+    assert check.check_responses([raw] * 2, FIXTURE)[2] == ["invalid I105 commitment for sentinel 'n6'"]
+    assert check.check_responses([b"\xff"] * 2, FIXTURE)[2][0].startswith("response 0 is not JSON")
     body = _body("V1", "sora")
     del body["svg"]
-    assert check.check_responses([_raw(body)], FIXTURE)[2] == ["response 0 lacks svg"]
+    assert check.check_responses([_raw(body)] * 2, FIXTURE)[2] == ["response 0 lacks svg"]
     broken = _body("V1", "sora")
     broken["svg"] = broken["svg"].replace("h1v1h-1z", "", 1)
-    assert check.check_responses([_raw(broken)], FIXTURE)[2][0].startswith(
+    assert check.check_responses([_raw(broken)] * 2, FIXTURE)[2][0].startswith(
         "the symbol does not decode: "
     )
 
@@ -260,6 +267,9 @@ def test_command_line_reports_success_and_failure(tmp_path, capsys):
     out = capsys.readouterr().out
     assert out.startswith("ok: 2 identical responses; 69 characters, 127 UTF-8 bytes; sentinel sora")
     assert "equals vector V4/sora" in out and "commitment of the expected single controller" in out
+
+    assert check.main(arguments[:2] + ["--case", "V4"]) == 1
+    assert "FAIL: two or more peers' responses are required, got 1" in capsys.readouterr().err
 
     assert check.main(arguments + ["--expect-sentinel", "n65535"]) == 1
     assert "not the expected 'n65535'" in capsys.readouterr().err

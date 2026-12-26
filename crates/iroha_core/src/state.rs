@@ -22,8 +22,7 @@ use crate::governance::parliament::{ParliamentDecisionModeV1, ParliamentReducerE
 use crate::governance::parliament_anonymous::AnonymousParliamentAttemptStateV1;
 /// Canonical parameter MV value with inseparable validated pipeline fee and limit policies.
 pub use crate::pipeline_gas_policy::{
-    LegacyGenesisPolicies, ParameterIngressError, ParameterRetentionError, RetainedStateParameters,
-    StateParameters, install_legacy_genesis_policies, legacy_genesis_policies,
+    ParameterIngressError, ParameterRetentionError, RetainedStateParameters, StateParameters,
 };
 use crate::private_settlement::{
     carrier::{PrivateSettlementCarrierBindingErrorV1, PrivateSettlementCarrierBindingV1},
@@ -61,7 +60,15 @@ use iroha_data_model::governance::{
         BallotScopeV1, ParliamentBallotBoardRecordV1, ParliamentCredentialRecordV1,
         RuntimeEnactmentReceiptV1,
     },
+    citizen_referendum::CitizenReferendumV1,
     types::AssignmentId,
+};
+use iroha_data_model::kaigi::{
+    KaigiId,
+    session::{
+        KaigiCallV1, KaigiDepositV1, KaigiRosterPageKeyV1, KaigiRosterPageV1, KaigiSeatKeyV1,
+        KaigiSeatV1,
+    },
 };
 #[cfg(test)]
 use iroha_data_model::nexus::AUTOSCALE_META_CREATED_HEIGHT;
@@ -345,6 +352,7 @@ mod account_key_refusal_tests;
 #[cfg(test)]
 mod acquisition_fixture_tests;
 mod axt_source_transfer;
+pub use axt_source_transfer::FinalizedAxtSourceTransferErrorV1;
 mod axt_spend_issuer;
 mod block_proofs;
 mod bounded_authority;
@@ -407,6 +415,7 @@ pub(crate) use output_capacity::{
     VerifiedExecutionOutput,
 };
 mod fastpq_governance_source;
+pub(crate) use fastpq_governance_source::validate_next_block_governance_lock;
 mod fastpq_quantity_archive;
 pub(crate) mod fastpq_quantity_capture;
 pub(crate) use fastpq_quantity_capture::{
@@ -421,6 +430,7 @@ mod fastpq_source_quota_tests;
 pub(crate) mod native_maintenance;
 mod prepared_transfer_transcript;
 pub use fastpq_source_inventory::FastpqSourceInventoryV1;
+pub(crate) use fastpq_source_inventory::RecorderTranscripts;
 mod lane_authority;
 mod native_execution_projection;
 mod native_lane_state;
@@ -478,6 +488,8 @@ use ivm::IVM;
 #[cfg(test)]
 use tiered::TieredSnapshotDiff;
 pub(crate) use tiered::TieredStateBackend;
+#[cfg(windows)]
+pub(crate) use tiered::is_tiered_snapshot_leaf;
 use tiered::{TieredKeyHandle, TieredSnapshotPayload};
 /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
 /// not the default ML-DSA, which would refuse every account these fixtures register.
@@ -1649,6 +1661,12 @@ macro_rules! with_world_overlay_fields {
             account_signing_keys,
             account_signing_key_reservations,
             private_swap_pools,
+            kaigi_calls,
+            kaigi_roster_pages,
+            kaigi_seats,
+            kaigi_deposits,
+            citizen_referenda,
+            citizen_referendum_proposers,
             sccp_risk,
             sccp_release_at,
             priced_settlement_bundles,
@@ -2116,6 +2134,10 @@ impl Default for WorldData {
 impl<'world, K: MvKey, V: MvValue> StorageField<'world, K, V> {
     // Keep the unchanged-pair probe in the aggregate. The first probe after
     // an edit still goes through the out-of-line MV checkpoint checks.
+    #[expect(
+        clippy::inline_always,
+        reason = "the unchanged-pair probe belongs in the aggregate"
+    )]
     #[inline(always)]
     fn world_transaction(&mut self) -> WorldMap<'_, 'world, K, V> {
         self.deferred_transaction()
@@ -2234,10 +2256,11 @@ macro_rules! build_world_transaction_from_fields {
             retail_fee_pending_transcripts: Vec::new(),
             retail_fee_exempt_payments: Vec::new(),
             external_event_sink: &mut fields.external_event_buf,
-            external_event_buf: Vec::new(),
+            external_event_buf: core::mem::take(&mut scratch.events.external),
             #[cfg(feature = "telemetry")]
             telemetry: $telemetry,
-            internal_event_buf: Vec::new(),
+            internal_event_buf: core::mem::take(&mut scratch.events.internal),
+            event_scratch: &mut scratch.events,
         })
     }};
 }
@@ -4617,7 +4640,7 @@ pub struct WorldData {
     pub(crate) kaigi_relay_registry: Storage<AccountId, DomainId>,
     /// Derived reverse index from raw Kaigi account references to typed metadata locations.
     #[norito(skip)]
-    pub(crate) kaigi_account_dependencies: Storage<AccountId, BTreeSet<(u8, DomainId, Name)>>,
+    pub(crate) kaigi_account_dependencies: Storage<(AccountId, (u8, DomainId, Name)), ()>,
     /// Registered accounts.
     pub(crate) accounts: Storage<AccountId, AccountValue>,
     /// Controller records (`specs/account_id_commitment.md` section 7.1): the
@@ -4805,6 +4828,19 @@ pub struct WorldData {
     /// Swap pools of priced private settlement: owner, immutable configuration, initial and
     /// current head (`iroha.private_swap.v1` addition, `specs/private_swap.md`).
     pub(crate) private_swap_pools: Storage<SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+    pub(crate) kaigi_calls: Storage<KaigiId, KaigiCallV1>,
+    /// Live seats of typed Kaigi calls, by page.
+    pub(crate) kaigi_roster_pages: Storage<KaigiRosterPageKeyV1, KaigiRosterPageV1>,
+    /// Participation sequence and admission decision of each Kaigi member.
+    pub(crate) kaigi_seats: Storage<KaigiSeatKeyV1, KaigiSeatV1>,
+    /// Deposits that Kaigi members made for metered service.
+    pub(crate) kaigi_deposits: Storage<KaigiSeatKeyV1, KaigiDepositV1>,
+    /// Citizen referenda: author, words and creation height (`iroha.governance.referenda.v1`
+    /// addition, `specs/governance_pipeline.md`).
+    pub(crate) citizen_referenda: Storage<String, CitizenReferendumV1>,
+    /// Latest citizen referendum of each proposer.
+    pub(crate) citizen_referendum_proposers: Storage<AccountId, String>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -5647,14 +5683,25 @@ pub struct WorldData {
     /// Included for formal correctness, although used only below the block level.
     external_event_buf: Cell<Vec<EventBox>>,
 }
-/// Reuse storage for private row replacements and transfer packing inside this executing block.
+/// Reuse storage for private row replacements, transfer packing and events inside this block.
 /// Neither the immutable World nor a captured or published block owns this workspace.
 #[derive(Default)]
 struct QuantityJournalScratch {
     balances: mv::storage::ValueScratch<AssetId, AssetValue>,
     definitions: mv::storage::ValueScratch<AssetDefinitionId, AssetDefinition>,
     transfer_digest: crate::fastpq::PoseidonDigestScratch,
+    events: TransactionEventScratch,
 }
+
+/// Only empty vectors return here. A discarded or unwinding child drops its own buffers.
+#[derive(Default)]
+struct TransactionEventScratch {
+    external: Vec<EventBox>,
+    internal: Vec<SharedDataEvent>,
+}
+
+// Cover a transfer, destination creation and fee events without retaining a large batch.
+const MAX_RETAINED_EVENT_CAPACITY: usize = 8;
 
 /// One World execution owner, including joint release of every field writer.
 pub struct WorldBlock<'world> {
@@ -5764,7 +5811,7 @@ pub struct WorldBlockFields<'world> {
     /// Derived reverse index from raw Kaigi account references to typed metadata locations.
     #[norito(skip)]
     pub(crate) kaigi_account_dependencies:
-        StorageField<'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
+        StorageField<'world, (AccountId, (u8, DomainId, Name)), ()>,
     /// Registered accounts.
     pub(crate) accounts: StorageField<'world, AccountId, AccountValue>,
     /// Controller records (`specs/account_id_commitment.md` section 7.1): the
@@ -5962,6 +6009,19 @@ pub struct WorldBlockFields<'world> {
         StorageField<'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: StorageField<'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+    pub(crate) kaigi_calls: StorageField<'world, KaigiId, KaigiCallV1>,
+    /// Live seats of typed Kaigi calls, by page.
+    pub(crate) kaigi_roster_pages: StorageField<'world, KaigiRosterPageKeyV1, KaigiRosterPageV1>,
+    /// Participation sequence and admission decision of each Kaigi member.
+    pub(crate) kaigi_seats: StorageField<'world, KaigiSeatKeyV1, KaigiSeatV1>,
+    /// Deposits that Kaigi members made for metered service.
+    pub(crate) kaigi_deposits: StorageField<'world, KaigiSeatKeyV1, KaigiDepositV1>,
+    /// Citizen referenda: author, words and creation height (`iroha.governance.referenda.v1`
+    /// addition, `specs/governance_pipeline.md`).
+    pub(crate) citizen_referenda: StorageField<'world, String, CitizenReferendumV1>,
+    /// Latest citizen referendum of each proposer.
+    pub(crate) citizen_referendum_proposers: StorageField<'world, AccountId, String>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: StorageField<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -7335,6 +7395,12 @@ impl WorldBlock<'_> {
             account_signing_keys,
             account_signing_key_reservations,
             private_swap_pools,
+            kaigi_calls,
+            kaigi_roster_pages,
+            kaigi_seats,
+            kaigi_deposits,
+            citizen_referenda,
+            citizen_referendum_proposers,
             sccp_risk,
             sccp_release_at,
             priced_settlement_bundles,
@@ -7736,7 +7802,7 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) kaigi_relay_registry: WorldMap<'block, 'world, AccountId, DomainId>,
     /// Derived reverse index from raw Kaigi account references to typed metadata locations.
     pub(crate) kaigi_account_dependencies:
-        WorldMap<'block, 'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
+        WorldMap<'block, 'world, (AccountId, (u8, DomainId, Name)), ()>,
     /// Registered accounts.
     pub(crate) accounts: WorldMap<'block, 'world, AccountId, AccountValue>,
     /// Controller records (`specs/account_id_commitment.md` section 7.1): the
@@ -7932,6 +7998,20 @@ pub struct WorldTransaction<'block, 'world> {
         WorldMap<'block, 'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: WorldMap<'block, 'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+    pub(crate) kaigi_calls: WorldMap<'block, 'world, KaigiId, KaigiCallV1>,
+    /// Live seats of typed Kaigi calls, by page.
+    pub(crate) kaigi_roster_pages:
+        WorldMap<'block, 'world, KaigiRosterPageKeyV1, KaigiRosterPageV1>,
+    /// Participation sequence and admission decision of each Kaigi member.
+    pub(crate) kaigi_seats: WorldMap<'block, 'world, KaigiSeatKeyV1, KaigiSeatV1>,
+    /// Deposits that Kaigi members made for metered service.
+    pub(crate) kaigi_deposits: WorldMap<'block, 'world, KaigiSeatKeyV1, KaigiDepositV1>,
+    /// Citizen referenda: author, words and creation height (`iroha.governance.referenda.v1`
+    /// addition, `specs/governance_pipeline.md`).
+    pub(crate) citizen_referenda: WorldMap<'block, 'world, String, CitizenReferendumV1>,
+    /// Latest citizen referendum of each proposer.
+    pub(crate) citizen_referendum_proposers: WorldMap<'block, 'world, AccountId, String>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: WorldMap<'block, 'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -8872,6 +8952,8 @@ pub struct WorldTransaction<'block, 'world> {
     /// Data events buffered during a single execution step
     /// -- either the initial step (transaction or time trigger) or a subsequent step (data trigger).
     pub(crate) internal_event_buf: Vec<SharedDataEvent>,
+    /// Block-local destination for empty event backing after successful application.
+    event_scratch: &'block mut TransactionEventScratch,
 }
 /// Test-seeding handle that keeps governance-lock expiry buckets synchronized.
 pub struct GovernanceLocksMutForTesting<'transaction, 'block, 'world> {
@@ -10237,7 +10319,7 @@ pub struct WorldView<'world> {
     pub(crate) kaigi_relay_registry: StorageView<'world, AccountId, DomainId>,
     /// Derived reverse index from raw Kaigi account references to typed metadata locations.
     pub(crate) kaigi_account_dependencies:
-        StorageView<'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
+        StorageView<'world, (AccountId, (u8, DomainId, Name)), ()>,
     /// Registered accounts.
     pub(crate) accounts: StorageView<'world, AccountId, AccountValue>,
     /// Controller records (`specs/account_id_commitment.md` section 7.1): the
@@ -10406,6 +10488,19 @@ pub struct WorldView<'world> {
         StorageView<'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: StorageView<'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+    pub(crate) kaigi_calls: StorageView<'world, KaigiId, KaigiCallV1>,
+    /// Live seats of typed Kaigi calls, by page.
+    pub(crate) kaigi_roster_pages: StorageView<'world, KaigiRosterPageKeyV1, KaigiRosterPageV1>,
+    /// Participation sequence and admission decision of each Kaigi member.
+    pub(crate) kaigi_seats: StorageView<'world, KaigiSeatKeyV1, KaigiSeatV1>,
+    /// Deposits that Kaigi members made for metered service.
+    pub(crate) kaigi_deposits: StorageView<'world, KaigiSeatKeyV1, KaigiDepositV1>,
+    /// Citizen referenda: author, words and creation height (`iroha.governance.referenda.v1`
+    /// addition, `specs/governance_pipeline.md`).
+    pub(crate) citizen_referenda: StorageView<'world, String, CitizenReferendumV1>,
+    /// Latest citizen referendum of each proposer.
+    pub(crate) citizen_referendum_proposers: StorageView<'world, AccountId, String>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: StorageView<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -11186,13 +11281,6 @@ pub struct WorldView<'world> {
     )]
     pub(crate) parliament_attempt_counts: CellView<'world, ParliamentAttemptCountsV1>,
     /// Derived distinct-attempt reference counts for each Parliament member account.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retains read guards for the complete World snapshot"
-        )
-    )]
     pub(crate) parliament_member_reference_counts:
         StorageView<'world, AccountId, ParliamentMemberReferenceCountsV1>,
     /// Active hidden-ballot phase windows eligible for compact casting snapshots.
@@ -11206,10 +11294,6 @@ pub struct WorldView<'world> {
     pub(crate) parliament_required_beacon_pulse_slots:
         StorageView<'world, (BeaconSessionId, u64), BTreeSet<GovernanceAttemptId>>,
     /// Certified governance attempts keyed by their exact enactment height.
-    #[expect(
-        dead_code,
-        reason = "retains read guards for the complete World snapshot"
-    )]
     pub(crate) parliament_certified_enactments:
         StorageView<'world, u64, BTreeSet<GovernanceAttemptId>>,
     /// Exact attempt contributors grouped by TLE key session and opening deadline.
@@ -12494,6 +12578,20 @@ pub struct GovernanceReferendumRecord {
     pub plain_result: iroha_data_model::governance::conviction::PlainVotingResultV1,
 }
 impl GovernanceReferendumRecord {
+    /// Whether the referendum is closed in a block at `height`: it is closed now, or
+    /// `apply_block_start_world_transitions` closes it before that block's transactions.
+    #[must_use]
+    pub fn is_closed_at(&self, height: u64) -> bool {
+        match (self.status, self.mode) {
+            (GovernanceReferendumStatus::Closed, _) => true,
+            (_, GovernanceReferendumMode::Plain) => self.h_end < height,
+            (GovernanceReferendumStatus::Open, GovernanceReferendumMode::Zk) => {
+                self.h_end.checked_add(1) == Some(height)
+            }
+            (GovernanceReferendumStatus::Proposed, GovernanceReferendumMode::Zk) => false,
+        }
+    }
+
     /// Validate the mode/context pairing without deriving any policy from current configuration.
     ///
     /// # Errors
@@ -12697,6 +12795,20 @@ pub struct GovernanceLockCustody {
     pub bond_escrow_account: iroha_data_model::account::AccountId,
     /// Account receiving any slashed balance.
     pub slash_receiver_account: iroha_data_model::account::AccountId,
+}
+impl GovernanceLockCustody {
+    /// The custody of every public ballot under a referendum's frozen policy.
+    #[must_use]
+    pub fn of_plain_ballots(
+        policy: &iroha_data_model::governance::conviction::PlainConvictionPolicyV1,
+    ) -> Self {
+        Self {
+            escrowed: true,
+            asset_definition_id: policy.asset_definition_id.clone(),
+            bond_escrow_account: policy.bond_escrow_account.clone(),
+            slash_receiver_account: policy.slash_receiver_account.clone(),
+        }
+    }
 }
 /// Lock record for governance voting (plain mode)
 #[derive(norito::NoritoSchema)]
@@ -15825,6 +15937,27 @@ pub(crate) struct DeferredGovernanceBallotPenaltyV1 {
     pub(crate) ballot_rejection_reason: String,
 }
 
+/// The referendum or election that a ballot names, or `None` for every other instruction.
+///
+/// This is the one list of the ballots that a transaction can sign. Whoever handles a signed
+/// ballot reads its selector here, so that no kind of ballot is a fault to one of them.
+pub(crate) fn governance_ballot_selector(
+    instruction: &iroha_data_model::isi::InstructionBox,
+) -> Option<&String> {
+    use iroha_data_model::isi::governance::{CastPlainBallot, CastZkBallot, UpdatePlainConviction};
+
+    let instruction = instruction.as_any();
+    if let Some(cast) = instruction.downcast_ref::<CastPlainBallot>() {
+        Some(&cast.referendum_id)
+    } else if let Some(update) = instruction.downcast_ref::<UpdatePlainConviction>() {
+        Some(&update.referendum_id)
+    } else {
+        instruction
+            .downcast_ref::<CastZkBallot>()
+            .map(|cast| &cast.election_id)
+    }
+}
+
 /// Return the exact standalone direct governance ballot carried by an executable.
 ///
 /// A ballot cast or conviction update may be represented by an instruction-list
@@ -15836,20 +15969,9 @@ pub(crate) fn standalone_governance_ballot_instruction_v1(
 ) -> core::result::Result<Option<iroha_data_model::isi::InstructionBox>, &'static str> {
     use iroha_data_model::transaction::{Executable, executable::ExecutableBatchItem};
 
-    fn is_ballot(instruction: &iroha_data_model::isi::InstructionBox) -> bool {
-        instruction
-            .as_any()
-            .downcast_ref::<iroha_data_model::isi::governance::CastPlainBallot>()
-            .is_some()
-            || instruction
-                .as_any()
-                .downcast_ref::<iroha_data_model::isi::governance::UpdatePlainConviction>()
-                .is_some()
-            || instruction
-                .as_any()
-                .downcast_ref::<iroha_data_model::isi::governance::CastZkBallot>()
-                .is_some()
-    }
+    let is_ballot = |instruction: &iroha_data_model::isi::InstructionBox| {
+        governance_ballot_selector(instruction).is_some()
+    };
 
     match executable {
         Executable::Instructions(instructions) => {
@@ -23018,7 +23140,7 @@ macro_rules! world_ro_accessors {
             storage kaigi_relay_registry: AccountId => DomainId;
             /// Raw Kaigi account reference to typed metadata locations index (read-only).
             storage kaigi_account_dependencies:
-                AccountId => BTreeSet<(u8, DomainId, Name)>;
+                (AccountId, (u8, DomainId, Name)) => ();
             /// Endorsement committees (read-only).
             storage domain_committees: String => DomainCommittee;
             /// Per-domain endorsement policies (read-only).
@@ -23195,6 +23317,18 @@ macro_rules! world_ro_accessors {
             storage account_signing_key_reservations: AccountId => AccountSigningKeyReservationV1;
             /// Swap pools of priced private settlement.
             storage private_swap_pools: SwapPoolIdV1 => SwapPoolRecordV1;
+            /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+            storage kaigi_calls: KaigiId => KaigiCallV1;
+            /// Live seats of typed Kaigi calls, by page.
+            storage kaigi_roster_pages: KaigiRosterPageKeyV1 => KaigiRosterPageV1;
+            /// Participation sequence and admission decision of each Kaigi member.
+            storage kaigi_seats: KaigiSeatKeyV1 => KaigiSeatV1;
+            /// Deposits that Kaigi members made for metered service.
+            storage kaigi_deposits: KaigiSeatKeyV1 => KaigiDepositV1;
+            /// Citizen referenda: author, words and creation height.
+            storage citizen_referenda: String => CitizenReferendumV1;
+            /// Latest citizen referendum of each proposer.
+            storage citizen_referendum_proposers: AccountId => String;
             /// SCCP per-revision exposure accounting.
             storage sccp_risk: u64 => iroha_data_model::sccp::risk::SccpRiskV1;
             /// Liability-clock release time for each registered burn.
@@ -25329,8 +25463,10 @@ impl WorldTransaction<'_, '_> {
                 .parameters
                 .try_retain_authoring(|parameter| {
                     !is_consensus_owned_custom_parameter(parameter.id())
-                        && !(parameter.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
-                            && crate::runtime::lifecycle_activation::private_swap_founded(self))
+                        && !crate::runtime::lifecycle_activation::owns_global_foundation(
+                            self,
+                            parameter.id(),
+                        )
                         && !(self.runtime_child_admin_state.get().is_some()
                             && parameter.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id())
                         && !crate::runtime::committed_policy::consensus_owned(
@@ -25609,8 +25745,7 @@ impl WorldTransaction<'_, '_> {
         let selection = self.runtime_selection.get();
         let owned = |id| {
             is_consensus_owned_custom_parameter(id)
-                || (id.name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
-                    && crate::runtime::lifecycle_activation::private_swap_founded(self))
+                || crate::runtime::lifecycle_activation::owns_global_foundation(self, id)
                 || (self.runtime_child_admin_state.get().is_some()
                     && id == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id())
                 || crate::runtime::committed_policy::consensus_owned(selection, id)
@@ -27216,6 +27351,12 @@ impl WorldTransaction<'_, '_> {
             account_signing_keys: _,
             account_signing_key_reservations: _,
             private_swap_pools: _,
+            kaigi_calls: _,
+            kaigi_roster_pages: _,
+            kaigi_seats: _,
+            kaigi_deposits: _,
+            citizen_referenda: _,
+            citizen_referendum_proposers: _,
             sccp_risk: _,
             sccp_release_at: _,
             priced_settlement_bundles: _,
@@ -27448,6 +27589,7 @@ impl WorldTransaction<'_, '_> {
             consensus_evidence: _,
             external_event_sink: _,
             external_event_buf: _,
+            event_scratch: _,
             merge_hint_roots: _,
             merge_global_state_root: _,
             sccp_parameters: _,
@@ -27708,6 +27850,12 @@ impl WorldTransaction<'_, '_> {
         self.account_signing_keys.apply();
         self.account_signing_key_reservations.apply();
         self.private_swap_pools.apply();
+        self.kaigi_calls.apply();
+        self.kaigi_roster_pages.apply();
+        self.kaigi_seats.apply();
+        self.kaigi_deposits.apply();
+        self.citizen_referenda.apply();
+        self.citizen_referendum_proposers.apply();
         self.sccp_risk.apply();
         self.sccp_release_at.apply();
         self.priced_settlement_bundles.apply();
@@ -27853,6 +28001,16 @@ impl WorldTransaction<'_, '_> {
         self.consensus_schedule.apply();
         self.state_accumulator.apply();
         self.parameters.apply();
+        // The append moved every external event to the block. Only reuse the
+        // internal vector if trigger dispatch already consumed all its events.
+        if self.external_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY {
+            self.event_scratch.external = self.external_event_buf;
+        }
+        if self.internal_event_buf.is_empty()
+            && self.internal_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY
+        {
+            self.event_scratch.internal = self.internal_event_buf;
+        }
     }
     /// Get `Domain` with an ability to modify it.
     ///
@@ -27873,6 +28031,18 @@ impl WorldTransaction<'_, '_> {
         self.accounts
             .get_mut(id)
             .ok_or_else(|| FindError::Account(id.clone()))
+    }
+    /// Update the primary label and its materialized routing scope together.
+    /// Binding an alias alone must preserve the universal fallback of an
+    /// unlabeled account. Promoting it to primary changes that fallback.
+    pub(crate) fn set_account_primary_label(
+        &mut self,
+        id: &AccountId,
+        label: Option<AccountAlias>,
+    ) -> Result<(), FindError> {
+        self.account_mut(id)?.set_label(label);
+        self.refresh_account_scope_directory_entry(id);
+        Ok(())
     }
     /// Write `controller` to the controller record of `id`
     /// (`specs/account_id_commitment.md` section 7.1). A record is never
@@ -28903,6 +29073,36 @@ impl State {
     /// The shared handle does not create another Kura instance or publication authority.
     pub(crate) fn kura_handle(&self) -> Arc<Kura> {
         Arc::clone(&self.kura)
+    }
+    /// Match an active service route from a single published generation.
+    ///
+    /// Host routing only needs the deployment and revision tables. Pin both
+    /// before inspecting either so a rollout cannot mix two generations. The
+    /// predicate runs only after a stable capture, once per candidate at most.
+    pub fn any_active_soracloud_route(
+        &self,
+        matches: impl Fn(&iroha_data_model::soracloud::SoraRouteTargetV1) -> bool,
+    ) -> bool {
+        let (deployments, revisions) = loop {
+            let before = self.state_view_generation();
+            if before.is_multiple_of(2) {
+                let deployments = self.world.soracloud_service_deployments.view();
+                let revisions = self.world.soracloud_service_revisions.view();
+                if is_stable_state_view_generation(before, self.state_view_generation()) {
+                    break (deployments, revisions);
+                }
+            }
+            std::thread::yield_now();
+        };
+        deployments.iter().any(|(service_id, deployment)| {
+            revisions
+                .get(&(
+                    service_id.to_string(),
+                    deployment.current_service_version.clone(),
+                ))
+                .and_then(|bundle| bundle.service.route.as_ref())
+                .is_some_and(&matches)
+        })
     }
     /// Install or clear the node-local Soracloud runtime handle.
     pub fn set_soracloud_runtime(
@@ -30061,6 +30261,7 @@ impl State {
                 return Err("native game session belongs to another network".into());
             }
         }
+        self.validate_kaigi_custody()?;
         self.validate_private_swap_network_binding()?;
         self.validate_musubi_pin_outbox_high_waters()?;
         let leases = self.world.vpn_leases.view();
@@ -30093,6 +30294,7 @@ impl State {
         // time-dependent route checks even on the emergency restore path.
         let kaigi_retained_timestamp_ceiling = self.latest_block_creation_time_ms_fast();
         self.rebuild_kaigi_dependency_layers(kaigi_retained_timestamp_ceiling)?;
+        self.validate_kaigi_custody()?;
         self.validate_private_swap_network_binding()?;
         if emergency_fast {
             iroha_logger::warn!(
@@ -30126,6 +30328,14 @@ impl State {
         }
         drop(leases);
         self.rebuild_snapshot_root_indexes().map_err(Into::into)
+    }
+
+    /// Refuse restored Kaigi calls of another network and deposits that custody does not cover.
+    fn validate_kaigi_custody(&self) -> core::result::Result<(), String> {
+        crate::smartcontracts::isi::kaigi::settlement::validate_restored_kaigi_custody(
+            &self.world.view(),
+            &self.network_id,
+        )
     }
 
     /// Refuse restored swap pools and priced bundles of another network.
@@ -30801,9 +31011,6 @@ impl State {
                     iroha_config::parameters::actual::ParliamentTimedOvn::default(),
                 parliament_tle_key_lifecycle:
                     iroha_config::parameters::actual::ParliamentTleKeyLifecycle::default(),
-                parliament_tle_partial_release_signer_provider_handle: None,
-                parliament_tle_partial_release_signer_provider_revision: None,
-                parliament_tle_partial_release_signer_provider_policy_digest: None,
                 rules_committee_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
                 agenda_council_size:
@@ -40547,13 +40754,12 @@ fn compute_execution_policy_digest_v1(
             settlement,
             nexus_policy_digest,
             compute_zk_consensus_policy_hash(zk),
-            nexus.legacy_genesis.as_ref().map(|legacy| &legacy.crypto),
         ),
     )
 }
 include!("state/diagnostic_state_generation.rs");
 impl State {
-    /// Compute the canonical V1 identity of all process-local policy that can affect execution.
+    /// Compute the canonical V1 digest of the effective execution policy.
     ///
     /// The identity is suitable for peer admission and comparison with an authenticated recovery
     /// context. Operational cache, worker, transport, telemetry, and filesystem settings are
@@ -42303,7 +42509,7 @@ impl<'state> StateBlock<'state> {
         allow(dead_code, reason = "TODO: wire native state publication")
     )]
     /// Stage fixture metadata without publishing State or granting finality.
-    /// Production callers use [`Self::apply_without_execution_with_sumeragi_commit`].
+    /// Production callers use `Self::apply_without_execution_with_sumeragi_commit`.
     #[cfg(any(test, feature = "iroha-core-tests"))]
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_pass_by_value)]
@@ -42837,6 +43043,25 @@ mod state_view_lock_tests {
         thread,
         time::Duration,
     };
+    #[test]
+    fn soracloud_route_lookup_skips_unrelated_header_writer() {
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        thread::scope(|scope| {
+            state.with_held_header_for_reader_test(|_| {
+                let (tx, rx) = mpsc::channel();
+                let state = &state;
+                scope.spawn(move || {
+                    let found = state.any_active_soracloud_route(|_| panic!("no deployments"));
+                    let _ = tx.send(found);
+                });
+                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+            });
+        });
+    }
     #[test]
     fn state_view_waits_for_active_view_generation() {
         let kura = Kura::blank_kura_for_testing();
@@ -46203,6 +46428,21 @@ impl StateTransaction<'_, '_> {
             ));
         }
         self.pending_axt_envelopes.push(record);
+        Ok(())
+    }
+    /// Stage an invocation's completions as a unit. Preserve the earlier
+    /// invocations in this transaction if a later envelope fails admission.
+    pub(crate) fn record_axt_envelopes(
+        &mut self,
+        records: impl IntoIterator<Item = AxtEnvelopeRecord>,
+    ) -> Result<(), Error> {
+        let start = self.pending_axt_envelopes.len();
+        for record in records {
+            if let Err(error) = self.record_axt_envelope(record) {
+                self.pending_axt_envelopes.truncate(start);
+                return Err(error);
+            }
+        }
         Ok(())
     }
     /// Stage one correlated native independent-batch leg outcome for block persistence.

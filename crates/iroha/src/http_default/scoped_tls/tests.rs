@@ -45,6 +45,8 @@ async fn both_paths_refuse_to_leave_the_selected_origin() {
     let root = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let origin = Url::parse("https://localhost:8443/").unwrap();
     let transport = https_transport_with_root(&origin, root.cert.der()).unwrap();
+    let isolated = transport.isolated_ballot_transport().unwrap();
+    assert!(!Arc::ptr_eq(&transport, &isolated));
     let mut direct = request(origin.clone());
     direct.direct_loopback = true;
     let mut host = request(origin);
@@ -61,6 +63,7 @@ async fn both_paths_refuse_to_leave_the_selected_origin() {
         let url = Url::parse(url).unwrap();
         for error in [
             transport.send_blocking(request(url.clone())).unwrap_err(),
+            isolated.send_blocking(request(url.clone())).unwrap_err(),
             transport.send(request(url)).await.unwrap_err(),
         ] {
             assert!(
@@ -113,7 +116,7 @@ fn private_issuer_and_subject_are_checked_on_both_paths() {
         let transport = https_transport_with_root(&origin, anchor.der()).unwrap();
         let server = thread::spawn(move || {
             let config = Arc::new(config);
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let socket =
                     super::super::tests::accept_within(&listener, Duration::from_secs(15)).unwrap();
                 let session = rustls::ServerConnection::new(config.clone()).unwrap();
@@ -131,6 +134,10 @@ fn private_issuer_and_subject_are_checked_on_both_paths() {
         let url = origin.join("status").unwrap();
         for response in [
             transport.send_blocking(request(url.clone())),
+            transport
+                .isolated_ballot_transport()
+                .unwrap()
+                .send_blocking(request(url.clone())),
             runtime.block_on(transport.send(request(url))),
         ] {
             if allowed {

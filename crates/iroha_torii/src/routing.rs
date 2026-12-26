@@ -22,8 +22,14 @@ mod contract_return_attempt;
 #[cfg(feature = "app_api")]
 pub mod explorer_transaction_proof;
 #[cfg(feature = "app_api")]
+mod kaigi_session_views;
+#[cfg(feature = "app_api")]
 mod public_lane_rewards;
+#[cfg(feature = "app_api")]
+use iroha_data_model::kaigi::session::{KaigiDepositV1, KaigiTariffV1};
 use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
+#[cfg(feature = "app_api")]
+use kaigi_session_views::{KaigiCallFacts, KaigiSignalRoster, StoredKaigiCall};
 #[cfg(feature = "app_api")]
 use public_lane_rewards::collect_pending_public_lane_rewards;
 
@@ -1746,8 +1752,15 @@ pub struct KaigiCallViewDto {
     /// Optional relay manifest snapshot.
     #[norito(skip_serializing_if = "Option::is_none")]
     pub relay_manifest: Option<IrohaJson>,
-    /// Current roster Merkle root in hex form.
+    /// Root in hex form that the next host proof binds: the roster's Merkle root or, for a typed
+    /// call, its instance.
     pub roster_root_hex: String,
+    /// Typed calls only: the run of the call in hex form, which deposits and vouchers name.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub instance_hex: Option<String>,
+    /// Typed calls only: what a member agrees to pay, once the host has set it.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub tariff: Option<KaigiTariffV1>,
     /// Number of visible participants currently attached to the call.
     #[norito(skip_serializing_if = "Option::is_none")]
     pub participant_count: Option<u32>,
@@ -1805,8 +1818,15 @@ pub struct KaigiCallParticipationDto {
     /// Private calls only: the stored host or live participant commitment in hex.
     #[norito(skip_serializing_if = "Option::is_none")]
     pub active_commitment_hex: Option<String>,
-    /// Current roster Merkle root in hex form.
+    /// Root in hex form that the next host proof binds: the roster's Merkle root or, for a typed
+    /// call, its instance.
     pub roster_root_hex: String,
+    /// Typed calls only: the run of the call in hex form, which deposits and vouchers name.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub instance_hex: Option<String>,
+    /// Typed calls only: the caller's own open deposit. A voucher names its serial number.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub deposit: Option<KaigiDepositV1>,
     /// Number of usage segments recorded so far.
     pub segments_recorded: u32,
 }
@@ -2203,18 +2223,6 @@ fn kaigi_ledger_time_ms(view: &impl StateReadOnly) -> Result<u64, Error> {
         conversion_error("no authenticated committed ledger time anchors Kaigi reads".to_owned())
     })
 }
-fn kaigi_status_at(
-    record: &iroha_data_model::kaigi::KaigiRecord,
-    ledger_ms: u64,
-) -> &'static str {
-    if record.status == iroha_data_model::kaigi::KaigiStatus::Active
-        && ledger_ms >= record.expires_at_ms()
-    {
-        "expired"
-    } else {
-        kaigi_status_label(record.status)
-    }
-}
 fn load_kaigi_record_from_world(
     world: &impl WorldReadOnly,
     call_id: &KaigiId,
@@ -2314,12 +2322,14 @@ fn kaigi_call_view_from_record(
             .as_ref()
             .map(|manifest| IrohaJson::from(json_value(manifest))),
         roster_root_hex: hex::encode(<[u8; 32]>::from(record.roster_root)),
+        instance_hex: None,
+        tariff: None,
         participant_count: reveal_authorities
             .then(|| u32::try_from(record.participants.len()).unwrap_or(u32::MAX)),
         commitment_count: u32::try_from(record.roster_commitments.len()).unwrap_or(u32::MAX),
         nullifier_count: u32::try_from(record.nullifier_log.len()).unwrap_or(u32::MAX),
         usage_commitment_count: u32::try_from(record.usage_commitments.len()).unwrap_or(u32::MAX),
-        status: kaigi_status_at(record, ledger_ms).to_owned(),
+        status: KaigiCallFacts::from(record).status_at(ledger_ms).to_owned(),
         expires_at_ms: record.expires_at_ms(),
         created_at_ms: record.created_at_ms,
         ended_at_ms: record.ended_at_ms,
@@ -2445,19 +2455,9 @@ fn resolve_kaigi_signal_active_lineage(
 /// Retained departure sequences have no signal rights. The caller validates the
 /// complete ownership map against the roster before selecting these identities.
 fn kaigi_signal_roster_accounts(
-    record: &iroha_data_model::kaigi::KaigiRecord,
+    roster: &dyn KaigiSignalRoster,
 ) -> impl Iterator<Item = &AccountId> {
-    let transparent = record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent;
-    core::iter::once(&record.host)
-        .chain(record.participants.iter().filter(move |_| transparent))
-        .chain(
-            record
-                .private_participation
-                .entries()
-                .iter()
-                .filter(move |entry| !transparent && entry.active_commitment().is_some())
-                .map(|entry| entry.original_account()),
-        )
+    roster.signers().into_iter()
 }
 #[cfg(test)]
 fn kaigi_signal_allowed_active_lineages(
@@ -2576,7 +2576,7 @@ fn resolve_kaigi_signal_active_lineages_batch(
 }
 
 fn kaigi_signal_allowed_active_lineages_from_batch(
-    record: &iroha_data_model::kaigi::KaigiRecord,
+    record: &dyn KaigiSignalRoster,
     resolved: &BTreeMap<AccountId, Option<AccountId>>,
 ) -> BTreeSet<AccountId> {
     kaigi_signal_roster_accounts(record)
@@ -2586,17 +2586,13 @@ fn kaigi_signal_allowed_active_lineages_from_batch(
 
 fn kaigi_signal_authority_is_allowed_from_batch(
     authority: &AccountId,
-    record: &iroha_data_model::kaigi::KaigiRecord,
+    record: &dyn KaigiSignalRoster,
     resolved: &BTreeMap<AccountId, Option<AccountId>>,
     allowed_active_lineages: &BTreeSet<AccountId>,
 ) -> bool {
     // A private signal must be signed by the exact active endpoint of a roster
     // owner. Mapping a retired signer forward would revive its old signals.
-    let requires_active_signer = record.privacy_mode
-        == iroha_data_model::kaigi::KaigiPrivacyMode::ZkRosterV1
-        || authority == &record.host
-        || record.has_participant(authority);
-    if requires_active_signer {
+    if record.is_private() || record.holds(authority) {
         return allowed_active_lineages.contains(authority);
     }
     resolved
@@ -2604,15 +2600,11 @@ fn kaigi_signal_authority_is_allowed_from_batch(
         .and_then(Clone::clone)
         .is_some_and(|active| allowed_active_lineages.contains(&active))
 }
-fn kaigi_signal_carrier_is_within_call_lifecycle(
-    record: &iroha_data_model::kaigi::KaigiRecord,
+fn kaigi_signal_carrier_is_within_call_lifecycle<'a>(
+    call: impl Into<KaigiCallFacts<'a>>,
     carrier_timestamp_ms: u64,
 ) -> bool {
-    carrier_timestamp_ms >= record.created_at_ms
-        && carrier_timestamp_ms < record.expires_at_ms()
-        && record
-            .ended_at_ms
-            .is_none_or(|ended_at_ms| carrier_timestamp_ms <= ended_at_ms)
+    call.into().was_open_at(carrier_timestamp_ms)
 }
 fn kaigi_signal_metadata_from_transaction(
     tx: &iroha_data_model::query::CommittedTransaction,
@@ -19865,6 +19857,105 @@ fn single_multisig_execute_trigger_intent(
     IrohaJson::try_new(Value::Object(payload)).ok()
 }
 
+/// The only fee-bearing transfer shape projected for review is one payment
+/// followed by its exact canonical assessment. The executor still rechecks
+/// freshness, the fee policy and account state at execution.
+fn multisig_assessed_transfer_intent(
+    account: &AccountId,
+    proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
+) -> Option<IrohaJson> {
+    use iroha_data_model::{
+        prelude as dm,
+        validation_fee::{RetailFeePaymentLegV1, RetailFeeQuoteRequestV1},
+    };
+
+    let [payment, marker] = proposal.instructions.as_slice() else {
+        return None;
+    };
+    let dm::TransferBox::Asset(transfer) = payment.as_any().downcast_ref::<dm::TransferBox>()?
+    else {
+        return None;
+    };
+    let holding = transfer.source();
+    if holding.account() != account || transfer.destination() == account {
+        return None;
+    }
+    let log = marker.as_any().downcast_ref::<dm::Log>()?;
+    let assessment = iroha_core::retail_fee::decode_assessment_marker(log).ok()??;
+    if &assessment.account_id != account || assessment.qualifying_payments != 1 {
+        return None;
+    }
+    let minor =
+        iroha_data_model::fastpq::normalized_numeric_to_u64(transfer.object().as_numeric(), 2)?;
+    if minor == 0 {
+        return None;
+    }
+    let request = RetailFeeQuoteRequestV1 {
+        account_id: account.clone(),
+        asset_definition_id: holding.definition().clone(),
+        transfers: vec![RetailFeePaymentLegV1 {
+            destination_account_id: transfer.destination().clone(),
+            amount_minor_units: minor,
+        }],
+    };
+    if request.intent_hash().ok()? != assessment.intent_hash {
+        return None;
+    }
+    IrohaJson::try_new(norito::json!({
+        "kind": "TRANSFER",
+        "asset_id": (holding.definition().to_string()),
+        "asset_holding_id": (holding.canonical_literal()),
+        "amount": (transfer.object().to_string()),
+        "from_account_id": (account.to_string()),
+        "to_account_id": (transfer.destination().to_string()),
+        "validation_fee_assessment": {
+            "account_id": (account.to_string()),
+            "retail_enrolled": (assessment.retail_enrolled),
+            "billing_month_start_ms": (assessment.billing_month_start_ms),
+            "policy_revision": (assessment.policy_revision),
+            "payments_used_before": (assessment.payments_used_before),
+            "qualifying_payments": (assessment.qualifying_payments),
+            "fee_minor": (assessment.fee_minor),
+            "state_commitment": (hex::encode_upper(assessment.state_commitment)),
+            "intent_hash": (hex::encode_upper(assessment.intent_hash)),
+            "expires_at_ms": (assessment.expires_at_ms),
+        },
+    }))
+    .ok()
+}
+
+/// Project the complete burn and its trace together. Keep the trace opaque to
+/// Torii and preserve the balance scope. The native instructions remain the
+/// authority for approval, including every byte of the trace. The enclosing
+/// proposal identifies the approving multisig. A permitted burn can instead
+/// debit a separate redemption holding, whose owner must remain visible.
+fn multisig_traced_burn_intent(
+    proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
+) -> Option<IrohaJson> {
+    use iroha_data_model::prelude as dm;
+
+    let [burn, trace] = proposal.instructions.as_slice() else {
+        return None;
+    };
+    let dm::BurnBox::Asset(burn) = burn.as_any().downcast_ref::<dm::BurnBox>()? else {
+        return None;
+    };
+    let holding = burn.destination();
+    let log = trace.as_any().downcast_ref::<dm::Log>()?;
+    if log.level != dm::Level::TRACE {
+        return None;
+    }
+    IrohaJson::try_new(norito::json!({
+        "kind": "BURN",
+        "asset_id": (holding.definition().to_string()),
+        "asset_holding_id": (holding.canonical_literal()),
+        "amount": (burn.object().to_string()),
+        "from_account_id": (holding.account().to_string()),
+        "trace_message": (log.msg.as_str()),
+    }))
+    .ok()
+}
+
 fn multisig_proposal_operation_type<W: iroha_core::state::WorldReadOnly>(
     world: &W,
     multisig_account_id: &iroha_data_model::account::AccountId,
@@ -19875,6 +19966,9 @@ fn multisig_proposal_operation_type<W: iroha_core::state::WorldReadOnly>(
         strict_multisig_contract_call_intent_with_world(world, multisig_account_id, proposal)
     {
         return intent.operation_type;
+    }
+    if multisig_traced_burn_intent(proposal).is_some() {
+        return "BURN";
     }
     let Some(first_instruction) = proposal.instructions.first() else {
         return "ONCHAIN_MULTISIG";
@@ -19930,6 +20024,8 @@ fn multisig_proposal_intent<W: iroha_core::state::WorldReadOnly>(
     if let Some(intent) = multisig_cancellation_intent(world, multisig_account_id, proposal) { return Some(intent); }
     strict_multisig_contract_call_intent_with_world(world, multisig_account_id, proposal)
         .map(|intent| intent.intent)
+        .or_else(|| multisig_assessed_transfer_intent(multisig_account_id, proposal))
+        .or_else(|| multisig_traced_burn_intent(proposal))
         .or_else(|| single_multisig_execute_trigger_intent(proposal))
         .or_else(|| {
             proposal.instructions.first().and_then(|instruction| {
@@ -22811,6 +22907,156 @@ None,
         assert!(multisig_proposal_intent(&world_view, &destination, &proposal).is_none());
         proposal.instructions.clear();
         assert!(multisig_proposal_intent(&world_view, &destination, &proposal).is_none());
+    }
+    #[test]
+    fn assessed_transfer_intent_binds_the_entire_payment_and_marker() {
+        use iroha_data_model::validation_fee::{
+            RetailFeeAssessmentV1, RetailFeePaymentLegV1, RetailFeeQuoteRequestV1,
+        };
+
+        let source = checked_multisig_selector_account_id(0x77, "transfer authority");
+        let destination = checked_multisig_selector_account_id(0x78, "payment recipient");
+        let definition = test_asset_definition_id();
+        let holding = dm::AssetId::new(definition.clone(), source.clone());
+        let request = RetailFeeQuoteRequestV1 {
+            account_id: source.clone(),
+            asset_definition_id: definition.clone(),
+            transfers: vec![RetailFeePaymentLegV1 {
+                destination_account_id: destination.clone(),
+                amount_minor_units: 2500,
+            }],
+        };
+        let assessment = RetailFeeAssessmentV1 {
+            account_id: source.clone(),
+            retail_enrolled: false,
+            billing_month_start_ms: 100,
+            policy_revision: u64::MAX,
+            payments_used_before: 3,
+            qualifying_payments: 1,
+            fee_minor: 27,
+            state_commitment: [0xAB; 32],
+            intent_hash: request.intent_hash().unwrap(),
+            expires_at_ms: 2000,
+        };
+        let pay = |amount: u32| -> dm::InstructionBox {
+            dm::Transfer::asset_quantity(holding.clone(), amount, destination.clone()).into()
+        };
+        let marker = |a: &RetailFeeAssessmentV1, level| -> dm::InstructionBox {
+            let bytes = norito::encode_canonical(a).unwrap();
+            let prefix = iroha_core::retail_fee::ASSESSMENT_MARKER_PREFIX;
+            dm::Log::new(level, format!("{prefix}{}", hex::encode(bytes))).into()
+        };
+        let log = marker(&assessment, dm::Level::TRACE);
+        let mut proposal =
+            occurrence_fixture_value(vec![pay(25), log.clone()], 100, 200, BTreeSet::new());
+        let world = World::default();
+        let view = world.view();
+        let intent = multisig_proposal_intent(&view, &source, &proposal)
+            .unwrap()
+            .try_into_any_norito::<norito::json::Value>()
+            .unwrap();
+        assert_eq!(
+            intent,
+            norito::json!({
+                "kind": "TRANSFER",
+                "asset_id": (definition.to_string()),
+                "asset_holding_id": (holding.canonical_literal()),
+                "amount": "25",
+                "from_account_id": (source.to_string()),
+                "to_account_id": (destination.to_string()),
+                "validation_fee_assessment": {
+                    "account_id": (source.to_string()),
+                    "retail_enrolled": false,
+                    "billing_month_start_ms": 100,
+                    "policy_revision": (u64::MAX),
+                    "payments_used_before": 3,
+                    "qualifying_payments": 1,
+                    "fee_minor": 27,
+                    "state_commitment": ("AB".repeat(32)),
+                    "intent_hash": (hex::encode_upper(assessment.intent_hash)),
+                    "expires_at_ms": 2000,
+                },
+            })
+        );
+        assert!(multisig_proposal_intent(&view, &destination, &proposal).is_none());
+        let mut foreign = assessment.clone();
+        foreign.account_id = destination.clone();
+        let mut wrong_count = assessment.clone();
+        wrong_count.qualifying_payments = 2;
+        for instructions in [
+            vec![pay(24), log.clone()],
+            vec![pay(25), marker(&foreign, dm::Level::TRACE)],
+            vec![pay(25), marker(&wrong_count, dm::Level::TRACE)],
+            vec![pay(25), marker(&assessment, dm::Level::INFO)],
+            vec![
+                pay(25),
+                dm::Log::new(dm::Level::TRACE, "unrelated".to_owned()).into(),
+            ],
+            vec![pay(25), log.clone(), log.clone()],
+            vec![log, pay(25)],
+        ] {
+            proposal.instructions = instructions;
+            assert!(multisig_proposal_intent(&view, &source, &proposal).is_none());
+        }
+    }
+
+    #[test]
+    fn traced_burn_intent_preserves_exact_holding_owner_and_trace() {
+        use iroha_data_model::asset::AssetBalanceScope;
+        use iroha_model_base::topology::DataSpaceId;
+
+        let account = checked_multisig_selector_account_id(0x79, "burn authority");
+        let intake = checked_multisig_selector_account_id(0x78, "redemption intake");
+        let definition = test_asset_definition_id();
+        let holding = dm::AssetId::with_scope(
+            definition.clone(),
+            intake.clone(),
+            AssetBalanceScope::Dataspace(DataSpaceId::new(7)),
+        );
+        let burn: dm::InstructionBox = dm::Burn::asset_quantity(25_u32, holding).into();
+        let text = "incoming:v1:abc  ";
+        let trace: dm::InstructionBox = dm::Log::new(dm::Level::TRACE, text.to_owned()).into();
+        let info: dm::InstructionBox = dm::Log::new(dm::Level::INFO, text.to_owned()).into();
+        let mut proposal = occurrence_fixture_value(
+            vec![burn.clone(), trace.clone()],
+            100,
+            200,
+            BTreeSet::new(),
+        );
+        let world = World::default();
+        let view = world.view();
+        assert_eq!(multisig_proposal_operation_type(&view, &account, &proposal), "BURN");
+        let intent = multisig_proposal_intent(&view, &account, &proposal)
+            .expect("complete burn and trace")
+            .try_into_any_norito::<norito::json::Value>()
+            .expect("JSON intent");
+        assert_eq!(intent, norito::json!({
+            "kind": "BURN",
+            "asset_id": (definition.to_string()),
+            "asset_holding_id": (format!("{definition}#{intake}#dataspace:7")),
+            "amount": "25",
+            "from_account_id": (intake.to_string()),
+            "trace_message": (text),
+        }));
+        // The same native holding is projected under its own authority too.
+        let own = multisig_proposal_intent(&view, &intake, &proposal)
+            .expect("self burn")
+            .try_into_any_norito::<norito::json::Value>()
+            .expect("JSON intent");
+        assert_eq!(own, intent);
+        for instructions in [
+            vec![burn.clone()],
+            vec![burn.clone(), info],
+            vec![trace.clone(), burn.clone()],
+            vec![burn, trace.clone(), trace],
+        ] {
+            proposal.instructions = instructions;
+            assert_eq!(
+                multisig_proposal_operation_type(&view, &account, &proposal),
+                "ONCHAIN_MULTISIG"
+            );
+            assert!(multisig_proposal_intent(&view, &account, &proposal).is_none());
+        }
     }
     #[test]
     fn terminal_execution_candidate_is_bounded_exact_and_never_ambiguous() {
@@ -43336,9 +43582,9 @@ pub async fn handle_v1_kaigi_call(
     call_id: KaigiId,
 ) -> Result<AxResponse, Error> {
     let snapshot = state.view();
-    let record = load_kaigi_record_from_world(snapshot.world(), &call_id)?;
+    let call = StoredKaigiCall::load(snapshot.world(), &call_id)?;
     let ledger_ms = kaigi_ledger_time_ms(&snapshot)?;
-    Ok(JsonBody(kaigi_call_view_from_record(&record, ledger_ms)).into_response())
+    Ok(JsonBody(call.call_view(ledger_ms)).into_response())
 }
 /// GET `/v1/kaigi/calls/{call_id}/participation` — the signed caller's own standing.
 ///
@@ -43351,52 +43597,38 @@ pub async fn handle_v1_kaigi_call_participation(
     account: AccountId,
 ) -> Result<AxResponse, Error> {
     let snapshot = state.view();
-    let record = load_kaigi_record_from_world(snapshot.world(), &call_id)?;
+    let call = StoredKaigiCall::load(snapshot.world(), &call_id)?;
     let ledger_ms = kaigi_ledger_time_ms(&snapshot)?;
-    let view = iroha_core::smartcontracts::isi::kaigi::kaigi_participation_view_v1(
-        snapshot.world(), &record, &account,
-    )
-    .map_err(|error| {
-        Error::Query(iroha_data_model::ValidationFail::InternalError(
-            error.to_string(),
-        ))
-    })?;
-    let admission_granted = kaigi_status_at(&record, ledger_ms) == "active"
-        && iroha_core::smartcontracts::isi::kaigi::kaigi_admission_permits_join_v1(
-            snapshot.world(), &record, &account, &view,
-        )
-        .map_err(|error| {
-            Error::Query(iroha_data_model::ValidationFail::InternalError(error.to_string()))
-        })?;
-    Ok(JsonBody(kaigi_call_participation_from_view(
-        &record, &view, ledger_ms, admission_granted,
-    )).into_response())
+    Ok(JsonBody(call.participation(snapshot.world(), &account, ledger_ms)?).into_response())
 }
-fn kaigi_call_participation_from_view(
-    record: &iroha_data_model::kaigi::KaigiRecord,
+fn kaigi_call_participation_from_view<'a>(
+    call: impl Into<KaigiCallFacts<'a>>,
     view: &iroha_core::smartcontracts::isi::kaigi::KaigiParticipationViewV1,
     ledger_ms: u64,
     admission_granted: bool,
 ) -> KaigiCallParticipationDto {
-    let status = kaigi_status_at(record, ledger_ms);
+    let call = call.into();
+    let status = call.status_at(ledger_ms);
     let associated = view.is_host || view.sequence.is_some_and(|sequence| sequence > 1) || view.active;
     KaigiCallParticipationDto {
-        call_id: record.id.to_string(),
-        privacy_mode: kaigi_privacy_mode_label(record.privacy_mode).to_owned(),
+        call_id: call.id.to_string(),
+        privacy_mode: kaigi_privacy_mode_label(call.privacy_mode).to_owned(),
         status: status.to_owned(),
-        expires_at_ms: record.expires_at_ms(),
+        expires_at_ms: call.expires_at_ms,
         is_host: view.is_host,
         active: view.active && status == "active",
         admission_granted: admission_granted && status == "active" && !view.active && !view.is_host,
         original_account_id: crate::account_literal::display_literal(&view.original_account),
-        host_account_id: associated.then(|| crate::account_literal::display_literal(&record.host)),
+        host_account_id: associated.then(|| crate::account_literal::display_literal(call.host)),
         sequence: view.sequence,
         active_commitment_hex: view
             .active_commitment
             .filter(|_| status == "active")
             .map(|commitment| hex::encode(commitment.to_le_bytes())),
-        roster_root_hex: hex::encode(<[u8; 32]>::from(record.roster_root)),
-        segments_recorded: record.segments_recorded,
+        roster_root_hex: hex::encode(<[u8; 32]>::from(call.roster_root)),
+        instance_hex: call.instance.map(|run| hex::encode(<[u8; 32]>::from(run))),
+        deposit: None,
+        segments_recorded: call.segments_recorded,
     }
 }
 /// GET `/v1/kaigi/calls/{call_id}/signals` — list committed signal metadata for a call.
@@ -43408,10 +43640,10 @@ pub async fn handle_v1_kaigi_call_signals(
     crate::NoritoQuery(params): crate::NoritoQuery<KaigiCallSignalsParams>,
 ) -> Result<AxResponse, Error> {
     let view = state.view();
-    let record = load_kaigi_record_from_world(view.world(), &call_id)?;
+    let call = StoredKaigiCall::load(view.world(), &call_id)?;
+    let roster = call.roster()?;
     let observation_time_ms = kaigi_ledger_time_ms(&view)?;
-    let reveal_authorities =
-        record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent;
+    let reveal_authorities = !roster.is_private();
     let after_timestamp_ms = params.after_timestamp_ms;
     let cursor = params
         .cursor
@@ -43459,13 +43691,8 @@ pub async fn handle_v1_kaigi_call_signals(
         )
         .map_err(|error| Error::Query(iroha_data_model::ValidationFail::QueryFailed(error)))?;
 
-    // Charge every inspected subject, including private owners who have left.
-    let participant_work = u64::try_from(if reveal_authorities {
-        record.participants.len()
-    } else {
-        record.private_participation.entries().len()
-    })
-    .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))?;
+    let participant_work = u64::try_from(roster.inspected())
+        .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))?;
     let candidate_work = u64::try_from(candidate_page.candidates().len())
         .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))?;
     1_u64
@@ -43477,7 +43704,7 @@ pub async fn handle_v1_kaigi_call_signals(
                 iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
             ))
         })?;
-    let mut lineage_accounts = kaigi_signal_roster_accounts(&record)
+    let mut lineage_accounts = kaigi_signal_roster_accounts(&*roster)
         .cloned()
         .collect::<BTreeSet<_>>();
     lineage_accounts.extend(
@@ -43495,7 +43722,7 @@ pub async fn handle_v1_kaigi_call_signals(
     )
     .map_err(|error| Error::Query(iroha_data_model::ValidationFail::QueryFailed(error)))?;
     let allowed_active_lineages =
-        kaigi_signal_allowed_active_lineages_from_batch(&record, &resolved_lineages);
+        kaigi_signal_allowed_active_lineages_from_batch(&*roster, &resolved_lineages);
 
     let call_literal = call_id.to_string();
     let mut items = Vec::new();
@@ -43509,7 +43736,7 @@ pub async fn handle_v1_kaigi_call_signals(
         examined = examined.saturating_add(1);
         last_examined = Some(candidate.position());
         let carrier_timestamp_ms = candidate.carrier_timestamp_ms();
-        if !kaigi_signal_carrier_is_within_call_lifecycle(&record, carrier_timestamp_ms) {
+        if !kaigi_signal_carrier_is_within_call_lifecycle(call.facts(), carrier_timestamp_ms) {
             continue;
         }
         let Some(signal_json) =
@@ -43530,7 +43757,7 @@ pub async fn handle_v1_kaigi_call_signals(
         if !kaigi_signal_matches_call_query(&signal, &call_literal, after_timestamp_ms)
             || !kaigi_signal_authority_is_allowed_from_batch(
                 candidate.authority(),
-                &record,
+                &*roster,
                 &resolved_lineages,
                 &allowed_active_lineages,
             )
@@ -46092,6 +46319,7 @@ mod hot_path_load_profile_tests {
     const QUERY_SAMPLES: usize = 2_048;
     const TX_WARMUP_SAMPLES: usize = 32;
     const TX_SAMPLES: usize = 1_024;
+    const TX_TTL: Duration = Duration::from_secs(60);
     const LIMITER_WARMUP_SAMPLES: usize = 128;
     const LIMITER_WORKERS: usize = 16;
     const LIMITER_OPS_PER_WORKER: usize = 1_024;
@@ -46116,10 +46344,27 @@ mod hot_path_load_profile_tests {
         )
         .sign(key_pair)
     }
-    fn hot_profile_admission() -> Arc<SignedQueryAdmission> {
+    fn hot_profile_state(authority: &AccountId) -> Arc<State> {
+        // Both singular queries require a registered account. Transaction ingress
+        // also needs an authored signing policy and an explicit routing root.
+        let mut world = World::with([], [Account::new(authority.clone()).build(authority)], []);
+        crate::test_utils::author_ready_fixture_crypto_policy(&mut world);
+        crate::test_utils::bind_fixture_root(
+            &mut world,
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        );
+        Arc::new(State::new_with_chain_and_network_id_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+            "torii-hot-profile".parse().expect("profile chain name"),
+            crate::signed_query_test_network_id(),
+        ))
+    }
+    fn hot_profile_admission(state: &State) -> Arc<SignedQueryAdmission> {
         Arc::new(
             SignedQueryAdmission::new(
-                crate::signed_query_test_network_id(),
+                *state.network_id_ref(),
                 Duration::from_secs(1),
                 Duration::from_secs(120),
                 NonZeroUsize::new(16_384).expect("nonzero hot-profile replay capacity"),
@@ -46151,19 +46396,21 @@ mod hot_path_load_profile_tests {
             iroha_crypto::Algorithm::Ed25519,
             "derive hot-path query profile fixture key",
         );
-        let verify_admission = hot_profile_admission();
+        let query_state = hot_profile_state(&AccountId::new(key_pair.public_key().clone()));
+        let verify_admission = hot_profile_admission(&query_state);
         for _ in 0..VERIFY_WARMUP_SAMPLES {
             let signed_query = signed_find_abi_version(&key_pair);
             let verified = verify_signed_query_request(signed_query, verify_admission.as_ref())
                 .expect("query verifies");
             std::hint::black_box(verified);
         }
-        let signed_queries = (0..VERIFY_SAMPLES)
-            .map(|_| signed_find_abi_version(&key_pair))
-            .collect::<Vec<_>>();
+        // Sign immediately before each sample so earlier requests cannot expire
+        // while building a batch. Wall time includes request preparation, whereas
+        // each latency measures only verification or handler work.
         let mut verify_samples = Vec::with_capacity(VERIFY_SAMPLES);
         let wall_start = Instant::now();
-        for signed_query in signed_queries {
+        for _ in 0..VERIFY_SAMPLES {
+            let signed_query = signed_find_abi_version(&key_pair);
             let start = Instant::now();
             let verified = verify_signed_query_request(signed_query, verify_admission.as_ref())
                 .expect("query verifies");
@@ -46177,14 +46424,9 @@ mod hot_path_load_profile_tests {
             1,
             wall_start.elapsed(),
         );
-        let query_store = LiveQueryStore::start_test();
-        let query_state = Arc::new(State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            query_store.clone(),
-        ));
+        let query_store = query_state.query_handle.clone();
         let query_telemetry = direct_metrics_telemetry();
-        let query_admission = hot_profile_admission();
+        let query_admission = hot_profile_admission(&query_state);
         for _ in 0..QUERY_WARMUP_SAMPLES {
             let response = handle_queries_with_opts(
                 query_store.clone(),
@@ -46199,12 +46441,10 @@ mod hot_path_load_profile_tests {
             .expect("warmup query should complete");
             std::hint::black_box(response);
         }
-        let signed_queries = (0..QUERY_SAMPLES)
-            .map(|_| signed_find_abi_version(&key_pair))
-            .collect::<Vec<_>>();
         let mut query_samples = Vec::with_capacity(QUERY_SAMPLES);
         let wall_start = Instant::now();
-        for signed_query in signed_queries {
+        for _ in 0..QUERY_SAMPLES {
+            let signed_query = signed_find_abi_version(&key_pair);
             let start = Instant::now();
             let response = handle_queries_with_opts(
                 query_store.clone(),
@@ -46241,12 +46481,10 @@ mod hot_path_load_profile_tests {
             .expect("parameter warmup query should complete");
             std::hint::black_box(response);
         }
-        let signed_queries = (0..QUERY_SAMPLES)
-            .map(|_| signed_find_parameters(&key_pair))
-            .collect::<Vec<_>>();
         let mut parameter_query_samples = Vec::with_capacity(QUERY_SAMPLES);
         let wall_start = Instant::now();
-        for signed_query in signed_queries {
+        for _ in 0..QUERY_SAMPLES {
+            let signed_query = signed_find_parameters(&key_pair);
             let start = Instant::now();
             let response = handle_queries_with_opts(
                 query_store.clone(),
@@ -46269,18 +46507,13 @@ mod hot_path_load_profile_tests {
             1,
             wall_start.elapsed(),
         );
-        let tx_state = Arc::new(State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
         let tx_capacity = (TX_SAMPLES + TX_WARMUP_SAMPLES) * 2;
         let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(tx_capacity).0;
         let queue_cfg = iroha_config::parameters::actual::Queue {
             capacity: NonZeroUsize::new(tx_capacity).expect("non-zero queue capacity"),
             capacity_per_user: NonZeroUsize::new(tx_capacity)
                 .expect("non-zero user queue capacity"),
-            transaction_time_to_live: Duration::from_secs(60),
+            transaction_time_to_live: TX_TTL,
             ..Default::default()
         };
         let tx_queue = Arc::new(Queue::from_config(queue_cfg, events));
@@ -46290,16 +46523,20 @@ mod hot_path_load_profile_tests {
             "derive hot-path transaction profile fixture key",
         );
         let tx_authority = AccountId::new(tx_key_pair.public_key().clone());
+        let tx_state = hot_profile_state(&tx_authority);
         let tx_telemetry = direct_metrics_telemetry();
-        for index in 0..TX_WARMUP_SAMPLES {
-            let instruction = Log::new(Level::INFO, format!("torii-load-profile-warmup-{index}"));
-            let tx = TransactionBuilder::new(
+        let sign_log = |message: String| {
+            let mut builder = TransactionBuilder::new(
                 *tx_state.network_id_ref(),
                 tx_authority.clone(),
                 iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
             )
-            .with_instructions([InstructionBox::from(instruction)])
-            .sign(tx_key_pair.private_key());
+            .with_instructions([InstructionBox::from(Log::new(Level::INFO, message))]);
+            builder.set_ttl(TX_TTL);
+            builder.sign(tx_key_pair.private_key())
+        };
+        for index in 0..TX_WARMUP_SAMPLES {
+            let tx = sign_log(format!("torii-load-profile-warmup-{index}"));
             let decision = handle_transaction_with_metrics(
                 Arc::clone(&tx_queue),
                 Arc::clone(&tx_state),
@@ -46311,21 +46548,10 @@ mod hot_path_load_profile_tests {
             .expect("warmup transaction should be admitted");
             std::hint::black_box(decision);
         }
-        let transactions = (0..TX_SAMPLES)
-            .map(|index| {
-                let instruction = Log::new(Level::INFO, format!("torii-load-profile-{index}"));
-                TransactionBuilder::new(
-                    *tx_state.network_id_ref(),
-                    tx_authority.clone(),
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([InstructionBox::from(instruction)])
-                .sign(tx_key_pair.private_key())
-            })
-            .collect::<Vec<_>>();
         let mut tx_samples = Vec::with_capacity(TX_SAMPLES);
         let wall_start = Instant::now();
-        for tx in transactions {
+        for index in 0..TX_SAMPLES {
+            let tx = sign_log(format!("torii-load-profile-{index}"));
             let start = Instant::now();
             let decision = handle_transaction_with_metrics(
                 Arc::clone(&tx_queue),
@@ -52012,10 +52238,10 @@ vec![
         assert_eq!(fixture, expected);
     }
 
-    routing_test! { sync print_prepared_transaction_signature_fixture
-        if std::env::var_os("IROHA_PRINT_PREPARED_TRANSACTION_SIGNATURE_FIXTURE").is_none() {
-            return;
-        }
+    /// Prints the JSON that `prepared_transaction_signature_fixture_is_current` checks.
+    #[test]
+    #[ignore = "prints the prepared-transaction signature fixture for regeneration"]
+    fn print_prepared_transaction_signature_fixture() {
         println!(
             "{}",
             norito::json::to_string_pretty(&build_fixture())
@@ -56355,12 +56581,15 @@ fn explorer_blocks_walk_start(
 /// before the row could be read.
 enum ExplorerFeedRow {
     Row(crate::explorer_history::HistoryBlockRow),
-    BudgetSpent(Error),
+    /// The refusal, and the row that names the block without reading it. The row is absent
+    /// when the refusal is transient, so another attempt can read the block.
+    BudgetSpent(Error, Option<crate::explorer_history::HistoryBlockRow>),
 }
 
 /// Read one block-feed row. A summary cached by an earlier read serves it
-/// without a body read; a cold read fills the cache. A spent (not permanently
-/// exceeded) read budget is reported so the walk can end its page early.
+/// without a body read; a cold read fills the cache. A spent read budget is
+/// reported so the walk can end its page early. A block that is itself larger than
+/// the read's owner is listed by its committed identity, with unknown time and counts.
 fn explorer_feed_block_row(
     state: &CoreState,
     height: NonZeroUsize,
@@ -56383,8 +56612,13 @@ fn explorer_feed_block_row(
         let block = state.read_canonical_history_block(height, &owner.canonical_history_budget())?;
         // An append or source change during decoding disables retention for
         // this read; only equal before/after source images can warm the cache.
-        if let Some(token) = source_token
-            && state.canonical_history_summary_source_token(height)? == Some(token) {
+        let unchanged = match state.canonical_history_summary_source_token(height) {
+            Ok(token) => token == source_token,
+            // The row is read already. Without room to check its source again it stays uncached.
+            Err(ExecutionAttemptError::Deferred(_)) => false,
+            Err(error) => return Err(error),
+        };
+        if let Some(token) = source_token && unchanged {
                 let summary = summaries.insert(crate::explorer_history::ExplorerBlockSummary::from_block(
                     &block, visibility, token,
                 ));
@@ -56399,12 +56633,20 @@ fn explorer_feed_block_row(
         Err(ExecutionAttemptError::Rejected(QueryExecutionFail::CanonicalHistory(
             CanonicalHistoryError::BodyUnavailable { .. },
         ))) => explorer_hash_only_block_row(state, height_u64).map(ExplorerFeedRow::Row),
-        Err(ExecutionAttemptError::Deferred(deferred))
-            if crate::canonical_history::permanent_refusal(&deferred).is_none() =>
-        {
-            Ok(ExplorerFeedRow::BudgetSpent(crate::canonical_history::query_attempt_error(
+        Err(ExecutionAttemptError::Deferred(deferred)) => {
+            let too_large_alone = crate::canonical_history::permanent_refusal(&deferred).is_some();
+            // Mark this owner first: an admitted request is served again with a larger one,
+            // so only the node's largest owner answers with an unread row.
+            let error = crate::canonical_history::single_block_error(
                 ExecutionAttemptError::Deferred(deferred),
-            )))
+            );
+            if too_large_alone {
+                return explorer_hash_only_block_row(state, height_u64).map(ExplorerFeedRow::Row);
+            }
+            let unread = matches!(error, Error::HistoryReadExceedsBudget { .. })
+                .then(|| explorer_hash_only_block_row(state, height_u64))
+                .transpose()?;
+            Ok(ExplorerFeedRow::BudgetSpent(error, unread))
         }
         Err(error) => Err(crate::canonical_history::query_attempt_error(error)),
     }
@@ -56413,7 +56655,9 @@ fn explorer_feed_block_row(
 /// Walk the block feed newest first from `start` down to `lowest`, filling
 /// `items` up to `limit` rows within the scan cap. A spent read budget ends a
 /// page that already holds rows; the returned continuation then names the
-/// unread height, so the next page resumes exactly there.
+/// unread height, so the next page resumes exactly there. A page's first block
+/// had the whole budget: if that cannot read it, the page lists it unread and
+/// goes on below it, because no later request could pass it either.
 fn walk_block_feed(
     start: Option<crate::explorer::ExplorerHistoryPosition>,
     (limit, lowest): (usize, u64),
@@ -56434,8 +56678,9 @@ fn walk_block_feed(
             .ok_or_else(|| conversion_error("block height must be at least 1".into()))?;
         match read(nonzero_height)? {
             ExplorerFeedRow::Row(row) => items.push(row),
-            ExplorerFeedRow::BudgetSpent(_) if !items.is_empty() => break,
-            ExplorerFeedRow::BudgetSpent(error) => return Err(error),
+            ExplorerFeedRow::BudgetSpent(..) if !items.is_empty() => break,
+            ExplorerFeedRow::BudgetSpent(_, Some(unread)) => items.push(unread),
+            ExplorerFeedRow::BudgetSpent(error, None) => return Err(error),
         }
         scanned = scanned.saturating_add(1);
         next_position = position
@@ -56469,14 +56714,29 @@ pub fn handle_v1_explorer_blocks_sync(
             )
         })?;
         let mut items = owner.selected(scope.limit)?;
-        let response_reserve = owner.block_feed_output_reserve()?;
-        let source = owner.source_allocation_context(response_reserve)?;
-        let next_position = source.with(|| owner.scope(|| walk_block_feed(
+        // The first row may spend everything a one-row page does not need for its own
+        // output, so a block larger than a full page's source share is a one-row page
+        // with a continuation.
+        let first = owner.source_allocation_context(owner.block_feed_first_row_reserve()?)?;
+        let mut next_position = first.with(|| owner.scope(|| walk_block_feed(
             explorer_blocks_walk_start(scope.resume, scope.snapshot_height, heights),
-            (scope.limit, heights.0),
+            (1, heights.0),
             &mut items,
             |height| explorer_feed_block_row(state.as_ref(), height, visibility, summaries),
         )))?;
+        // The remaining rows leave the complete output reserve of a full page. When the
+        // first row already spent into it, the owner is marked and the page ends here.
+        if items.len() < scope.limit
+            && next_position.is_some()
+            && let Ok(source) = owner.source_allocation_context(owner.block_feed_output_reserve()?)
+        {
+            next_position = source.with(|| owner.scope(|| walk_block_feed(
+                next_position,
+                (scope.limit, heights.0),
+                &mut items,
+                |height| explorer_feed_block_row(state.as_ref(), height, visibility, summaries),
+            )))?;
+        }
         let pagination_meta = owner.scope(|| explorer_history_meta(
             collection,
             pagination,
@@ -56772,7 +57032,7 @@ routing_test! { sync explorer_block_walk_ends_a_page_early_when_the_read_budget_
             height, hash, None,
         )))
     };
-    let spent = || Ok(ExplorerFeedRow::BudgetSpent(explorer_not_found()));
+    let spent = || Ok(ExplorerFeedRow::BudgetSpent(explorer_not_found(), None));
     let heights = |items: &[crate::explorer_history::HistoryBlockRow]| {
         items.iter().map(|item| item.height).collect::<Vec<u64>>()
     };
@@ -56789,6 +57049,14 @@ routing_test! { sync explorer_block_walk_ends_a_page_early_when_the_read_budget_
     // A budget spent before any row is the request's failure, never an empty page.
     let mut items = Vec::new();
     assert!(walk_block_feed(at(100), (30, 1), &mut items, |_| spent()).is_err());
+    // A first block that the whole budget cannot read is listed unread; a later one ends the page.
+    let next = walk_block_feed(at(100), (30, 1), &mut items, |height| {
+        let Ok(ExplorerFeedRow::Row(unread)) = row(height) else { unreachable!("fixture row") };
+        Ok(ExplorerFeedRow::BudgetSpent(explorer_not_found(), Some(unread)))
+    })
+    .expect("a page passes its first block");
+    assert_eq!((items.len(), next), (1, at(99)));
+    items.clear();
 
     // Otherwise a page stops at its limit, at the range's bottom, or at genesis.
     let mut items = Vec::new();
@@ -59789,6 +60057,104 @@ mod explorer_body_read_tests {
             )))
         ));
     }
+
+    #[tokio::test]
+    async fn a_block_beyond_the_whole_owner_is_listed_unread_and_refused_for_good_alone() {
+        use crate::history_producer::HistoryProducerOwner;
+        use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        chain.commit(Vec::new());
+        let state = Arc::clone(chain.state());
+        let height = NonZeroUsize::new(2).unwrap();
+        let visibility = DataspaceReadVisibility::all_for_tests();
+        // Room for the source check and half of the block.
+        let measured = HistoryProducerOwner::for_test();
+        let spent = || {
+            usize::try_from(measured.allocation_context().consumed_allocated_bytes()).unwrap()
+        };
+        measured.scope(|| state.canonical_history_summary_source_token(height)).unwrap();
+        let check = spent();
+        measured
+            .scope(|| {
+                state.read_canonical_history_block(height, &measured.canonical_history_budget())
+            })
+            .unwrap();
+        let source = check + (spent() - check) / 2;
+        let owner_with_room_for = |bytes: fn(&HistoryProducerOwner) -> usize| {
+            let reservation = crate::QueryFanoutMemoryReservation::from_admitted_fanout(
+                Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap(),
+                crate::QueryFanoutMemoryEnvelope::for_body_admission(48_000_000).unwrap(),
+                7,
+            )
+            .unwrap();
+            let owner = HistoryProducerOwner::from_reservation(&reservation).unwrap();
+            let burn = owner.allocation_limit_for_test() - bytes(&owner) - source;
+            owner.scope(|| norito::core::reserve_decode_allocation(burn)).unwrap();
+            (reservation, owner)
+        };
+
+        // The listing names the block, says that its time and counts are unknown, and goes on.
+        let (reservation, owner) = owner_with_room_for(|owner| {
+            owner.block_feed_first_row_reserve().unwrap()
+                + std::alloc::Layout::array::<crate::explorer_history::HistoryBlockRow>(1)
+                    .unwrap()
+                    .size()
+        });
+        let page = owner
+            .physical_scope(|| {
+                handle_v1_explorer_blocks_sync(
+                    &state,
+                    &MaybeTelemetry::disabled(),
+                    &visibility,
+                    &crate::explorer::ExplorerCursorQuery { cursor: None, limit: 1 },
+                    (
+                        EXPLORER_BLOCK_HEIGHTS_ALL,
+                        &crate::explorer_history::ExplorerBlockSummaryCache::new(16),
+                    ),
+                )
+            })
+            .expect("a page passes its first block");
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(reservation.owner_limit_refused(), "a larger owner is tried first");
+        let bytes = axum::body::to_bytes(page.into_body(), usize::MAX).await.unwrap();
+        let page: Value = norito::json::from_slice(&bytes).unwrap();
+        let row = &page["items"][0];
+        assert_eq!(row["height"].as_u64(), Some(2));
+        assert_eq!(
+            row["hash"],
+            norito::json::to_value(&state.committed_block_hash_at_height(2).unwrap()).unwrap()
+        );
+        // The wire form of an unknown time is the empty string.
+        assert_eq!(row["created_at"].as_str(), Some(""));
+        assert!(row["transactions_hash"].is_null());
+        assert!(page["pagination"]["next_cursor"].as_str().is_some());
+
+        // The block's own route answers with the typed 413, not with a retryable 429.
+        let (reservation, owner) = owner_with_room_for(|_| 0);
+        let error = owner
+            .physical_scope(|| {
+                handle_v1_explorer_block_detail_sync(
+                    &state,
+                    &MaybeTelemetry::disabled(),
+                    &visibility,
+                    "2",
+                )
+            })
+            .expect_err("half of the block's bytes cannot read it");
+        assert!(reservation.owner_limit_refused(), "a larger owner is tried first");
+        let Error::HistoryReadExceedsBudget { resource, required, limit } = &error else {
+            panic!("the refusal is typed: {error:?}");
+        };
+        let envelope =
+            crate::canonical_history::history_read_budget_envelope(resource, *required, *limit);
+        assert_eq!(envelope.code, "history_read_exceeds_request_budget");
+        assert!(envelope.message.ends_with("retrying the same request cannot succeed."));
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!response.headers().contains_key(axum::http::header::RETRY_AFTER));
+    }
 }
 enum ExplorerBlockIdentifier {
     Height(NonZeroUsize),
@@ -59807,11 +60173,12 @@ fn explorer_history_block_row(
         Err(ExecutionAttemptError::Rejected(QueryExecutionFail::CanonicalHistory(CanonicalHistoryError::BodyUnavailable { .. }))) => {
             explorer_hash_only_block_row(state, height.get() as u64)
         }
-        Err(error) => Err(crate::canonical_history::query_attempt_error(error)),
+        Err(error) => Err(crate::canonical_history::single_block_error(error)),
     }
 }
-/// Report only the committed journal's identity for a block whose body is unavailable;
-/// its time and counts stay unknown, never zero activity.
+/// Report only the committed journal's identity for a block whose body is unavailable, or
+/// too large for a listing to read. An absent time says that the counts are unknown, never
+/// zero activity. The block's own route names the reason: such a row again, or the typed 413.
 fn explorer_hash_only_block_row(
     state: &CoreState,
     height: u64,
@@ -60020,18 +60387,64 @@ routing_test! { sync asset_definition_filter_candidate_ids_extracts_safe_exact_c
     assert!(asset_definition_filter_candidate_ids(Some(&unsafe_or)).is_none());
 }
 app_api_items! {
+pub(super) fn public_lane_not_found() -> Error {
+    Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+        iroha_data_model::query::error::QueryExecutionFail::NotFound,
+    ))
+}
+
+/// Resolve a public selector without mixing visibility and routing generations.
+pub(super) fn public_lane_route(
+    view: &iroha_core::state::StateView<'_>,
+    lane_id: LaneId,
+) -> Result<RoutingDecision> {
+    let nexus = view.nexus();
+    let lane = nexus
+        .lane_catalog
+        .lanes()
+        .iter()
+        .find(|lane| lane.id == lane_id)
+        .filter(|lane| lane.visibility == iroha_data_model::nexus::LaneVisibility::Public)
+        .ok_or_else(public_lane_not_found)?;
+    iroha_core::queue::resolve_routing_decision(
+        RoutingDecision::new(lane_id, lane.dataspace_id),
+        &nexus.lane_catalog,
+        &nexus.dataspace_catalog,
+    )
+    .map_err(|_| public_lane_not_found())
+}
+
+/// The receiving peer must authorize the route in the same view that supplies the rows.
+fn public_lane_read_view(
+    state: &CoreState,
+    route: RoutingDecision,
+) -> Result<iroha_core::state::StateView<'_>> {
+    let view = state.view();
+    if public_lane_route(&view, route.lane_id)? != route {
+        return Err(public_lane_not_found());
+    }
+    Ok(view)
+}
+
 #[iroha_futures::telemetry_future]
 pub async fn handle_v1_nexus_public_lane_validators(
     state: Arc<CoreState>,
-    lane_id: LaneId,
+    route: RoutingDecision,
     _params: PublicLaneValidatorsQueryParams,
     telemetry: MaybeTelemetry,
 ) -> Result<impl IntoResponse> {
     record_account_literal_selection(&telemetry, ENDPOINT_NEXUS_PUBLIC_LANE_VALIDATORS);
-    if !state.is_lane_active_for_authority(lane_id) {
-        return lane_items_response(lane_id, Vec::new());
+    let lane_id = route.lane_id;
+    let view = public_lane_read_view(&state, route)?;
+    let incarnation = view
+        .lane_incarnations
+        .get(&lane_id)
+        .copied()
+        .ok_or_else(public_lane_not_found)?;
+    if !view.is_lane_active_for_authority(lane_id) {
+        return lane_items_response(lane_id, incarnation, Vec::new());
     }
-    let world = state.world_view();
+    let world = view.world();
     let mut entries = Vec::new();
     for (key, record) in world.public_lane_validators().iter() {
         if key.0 == lane_id && public_lane_validator_record_matches_key(key, record) {
@@ -60039,9 +60452,21 @@ pub async fn handle_v1_nexus_public_lane_validators(
         }
     }
     if entries.is_empty() {
+        // Manifest bindings are read from State separately. Refuse a publication
+        // spanning that lookup, including recreation under the same numeric ID.
+        let height = u64::try_from(view.height()).map_err(|_| public_lane_not_found())?;
+        let tip = view.latest_block_hash();
+        drop(view);
+        let bindings = state.manifest_lane_validator_bindings_at_height(lane_id, height);
+        let current = public_lane_read_view(&state, route)?;
+        if !current.is_lane_active_for_authority(lane_id)
+            || current.latest_block_hash() != tip
+            || current.lane_incarnations.get(&lane_id).copied() != Some(incarnation)
+        {
+            return Err(public_lane_not_found());
+        }
         entries.extend(
-            state
-                .manifest_lane_validator_bindings(lane_id)
+            bindings
                 .into_iter()
                 .map(|binding| manifest_validator_to_json(lane_id, &binding)),
         );
@@ -60049,16 +60474,24 @@ pub async fn handle_v1_nexus_public_lane_validators(
     entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
     lane_items_response(
         lane_id,
+        incarnation,
         entries.into_iter().map(|(_, value)| value).collect(),
     )
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_v1_nexus_public_lane_stake(
     state: Arc<CoreState>,
-    lane_id: LaneId,
+    route: RoutingDecision,
     params: PublicLaneStakeQueryParams,
     telemetry: MaybeTelemetry,
 ) -> Result<impl IntoResponse> {
+    let lane_id = route.lane_id;
+    let view = public_lane_read_view(&state, route)?;
+    let incarnation = view
+        .lane_incarnations
+        .get(&lane_id)
+        .copied()
+        .ok_or_else(public_lane_not_found)?;
     let canonical_validator = canonicalize_query_account_literal(
         "validator",
         params.validator.as_deref(),
@@ -60082,10 +60515,10 @@ pub async fn handle_v1_nexus_public_lane_stake(
         None
     };
     record_account_literal_selection(&telemetry, ENDPOINT_NEXUS_PUBLIC_LANE_STAKE);
-    if !state.is_lane_active_for_authority(lane_id) {
-        return lane_items_response(lane_id, Vec::new());
+    if !view.is_lane_active_for_authority(lane_id) {
+        return lane_items_response(lane_id, incarnation, Vec::new());
     }
-    let world = state.world_view();
+    let world = view.world();
     let mut entries = Vec::new();
     for (key, share) in world.public_lane_stake_shares().iter() {
         let (lane, validator, _) = key;
@@ -60105,16 +60538,24 @@ pub async fn handle_v1_nexus_public_lane_stake(
     entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
     lane_items_response(
         lane_id,
+        incarnation,
         entries.into_iter().map(|(_, value)| value).collect(),
     )
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_v1_nexus_public_lane_rewards(
     state: Arc<CoreState>,
-    lane_id: LaneId,
+    route: RoutingDecision,
     params: PublicLaneRewardsQueryParams,
     telemetry: MaybeTelemetry,
 ) -> Result<impl IntoResponse> {
+    let lane_id = route.lane_id;
+    let view = public_lane_read_view(&state, route)?;
+    let incarnation = view
+        .lane_incarnations
+        .get(&lane_id)
+        .copied()
+        .ok_or_else(public_lane_not_found)?;
     let canonical_account = canonicalize_query_account_literal(
         "account",
         params.account.as_deref(),
@@ -60146,10 +60587,9 @@ pub async fn handle_v1_nexus_public_lane_rewards(
         None => None,
     };
     record_account_literal_selection(&telemetry, ENDPOINT_NEXUS_PUBLIC_LANE_REWARDS);
-    if !state.is_lane_active_for_authority(lane_id) {
-        return lane_items_response(lane_id, Vec::new());
+    if !view.is_lane_active_for_authority(lane_id) {
+        return lane_items_response(lane_id, incarnation, Vec::new());
     }
-    let view = state.view();
     let height = u64::try_from(view.height())
         .map_err(|_| conversion_error("committed reward height overflow".into()))?;
     let rewards = collect_pending_public_lane_rewards(
@@ -60163,6 +60603,7 @@ pub async fn handle_v1_nexus_public_lane_rewards(
     entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
     lane_items_response(
         lane_id,
+        incarnation,
         entries.into_iter().map(|(_, value)| value).collect(),
     )
 }
@@ -60174,9 +60615,19 @@ fn build_lane_items_payload(lane_id: LaneId, items: Vec<Value>) -> Map {
     root.insert("items".into(), Value::Array(items));
     root
 }
-fn lane_items_response(lane_id: LaneId, items: Vec<Value>) -> Result<Response> {
+fn lane_items_response(
+    lane_id: LaneId,
+    incarnation: iroha_crypto::Hash,
+    items: Vec<Value>,
+) -> Result<Response> {
     let payload = build_lane_items_payload(lane_id, items);
-    pretty_json_response(&payload)
+    let mut response = pretty_json_response(&payload)?;
+    let incarnation = axum::http::HeaderValue::from_str(&incarnation.to_string())
+        .map_err(|_| public_lane_not_found())?;
+    response
+        .headers_mut()
+        .insert(super::PUBLIC_LANE_INCARNATION, incarnation);
+    Ok(response)
 }
 fn public_lane_validator_record_matches_key(
     key: &(LaneId, AccountId),
@@ -60368,7 +60819,7 @@ routing_test! { async public_lane_handlers_hide_future_created_autoscale_stale_r
         Kura::blank_kura_for_testing(),
         iroha_core::query::store::LiveQueryStore::start_test(),
     );
-    {
+    let nexus = {
         let mut autoscale_lane = LaneConfig {
             id: future_lane,
             alias: "elastic-lane-1".to_owned(),
@@ -60389,14 +60840,13 @@ routing_test! { async public_lane_handlers_hide_future_created_autoscale_stale_r
             vec![LaneConfig::default(), autoscale_lane],
         )
         .expect("future-created autoscale lane catalog");
-        let mut nexus = state.nexus.write();
+        let mut nexus = state.nexus_snapshot();
         nexus.autoscale.enabled = true;
         nexus.autoscale.min_lane_id = iroha_primitives::nonzero!(1_u32);
         nexus.autoscale.max_lane_id_exclusive = iroha_primitives::nonzero!(2_u32);
         nexus.lane_catalog = lane_catalog;
-        nexus.lane_config =
-            iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
-    }
+        nexus
+    };
     {
         let header = BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
@@ -60434,10 +60884,12 @@ routing_test! { async public_lane_handlers_hide_future_created_autoscale_stale_r
             .commit_world_overlay_for_testing()
             .expect("commit stale future-created lane fixture");
     }
+    state.install_synthetic_routing_snapshot_for_testing(nexus);
     let state = Arc::new(state);
+    let route = RoutingDecision::new(future_lane, DataSpaceId::UNIVERSAL);
     let validators = handle_v1_nexus_public_lane_validators(
         Arc::clone(&state),
-        future_lane,
+        route,
         PublicLaneValidatorsQueryParams::default(),
         MaybeTelemetry::disabled(),
     )
@@ -60447,7 +60899,7 @@ routing_test! { async public_lane_handlers_hide_future_created_autoscale_stale_r
     assert_empty_public_lane_items(&public_lane_items_payload(validators).await, future_lane);
     let lane_stake = handle_v1_nexus_public_lane_stake(
         Arc::clone(&state),
-        future_lane,
+        route,
         PublicLaneStakeQueryParams::default(),
         MaybeTelemetry::disabled(),
     )
@@ -60457,7 +60909,7 @@ routing_test! { async public_lane_handlers_hide_future_created_autoscale_stale_r
     assert_empty_public_lane_items(&public_lane_items_payload(lane_stake).await, future_lane);
     let rewards = handle_v1_nexus_public_lane_rewards(
         state,
-        future_lane,
+        route,
         PublicLaneRewardsQueryParams {
             account: Some(staker.to_string()),
             asset_id: None,
@@ -63373,16 +63825,21 @@ pub async fn handle_post_soranet_privacy_share(
 #[cfg(feature = "telemetry")]
 /// Render the Prometheus metrics exposition when enabled by the active telemetry profile.
 pub fn handle_metrics(telemetry: &MaybeTelemetry) -> Result<String> {
+    ensure_metrics_visible(telemetry)?;
+    telemetry
+        .metrics()
+        .try_to_string()
+        .map_err(Error::Prometheus)
+}
+#[cfg(feature = "telemetry")]
+pub(super) fn ensure_metrics_visible(telemetry: &MaybeTelemetry) -> Result<()> {
     if !telemetry.allows_expensive_metrics() {
         return Err(Error::telemetry_profile_forbidden(
             "metrics",
             telemetry.profile(),
         ));
     }
-    telemetry
-        .metrics()
-        .try_to_string()
-        .map_err(Error::Prometheus)
+    Ok(())
 }
 /// Build a compact response with online peers.
 pub fn handle_peers(
@@ -63434,7 +63891,7 @@ pub fn handle_status_peers(telemetry: &MaybeTelemetry, online_peer_count: u64) -
     status_scalar_response(online_peer_count)
 }
 #[cfg(feature = "telemetry")]
-/// Render the complete status document with content negotiation.
+/// Render the complete status document as compact JSON or binary Norito.
 pub async fn handle_status(
     build: &iroha_torii_shared::status::BuildStatus,
     telemetry: &MaybeTelemetry,
@@ -63475,16 +63932,9 @@ pub async fn handle_status(
             );
             Ok(resp)
         }
-        crate::utils::ResponseFormat::Json => {
-            let s = norito::json::to_json_pretty(&status)
-                .map_err(|e| Error::StatusFailure(eyre!(e)))?;
-            let mut resp = axum::response::Response::new(axum::body::Body::from(s));
-            resp.headers_mut().insert(
-                axum::http::header::CONTENT_TYPE,
-                axum::http::HeaderValue::from_static("application/json"),
-            );
-            Ok(resp)
-        }
+        crate::utils::ResponseFormat::Json => norito::json::to_json(&status)
+            .map(application_json_response)
+            .map_err(|e| Error::StatusFailure(eyre!(e))),
     }
 }
 // Textual inclusion keeps every routing test at its original module path.

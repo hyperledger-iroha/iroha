@@ -4,8 +4,12 @@
 import hashlib
 import json
 import os
+import pwd
+import re
+import resource
 import stat
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 
 STATE_SCHEMA_VERSION = 1
@@ -15,6 +19,13 @@ MAX_BOOT_SEQUENCE = (1 << 64) - 1
 APP_DATA_MOUNT_PATH_V1 = "/var/lib/soracloud/volumes/app_data"
 APP_DATA_MARKER_DOMAIN_V1 = b"iroha:taira:inrou-canary:app-data-marker:v1\0"
 GUEST_BOOT_ID_DOMAIN_V1 = b"iroha:taira:inrou-canary:guest-boot-id:v1\0"
+PROC_ROOT = Path("/proc")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+SYSTEMD_UNIT_ROOT = Path("/etc/systemd/system")
+SERVICE_ROOT_V1 = "/var/lib/soracloud/service"
+HARDENING_MARKER_V1 = Path("/var/lib/soracloud/materialization/.inrou-guest-hardening-v1")
+SSH_UNITS_V1 = ("ssh.service", "ssh.socket", "sshd.service", "sshd.socket")
+MOUNTINFO_ESCAPE = re.compile(r"\\([0-7]{3})")
 
 
 def require_nonblank_environment(name):
@@ -321,19 +332,144 @@ def health_payload(service_name, service_version, replica_slot, state):
     }
 
 
+def read_text(path):
+    """Read one small kernel or configuration text file."""
+    return Path(path).read_text(encoding="utf-8").strip()
+
+
+def app_cgroup():
+    """Return this process's one unified cgroup-v2 directory."""
+    matches = []
+    for line in read_text(PROC_ROOT / "self/cgroup").splitlines():
+        hierarchy, controllers, relative_path = line.split(":", 2)
+        if hierarchy == "0" and controllers == "":
+            matches.append(relative_path)
+    if len(matches) != 1 or not matches[0].startswith("/"):
+        raise ValueError("the guest must expose one unified cgroup-v2 path")
+    return CGROUP_ROOT / matches[0].lstrip("/")
+
+
+def service_mount():
+    """Describe the mount that backs the private service directory."""
+    metadata = os.stat(SERVICE_ROOT_V1)
+    device = f"{os.major(metadata.st_dev)}:{os.minor(metadata.st_dev)}"
+    matches = []
+    for line in read_text(PROC_ROOT / "self/mountinfo").splitlines():
+        fields = line.split()
+        separator = fields.index("-")
+        path = MOUNTINFO_ESCAPE.sub(
+            lambda match: chr(int(match.group(1), 8)), fields[4]
+        )
+        if path == SERVICE_ROOT_V1 and fields[2] == device:
+            options = set(fields[5].split(",")) | set(fields[separator + 3].split(","))
+            matches.append((int(fields[0]), fields[separator + 1], options))
+    if not matches:
+        raise ValueError("the private service directory must be its own mount")
+    _, filesystem, options = max(matches, key=lambda match: match[0])
+    capacity = os.statvfs(SERVICE_ROOT_V1)
+    return {
+        "filesystem": filesystem,
+        "total_bytes": capacity.f_blocks * capacity.f_frsize,
+        "uid": metadata.st_uid,
+        "gid": metadata.st_gid,
+        "mode": f"{stat.S_IMODE(metadata.st_mode):04o}",
+        "options": sorted(options & {"rw", "nosuid", "nodev", "noexec"}),
+    }
+
+
+def status_field(name):
+    """Return one field of this process's kernel status."""
+    prefix = f"{name}:"
+    for line in read_text(PROC_ROOT / "self/status").splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):].strip()
+    raise ValueError(f"{name} is missing from the process status")
+
+
+def listening_tcp_ports():
+    """Return every TCP port on which the guest accepts connections."""
+    ports = set()
+    for table in ("net/tcp", "net/tcp6"):
+        try:
+            rows = read_text(PROC_ROOT / "self" / table).splitlines()[1:]
+        except FileNotFoundError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if len(fields) > 3 and fields[3] == "0A":
+                ports.add(int(fields[1].rsplit(":", 1)[1], 16))
+    return sorted(ports)
+
+
+def unit_is_masked(unit):
+    """Whether one systemd unit is linked to the null device."""
+    path = SYSTEMD_UNIT_ROOT / unit
+    return path.is_symlink() and os.readlink(path) == "/dev/null"
+
+
+def guest_attestation(replica_slot):
+    """Report the limits and hardening that the guest kernel currently applies.
+
+    The guest reports what it observes. The host compares it with the admitted manifest.
+    """
+    cgroup = app_cgroup()
+    nofile_soft, nofile_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    marker = HARDENING_MARKER_V1.stat()
+    return {
+        "schema_version": 1,
+        "replica_slot": replica_slot,
+        # Only the environment of this launch holds its identity.
+        "launch_id": require_nonblank_environment("SORACLOUD_LAUNCH_ID"),
+        "process": {
+            "uid": os.geteuid(),
+            "gid": os.getegid(),
+            "supplementary_gids": sorted(set(os.getgroups()) - {os.getegid()}),
+            "effective_capabilities": status_field("CapEff"),
+            "bounding_capabilities": status_field("CapBnd"),
+            "no_new_privileges": status_field("NoNewPrivs") == "1",
+            "open_files_soft": nofile_soft,
+            "open_files_hard": nofile_hard,
+        },
+        "cgroup": {
+            "cpu_max": read_text(cgroup / "cpu.max"),
+            "memory_max": read_text(cgroup / "memory.max"),
+            "memory_swap_max": read_text(cgroup / "memory.swap.max"),
+            "pids_max": read_text(cgroup / "pids.max"),
+        },
+        "service_mount": service_mount(),
+        "hardening": {
+            "marker": HARDENING_MARKER_V1.read_text(encoding="utf-8"),
+            "marker_uid": marker.st_uid,
+            "marker_gid": marker.st_gid,
+            "marker_mode": f"{stat.S_IMODE(marker.st_mode):04o}",
+            "root_shell": pwd.getpwnam("root").pw_shell,
+            "service_shell": pwd.getpwnam("inrou").pw_shell,
+            "masked_units": [unit for unit in SSH_UNITS_V1 if unit_is_masked(unit)],
+        },
+        "listening_tcp_ports": listening_tcp_ports(),
+    }
+
+
 class HealthHandler(BaseHTTPRequestHandler):
-    """Serve the exact Taira Inrou V1 health identity."""
+    """Serve the exact Taira Inrou V1 health identity and guest attestation."""
 
     payload = {}
 
     def do_GET(self):
-        """Serve only the canonical health route."""
-        if self.path.partition("?")[0] != "/health":
+        """Serve only the two canonical read-only routes."""
+        route = self.path.partition("?")[0]
+        if route == "/health":
+            body = self.payload
+        elif route == "/attestation-v1":
+            try:
+                body = guest_attestation(self.payload["replica_slot"])
+            except (KeyError, OSError, ValueError):
+                self.send_error(500)
+                return
+        else:
             self.send_error(404)
             return
-        payload = json.dumps(
-            self.payload, ensure_ascii=True, separators=(",", ":")
-        ).encode("ascii")
+        payload = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))

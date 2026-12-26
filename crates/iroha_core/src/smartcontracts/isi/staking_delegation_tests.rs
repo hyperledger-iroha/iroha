@@ -1,18 +1,91 @@
-// Explicit signed terms in fixtures which exercise an actual third-party bond.
-pub(crate) fn delegation_fixture_terms() -> Metadata {
+use iroha_data_model::nexus::DelegationContract;
+
+fn commission_only_fixture_terms() -> Metadata {
     let mut terms = Metadata::default();
-    terms.insert(
-        "delegation_limit_xor_minor".parse().unwrap(),
-        1_000_000_000_000_u64,
-    );
-    terms.insert("operator_commission_bps".parse().unwrap(), 0_u32);
+    terms.insert(DelegationContract::COMMISSION.parse().unwrap(), 0_u32);
     terms
 }
 
+// Baseline validators sign an inclusive ceiling of 1,000 XOR.
+pub(crate) fn delegation_fixture_terms() -> Metadata {
+    let mut terms = commission_only_fixture_terms();
+    terms.insert(
+        DelegationContract::LIMIT.parse().unwrap(),
+        1_000_000_000_000_u64,
+    );
+    terms
+}
+
+fn activate_commission_only_registrations(state: &State) {
+    crate::runtime::activate_additions_for_testing(
+        &state.world,
+        crate::runtime::catalog::additions::STAKING_COMMISSION.module,
+    )
+    .expect("select commission-only registrations");
+}
+
 #[test]
-fn nomination_requires_bilateral_consent_minimum_and_capacity_including_pending() {
-    for closed in [true, false] {
+fn registration_requires_the_selected_delegation_contract() {
+    for (commission_only, rejected, reason) in [
+        (
+            false,
+            commission_only_fixture_terms(),
+            "requires both capacity and operator commission",
+        ),
+        (
+            true,
+            delegation_fixture_terms(),
+            "delegation limits are unsupported",
+        ),
+    ] {
         let state = setup_state();
+        if commission_only {
+            activate_commission_only_registrations(&state);
+        }
+        let mut block = state.block(block_header_with_height(1));
+        let mut tx = block.transaction_for_callback_testing();
+        let lane = LaneId::new(7);
+        let (owner, _, _, definition) = prepare_accounts(&mut tx);
+        let error = RegisterPublicLaneValidator::new(
+            lane,
+            owner.clone(),
+            validator_peer_id(&owner),
+            owner.clone(),
+            1_000_u64.into(),
+            rejected,
+            fixture_registration_plan(&tx, lane, &owner, Quantity::from(1_000_u64)),
+        )
+        .execute(&owner, &mut tx)
+        .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(
+            tx.world
+                .public_lane_validators
+                .get(&(lane, owner.clone()))
+                .is_none()
+        );
+        assert_eq!(
+            tx.world
+                .assets
+                .get(&AssetId::new(definition, owner))
+                .unwrap()
+                .as_ref(),
+            &Quantity::from(10_000_u64),
+        );
+    }
+}
+
+#[test]
+fn nomination_requires_bilateral_consent_and_minimum_and_allows_top_ups_during_withdrawal() {
+    for (commission_only, contract) in [
+        (false, Metadata::default()),
+        (false, delegation_fixture_terms()),
+        (true, commission_only_fixture_terms()),
+    ] {
+        let state = setup_state();
+        if commission_only {
+            activate_commission_only_registrations(&state);
+        }
         let mut policy = staking_fixture_npos_policy(3);
         policy.min_nomination_bond = 100_u64.into();
         let mut world = state.world.block();
@@ -30,11 +103,7 @@ fn nomination_requires_bilateral_consent_minimum_and_capacity_including_pending(
             validator_peer_id(&owner),
             owner.clone(),
             1000_u64.into(),
-            if closed {
-                Metadata::default()
-            } else {
-                delegation_fixture_terms()
-            },
+            contract.clone(),
             fixture_registration_plan(&tx, lane, &owner, Quantity::from(1000_u64)),
         )
         .execute(&owner, &mut tx)
@@ -51,7 +120,7 @@ fn nomination_requires_bilateral_consent_minimum_and_capacity_including_pending(
             .execute(&staker, tx)
         };
         let source = AssetId::new(definition, staker.clone());
-        if closed {
+        if contract.is_empty() {
             let error = bond(&mut tx, 100, delegation_fixture_terms()).unwrap_err();
             assert!(error.to_string().contains("not opted"), "{error}");
             assert_eq!(
@@ -60,9 +129,19 @@ fn nomination_requires_bilateral_consent_minimum_and_capacity_including_pending(
             );
             continue;
         }
-        let mut wrong = delegation_fixture_terms();
-        wrong.insert("operator_commission_bps".parse().unwrap(), 10_u32);
-        for terms in [wrong, Metadata::default()] {
+        let mut wrong_rate = contract.clone();
+        wrong_rate.insert(DelegationContract::COMMISSION.parse().unwrap(), 10_u32);
+        let mut wrong_limit = contract.clone();
+        wrong_limit.insert(
+            DelegationContract::LIMIT.parse().unwrap(),
+            1_000_000_000_001_u64,
+        );
+        let other_contract = if commission_only {
+            delegation_fixture_terms()
+        } else {
+            commission_only_fixture_terms()
+        };
+        for terms in [wrong_rate, wrong_limit, other_contract, Metadata::default()] {
             assert!(
                 bond(&mut tx, 100, terms)
                     .unwrap_err()
@@ -71,19 +150,19 @@ fn nomination_requires_bilateral_consent_minimum_and_capacity_including_pending(
             );
         }
         assert!(
-            bond(&mut tx, 99, delegation_fixture_terms())
+            bond(&mut tx, 99, contract.clone())
                 .unwrap_err()
                 .to_string()
                 .contains("minimum nomination")
         );
-        bond(&mut tx, 1000, delegation_fixture_terms()).unwrap();
+        bond(&mut tx, 1000, contract.clone()).unwrap();
         let release = tx.block_unix_timestamp_ms();
         let withdraw = |amount: u64, at| SchedulePublicLaneUnbond {
             lane_id: lane,
             validator: owner.clone(),
             staker: staker.clone(),
             amount: amount.into(),
-            request_id: Hash::new("nomination capacity"),
+            request_id: Hash::new("partial withdrawal"),
             release_at_ms: at,
         };
         assert!(
@@ -96,23 +175,33 @@ fn nomination_requires_bilateral_consent_minimum_and_capacity_including_pending(
         assert!(withdraw(900, u64::MAX).execute(&staker, &mut tx).is_err());
         assert!(withdraw(900, release).execute(&owner, &mut tx).is_err());
         withdraw(900, release).execute(&staker, &mut tx).unwrap();
-        assert!(
-            bond(&mut tx, 1, delegation_fixture_terms())
-                .unwrap_err()
-                .to_string()
-                .contains("signed capacity")
-        );
+        let top_up = if commission_only {
+            // This single top-up exceeds u64::MAX in XOR minor units.
+            let amount = 20_000_000_000_u64;
+            Mint::asset_quantity(amount, source.clone())
+                .execute(&ALICE_ID, &mut tx)
+                .unwrap();
+            bond(&mut tx, amount, contract).unwrap();
+            amount
+        } else {
+            // Pending delegated principal remains in custody and consumes the cap.
+            let error = bond(&mut tx, 1, contract).unwrap_err();
+            assert!(error.to_string().contains("signed capacity"), "{error}");
+            0
+        };
         assert_eq!(
             tx.world.assets.get(&source).unwrap().as_ref(),
             &Quantity::from(9_000_u64)
         );
+        let share = tx
+            .world
+            .public_lane_stake_shares
+            .get(&stake_key(lane, &owner, &staker))
+            .unwrap();
+        assert_eq!(share.bonded, Quantity::from(top_up + 100));
         assert_eq!(
-            tx.world
-                .public_lane_stake_shares
-                .get(&stake_key(lane, &owner, &staker))
-                .unwrap()
-                .bonded,
-            Quantity::from(100_u64)
+            share.pending_unbonds[&Hash::new("partial withdrawal")].amount,
+            Quantity::from(900_u64)
         );
     }
 }

@@ -200,6 +200,7 @@ fn public_profile_generation_enters_author_context_and_restores_on_success_and_e
         ivm_gas_limit_per_block: None,
         consensus_mode: Some(ConsensusModeArg::Npos),
         lane_policy: None,
+        runtime_foundation: None,
         crypto: CryptoArgs {
             allowed_signing: vec![Algorithm::Ed25519],
         },

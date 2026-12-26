@@ -22,7 +22,7 @@ use rcgen::{
     PKCS_ECDSA_P384_SHA384, PublicKeyData, SignatureAlgorithm, SigningKey as _, date_time_ymd,
 };
 use std::{str::FromStr, time::SystemTime};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::{NamedTempFile, TempDir, TempPath};
 const LEGACY_PUBLIC_KEY_LITERAL: &str =
     "ed0120AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA@test";
 const XML_SIGNATURE_TEST_SIGNING_TIME: &str = "2026-06-02T12:00:00Z";
@@ -2876,7 +2876,7 @@ fn data_pdu_with_app_header(
 </DataPDU>"#
     )
 }
-fn sample_config_with_live_reference_data() -> (actual::IsoBridge, Vec<NamedTempFile>) {
+fn sample_config_with_live_reference_data() -> (actual::IsoBridge, Vec<TempPath>) {
     let asset_definition_id = sample_asset_definition_literal();
     let bic_lei = write_snapshot(test_fixture_text(include_str!(
         r"../../../fixtures/iso20022/live_bic_lei_test_reference.json"
@@ -2910,12 +2910,12 @@ fn sample_config_with_live_reference_data() -> (actual::IsoBridge, Vec<NamedTemp
         asset_definition: asset_definition_id.clone(),
         max_amount: Quantity::from(10_000_u64),
     });
-    config.reference_data.bic_lei_path = Some(bic_lei.path().to_path_buf());
-    config.reference_data.isin_crosswalk_path = Some(isin_crosswalk.path().to_path_buf());
-    config.reference_data.mic_directory_path = Some(mic_directory.path().to_path_buf());
-    config.reference_data.csd_venue_path = Some(csd_venue.path().to_path_buf());
-    config.reference_data.securities_account_path = Some(securities_account.path().to_path_buf());
-    config.reference_data.cash_leg_path = Some(cash_leg.path().to_path_buf());
+    config.reference_data.bic_lei_path = Some(bic_lei.to_path_buf());
+    config.reference_data.isin_crosswalk_path = Some(isin_crosswalk.to_path_buf());
+    config.reference_data.mic_directory_path = Some(mic_directory.to_path_buf());
+    config.reference_data.csd_venue_path = Some(csd_venue.to_path_buf());
+    config.reference_data.securities_account_path = Some(securities_account.to_path_buf());
+    config.reference_data.cash_leg_path = Some(cash_leg.to_path_buf());
     (
         config,
         vec![
@@ -2933,7 +2933,7 @@ fn sample_runtime() -> Iso20022BridgeRuntime {
         .expect("cfg")
         .expect("enabled")
 }
-fn runtime_with_live_reference_data() -> (Iso20022BridgeRuntime, Vec<NamedTempFile>) {
+fn runtime_with_live_reference_data() -> (Iso20022BridgeRuntime, Vec<TempPath>) {
     let (config, reference_files) = sample_config_with_live_reference_data();
     let runtime = Iso20022BridgeRuntime::from_config(&config)
         .expect("cfg")
@@ -3442,10 +3442,11 @@ fn sample_world(asset_alias: Option<&str>) -> World {
     }
     world
 }
-fn write_snapshot(contents: &str) -> NamedTempFile {
+fn write_snapshot(contents: &str) -> TempPath {
     let mut file = NamedTempFile::new().expect("snapshot file");
     file.write_all(contents.as_bytes()).expect("write snapshot");
-    file
+    // The reference reader excludes concurrent writable handles on Windows.
+    file.into_temp_path()
 }
 fn native_payment_recipient() -> AccountId {
     AccountId::new(fixture_key_pair(0xAD).public_key().clone())
@@ -3481,7 +3482,7 @@ fn native_payment_message(message_type: &str, fields: &[u8]) -> Result<ParsedMes
 }
 fn payment_runtime_with_bic_reference(
     mut config: actual::IsoBridge,
-) -> (Iso20022BridgeRuntime, NamedTempFile) {
+) -> (Iso20022BridgeRuntime, TempPath) {
     config.account_aliases.push(actual::IsoAccountAlias {
         iban: "GB33BUKB20201555555555".into(),
         account_id: native_payment_recipient().to_string(),
@@ -3489,7 +3490,7 @@ fn payment_runtime_with_bic_reference(
     let reference_file = write_snapshot(include_str!(
         r"../../../fixtures/iso_bridge/bic_lei.sample.json"
     ));
-    config.reference_data.bic_lei_path = Some(reference_file.path().to_path_buf());
+    config.reference_data.bic_lei_path = Some(reference_file.to_path_buf());
     let runtime = Iso20022BridgeRuntime::from_config(&config)
         .expect("cfg")
         .expect("enabled");
@@ -4023,7 +4024,7 @@ fn profile_validation_records_reference_snapshot_checksum() {
     ));
     let file = write_snapshot(snapshot);
     let mut config = sample_config();
-    config.reference_data.bic_lei_path = Some(file.path().to_path_buf());
+    config.reference_data.bic_lei_path = Some(file.to_path_buf());
     let runtime = Iso20022BridgeRuntime::from_config(&config)
         .expect("cfg")
         .expect("enabled");
@@ -7029,7 +7030,7 @@ fn live_profile_records_exact_reference_snapshot_checksum() {
     let payload = swift_pacs008_xml("HDR-SNAPSHOT-1", "123e4567-e89b-12d3-a456-426614174000");
     let parsed = parse_message("pacs.008", payload.as_bytes()).expect("parse live XML");
     let mut first_config = sample_config();
-    first_config.reference_data.bic_lei_path = Some(first_file.path().to_path_buf());
+    first_config.reference_data.bic_lei_path = Some(first_file.to_path_buf());
     let first_runtime = Iso20022BridgeRuntime::from_config(&first_config)
         .expect("cfg")
         .expect("enabled");
@@ -7045,7 +7046,7 @@ fn live_profile_records_exact_reference_snapshot_checksum() {
         Some(first_snapshot_id.as_str())
     );
     let mut second_config = sample_config();
-    second_config.reference_data.bic_lei_path = Some(second_file.path().to_path_buf());
+    second_config.reference_data.bic_lei_path = Some(second_file.to_path_buf());
     let second_runtime = Iso20022BridgeRuntime::from_config(&second_config)
         .expect("cfg")
         .expect("enabled");
@@ -7237,17 +7238,16 @@ fn securities_profile_rejects_incomplete_sese023_ledger_crosswalk_rows() {
         let replacement = write_snapshot(snapshot);
         match path_name {
             "isin_crosswalk_path" => {
-                config.reference_data.isin_crosswalk_path = Some(replacement.path().to_path_buf());
+                config.reference_data.isin_crosswalk_path = Some(replacement.to_path_buf());
             }
             "csd_venue_path" => {
-                config.reference_data.csd_venue_path = Some(replacement.path().to_path_buf());
+                config.reference_data.csd_venue_path = Some(replacement.to_path_buf());
             }
             "securities_account_path" => {
-                config.reference_data.securities_account_path =
-                    Some(replacement.path().to_path_buf());
+                config.reference_data.securities_account_path = Some(replacement.to_path_buf());
             }
             "cash_leg_path" => {
-                config.reference_data.cash_leg_path = Some(replacement.path().to_path_buf());
+                config.reference_data.cash_leg_path = Some(replacement.to_path_buf());
             }
             _ => unreachable!(),
         }
@@ -7409,7 +7409,7 @@ fn checked_in_colr012_fixture_records_collateral_context() {
             ]
         }}"#
     ));
-    config.reference_data.isin_crosswalk_path = Some(isin_crosswalk.path().to_path_buf());
+    config.reference_data.isin_crosswalk_path = Some(isin_crosswalk.to_path_buf());
     config.profiles.push(live_collateral_lifecycle_profile());
     let runtime = Iso20022BridgeRuntime::from_config(&config)
         .expect("cfg")
@@ -8141,7 +8141,7 @@ fn live_profile_rejects_mismatched_message_version() {
     ));
     let file = write_snapshot(snapshot);
     let mut config = sample_config();
-    config.reference_data.bic_lei_path = Some(file.path().to_path_buf());
+    config.reference_data.bic_lei_path = Some(file.to_path_buf());
     let runtime = Iso20022BridgeRuntime::from_config(&config)
         .expect("cfg")
         .expect("enabled");
@@ -8163,7 +8163,7 @@ fn live_profile_rejects_mismatched_business_service() {
     ));
     let file = write_snapshot(snapshot);
     let mut config = sample_config();
-    config.reference_data.bic_lei_path = Some(file.path().to_path_buf());
+    config.reference_data.bic_lei_path = Some(file.to_path_buf());
     let runtime = Iso20022BridgeRuntime::from_config(&config)
         .expect("cfg")
         .expect("enabled");
@@ -11864,6 +11864,15 @@ fn message_context_is_preserved_in_status() {
         Some("soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P")
     );
     assert_eq!(status.transaction_hash(), Some("hash-ctx"));
+}
+#[test]
+fn iso_outbox_timestamp_truncates_submicrosecond_ticks_without_carry() {
+    let timestamp = |nanos| {
+        crate::xml_timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos))
+    };
+    assert_eq!(timestamp(0), "1970-01-01T00:00:00Z");
+    assert_eq!(timestamp(123_456_700), "1970-01-01T00:00:00.123456Z");
+    assert_eq!(timestamp(999_999_900), "1970-01-01T00:00:00.999999Z");
 }
 #[test]
 fn payment_outbox_xml_uses_durable_amount_currency_and_escapes_reasons() {

@@ -78,17 +78,18 @@ fn validate_registered_account_state<W: WorldReadOnly>(
     Ok(state)
 }
 
-/// Sponsor a new proposal only when both exact native lifecycle keys are absent.
+/// Sponsor a new proposal only when neither lifecycle nor archived state occupies the ID.
 /// Existing, malformed, expired, or terminal bodies cannot be replay-paid as new work.
 pub fn fee_proposal_key_is_unused<W: WorldReadOnly>(
     world: &W,
     account: &AccountId,
     proposal_id: &MultisigProposalId,
 ) -> bool {
-    world
-        .smart_contract_state()
-        .get(&multisig_proposal_state_key(account, proposal_id))
-        .is_none()
+    reservations::ensure_unused(world, proposal_id).is_ok()
+        && world
+            .smart_contract_state()
+            .get(&multisig_proposal_state_key(account, proposal_id))
+            .is_none()
         && world
             .smart_contract_state()
             .get(&multisig_proposal_terminal_state_key(account, proposal_id))
@@ -136,6 +137,7 @@ pub fn read_settled_fee_proposal<W: WorldReadOnly>(
     current_entrypoint_hash: [u8; Hash::LENGTH],
     current_block_height: u64,
 ) -> Result<Option<Vec<InstructionBox>>, Attempt<ValidationFail>> {
+    reservations::ensure_unused(world, proposal_id)?;
     let terminal_key = multisig_proposal_terminal_state_key(account, proposal_id);
     let Some(terminal_bytes) = world.smart_contract_state().get(&terminal_key) else {
         return Ok(None);

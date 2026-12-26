@@ -9,23 +9,29 @@ or settlement readiness.
 ## Authority and finality
 
 The minter has no owner, admin, upgrade path or authority setter. Its canonical
-initial data binds the TON network (`global_id`), the Taira NetworkId, consensus
+initial data binds the SCCP profile (`profile_tag`), the Taira NetworkId, consensus
 instance, route revision, supply cap, initial native committee pin and
-wallet/bucket code. Initialization checks the TON network, the complete
+wallet/bucket code. Initialization checks the profile and its TON network, the complete
 canonical initial state, a supply cap below `2^96` (the bound `RegisterRoute`
 applies), sorted native BLS keys, committee geometry/root and validity horizon.
 
-One minter code serves `ton-mainnet` and `ton-testnet`. `minter_config.global_id`
-is the `GLOBALID` the deployment is bound to (−239 or −3; `sccp_init` refuses
-any other value with `BadConfig`), and every entry point that changes bridge
-state first requires the chain to report exactly that id (`WrongChain`). The
-bound id selects the profile of `contracts/sccp-profile.tolk`, a closed
-two-row table compiled into the code: the lane tag, the SCCP payload domain and
-the route id; the identity word is the two's-complement `int256` of the id. A
-payload, message id or control leaf of one TON network therefore proves nothing
-on a minter of the other. Taira recomputes the minter address from the
-canonical initial data, so the bound network is part of the registered
-address: the same pin and code give different addresses on the two networks.
+One minter code serves `ton-mainnet`, `ton-testnet` and `ton-testnet-kusd`.
+`minter_config.profile_tag` is the lane tag of the profile the deployment is
+bound to (`0x44`, `0x45` or `0x46`; `sccp_init` refuses any other value with
+`BadConfig`). It selects a row of `contracts/sccp-profile.tolk`, a closed
+three-row table compiled into the code: the `GLOBALID` (−239 or −3), the SCCP
+payload domain, the route id, the asset id, and the jetton name and symbol; the
+identity word is the two's-complement `int256` of the `GLOBALID`. Every entry
+point that changes bridge state first requires the chain to report exactly the
+profile's `GLOBALID` (`WrongChain`).
+
+`ton-testnet` (XOR) and `ton-testnet-kusd` (KUSD) share a chain, a Taira
+committee and this code, so `GLOBALID` cannot separate them. The tag is in every
+lane, message id and control leaf, and the domain, route id and asset id are in
+every payload, so a payload, message id or control leaf of one profile proves
+nothing on a minter of another. Taira recomputes the minter address from the
+canonical initial data, so the profile is part of the registered address: the
+same pin and code give a different address for each profile.
 
 Every new certificate authenticates the complete 221-byte finality header `X`
 and the original result-body digest through the native Commit preimage. The

@@ -81,6 +81,7 @@ jobs:
           cache: npm
           cache-dependency-path: javascript/iroha_js/package-lock.json
       - name: Verify deterministic signed fixtures and 1 GiB parity
+        shell: bash
         run: |
           mkdir -p artifacts/sorafs-fixtures
           bash ci/check_sorafs_fixtures.sh 2>&1 | tee artifacts/sorafs-fixtures/conformance.log

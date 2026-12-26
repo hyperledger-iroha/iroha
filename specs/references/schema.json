@@ -1188,6 +1188,12 @@
     ]
   },
   "ArchiveId": "Array<u8, 32>",
+  "Array<Array<u8, 32>, 2>": {
+    "Array": {
+      "len": 2,
+      "type": "Array<u8, 32>"
+    }
+  },
   "Array<Hash, 256>": {
     "Array": {
       "len": 256,
@@ -3194,11 +3200,11 @@
       },
       {
         "name": "pre_state_root",
-        "type": "Hash"
+        "type": "KeyedStateRoot"
       },
       {
         "name": "post_state_root",
-        "type": "Hash"
+        "type": "KeyedStateRoot"
       },
       {
         "name": "transaction_set_digest",
@@ -3702,6 +3708,10 @@
         "discriminant": 1,
         "tag": "installed",
         "type": "InstalledBeaconEpochBindingV1"
+      },
+      {
+        "discriminant": 2,
+        "tag": "pq_v1"
       }
     ]
   },
@@ -5800,7 +5810,7 @@
       },
       {
         "name": "beacon",
-        "type": "Option<FinalizedGlobalThresholdBeaconPulseV1>"
+        "type": "Option<DecisionBeacon>"
       },
       {
         "name": "executed_hash",
@@ -7686,6 +7696,20 @@
       {
         "name": "instructions",
         "type": "ExecutionStep"
+      }
+    ]
+  },
+  "DecisionBeacon": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Threshold",
+        "type": "FinalizedGlobalThresholdBeaconPulseV1"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Pq",
+        "type": "Array<Array<u8, 32>, 2>"
       }
     ]
   },
@@ -9619,11 +9643,6 @@
   "FastpqCommitmentDescriptionV1": {
     "Enum": [
       {
-        "discriminant": 0,
-        "tag": "LegacyPreprocessing",
-        "type": "GoldilocksDigest384V1"
-      },
-      {
         "discriminant": 1,
         "tag": "OrderedCompactAir",
         "type": "FastpqOrderedCompactAirCommitmentsV1"
@@ -10023,10 +10042,6 @@
   },
   "FastpqProofKindV1": {
     "Enum": [
-      {
-        "discriminant": 0,
-        "tag": "LegacyReplay"
-      },
       {
         "discriminant": 1,
         "tag": "OrdinaryCompact"
@@ -11880,6 +11895,14 @@
       }
     ]
   },
+  "FindReplayGameSessionById": {
+    "Struct": [
+      {
+        "name": "session_id",
+        "type": "Hash"
+      }
+    ]
+  },
   "FindSettlementReceiptById": {
     "Struct": [
       {
@@ -13290,7 +13313,6 @@
       }
     ]
   },
-  "GoldilocksDigest384V1": "Array<u8, 48>",
   "GovernanceAnchorV1": {
     "Struct": [
       {
@@ -15993,6 +16015,7 @@
       }
     ]
   },
+  "KeyedStateRoot": "Array<u8, 32>",
   "KotobaTranslation": {
     "Struct": [
       {
@@ -21187,6 +21210,9 @@
   "Option<DataSpaceId>": {
     "Option": "DataSpaceId"
   },
+  "Option<DecisionBeacon>": {
+    "Option": "DecisionBeacon"
+  },
   "Option<DefinitionId>": {
     "Option": "DefinitionId"
   },
@@ -21510,6 +21536,9 @@
   },
   "Option<SignedGameCheckpointV1>": {
     "Option": "SignedGameCheckpointV1"
+  },
+  "Option<SignedStockCheckpointV1>": {
+    "Option": "SignedStockCheckpointV1"
   },
   "Option<SorafsGarPolicy>": {
     "Option": "SorafsGarPolicy"
@@ -27801,6 +27830,134 @@
       }
     ]
   },
+  "ReplayGameSessionV1": {
+    "Struct": [
+      {
+        "name": "version",
+        "type": "u16"
+      },
+      {
+        "name": "network_id",
+        "type": "HashOf<BlockHeader>"
+      },
+      {
+        "name": "session_id",
+        "type": "Hash"
+      },
+      {
+        "name": "manifest",
+        "type": "GameManifestV1"
+      },
+      {
+        "name": "profile_id",
+        "type": "Hash"
+      },
+      {
+        "name": "manifest_hash",
+        "type": "Hash"
+      },
+      {
+        "name": "asset_definition",
+        "type": "AssetDefinitionId"
+      },
+      {
+        "name": "stake",
+        "type": "Quantity"
+      },
+      {
+        "name": "payout_scale",
+        "type": "u32"
+      },
+      {
+        "name": "custody",
+        "type": "AccountId"
+      },
+      {
+        "name": "liability",
+        "type": "Quantity"
+      },
+      {
+        "name": "payout_claims",
+        "type": "Vec<GamePayoutClaimV1>"
+      },
+      {
+        "name": "item_stakes",
+        "type": "Vec<GameItemStakeV1>"
+      },
+      {
+        "name": "resources",
+        "type": "Vec<GameResourceReservationRecordV1>"
+      },
+      {
+        "name": "participants",
+        "type": "Vec<GameParticipantV1>"
+      },
+      {
+        "name": "roster_hash",
+        "type": "Hash"
+      },
+      {
+        "name": "phase",
+        "type": "GamePhaseV1"
+      },
+      {
+        "name": "revision",
+        "type": "u64"
+      },
+      {
+        "name": "epoch",
+        "type": "u64"
+      },
+      {
+        "name": "deadline_height",
+        "type": "u64"
+      },
+      {
+        "name": "checkpoint",
+        "type": "Option<SignedStockCheckpointV1>"
+      },
+      {
+        "name": "pending_certificate",
+        "type": "Option<GameCommitmentSetV1>"
+      },
+      {
+        "name": "next_tick",
+        "type": "u32"
+      },
+      {
+        "name": "input_commitments",
+        "type": "Vec<Option<Hash>>"
+      },
+      {
+        "name": "input_reveals",
+        "type": "Vec<Option<Vec<u8>>>"
+      },
+      {
+        "name": "transcript_anchors",
+        "type": "Vec<GameTranscriptAnchorV1>"
+      },
+      {
+        "name": "forced_batches",
+        "type": "Vec<GameForcedBatchV1>"
+      },
+      {
+        "name": "dispute_root",
+        "type": "Hash"
+      },
+      {
+        "name": "verification_id",
+        "type": "Option<Hash>"
+      },
+      {
+        "name": "terminal_at_height",
+        "type": "Option<u64>"
+      },
+      {
+        "name": "result",
+        "type": "Option<GameOutcomeV1>"
+      }
+    ]
+  },
   "ReplicationOrderId": "Array<u8, 32>",
   "RepoAccountEvent": {
     "Enum": [
@@ -31082,6 +31239,10 @@
       {
         "discriminant": 69,
         "tag": "ton_testnet"
+      },
+      {
+        "discriminant": 70,
+        "tag": "ton_testnet_kusd"
       }
     ]
   },
@@ -32091,10 +32252,6 @@
       {
         "name": "signatures",
         "type": "Vec<GameSlotSignatureV1>"
-      },
-      {
-        "name": "replay",
-        "type": "Vec<u8>"
       }
     ]
   },
@@ -32127,6 +32284,22 @@
       {
         "name": "authority_key",
         "type": "AuthorityWitness"
+      }
+    ]
+  },
+  "SignedStockCheckpointV1": {
+    "Struct": [
+      {
+        "name": "checkpoint",
+        "type": "GameCheckpointV1"
+      },
+      {
+        "name": "signatures",
+        "type": "Vec<GameSlotSignatureV1>"
+      },
+      {
+        "name": "replay",
+        "type": "Vec<u8>"
       }
     ]
   },
@@ -32843,6 +33016,11 @@
         "discriminant": 103,
         "tag": "FindAccountController",
         "type": "FindAccountController"
+      },
+      {
+        "discriminant": 104,
+        "tag": "FindReplayGameSessionById",
+        "type": "FindReplayGameSessionById"
       }
     ]
   },
@@ -33352,6 +33530,11 @@
         "discriminant": 100,
         "tag": "AccountController",
         "type": "AccountController"
+      },
+      {
+        "discriminant": 101,
+        "tag": "ReplayGameSession",
+        "type": "ReplayGameSessionV1"
       }
     ]
   },

@@ -2,6 +2,42 @@ import { normalizeContractEventsV1 } from "./contractDeclarations.js";
 import { normalizeEntrypointAuthorizationV1, normalizeContractPermissionsV1, validateManifestEntrypointIdentityV1, validateManifestDeclarationsV1 } from "./contractManifestRules.js";
 import { normalizeContractErrorTypeV1, normalizeContractErrorMessagesV1, normalizeContractEnumTypeV1, normalizeContractEnumTypesV1, validateManifestErrorTypeBindingsV1 } from "./contractErrorTypes.js";
 import { createNoritoRecordDecoder, createNoritoRecordEncoder } from "./noritoRecordDecoder.js";
+import {
+  BufferReader,
+  assertNonEmptyString,
+  assertOnlyObjectKeys,
+  decodeAccountIdValue,
+  decodeBoolValue,
+  decodeConstVecU8Value,
+  decodeEventFilterBoxFramePayload,
+  decodeMetadataValue,
+  decodeNameValue,
+  decodeNoritoVec,
+  decodeOptionValue,
+  decodePublicKeyValue,
+  decodeStringValue,
+  decodeStructFields,
+  decodeU16Value,
+  decodeU32Value,
+  decodeU8Value,
+  encodeAccountIdValue,
+  encodeBoolValue,
+  encodeConstVecU8Value,
+  encodeEnumTagValue,
+  encodeEventFilterBoxFramePayload,
+  encodeMetadataValue,
+  encodeNameValue,
+  encodeNoritoStringValue,
+  encodeNoritoVec,
+  encodeOptionValue,
+  encodePublicKeyValue,
+  encodeStructValue,
+  encodeU16Value,
+  encodeU32Value,
+  encodeU8Value,
+  isPlainObject,
+  readNoritoField,
+} from "./noritoValueCodecs.js";
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
 import { Buffer } from "buffer";
 import {
@@ -280,54 +316,52 @@ export function createNoritoConfidentialMemoCodecs(
   ];
 }
 
-/**
- * Bind contract-manifest, entrypoint-schema, and related codecs to the shared
- * Norito wire primitives. The one-way dependency keeps initialization acyclic.
- *
- * @returns {Function[]}
- */
-export function createNoritoContractCodecs(
-  contractDeclarationCodecsV1,
-  assertNonEmptyString,
-  assertOnlyObjectKeys,
-  decodeConstVecU8Value,
-  decodeHashValue,
-  decodeNoritoVec,
-  decodePublicKeyValue,
-  decodeStringValue,
-  decodeStructFields,
-  decodeU32Value,
-  decodeU64NumberValue,
-  encodeConstVecU8Value,
+function assertPlainObjectValue(value, context) {
+  if (!isPlainObject(value)) {
+    rejectType(`${context} must be an object`);
+  }
+}
+
+function assertArrayValue(value, context) {
+  if (!Array.isArray(value)) {
+    rejectType(`${context} must be an array`);
+  }
+}
+
+function encodeRequiredRecordString(value, context) {
+  return encodeNoritoStringValue(assertNonEmptyString(value, context));
+}
+
+const encodeCanonicalRecordFields = /* @__PURE__ */ createNoritoRecordEncoder(
+  encodeStructValue, encodeOptionValue, encodeNoritoVec,
+);
+
+function encodeNamedType(value, context) {
+  assertPlainObjectValue(value, context);
+  assertOnlyObjectKeys(value, ["name", "type_name"], context);
+  return encodeCanonicalRecordFields(value, context, NamedTypeFields);
+}
+
+const NamedTypeFields = [
+  ["name", decodeStringValue, 0, encodeRequiredRecordString, 0],
+  ["type_name", decodeStringValue, 0, encodeRequiredRecordString, 0],
+];
+
+/** Bind the remaining ledger-specific helpers without importing norito.js from the compiler. */
+export function createNoritoContractCodecs({
   encodeHashValue,
-  encodeNoritoStringValue,
-  encodeNoritoVec,
-  encodeOptionValue,
-  encodePublicKeyValue,
   encodeStringValue,
-  encodeStructValue,
-  encodeU32Value,
-  encodeU64NumberValue,
+  encodeU64Value,
   parsePublicKeyLiteral,
   publicKeyLiteralFromParts,
-) {
+}) {
   const {
-    decodeRecordFields,
-    assertPlainObjectValue,
-    assertArrayValue,
-    encodeEntrypointDescriptorValue,
-    decodeEntrypointDescriptorValue,
-    encodeContractPermissionsValue,
-    decodeContractPermissionsValue,
-    encodeContractErrorTypeDescriptorsValue,
-    decodeContractErrorTypeDescriptorsValue,
-    encodeContractEnumTypeDescriptorsValue,
-    decodeContractEnumTypeDescriptorsValue,
-    encodeContractEventsValue,
-    decodeContractEventsValue,
-    encodeRequiredRecordString,
-    encodeCanonicalRecordFields,
-  } = contractDeclarationCodecsV1;
+    entrypoint: [encodeEntrypointDescriptorValue],
+    permissions: [encodeContractPermissionsValue],
+    events: [encodeContractEventsValue],
+    error_types: [encodeContractErrorTypeDescriptorsValue],
+    enum_types: [encodeContractEnumTypeDescriptorsValue],
+  } = contractMetadataCodecsV1;
 
   const CONTRACT_MANIFEST_KEYS = Object.freeze([
     "seiyaku_name",
@@ -347,253 +381,81 @@ export function createNoritoContractCodecs(
     "provenance",
   ]);
 
-  function contractManifestSignatureFields(value, context) {
+  function encodeContractManifestSignaturePayloadValue(value, context) {
     assertPlainObjectValue(value, context);
     assertOnlyObjectKeys(value, CONTRACT_MANIFEST_KEYS, context);
     validateManifestDeclarationsV1(value, context);
     validateManifestErrorTypeBindingsV1(value, context);
     normalizeContractErrorMessagesV1(value.error_messages, value.error_types, `${context}.error_messages`);
-    return [
+    return encodeStructValue([
       [encodeOptionValue(value.seiyaku_name, encodeNoritoStringValue, `${context}.seiyaku_name`)],
       [encodeOptionValue(value.code_hash, encodeHashValue, `${context}.code_hash`)],
       [encodeOptionValue(value.abi_hash, encodeHashValue, `${context}.abi_hash`)],
       [encodeOptionValue(value.compiler_fingerprint, encodeNoritoStringValue, `${context}.compiler_fingerprint`)],
-      [encodeOptionValue(value.features_bitmap, encodeU64NumberValue, `${context}.features_bitmap`)],
+      [encodeOptionValue(value.features_bitmap, encodeU64Value, `${context}.features_bitmap`)],
       [encodeOptionValue(value.access_set_hints, encodeAccessSetHintsValue, `${context}.access_set_hints`)],
       [encodeContractPermissionsValue(value.permissions, `${context}.permissions`)],
       [encodeContractEventsValue(value.events, `${context}.events`)],
-      [
-        encodeOptionValue(
-          value.entrypoints ?? null,
-          encodeEntrypointDescriptorsValue,
-          `${context}.entrypoints`,
-        ),
-      ],
-      [
-        encodeOptionValue(
-          value.states ?? null,
-          encodeStateDescriptorsValue,
-          `${context}.states`,
-        ),
-      ],
-      [
-        encodeOptionValue(
-          value.error_types ?? null,
-          encodeContractErrorTypeDescriptorsValue,
-          `${context}.error_types`,
-        ),
-      ],
+      [encodeOptionValue(value.entrypoints, encodeEntrypointDescriptorsValue, `${context}.entrypoints`)],
+      [encodeOptionValue(value.states, encodeStateDescriptorsValue, `${context}.states`)],
+      [encodeOptionValue(value.error_types, encodeContractErrorTypeDescriptorsValue, `${context}.error_types`)],
       [encodeContractEnumTypeDescriptorsValue(value.enum_types, `${context}.enum_types`)],
-      [
-        encodeOptionValue(
-          value.error_messages ?? null,
-          encodeContractErrorMessagesValue,
-          `${context}.error_messages`,
-        ),
-      ],
-      [
-        encodeOptionValue(
-          value.kotoba ?? null,
-          encodeKotobaTranslationEntriesValue,
-          `${context}.kotoba`,
-        ),
-      ],
-    ];
-  }
-
-  function encodeContractManifestSignaturePayloadValue(value, context) {
-    return encodeStructValue(contractManifestSignatureFields(value, context));
-  }
-
-  function encodeContractManifestValue(value, context) {
-    return encodeStructValue([
-      ...contractManifestSignatureFields(value, context),
-      [
-        encodeOptionValue(
-          value.provenance ?? null,
-          encodeManifestProvenanceValue,
-          `${context}.provenance`,
-        ),
-      ],
+      [encodeOptionValue(value.error_messages, encodeContractErrorMessagesValue, `${context}.error_messages`)],
+      [encodeOptionValue(value.kotoba, encodeKotobaTranslationEntriesValue, `${context}.kotoba`)],
     ]);
   }
 
-  const ContractManifestValueFields = [
-    ["seiyaku_name", decodeStringValue, 1],
-    ["code_hash", decodeHashValue, 1],
-    ["abi_hash", decodeHashValue, 1],
-    ["compiler_fingerprint", decodeStringValue, 1],
-    ["features_bitmap", decodeU64NumberValue, 1],
-    ["access_set_hints", decodeAccessSetHintsValue, 1],
-    ["permissions", decodeContractPermissionsValue, 0],
-    ["events", decodeContractEventsValue, 0],
-    ["entrypoints", decodeEntrypointDescriptorsValue, 1],
-    ["states", decodeStateDescriptorsValue, 1],
-    ["error_types", decodeContractErrorTypeDescriptorsValue, 1],
-    ["enum_types", decodeContractEnumTypeDescriptorsValue, 0],
-    ["error_messages", decodeContractErrorMessagesValue, 1],
-    ["kotoba", decodeKotobaTranslationEntriesValue, 1],
-    ["provenance", decodeManifestProvenanceValue, 1],
-  ];
-
-  function decodeContractManifestValue(payload, context) {
-    const value = decodeRecordFields(payload, context, ContractManifestValueFields);
-    validateManifestDeclarationsV1(value, context);
-    validateManifestErrorTypeBindingsV1(value, context);
-    normalizeContractErrorMessagesV1(value.error_messages, value.error_types, `${context}.error_messages`);
-    return value;
+  // The signature payload only needs encoders. Keep field order and accepted keys together.
+  function manifestRecord(fields) {
+    const names = fields.map(([name]) => name);
+    const schema = fields.map(([name, encode, kind = 0]) => [name, , , encode, kind]);
+    return (value, context) => {
+      assertPlainObjectValue(value, context);
+      assertOnlyObjectKeys(value, names, context);
+      return encodeCanonicalRecordFields(value, context, schema);
+    };
   }
 
-  function encodeAccessSetHintsValue(value, context) {
-    assertPlainObjectValue(value, context);
-    assertOnlyObjectKeys(value, [
-      "read_keys",
-      "write_keys",
-      "dynamic_reads",
-      "dynamic_writes",
-    ], context);
-    return encodeCanonicalRecordFields(value, context, AccessSetHintsValueFields);
+  function manifestVector(encode) {
+    return (value, context) => {
+      assertArrayValue(value, context);
+      return encodeNoritoVec(value, (entry, index) => encode(entry, `${context}[${index}]`));
+    };
   }
 
-  const AccessSetHintsValueFields = [
-    ["read_keys", decodeStringValue, 2, encodeRequiredRecordString, 3],
-    ["write_keys", decodeStringValue, 2, encodeRequiredRecordString, 3],
-    ["dynamic_reads", decodeDynamicAccessHintValue, 2, encodeDynamicAccessHintValue, 3],
-    ["dynamic_writes", decodeDynamicAccessHintValue, 2, encodeDynamicAccessHintValue, 3],
-  ];
+  const encodeDynamicAccessHintValue = manifestRecord([
+    ["base_key", encodeRequiredRecordString],
+    ["key_type", encodeRequiredRecordString],
+    ["bound_kind", encodeRequiredRecordString],
+    ["max_keys", encodeU32Value],
+  ]);
+  const DEFAULT_EMPTY_VECTOR = 3;
+  const encodeAccessSetHintsValue = manifestRecord([
+    ["read_keys", encodeRequiredRecordString, DEFAULT_EMPTY_VECTOR],
+    ["write_keys", encodeRequiredRecordString, DEFAULT_EMPTY_VECTOR],
+    ["dynamic_reads", encodeDynamicAccessHintValue, DEFAULT_EMPTY_VECTOR],
+    ["dynamic_writes", encodeDynamicAccessHintValue, DEFAULT_EMPTY_VECTOR],
+  ]);
 
-  function decodeAccessSetHintsValue(payload, context) {
-    return decodeRecordFields(payload, context, AccessSetHintsValueFields);
-  }
+  const encodeEntrypointDescriptorsValue = manifestVector(encodeEntrypointDescriptorValue);
+  const encodeStateDescriptorsValue = manifestVector(encodeNamedType);
+  const encodeKotobaTranslationValue = manifestRecord([
+    ["lang", encodeRequiredRecordString],
+    ["text", encodeStringValue],
+  ]);
+  const encodeKotobaTranslationEntriesValue = manifestVector(manifestRecord([
+    ["msg_id", encodeRequiredRecordString],
+    ["translations", encodeKotobaTranslationValue, DEFAULT_EMPTY_VECTOR],
+  ]));
 
-  function encodeDynamicAccessHintValue(value, context) {
-    assertPlainObjectValue(value, context);
-    assertOnlyObjectKeys(value, ["base_key", "key_type", "bound_kind", "max_keys"], context);
-    return encodeCanonicalRecordFields(value, context, DynamicAccessHintValueFields);
-  }
-
-  const DynamicAccessHintValueFields = [
-    ["base_key", decodeStringValue, 0, encodeRequiredRecordString, 0],
-    ["key_type", decodeStringValue, 0, encodeRequiredRecordString, 0],
-    ["bound_kind", decodeStringValue, 0, encodeRequiredRecordString, 0],
-    ["max_keys", decodeU32Value, 0, encodeU32Value, 0],
-  ];
-
-  function decodeDynamicAccessHintValue(payload, context) {
-    return decodeRecordFields(payload, context, DynamicAccessHintValueFields);
-  }
-
-  function encodeEntrypointDescriptorsValue(value, context) {
-    assertArrayValue(value, context);
-    return encodeNoritoVec(value, (entry, index) =>
-      encodeEntrypointDescriptorValue(entry, `${context}[${index}]`),
-    );
-  }
-
-  function decodeEntrypointDescriptorsValue(payload, context) {
-    return decodeNoritoVec(
-      payload,
-      (entry, index) => decodeEntrypointDescriptorValue(entry, `${context}[${index}]`),
-      context,
-    );
-  }
-
-  function encodeStateDescriptorsValue(value, context) {
-    assertArrayValue(value, context);
-    return encodeNoritoVec(value, (entry, index) =>
-      encodeStateDescriptorValue(entry, `${context}[${index}]`),
-    );
-  }
-
-  function decodeStateDescriptorsValue(payload, context) {
-    return decodeNoritoVec(
-      payload,
-      (entry, index) => decodeStateDescriptorValue(entry, `${context}[${index}]`),
-      context,
-    );
-  }
-
-  function encodeStateDescriptorValue(value, context) {
-    assertPlainObjectValue(value, context);
-    assertOnlyObjectKeys(value, ["name", "type_name"], context);
-    return encodeCanonicalRecordFields(value, context, StateDescriptorValueFields);
-  }
-
-  const StateDescriptorValueFields = [
-    ["name", decodeStringValue, 0, encodeRequiredRecordString, 0],
-    ["type_name", decodeStringValue, 0, encodeRequiredRecordString, 0],
-  ];
-
-  function decodeStateDescriptorValue(payload, context) {
-    return decodeRecordFields(payload, context, StateDescriptorValueFields);
-  }
-
-  function encodeContractErrorMessagesValue(value, context) {
-    assertArrayValue(value, context);
-    return encodeNoritoVec(value, (entry, index) => {
-      const label = `${context}[${index}]`;
-      assertOnlyObjectKeys(entry, ["error_type", "code", "message"], label);
-      return encodeStructValue([
-        [encodeNoritoStringValue(entry.error_type)],
-        [encodeU32Value(entry.code, `${label}.code`)],
-        [encodeNoritoStringValue(entry.message)],
-      ]);
-    });
-  }
-
-  function decodeContractErrorMessagesValue(payload, context) {
-    return decodeNoritoVec(payload, (entry, index) => {
-      const label = `${context}[${index}]`;
-      const fields = decodeStructFields(entry, label, ["error_type", "code", "message"]);
-      return { error_type: decodeStringValue(fields.error_type, `${label}.error_type`),
-        code: decodeU32Value(fields.code, `${label}.code`), message: decodeStringValue(fields.message, `${label}.message`) };
-    }, context);
-  }
-
-  function encodeKotobaTranslationEntriesValue(value, context) {
-    assertArrayValue(value, context);
-    return encodeNoritoVec(value, (entry, index) =>
-      encodeKotobaTranslationEntryValue(entry, `${context}[${index}]`),
-    );
-  }
-
-  function decodeKotobaTranslationEntriesValue(payload, context) {
-    return decodeNoritoVec(
-      payload,
-      (entry, index) => decodeKotobaTranslationEntryValue(entry, `${context}[${index}]`),
-      context,
-    );
-  }
-
-  function encodeKotobaTranslationEntryValue(value, context) {
-    assertPlainObjectValue(value, context);
-    assertOnlyObjectKeys(value, ["msg_id", "translations"], context);
-    return encodeCanonicalRecordFields(value, context, KotobaTranslationEntryValueFields);
-  }
-
-  const KotobaTranslationEntryValueFields = [
-    ["msg_id", decodeStringValue, 0, encodeRequiredRecordString, 0],
-    ["translations", decodeKotobaTranslationValue, 2, encodeKotobaTranslationValue, 3],
-  ];
-
-  function decodeKotobaTranslationEntryValue(payload, context) {
-    return decodeRecordFields(payload, context, KotobaTranslationEntryValueFields);
-  }
-
-  function encodeKotobaTranslationValue(value, context) {
-    assertPlainObjectValue(value, context);
-    assertOnlyObjectKeys(value, ["lang", "text"], context);
-    return encodeCanonicalRecordFields(value, context, KotobaTranslationValueFields);
-  }
-
-  const KotobaTranslationValueFields = [
-    ["lang", decodeStringValue, 0, encodeRequiredRecordString, 0],
-    ["text", decodeStringValue, 0, encodeStringValue, 0],
-  ];
-
-  function decodeKotobaTranslationValue(payload, context) {
-    return decodeRecordFields(payload, context, KotobaTranslationValueFields);
-  }
+  const encodeContractErrorMessagesValue = manifestVector((entry, label) => {
+    assertOnlyObjectKeys(entry, ["error_type", "code", "message"], label);
+    return encodeStructValue([
+      [encodeNoritoStringValue(entry.error_type)],
+      [encodeU32Value(entry.code, `${label}.code`)],
+      [encodeNoritoStringValue(entry.message)],
+    ]);
+  });
 
   function encodeManifestProvenanceValue(value, context) {
     assertPlainObjectValue(value, context);
@@ -602,7 +464,7 @@ export function createNoritoContractCodecs(
     const signatureLiteral = assertNonEmptyString(value.signature, `${context}.signature`);
     if (
       signatureLiteral.length % 2 !== 0 ||
-      !/^[0-9A-Fa-f]+$/u.test(signatureLiteral)
+      !/^[0-9A-Fa-f]+$/.test(signatureLiteral)
     ) {
       rejectError(`${context}.signature must be an even-length hexadecimal string`);
     }
@@ -638,64 +500,18 @@ export function createNoritoContractCodecs(
     }
   }
 
-return [
+  return {
     encodeContractManifestSignaturePayloadValue,
-    encodeContractManifestValue,
-    decodeContractManifestValue,
     encodeManifestProvenanceValue,
     decodeManifestProvenanceValue,
-
-  ];
+  };
 }
 
 /** Bind authenticated contract declaration codecs independently of manifest provenance. */
-export function createNoritoContractMetadataCodecs(
-  BufferReader,
-  assertNonEmptyString,
-  assertOnlyObjectKeys,
-  decodeAccountIdValue,
-  decodeBoolValue,
-  decodeEventFilterBoxFramePayload,
-  decodeMetadataValue,
-  decodeNameValue,
-  decodeNoritoVec,
-  decodeOptionValue,
-  decodeStringValue,
-  decodeStructFields,
-  decodeU16Value,
-  decodeU32Value,
-  decodeU8Value,
-  encodeAccountIdValue,
-  encodeBoolValue,
-  encodeEnumTagValue,
-  encodeEventFilterBoxFramePayload,
-  encodeMetadataValue,
-  encodeNameValue,
-  encodeNoritoStringValue,
-  encodeNoritoVec,
-  encodeOptionValue,
-  encodeStructValue,
-  encodeU16Value,
-  encodeU32Value,
-  encodeU8Value,
-  isPlainObject,
-  readNoritoField,
-) {
+function createContractDeclarationCodecs() {
   const decodeRecordFields = /* @__PURE__ */ createNoritoRecordDecoder(
     decodeStructFields, decodeOptionValue, decodeNoritoVec,
   );
-
-  function assertPlainObjectValue(value, context) {
-    if (!isPlainObject(value)) {
-      rejectType(`${context} must be an object`);
-    }
-  }
-
-  function assertArrayValue(value, context) {
-    if (!Array.isArray(value)) {
-      rejectType(`${context} must be an array`);
-    }
-  }
 
   function validateEntrypointReturnDescriptor(value, context) {
     if (typeof value.return_type !== "string" || value.return_schema == null) {
@@ -732,30 +548,12 @@ export function createNoritoContractMetadataCodecs(
       [encodeEntryPointKindValue(value.kind, `${context}.kind`)],
       [
         encodeNoritoVec(value.params ?? [], (param, index) =>
-          encodeEntrypointParamDescriptorValue(param, `${context}.params[${index}]`),
+          encodeNamedType(param, `${context}.params[${index}]`),
         ),
       ],
-      [
-        encodeOptionValue(
-          value.argument_schema ?? null,
-          encodeEntrypointArgumentSchemaValue,
-          `${context}.argument_schema`,
-        ),
-      ],
-      [
-        encodeOptionValue(
-          value.return_type ?? null,
-          encodeNoritoStringValue,
-          `${context}.return_type`,
-        ),
-      ],
-      [
-        encodeOptionValue(
-          value.return_schema ?? null,
-          encodeEntrypointValueTypeValue,
-          `${context}.return_schema`,
-        ),
-      ],
+      [encodeOptionValue(value.argument_schema, encodeEntrypointArgumentSchemaValue, `${context}.argument_schema`)],
+      [encodeOptionValue(value.return_type, encodeNoritoStringValue, `${context}.return_type`)],
+      [encodeOptionValue(value.return_schema, encodeEntrypointValueTypeValue, `${context}.return_schema`)],
       [encodeEntrypointAuthorizationValue(value.authorization, `${context}.authorization`)],
       [
         encodeNoritoVec(value.read_keys ?? [], (entry, index) =>
@@ -771,13 +569,7 @@ export function createNoritoContractMetadataCodecs(
           ),
         ),
       ],
-      [
-        encodeOptionValue(
-          value.access_hints_complete ?? null,
-          encodeBoolValue,
-          `${context}.access_hints_complete`,
-        ),
-      ],
+      [encodeOptionValue(value.access_hints_complete, encodeBoolValue, `${context}.access_hints_complete`)],
       [
         encodeNoritoVec(
           value.access_hints_skipped ?? [],
@@ -897,19 +689,8 @@ export function createNoritoContractMetadataCodecs(
     }
   }
 
-  function encodeEntrypointParamDescriptorValue(value, context) {
-    assertPlainObjectValue(value, context);
-    assertOnlyObjectKeys(value, ["name", "type_name"], context);
-    return encodeCanonicalRecordFields(value, context, EntrypointParamDescriptorValueFields);
-  }
-
-  const EntrypointParamDescriptorValueFields = [
-    ["name", decodeStringValue, 0, encodeRequiredRecordString, 0],
-    ["type_name", decodeStringValue, 0, encodeRequiredRecordString, 0],
-  ];
-
   function decodeEntrypointParamDescriptorValue(payload, context) {
-    return decodeRecordFields(payload, context, EntrypointParamDescriptorValueFields);
+    return decodeRecordFields(payload, context, NamedTypeFields);
   }
 
   function encodeEntrypointArgumentSchemaValue(value, context) {
@@ -943,13 +724,17 @@ export function createNoritoContractMetadataCodecs(
     return decodeRecordFields(payload, context, EntrypointArgumentFieldValueFields);
   }
 
+  const EntrypointValueTypeFields = [
+    ["nodes", , , encodeEntrypointValueTypeNodeValue, 2],
+  ];
+
   function encodeEntrypointValueTypeValue(value, context) {
     if (!isPlainObject(value) || !Array.isArray(value.nodes)) {
       rejectType(`${context} must contain a nodes array`);
     }
     assertOnlyObjectKeys(value, ["nodes"], context);
     analyzeEntrypointValueTypeV1(value, context);
-    return encodeCanonicalRecordFields(value, context, CanonicalEncodingFields5);
+    return encodeCanonicalRecordFields(value, context, EntrypointValueTypeFields);
   }
 
   function decodeEntrypointValueTypeValue(payload, context, keyOnly = false) {
@@ -1268,13 +1053,7 @@ export function createNoritoContractMetadataCodecs(
       [encodeTriggerIdValue(value.id, `${context}.id`)],
       [encodeTriggerRepeatsValue(value.repeats, `${context}.repeats`)],
       [encodeEventFilterBoxFramePayload(value.filter, `${context}.filter`)],
-      [
-        encodeOptionValue(
-          value.authority ?? null,
-          encodeAccountIdValue,
-          `${context}.authority`,
-        ),
-      ],
+      [encodeOptionValue(value.authority, encodeAccountIdValue, `${context}.authority`)],
       [encodeMetadataValue(value.metadata ?? {}, `${context}.metadata`)],
       [encodeTriggerCallbackValue(value.callback, `${context}.callback`)],
     ]);
@@ -1346,13 +1125,7 @@ export function createNoritoContractMetadataCodecs(
     assertPlainObjectValue(value, context);
     assertOnlyObjectKeys(value, ["namespace", "entrypoint"], context);
     return encodeStructValue([
-      [
-        encodeOptionValue(
-          value.namespace ?? null,
-          encodeNoritoStringValue,
-          `${context}.namespace`,
-        ),
-      ],
+      [encodeOptionValue(value.namespace, encodeNoritoStringValue, `${context}.namespace`)],
       [
         encodeNoritoStringValue(
           assertNonEmptyString(value.entrypoint, `${context}.entrypoint`),
@@ -1370,41 +1143,16 @@ export function createNoritoContractMetadataCodecs(
     return decodeRecordFields(payload, context, TriggerCallbackValueFields);
   }
 
-  function encodeRequiredRecordString(value, context) { return encodeNoritoStringValue(assertNonEmptyString(value, context)); }
-
-  const encodeCanonicalRecordFields = /* @__PURE__ */ createNoritoRecordEncoder(
-  encodeStructValue, encodeOptionValue, encodeNoritoVec,
-);
-
-  const CanonicalEncodingFields5 = [
-  ["nodes", , , encodeEntrypointValueTypeNodeValue, 2],
-];
-
-  return {
-    decodeRecordFields,
-    assertPlainObjectValue,
-    assertArrayValue,
-    encodeEntrypointDescriptorValue,
-    decodeEntrypointDescriptorValue,
-    encodeContractPermissionsValue,
-    decodeContractPermissionsValue,
-    encodeContractErrorTypeDescriptorsValue,
-    decodeContractErrorTypeDescriptorsValue,
-    encodeContractEnumTypeDescriptorsValue,
-    decodeContractEnumTypeDescriptorsValue,
-    encodeContractEventsValue,
-    decodeContractEventsValue,
-    encodeRequiredRecordString,
-    encodeCanonicalRecordFields,
-    values: Object.freeze({
-      entrypoint: [encodeEntrypointDescriptorValue, decodeEntrypointDescriptorValue],
-      value_type: [encodeEntrypointValueTypeValue, decodeEntrypointValueTypeValue],
-      enum_type: [encodeContractEnumTypeDescriptorValue, decodeContractEnumTypeDescriptorValue],
-      error_type: [encodeContractErrorTypeDescriptorValue, decodeContractErrorTypeDescriptorValue],
-      permissions: [encodeContractPermissionsValue, decodeContractPermissionsValue],
-      events: [encodeContractEventsValue, decodeContractEventsValue],
-      enum_types: [encodeContractEnumTypeDescriptorsValue, decodeContractEnumTypeDescriptorsValue],
-      error_types: [encodeContractErrorTypeDescriptorsValue, decodeContractErrorTypeDescriptorsValue],
-    }),
-  };
+  return Object.freeze({
+    entrypoint: [encodeEntrypointDescriptorValue, decodeEntrypointDescriptorValue],
+    value_type: [encodeEntrypointValueTypeValue, decodeEntrypointValueTypeValue],
+    enum_type: [encodeContractEnumTypeDescriptorValue, decodeContractEnumTypeDescriptorValue],
+    error_type: [encodeContractErrorTypeDescriptorValue, decodeContractErrorTypeDescriptorValue],
+    permissions: [encodeContractPermissionsValue, decodeContractPermissionsValue],
+    events: [encodeContractEventsValue, decodeContractEventsValue],
+    enum_types: [encodeContractEnumTypeDescriptorsValue, decodeContractEnumTypeDescriptorsValue],
+    error_types: [encodeContractErrorTypeDescriptorsValue, decodeContractErrorTypeDescriptorsValue],
+  });
 }
+
+export const contractMetadataCodecsV1 = /* @__PURE__ */ createContractDeclarationCodecs();

@@ -82,12 +82,36 @@ def test_done_entries_hold_evidence_and_f4_open_entries_say_why() -> None:
             assert item["owner"] is None and item.get("note"), item["id"]
 
 
+def test_axt_allocation_deferral_is_separate_from_unsupported_coverage(tree_scan) -> None:
+    """AXT defers an allocation failure. The quantity journal withholds unsupported rows."""
+    for identifier, path, token, expected in (
+        ("fastpq.local_resource", "axt_source_transfer.rs", "local_resource", 2),
+        ("fastpq.unavailable", "fastpq_quantity_capture/commitment_journal.rs", "unsupported", 12),
+    ):
+        key = (f"crates/iroha_core/src/state/{path}", "unavailable", token)
+        assert tree_scan.rows[key] == expected
+        record = entry(CENSUS, identifier)
+        assert record["status"] == token
+        assert [*key, expected] in record["sites"]
+
+
 def test_backend_switch_census_tracks_canonical_pipa_r_readers(tree_scan) -> None:
     """A backend rename cannot hide retained switches or revive retired readers."""
     expected = {
         key: count for key, count in tree_scan.rows.items()
-        if key[1:] == ("config_switch", "enabled")
-        and key[0] != "crates/irohad/src/main.rs"
+        if key[1] == "config_switch"
+    }
+    # The join CLI checks the same confidential-verification policy as the daemon.
+    # Both use the name 'enabled', which the PIPA-R switches also use.
+    confidential = {
+        tuple(row[:3]): row[3]
+        for row in entry(CENSUS, "cfg.confidential.node_switches")["sites"]
+        if row[1] == "config_switch"
+    }
+    assert confidential == {
+        (path, "config_switch", switch): count
+        for path, count in (("crates/irohad/src/main.rs", 2), ("crates/iroha_cli/src/taira_join.rs", 1))
+        for switch in ("enabled", "assume_valid")
     }
     recorded = {
         tuple(row[:3]): row[3]
@@ -95,7 +119,9 @@ def test_backend_switch_census_tracks_canonical_pipa_r_readers(tree_scan) -> Non
         for row in entry(CENSUS, identifier)["sites"]
         if row[1] == "config_switch"
     }
-    assert recorded == expected
+    assert recorded.keys().isdisjoint(confidential)
+    assert all(key[2] == "enabled" for key in recorded)
+    assert recorded | confidential == expected
     backend = entry(CENSUS, "switch.zk.backend_enabled")
     assert backend["status"] == "open"
     assert "pipa_r.enabled" in backend["gates"]
@@ -632,6 +658,13 @@ def test_the_handshake_switches_are_detected_in_the_p2p_crate(tmp_path: Path) ->
     assert found[(path, "handshake_switch", "assume_valid")] == 3
     assert found[(path, "handshake_switch", "verifier_backend")] == 3
     switches = entry(CENSUS, "cfg.confidential.node_switches")
+    # The join CLI checks the same mandatory verifier settings as the daemon.
+    assert {(detector, token, count) for source, detector, token, count in switches["sites"]
+            if source == "crates/iroha_cli/src/taira_join.rs"} == {
+        ("config_switch", "assume_valid", 1),
+        ("config_switch", "enabled", 1),
+        ("node_config_read", "confidential", 2),
+    }
     assert {row[0] for row in switches["sites"] if row[1] == "handshake_switch"} >= {
         "crates/iroha_p2p/src/peer.rs", "crates/irohad/src/main.rs",
     }
@@ -1216,6 +1249,19 @@ def test_retired_monetary_node_policy_reads_cannot_return(tmp_path, statement, t
     assert scan.rows[(path, "node_policy_read", token)] == 1
     assert_fails(scan, CENSUS, f"unlisted site: {path} detector node_policy_read token {token!r}",
                  contract=contract)
+
+
+def test_sccp_profile_layout_references_are_storage_types(tree_scan) -> None:
+    """A network-key migration retains the stored profile type and grants no activation."""
+    owner = entry(CENSUS, "sccp.activation")
+    assert owner["status"] == "out_of_plan"
+    for path in (
+        "crates/iroha_core/src/runtime/layout_upgrade/tables.rs",
+        "crates/iroha_data_model/src/isi/installed_sccp/storage.rs",
+    ):
+        assert [path, "activation", "activation", 2] in owner["sites"]
+        assert tree_scan.rows[path, "activation", "activation"] == 2
+        assert tree_scan.text(path).count("SccpLcProfileActivationV1") == 2
 
 
 def test_sccp_fixture_rows_are_excluded_only_by_actual_test_declaration(tree_scan) -> None:

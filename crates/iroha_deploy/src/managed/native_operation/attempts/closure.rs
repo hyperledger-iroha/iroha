@@ -721,7 +721,7 @@ impl PendingUnsignedClosure {
             authorization.check(history.purpose, deadline)?;
             successor.revalidate()?;
             let receipt = retire(last)?;
-            if receipt.journal_path() != last.wallet_path()
+            if !last.owns_wallet_path(receipt.journal_path())
                 || receipt.request_sha256() != request_sha256
             {
                 return Err(invalid("body retirement selected another original wallet"));

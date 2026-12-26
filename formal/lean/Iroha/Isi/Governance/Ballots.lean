@@ -25,6 +25,9 @@ structure Ballot where
 
 inductive Action where | cast | update deriving DecidableEq
 
+/-- `PlainBallotRight`: a permission that names the selector, or citizenship alone. -/
+inductive Right where | permission | citizenship deriving DecidableEq
+
 def canSubmitBallot (r : RefId) : Perm := ⟨"CanSubmitGovernanceBallot", [r]⟩
 
 def policyOf (s : State P) (r : RefId) : Option Policy :=
@@ -40,6 +43,15 @@ def entryOk (s : State P) (tag : Nat) : Bool :=
 /-- `ensure_citizen_for_ballot`. -/
 def citizenOk (s : State P) (a : AccountId) : Bool :=
   s.cfg.bondAmount == 0 || (s.citizens.get a).any (fun r => decide (s.cfg.bondAmount ≤ r.amount))
+
+/-- `citizen_referendum::is_citizen`: a record at the bond, also when the bond is zero. -/
+def isCitizen (s : State P) (a : AccountId) : Bool :=
+  (s.citizens.get a).any (fun r => decide (s.cfg.bondAmount ≤ r.amount))
+
+def rightOk (r : Right) (w : World (State P)) (a : AccountId) (rid : RefId) : Bool :=
+  match r with
+  | .permission => w.authz.holds a (canSubmitBallot rid)
+  | .citizenship => isCitizen w.fam a
 
 /-- `validate_conviction_update_v1`. -/
 def extends' (k : Lock) (amount duration expiry : Nat) : Bool :=
@@ -65,13 +77,37 @@ def direction (act : Action) (s : State P) (a : AccountId) (b : Ballot) : Nat :=
 
 def weightOf (p : Policy) (b : Ballot) : Nat := (p.weight b.amount b.duration).getD 0
 
+/-- The shortest duration with full conviction, in `u64`. -/
+def Policy.fullConviction (p : Policy) : Nat := min ((p.maxConviction - 1) * p.step) u64Max
+
+/-- `minimum_duration_blocks` of a ballot at `height`: one conviction step, the rest of the voting
+window, and never less than the voter's retained lock. -/
+def shortestLock (p : Policy) (hEnd height : Nat) (prev : Option Lock) : Nat :=
+  max (max p.step (hEnd - height))
+    ((prev.map fun k => max k.duration (k.expiry - height)).getD 0)
+
+/-- The longest lock of a ballot in a citizen referendum: full conviction, what a ballot cast in the
+first voting block needs, or the duration of the lock that an update replaces. It does not depend on
+the height. -/
+def longestLock (p : Policy) (f : Referendum) (prev : Option Lock) : Nat :=
+  max (max p.fullConviction (shortestLock p f.hEnd f.hStart none))
+    ((prev.map Lock.duration).getD 0)
+
+/-- `ensure_lock_is_not_too_long`, which only a ballot by citizenship meets. -/
+def lockOk (r : Right) (p : Policy) (f : Referendum) (s : State P) (a : AccountId) (b : Ballot) :
+    Bool :=
+  match r with
+  | .permission => true
+  | .citizenship => decide (b.duration ≤ longestLock p f (s.locks.get (b.rid, a)))
+
 /-- The checks after the frozen policy `p` of referendum `f` was loaded. -/
-def policyChecks (act : Action) (a : AccountId) (b : Ballot) (s : State P) (f : Referendum)
-    (p : Policy) : List (Bool × Err) :=
+def policyChecks (r : Right) (act : Action) (a : AccountId) (b : Ballot) (s : State P)
+    (f : Referendum) (p : Policy) : List (Bool × Err) :=
   let d := direction act s a b
   [(b.owner == a, .unauthorized), (citizenOk s a, .unauthorized),
    (decide (p.minimumBond ≤ b.amount), .policy), ((p.units b.amount).isSome, .malformed),
    (decide (p.step ≤ b.duration), .policy), (actionOk act p s a b d, .alreadyExists),
+   (lockOk r p f s a b, .policy),
    ((p.weight b.amount b.duration).isSome, .malformed),
    (capacity p s b.rid a d (weightOf p b), .arithmetic),
    (decide (f.hStart ≤ s.height ∧ s.height ≤ f.hEnd), .policy), (f.status != .closed, .policy),
@@ -80,17 +116,17 @@ def policyChecks (act : Action) (a : AccountId) (b : Ballot) (s : State P) (f : 
    (a != p.bondEscrow && a != p.slashReceiver, .policy),
    ((checkedSub b.amount (lockAmount s b.rid a)).isSome, .arithmetic)]
 
-def checks (n : Names) (act : Action) (a : AccountId) (b : Ballot) (w : World (State P)) :
+def checks (n : Names) (r : Right) (act : Action) (a : AccountId) (b : Ballot) (w : World (State P)) :
     List (Bool × Err) :=
   let s := w.fam
   (if act = .update then
     [(b.owner == a, .unauthorized), ((s.locks.get (b.rid, a)).isSome, .notFound)] else []) ++
   [(entryOk s b.tag, .unauthorized), (n.selectorValid b.rid, .malformed),
-   (w.authz.holds a (canSubmitBallot b.rid), .unauthorized), (s.cfg.plainEnabled, .policy),
+   (rightOk r w a b.rid, .unauthorized), (s.cfg.plainEnabled, .policy),
    (decide (direction act s a b ≤ 2), .malformed), (typed n s b.rid == some false, .policy),
    ((policyOf s b.rid).isSome, .notFound)] ++
   match s.referenda b.rid, policyOf s b.rid with
-  | some f, some p => policyChecks act a b s f p
+  | some f, some p => policyChecks r act a b s f p
   | _, _ => []
 
 /-- The lock the ballot leaves behind. -/
@@ -109,10 +145,10 @@ def voted (act : Action) (a : AccountId) (b : Ballot) (f : Referendum) (p : Poli
     entry := if s.signed then s.entry.map (fun e => (e.1, true)) else s.entry
     locks := s.locks.set (b.rid, a) (position act a b s p) }
 
-def vote (K : Kernel P) (n : Names) (act : Action) (a : AccountId) (b : Ballot) :
+def vote (K : Kernel P) (n : Names) (r : Right) (act : Action) (a : AccountId) (b : Ballot) :
     Prog (State P) Unit := do
   let w ← view
-  checkAll (checks n act a b w)
+  checkAll (checks n r act a b w)
   let f ← expect (w.fam.referenda b.rid) .notFound
   let p ← expect (policyOf w.fam b.rid) .notFound
   if b.amount - lockAmount w.fam b.rid a = 0 then modifyFam (voted act a b f p) else do
@@ -133,10 +169,10 @@ def Voted (K : Kernel P) (act : Action) (a : AccountId) (b : Ballot) (w w' : Wor
           w.ledger pol l ∧
         w' = ⟨l, w.authz, voted act a b f p { w.fam with pol := pol }⟩))
 
-theorem vote_ok (K : Kernel P) (n : Names) (act : Action) (a : AccountId) (b : Ballot)
+theorem vote_ok (K : Kernel P) (n : Names) (r : Right) (act : Action) (a : AccountId) (b : Ballot)
     (w w' : World (State P)) :
-    (vote K n act a b).run w = .ok ((), w') ↔
-      (∀ g ∈ checks n act a b w, g.1 = true) ∧ Voted K act a b w w' := by
+    (vote K n r act a b).run w = .ok ((), w') ↔
+      (∀ g ∈ checks n r act a b w, g.1 = true) ∧ Voted K act a b w w' := by
   unfold vote Voted
   simp only [bind_ok_iff, view_ok_iff, checkAll_ok, expect_ok_iff, ite_ok_iff, modifyFam_ok_iff,
     transfer_ok]
@@ -150,19 +186,19 @@ theorem vote_ok (K : Kernel P) (n : Names) (act : Action) (a : AccountId) (b : B
     · exact ⟨_, _, ⟨rfl, rfl⟩, (), _, ⟨hc, rfl⟩, f, _, ⟨hf, rfl⟩, p, _, ⟨hp, rfl⟩,
         .inr ⟨hz, (), _, ⟨hs, rfl⟩, (), _, ⟨pol, l, hl, rfl⟩, rfl⟩⟩
 
-theorem vote_within (K : Kernel P) (n : Names) (act : Action) (a : AccountId) (b : Ballot) :
-    (vote K n act a b).Within Effects.transfers := by
+theorem vote_within (K : Kernel P) (n : Names) (r : Right) (act : Action) (a : AccountId) (b : Ballot) :
+    (vote K n r act a b).Within Effects.transfers := by
   unfold vote
   effects [checkAll_within, transfer_within Effects.transfers rfl rfl]
 
 /-! ## What an accepted ballot established -/
 section Facts
-variable {K : Kernel P} {n : Names} {act : Action} {a : AccountId} {b : Ballot}
+variable {K : Kernel P} {n : Names} {r : Right} {act : Action} {a : AccountId} {b : Ballot}
   {w w' : World (State P)}
 
-theorem vote_policy (h : (vote K n act a b).run w = .ok ((), w')) :
+theorem vote_policy (h : (vote K n r act a b).run w = .ok ((), w')) :
     ∃ f p, w.fam.referenda b.rid = some f ∧ policyOf w.fam b.rid = some p ∧
-      (∀ g ∈ policyChecks act a b w.fam f p, g.1 = true) ∧
+      (∀ g ∈ policyChecks r act a b w.fam f p, g.1 = true) ∧
       ∃ pol l, w' = ⟨l, w.authz, voted act a b f p { w.fam with pol := pol }⟩ := by
   obtain ⟨hc, f, p, hf, hp, hv⟩ := (vote_ok ..).1 h
   refine ⟨f, p, hf, hp, fun g hg => hc g ?_, ?_⟩
@@ -171,18 +207,18 @@ theorem vote_policy (h : (vote K n act a b).run w = .ok ((), w')) :
     · exact ⟨w.fam.pol, w.ledger, rfl⟩
     · exact ⟨pol, l, rfl⟩
 
-/-- The voter signs for itself, holds the exact ballot permission and is a bonded citizen. -/
-theorem vote_authority (h : (vote K n act a b).run w = .ok ((), w')) :
-    b.owner = a ∧ w.authz.holds a (canSubmitBallot b.rid) = true ∧ citizenOk w.fam a = true := by
+/-- The voter signs for itself, has the right to this ballot and is a bonded citizen. -/
+theorem vote_authority (h : (vote K n r act a b).run w = .ok ((), w')) :
+    b.owner = a ∧ rightOk r w a b.rid = true ∧ citizenOk w.fam a = true := by
   obtain ⟨hc, _⟩ := (vote_ok ..).1 h
   obtain ⟨f, p, hf, hp, hk, _⟩ := vote_policy h
   have h₁ := hk (b.owner == a, .unauthorized) (by simp [policyChecks])
   have h₂ := hk (citizenOk w.fam a, .unauthorized) (by simp [policyChecks])
-  have h₃ := hc (w.authz.holds a (canSubmitBallot b.rid), .unauthorized) (by simp [checks])
+  have h₃ := hc (rightOk r w a b.rid, .unauthorized) (by simp [checks])
   exact ⟨by simpa using h₁, h₃, h₂⟩
 
 /-- A lock always covers the rest of the voting window, so it cannot be swept before the close. -/
-theorem vote_window (h : (vote K n act a b).run w = .ok ((), w')) :
+theorem vote_window (h : (vote K n r act a b).run w = .ok ((), w')) :
     ∃ f k, w.fam.referenda b.rid = some f ∧ w'.fam.locks.get (b.rid, a) = some k ∧
       f.hStart ≤ w.fam.height ∧ w.fam.height ≤ f.hEnd ∧ f.status ≠ .closed ∧ f.hEnd ≤ k.expiry ∧
       k.amount = b.amount := by
@@ -195,8 +231,8 @@ theorem vote_window (h : (vote K n act a b).run w = .ok ((), w')) :
   refine ⟨f, _, hf, by simp [voted, Table.get_set]; rfl, h₁.1, h₁.2, by simpa using h₂, ?_, rfl⟩
   exact Nat.le_trans h₃ (Nat.le_max_right _ _)
 
-theorem vote_conserved (h : (vote K n act a b).run w = .ok ((), w')) :
-    w'.ledger.supply = w.ledger.supply := (vote_within K n act a b).supply_eq rfl rfl rfl h
+theorem vote_conserved (h : (vote K n r act a b).run w = .ok ((), w')) :
+    w'.ledger.supply = w.ledger.supply := (vote_within K n r act a b).supply_eq rfl rfl rfl h
 
 end Facts
 

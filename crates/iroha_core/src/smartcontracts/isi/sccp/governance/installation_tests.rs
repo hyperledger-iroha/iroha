@@ -558,6 +558,126 @@ fn the_operator_registers_a_route_while_the_launch_gates_stay_closed() {
     assert!(error.to_string().contains("stale proposal"), "{error}");
 }
 
+/// The operator selects light-client profiles and activates revisions, but never a runtime.
+/// Only the signed foundation gives a new network the definitions that both need.
+#[test]
+fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile() {
+    use super::super::escrow::{BASELINE_ROUTES, FOUNDATION_ROUTES};
+    use crate::runtime::catalog;
+    use iroha_data_model::sccp::escrow::sccp_route_escrow_account_id_v1;
+    use iroha_data_model::sccp::governance::SccpActivateLightClientProfileActionV1;
+    use iroha_sccp::light_client::profile::SccpLcProfileCatalogV1;
+    let operator = authority(9);
+    let network = SccpNetworkV1::TonTestnet;
+    let profile_hash = SccpLcProfileCatalogV1::compiled()
+        .profile_hash(network, 2)
+        .unwrap();
+    // Pin the registration order separately from the sorted route table.
+    assert_eq!(BASELINE_ROUTES.map(SccpNetworkV1::domain_id), [1, 2, 4, 6]);
+    assert_eq!(
+        FOUNDATION_ROUTES.map(SccpNetworkV1::domain_id),
+        [1, 2, 4, 6, 7]
+    );
+    for (foundation, founded) in [
+        (None, false),
+        (
+            Some(catalog::private_swap_genesis_parameter_v1().unwrap()),
+            false,
+        ),
+        (
+            Some(catalog::sorafs_reliability_genesis_parameter_v1().unwrap()),
+            false,
+        ),
+        (
+            Some(catalog::citizen_referenda_genesis_parameter_v1().unwrap()),
+            false,
+        ),
+        (
+            Some(catalog::npos_election_genesis_parameter_v1().unwrap()),
+            false,
+        ),
+        (
+            Some(catalog::commission_only_genesis_parameter().unwrap()),
+            false,
+        ),
+        (Some(catalog::sccp_genesis_parameter_v1().unwrap()), true),
+        (
+            Some(catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()),
+            true,
+        ),
+    ] {
+        let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
+            config.genesis_parameters.push(Parameter::Custom(
+                sccp_operator::custom_parameter(&operator).unwrap(),
+            ));
+            config
+                .genesis_parameters
+                .extend(foundation.map(Parameter::Custom));
+        });
+        let (chain, header) = with_successor_header(chain);
+        let mut block = chain.state().block(header);
+        let mut stx = block.transaction_for_callback_testing();
+        assert_eq!(
+            super::super::risk::require_selected(&*stx.world).is_ok(),
+            founded
+        );
+        // Every signed chain has an operator. Only the two recipes that include SCCP
+        // authorize a fifth registration and its corresponding empty route.
+        let kusd = SccpNetworkV1::TonTestnetKusd;
+        let escrow = super::super::escrow::escrow_account(stx.network_id(), kusd).unwrap();
+        assert_eq!(store::routes::len(&*stx.world), if founded { 5 } else { 4 });
+        for (profile, route_id, asset) in [
+            (SccpNetworkV1::EthereumMainnet, "taira_eth_xor", "xor"),
+            (SccpNetworkV1::BscMainnet, "taira_bsc_xor", "xor"),
+            (SccpNetworkV1::TonMainnet, "taira_ton_xor", "xor"),
+            (SccpNetworkV1::TonTestnet, "taira_ton_testnet_xor", "xor"),
+            (kusd, "taira_ton_testnet_kusd", "kusd"),
+        ] {
+            let expected = sccp_route_escrow_account_id_v1(stx.network_id(), route_id, asset);
+            let selected = profile != kusd || founded;
+            assert_eq!(stx.world.account(&expected).is_ok(), selected);
+            let route = store::routes::get(&*stx.world, &profile);
+            assert_eq!(route.is_some(), selected);
+            if let Some(route) = route {
+                assert_eq!(route.network, profile);
+                assert_eq!(route.route_id, route_id);
+                assert_eq!(route.escrow, expected);
+                assert_eq!(route.stranded, 0);
+                assert!(route.revisions.is_empty());
+            }
+        }
+        assert_eq!(stx.world.account(&escrow).is_ok(), founded);
+        assert_eq!(
+            store::routes::get(&*stx.world, &kusd).map(|route| &route.escrow),
+            founded.then_some(&escrow)
+        );
+        let proposal = SccpGovernanceProposalV1 {
+            network_id: *stx.network_id(),
+            base_revisions: vec![(SccpGovernanceSubjectV1::LightClient(network), 0).into()],
+            actions: vec![SccpGovernanceActionV1::ActivateLightClientProfile(
+                SccpActivateLightClientProfileActionV1 {
+                    network,
+                    version: 2,
+                    profile_hash,
+                },
+            )],
+        };
+        let result = propose(&proposal, &operator, &mut stx);
+        let activation = store::light_client_profiles::get(&*stx.world, &(network, 2));
+        if founded {
+            result.expect("the founding selection holds the exact verifier");
+            assert_eq!(activation.unwrap().profile_hash, profile_hash);
+        } else {
+            let error = result.expect_err("no selected verifier");
+            assert!(
+                error.to_string().contains("runtime selection lacks"),
+                "{error}"
+            );
+            assert!(activation.is_none());
+        }
+    }
+}
+
 #[test]
 fn parliament_enactment_still_requires_the_launch_gates_after_an_operator_exists() {
     let (chain, header) = chain_and_header_with_operator(Some(&authority(9)));

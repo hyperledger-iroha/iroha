@@ -130,8 +130,8 @@ fn retained_migration_and_original_reader_deferral_block_source_evidence() {
     };
     let migration = DefinitionDescriptorV1::Migration(MigrationDescriptorV1 {
         code: owner.clone(),
-        from: vec![id],
-        to: vec![id],
+        from: vec![id].into(),
+        to: vec![id].into(),
         cursor: SchemaV1::Carrier(CarrierSchemaV1 {
             nodes: vec![CarrierNodeV1::Unit],
         }),

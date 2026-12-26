@@ -2,13 +2,16 @@
 use super::prelude::*;
 #[cfg(test)]
 use iroha_crypto::BfvIdentifierPublicParameters;
-use iroha_crypto::{Hash, RamLfeBackend, RamLfeVerificationMode};
+use iroha_crypto::{Hash, LocalCodecRefusal, RamLfeBackend, RamLfeVerificationMode};
 use iroha_data_model::ram_lfe::{
-    RamLfeExecutionReceipt, RamLfeProgramPolicy, RamLfeReceiptAttestation,
+    RamLfeExecutionReceipt, RamLfeProgramPolicy, RamLfeReceiptAttestation, TairaBfvPolicyError,
     taira_bfv_execution_metadata, taira_bfv_parameter_digests,
 };
 use iroha_model_base::chain::ChainId;
 use iroha_telemetry::metrics;
+use ivm::error::ExecutionDeferral;
+
+use crate::execution_attempt::ExecutionAttemptError;
 
 // TODO: replace this refusal only with a compiled RAM-LFE program-execution
 // relation. A four-limb payload hash binding is not an execution proof.
@@ -50,7 +53,8 @@ pub mod isi {
                     .into(),
                 ));
             }
-            validate_program_policy_for_chain(&policy, &state_transaction.chain_id)?;
+            validate_program_policy_for_chain(&policy, &state_transaction.chain_id)
+                .map_err(|error| state_transaction.attempt_error_to_instruction_error(error))?;
             state_transaction
                 .world
                 .ram_lfe_program_policies
@@ -88,7 +92,11 @@ pub mod isi {
                     .into(),
                 ));
             }
-            validate_program_policy_for_chain(policy, &state_transaction.chain_id)?;
+            if let Err(error) =
+                validate_program_policy_for_chain(policy, &state_transaction.chain_id)
+            {
+                return Err(state_transaction.attempt_error_to_instruction_error(error));
+            }
             policy.active = true;
             Ok(())
         }
@@ -151,17 +159,31 @@ pub(crate) fn validate_program_policy(policy: &RamLfeProgramPolicy) -> Result<()
 /// # Errors
 /// Refuses proof mode on every chain, BFV outside Taira, mismatched backend
 /// tags, unsupported authority suites and malformed or contradictory parameters.
+/// Codec work this node did not finish defers: it is no verdict on the policy.
 pub fn validate_program_policy_for_chain(
     policy: &RamLfeProgramPolicy,
     chain_id: &ChainId,
-) -> Result<(), Error> {
+) -> Result<(), ExecutionAttemptError<Error>> {
     validate_policy_header(policy, Some(chain_id))
         .map_err(|reason| Error::InvariantViolation(reason.into()))?;
     if policy.backend != RamLfeBackend::HkdfSha3_512PrfV1 {
-        taira_bfv_parameter_digests(policy, chain_id)
-            .map_err(|reason| Error::InvariantViolation(reason.into()))?;
+        taira_bfv_parameter_digests(policy, chain_id).map_err(policy_attempt_error)?;
     }
     Ok(())
+}
+
+fn policy_attempt_error(error: TairaBfvPolicyError) -> ExecutionAttemptError<Error> {
+    match error {
+        TairaBfvPolicyError::Unfinished(LocalCodecRefusal::Allocation) => {
+            ExecutionAttemptError::Deferred(ExecutionDeferral::AllocationUnavailable.into())
+        }
+        TairaBfvPolicyError::Unfinished(LocalCodecRefusal::CallerLimit) => {
+            ExecutionAttemptError::Deferred(ExecutionDeferral::ActiveMemoryCapacity.into())
+        }
+        TairaBfvPolicyError::Invalid(reason) => {
+            ExecutionAttemptError::Rejected(Error::InvariantViolation(reason.into()))
+        }
+    }
 }
 
 fn validate_policy_header(
@@ -262,7 +284,8 @@ pub fn validate_execution_receipt_at(
             .map_err(|error| error.to_string())?
         }
         RamLfeBackend::BfvAffineV1 | RamLfeBackend::BfvProgrammedV1 => {
-            taira_bfv_execution_metadata(program_policy, chain_id, network_id)?
+            taira_bfv_execution_metadata(program_policy, chain_id, network_id)
+                .map_err(|error| error.to_string())?
         }
     };
     if (
@@ -637,6 +660,87 @@ mod tests {
                 .unwrap()
                 .active
         );
+    }
+
+    /// Codec work this node did not finish is no verdict on a policy: registration and activation
+    /// defer, publish nothing, and complete once the same node can finish the work.
+    #[test]
+    fn unfinished_policy_codec_work_defers_registration_and_activation() {
+        use crate::{
+            kura::Kura,
+            query::store::LiveQueryStore,
+            state::{State, World},
+        };
+        use iroha_data_model::{
+            account::Account,
+            isi::ram_lfe::{ActivateRamLfeProgramPolicy, RegisterRamLfeProgramPolicy},
+        };
+        fn without_memory<R>(read: impl FnOnce() -> R) -> R {
+            norito::core::with_decode_limits_scope(
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+                read,
+            )
+        }
+        for backend in [RamLfeBackend::BfvAffineV1, RamLfeBackend::BfvProgrammedV1] {
+            let (policy, _, _) = taira_policy(backend);
+            let owner = policy.owner.clone();
+            let chain = ChainId::from(iroha_primitives::chain_id::TAIRA_CHAIN_ID);
+            assert!(matches!(
+                without_memory(|| validate_program_policy_for_chain(&policy, &chain)),
+                Err(ExecutionAttemptError::Deferred(reason))
+                    if reason.reason() == ExecutionDeferral::ActiveMemoryCapacity
+            ));
+            let mut malformed = policy.clone();
+            malformed.commitment.public_parameters = vec![0xff];
+            assert!(matches!(
+                without_memory(|| validate_program_policy_for_chain(&malformed, &chain)),
+                Err(ExecutionAttemptError::Rejected(Error::InvariantViolation(
+                    _
+                )))
+            ));
+            let state = State::new_with_chain_for_testing(
+                World::with([], [Account::new(owner.clone()).build(&owner)], []),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+                chain,
+            );
+            let header = iroha_data_model::block::BlockHeader::new(
+                std::num::NonZeroU64::MIN,
+                None,
+                None,
+                0,
+                0,
+            );
+            let register = RegisterRamLfeProgramPolicy {
+                policy: policy.clone(),
+            };
+            let activate = ActivateRamLfeProgramPolicy {
+                program_id: policy.program_id.clone(),
+            };
+            let mut block = state.block(header);
+            {
+                let mut tx = block.transaction();
+                without_memory(|| register.clone().execute(&owner, &mut tx)).unwrap_err();
+                assert!(tx.is_execution_deferred());
+                assert!(
+                    tx.world
+                        .ram_lfe_program_policies
+                        .get(&policy.program_id)
+                        .is_none()
+                );
+            }
+            let mut tx = block.transaction();
+            register.execute(&owner, &mut tx).unwrap();
+            without_memory(|| activate.clone().execute(&owner, &mut tx)).unwrap_err();
+            assert!(tx.is_execution_deferred());
+            assert!(
+                !tx.world
+                    .ram_lfe_program_policies
+                    .get(&policy.program_id)
+                    .unwrap()
+                    .active
+            );
+        }
     }
 
     #[test]

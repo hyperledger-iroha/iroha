@@ -3,13 +3,17 @@
 
 package org.hyperledger.iroha.sdk.offline
 
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import org.bouncycastle.crypto.params.MLDSAParameters
-import org.bouncycastle.crypto.params.MLDSAPrivateKeyParameters
-import org.bouncycastle.crypto.signers.MLDSASigner
+import kotlin.test.assertTrue
+import org.bouncycastle.math.ec.rfc8032.Ed25519
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.testing.MlDsa65TestVectors
 
 /** Public interoperability inputs with fixed, test-only key seeds. */
 class IrohaPeerSpartanPqAuthorityV1Test {
@@ -18,11 +22,7 @@ class IrohaPeerSpartanPqAuthorityV1Test {
     private val parameters = ByteArray(32) { 0x11 }
     private val policy = ByteArray(32) { 0x55 }
     private val authority = IrohaPeerSpartanPqAuthorityV1(parameters, policy, issuer.publicKey)
-    private val credential = byteArrayOf(1, 0) + ByteArray(32) { 0x51 } + ByteArray(32) { 0x52 } +
-        ByteArray(32) { 3 } + ByteArray(32) { 4 } +
-        hex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" +
-            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5") +
-        ByteArray(401) { 33 }
+    private val credential = testCredential()
     private val pin = IrohaPeerSpartanPqPinV1(credential, device.publicKey)
 
     @Test
@@ -58,6 +58,22 @@ class IrohaPeerSpartanPqAuthorityV1Test {
         val replace = sign(issuer, rotated)
         next.verify(pin, replace)
         rejected { authority.verify(pin, replace) }
+    }
+
+    @Test
+    fun independentSignaturesVerifyForTheirOwnPurposeOnly() {
+        val challenge = ByteArray(32) { 0x33 }
+        val proof = MlDsa65TestVectors.signature("possession")
+        val authorization = MlDsa65TestVectors.signature("authorization")
+        authority.verifyPossession(pin, challenge, proof)
+        authority.verify(pin, authorization)
+        rejected { authority.verify(pin, proof) }
+        rejected { authority.verifyPossession(pin, challenge, authorization) }
+        rejected { authority.verifyPossession(pin, challenge.changed(0), proof) }
+        for (offset in listOf(0, 48, 3_248, 3_308)) {
+            rejected { authority.verifyPossession(pin, challenge, proof.changed(offset)) }
+            rejected { authority.verify(pin, authorization.changed(offset)) }
+        }
     }
 
     @Test
@@ -109,20 +125,72 @@ class IrohaPeerSpartanPqAuthorityV1Test {
     }
 
     private companion object {
-        fun key(seed: Int) = MLDSAPrivateKeyParameters(MLDSAParameters.ml_dsa_65, ByteArray(32) { seed.toByte() })
+        fun key(seed: Int) = MlDsa65TestVectors.key(seed)
 
-        fun sign(key: MLDSAPrivateKeyParameters, message: ByteArray): ByteArray = MLDSASigner().run {
-            init(true, key)
-            update(message, 0, message.size)
-            generateSignature()
-        }
-
-        fun hex(value: String) = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        fun sign(key: MlDsa65TestVectors.Key, message: ByteArray): ByteArray = key.sign(message)
 
         fun ByteArray.changed(index: Int) = copyOf().apply { this[index] = (this[index].toInt() xor 1).toByte() }
 
         fun rejected(block: () -> Unit) {
             assertFailsWith<IllegalArgumentException>(block = block)
         }
+    }
+}
+
+private fun hex(value: String) = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+private fun testCredential() = byteArrayOf(1, 0) + ByteArray(32) { 0x51 } + ByteArray(32) { 0x52 } +
+    ByteArray(32) { 3 } + ByteArray(32) { 4 } +
+    hex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" +
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5") +
+    ByteArray(401) { 33 }
+
+/** An issuer service without the native bridge must refuse even genuine signatures. */
+class IrohaPeerSpartanPqNativeUnavailableTest {
+    @Test
+    fun genuineSignaturesAreRefusedInAFreshJvmWithoutTheNativeBridge() {
+        val directory = Files.createTempDirectory("iroha-spartan-pq-native-absent-").toFile()
+        try {
+            val output = File(directory, "probe.log")
+            val classpath = listOf(SpartanPqNativeAbsenceProbe::class.java, IrohaPeerSpartanPqAuthorityV1::class.java,
+                Unit::class.java, Ed25519::class.java).map {
+                File(it.protectionDomain.codeSource.location.toURI()).absolutePath
+            }.distinct().joinToString(File.pathSeparator)
+            val process = ProcessBuilder(File(System.getProperty("java.home"), "bin/java").absolutePath,
+                "-Djava.library.path=${directory.absolutePath}", "-cp", classpath,
+                SpartanPqNativeAbsenceProbe::class.java.name)
+                .redirectErrorStream(true).redirectOutput(output).start()
+            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "native absence probe did not exit")
+            assertEquals(0, process.exitValue(), output.readText())
+            assertEquals("3 genuine signatures refused without the native bridge", output.readText().trim())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+}
+
+/** Fresh-process probe over the public calls, with OpenSSL signatures that verify elsewhere. */
+object SpartanPqNativeAbsenceProbe {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        check(args.isEmpty() && !NativeSignerBridge.isNativeAvailable())
+        val authority = IrohaPeerSpartanPqAuthorityV1(
+            ByteArray(32) { 0x11 }, ByteArray(32) { 0x55 }, MlDsa65TestVectors.key(43).publicKey)
+        val pin = IrohaPeerSpartanPqPinV1(testCredential(), MlDsa65TestVectors.key(42).publicKey)
+        val proof = MlDsa65TestVectors.signature("possession")
+        val calls = listOf<() -> Unit>(
+            { authority.verify(pin, MlDsa65TestVectors.signature("authorization")) },
+            { authority.verifyPossession(pin, ByteArray(32) { 0x33 }, proof) },
+            { verifySpartanPqSignatureV1(MlDsa65TestVectors.key(43).publicKey, MlDsa65TestVectors.signature("payment")) {
+                hex("a171447dff6dd45718ca9b1eede1bf38d273900fcd40d4471c3d627199d69b35" +
+                    "475cc31fc87a9dd1ae10ef4c9cc044b6")
+            } },
+        )
+        for (call in calls) {
+            val failure = try { call(); null } catch (error: RuntimeException) { error }
+            check(failure is IllegalStateException &&
+                failure.message == "connect_norito_bridge is not available in this runtime") { "Unexpected: $failure" }
+        }
+        println("${calls.size} genuine signatures refused without the native bridge")
     }
 }

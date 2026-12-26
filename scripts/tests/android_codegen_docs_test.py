@@ -131,10 +131,46 @@ def test_manifest_tables_are_inlined(tmp_path: Path) -> None:
     assert "#### PinPolicy fields" not in content
 
 
+def test_manifest_tables_follow_nested_fields_once_in_declaration_order() -> None:
+    layout = {
+        "kind": "struct",
+        "fields": [
+            {"type": "Unknown<TriggerCallback>"},
+            {"type": "Box<Option<ContractManifest>>"},
+            {"type": "Vec<EntrypointDescriptor>"},
+            {"type": "Array<PinPolicy, 3>"},
+            {"type": "StorageClass"},
+        ],
+    }
+    names = docs_mod._gather_manifest_types(layout)
+    assert names == [
+        "ContractManifest",
+        "AccessSetHints",
+        "EntrypointDescriptor",
+        "TriggerDescriptor",
+        "TriggerCallback",
+        "PinPolicy",
+        "StorageClass",
+    ]
+    rows = docs_mod._render_manifest_tables(names)
+    assert "#### StorageClass variants" in rows
+    assert "| `Hot` | Low-latency replicas for developer workflows. |" in rows
+    assert docs_mod._gather_manifest_types({**layout, "kind": "tuple"}) == []
+
+
+def test_manifest_tables_follow_new_field_references_and_stop_at_cycles(monkeypatch) -> None:
+    for name, child in (("Parent", "Child"), ("Child", "Parent")):
+        table = docs_mod.ManifestType(
+            name, fields=(docs_mod.ManifestField("link", f"Option<{child}>", "Link"),)
+        )
+        monkeypatch.setitem(docs_mod.MANIFEST_TYPE_TABLES, name, table)
+    layout = {"kind": "struct", "fields": [{"type": "Parent"}]}
+    assert docs_mod._gather_manifest_types(layout) == ["Parent", "Child"]
+
+
 def test_contract_feature_bitmap_is_not_documented_as_host_hardware() -> None:
-    fields = docs_mod.MANIFEST_TYPE_TABLES["ContractManifest"]["fields"]
-    feature = next(field for field in fields if field["name"] == "features_bitmap")
-    description = feature["description"]
+    rows = docs_mod._render_manifest_tables(["ContractManifest"])
+    description = next(row for row in rows if row.startswith("| `features_bitmap` |"))
 
     assert "Compiler-derived" in description
     assert "hash-covered" in description

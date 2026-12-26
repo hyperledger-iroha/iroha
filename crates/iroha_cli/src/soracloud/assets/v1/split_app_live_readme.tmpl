@@ -43,7 +43,9 @@ Stage these guest assets under `services/live/inrou/` before deploy:
 - `aarch64/vmlinux`
 - `aarch64/rootfs.ext4`
 
-Optional initrd images live at `x86_64/initrd.img` and `aarch64/initrd.img`.
+If a guest needs an initrd, stage `initrd.img` in the same directory and set
+`initrd_image_path` for that guest image in `container_manifest.json`. A staged
+initrd that the manifest does not name is an error.
 
 The live container manifest references these runtime member paths:
 

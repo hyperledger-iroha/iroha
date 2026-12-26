@@ -22,7 +22,10 @@ DECIMAL_LITERAL = re.compile(r"(?:0|[1-9][0-9]*)")
 ASSIGNMENT = re.compile(
     r'^(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?P<value>"(?:[^"\\]|\\.)*")$'
 )
-EXPECTED_FIELDS = frozenset({"number", "args", "ret", "gas"})
+REQUIRED_FIELDS = frozenset({"number", "args", "ret", "gas"})
+ALLOWED_FIELDS = REQUIRED_FIELDS | {"descriptor_args"}
+# Only these ABI V1 queries have a frozen hash input distinct from the caller key.
+NAME_KEY_QUERIES = frozenset({0x010006, 0x010008})
 DEFAULT_OUTPUT = ROOT / "specs/ivm_syscalls_generated.md"
 USAGE = "usage: gen_syscall_doc.py (--write|--check) [--output <path>]"
 
@@ -62,9 +65,9 @@ def parse_syscall_spec(text: str) -> list[dict[str, str | int]]:
         if current is None:
             return
         keys = frozenset(current)
-        if keys != EXPECTED_FIELDS:
-            missing = sorted(EXPECTED_FIELDS - keys)
-            unexpected = sorted(keys - EXPECTED_FIELDS)
+        if not REQUIRED_FIELDS <= keys <= ALLOWED_FIELDS:
+            missing = sorted(REQUIRED_FIELDS - keys)
+            unexpected = sorted(keys - ALLOWED_FIELDS)
             raise RuntimeError(
                 "syscall spec row beginning on line "
                 f"{current_line} has invalid fields; "
@@ -98,19 +101,21 @@ def parse_syscall_spec(text: str) -> list[dict[str, str | int]]:
         number = _parse_syscall_number(
             current["number"], line_number=current_line
         )
+        descriptor_args = current.get("descriptor_args")
+        if (number in NAME_KEY_QUERIES) != (descriptor_args is not None) or (
+            descriptor_args is not None
+            and (not descriptor_args.strip() or descriptor_args == current["args"])
+        ):
+            raise RuntimeError(
+                f"syscall spec row beginning on line {current_line}: a distinct "
+                "descriptor_args is required only for the two frozen name-key queries"
+            )
         if any(row["number"] == number for row in rows):
             raise RuntimeError(
                 f"syscall spec row beginning on line {current_line}: "
                 f"duplicate syscall number 0x{number:06X}"
             )
-        rows.append(
-            {
-                "number": number,
-                "args": current["args"],
-                "ret": current["ret"],
-                "gas": current["gas"],
-            }
-        )
+        rows.append({**current, "number": number})
         current = None
 
     for line_number, line in enumerate(text.splitlines(), start=1):
@@ -134,7 +139,7 @@ def parse_syscall_spec(text: str) -> list[dict[str, str | int]]:
                 'expected canonical key = "value" assignment'
             )
         key = match.group("key")
-        if key not in EXPECTED_FIELDS:
+        if key not in ALLOWED_FIELDS:
             raise RuntimeError(
                 f"syscall spec line {line_number}: unknown field {key!r}"
             )

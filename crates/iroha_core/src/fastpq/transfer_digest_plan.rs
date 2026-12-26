@@ -18,21 +18,30 @@ use std::sync::LazyLock;
 // concurrent 20,000-payment plans without consuming State execution credits.
 const MAX_PAYMENTS: usize = 32_768;
 const MAX_WORDS: usize = 40;
+const _: () = assert!(MAX_PAYMENTS <= u16::MAX as usize && MAX_WORDS <= u8::MAX as usize);
 static PREPARATION_BUDGET: LazyLock<AllocationBudget> =
     LazyLock::new(|| AllocationBudget::new(16 * 1024 * 1024));
 
 struct PaymentDigest {
     call: Hash,
     words: [u64; MAX_WORDS],
-    len: usize,
+    // A byte covers the fixed preimage. On 64-bit hosts this saves eight
+    // bytes per row, enough for the optional call index below.
+    len: u8,
     digest: Option<Hash>,
 }
 
 impl PaymentDigest {
+    fn packed(&self) -> &[u64] {
+        &self.words[..usize::from(self.len)]
+    }
+
     // A 32-byte call hash and the byte delimiter occupy the last five words.
     // Rounding down to a whole sponge block also works for unaligned fields.
     fn prefix(&self) -> &[[u64; 2]] {
-        self.words[..self.len.saturating_sub(5)].as_chunks::<2>().0
+        self.words[..usize::from(self.len.saturating_sub(5))]
+            .as_chunks::<2>()
+            .0
     }
 }
 
@@ -49,7 +58,7 @@ fn hash_payment_chunk(
     // inherited state without comparing its remaining pairs to themselves.
     if let [row] = rows {
         row.digest = Some(Hash::prehashed(
-            state.hash_suffix(&row.words[2 * depth..row.len]),
+            state.hash_suffix(&row.packed()[2 * depth..]),
         ));
         return;
     }
@@ -64,9 +73,7 @@ fn hash_payment_chunk(
     if common == first.len() && common == last.len() {
         let start = 2 * shared;
         let finish = |row: &mut PaymentDigest| {
-            row.digest = Some(Hash::prehashed(
-                state.hash_suffix(&row.words[start..row.len]),
-            ));
+            row.digest = Some(Hash::prehashed(state.hash_suffix(&row.packed()[start..])));
         };
         if rows.len() > grain {
             rows.par_chunks_mut(grain)
@@ -106,18 +113,100 @@ pub(crate) struct PreparedTransferDigests(Option<DigestRuns>, Accounts);
 
 /// The first run is ready before the first input. The second is detached for
 /// parallel preparation and is visible to readers only after the scoped join.
-/// Together the two fixed allocations use the same row budget as a single run.
+/// The rows of both runs are admitted before either optional index.
 struct DigestRuns {
-    first: ChargedBuffer<PaymentDigest>,
-    rest: Option<ChargedBuffer<PaymentDigest>>,
+    first: DigestRun,
+    rest: Option<DigestRun>,
 }
 
-/// Only original, packed words cross the worker boundary. A worker never
-/// acquires a State borrow, changes a quota, or publishes an execution result.
-pub(crate) struct PendingPaymentHashes(ChargedBuffer<PaymentDigest>);
+/// For large runs, retain the prefix-sorted rows in place and index their
+/// calls using one-based positions. The same run serves live execution and
+/// transcript sealing. Zero is vacant and no row moves after indexing.
+struct DigestRun {
+    rows: ChargedBuffer<PaymentDigest>,
+    positions: Option<ChargedBuffer<u16>>,
+}
 
-/// Returned only after the worker has finished hashing and sorting all rows.
-pub(crate) struct CompletedPaymentHashes(ChargedBuffer<PaymentDigest>);
+impl DigestRun {
+    fn new(rows: ChargedBuffer<PaymentDigest>, budget: &AllocationBudget) -> Self {
+        let count = rows.as_slice().len();
+        // At most four u16 slots per row. Small or underfunded runs use
+        // the ordinary call sort and binary search.
+        let positions = if count >= 128 {
+            ChargedBuffer::new((count * 2).next_power_of_two(), budget).ok()
+        } else {
+            None
+        };
+        Self { rows, positions }
+    }
+
+    /// A short hash prefix chooses only a starting slot. Always compare
+    /// the entire call before returning an occupied slot.
+    fn slot(rows: &[PaymentDigest], positions: &[u16], call: &Hash) -> Option<usize> {
+        let bytes: &[u8] = call.as_ref();
+        let start = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+        (0..48)
+            .map(|offset| (start + offset) & (positions.len() - 1))
+            .find(|&slot| {
+                let pos = usize::from(positions[slot]);
+                pos == 0 || rows[pos - 1].call == *call
+            })
+    }
+
+    fn index_calls(rows: &[PaymentDigest], positions: &mut ChargedBuffer<u16>) -> bool {
+        for _ in 0..positions.capacity() {
+            positions.push_reserved(0);
+        }
+        let positions = positions.as_mut_slice();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(slot) = Self::slot(rows, positions, &row.call) else {
+                return false;
+            };
+            // Duplicate calls keep the original sorted lookup semantics.
+            if positions[slot] != 0 {
+                return false;
+            }
+            positions[slot] = u16::try_from(index + 1).expect("bounded payment run");
+        }
+        true
+    }
+
+    fn finish(&mut self, pool: Option<&ThreadPool>) {
+        let rows = self.rows.as_mut_slice();
+        hash_payments(rows, pool);
+        if let Some(positions) = &mut self.positions
+            && Self::index_calls(rows, positions)
+        {
+            return;
+        }
+        self.positions = None;
+        rows.sort_unstable_by_key(|row| row.call);
+    }
+
+    fn lookup(&self, call: &Hash, words: &[u64]) -> Option<Hash> {
+        let rows = self.rows.as_slice();
+        let index = if let Some(positions) = &self.positions {
+            let positions = positions.as_slice();
+            let slot = Self::slot(rows, positions, call)?;
+            usize::from(positions[slot]).checked_sub(1)?
+        } else {
+            rows.binary_search_by_key(call, |row| row.call).ok()?
+        };
+        let row = &rows[index];
+        if row.packed() == words {
+            row.digest
+        } else {
+            None
+        }
+    }
+}
+
+/// Only packed words and prepaid scratch cross the worker boundary. A worker never
+/// acquires a State borrow, changes a quota, or publishes an execution result.
+pub(crate) struct PendingPaymentHashes(DigestRun);
+
+/// Returned only after the worker has finished hashing and indexing all rows.
+pub(crate) struct CompletedPaymentHashes(DigestRun);
 
 impl CompletedPaymentHashes {
     /// Expose the second run to live execution and source sealing together.
@@ -128,18 +217,15 @@ impl CompletedPaymentHashes {
 
 impl PendingPaymentHashes {
     /// Run the prefix on the calling State thread. Always join before handing
-    /// back the sorted suffix, even if the prefix returns an error or unwinds.
+    /// back the completed suffix, even if the prefix returns an error or unwinds.
     pub(crate) fn finish_during<T>(
         mut self,
         pool: &ThreadPool,
         execute: impl FnOnce() -> T,
     ) -> (T, CompletedPaymentHashes) {
         let result = pool.in_place_scope(|scope| {
-            let rows = self.0.as_mut_slice();
-            scope.spawn(move |_| {
-                hash_payments(rows, Some(pool));
-                rows.sort_unstable_by_key(|row| row.call);
-            });
+            let run = &mut self.0;
+            scope.spawn(move |_| run.finish(Some(pool)));
             execute()
         });
         (result, CompletedPaymentHashes(self.0))
@@ -260,7 +346,7 @@ impl PreparedTransferDigests {
             let row = PaymentDigest {
                 call,
                 words,
-                len: scratch.len(),
+                len: u8::try_from(scratch.len()).expect("bounded payment preimage"),
                 digest: None,
             };
             if rows.as_slice().len() < first_len {
@@ -275,13 +361,11 @@ impl PreparedTransferDigests {
                 rest.push_reserved(row);
             }
         }
-        hash_payments(rows.as_mut_slice(), pool);
-        rows.as_mut_slice().sort_unstable_by_key(|row| row.call);
-        let runs = DigestRuns {
-            first: rows,
-            rest: None,
-        };
-        (Self(Some(runs), accounts), tail.map(PendingPaymentHashes))
+        let mut first = DigestRun::new(rows, budget);
+        first.finish(pool);
+        let runs = DigestRuns { first, rest: None };
+        let pending = tail.map(|rows| PendingPaymentHashes(DigestRun::new(rows, budget)));
+        (Self(Some(runs), accounts), pending)
     }
 
     /// Borrow only empty backing from this block. Both packing paths rebuild
@@ -326,19 +410,10 @@ impl PreparedTransferDigests {
 
     fn lookup(&self, call: &Hash, words: &[u64]) -> Option<Hash> {
         let runs = self.0.as_ref()?;
-        let find = |run: &ChargedBuffer<PaymentDigest>| {
-            let rows = run.as_slice();
-            let row = &rows[rows.binary_search_by_key(call, |row| row.call).ok()?];
-            if &row.words[..row.len] == words {
-                row.digest
-            } else {
-                None
-            }
-        };
         runs.rest
             .as_ref()
-            .and_then(find)
-            .or_else(|| find(&runs.first))
+            .and_then(|run| run.lookup(call, words))
+            .or_else(|| runs.first.lookup(call, words))
     }
 }
 
@@ -609,7 +684,7 @@ mod tests {
                 PaymentDigest {
                     call: Hash::new(index.to_le_bytes()),
                     words,
-                    len,
+                    len: u8::try_from(len).unwrap(),
                     digest: None,
                 }
             })
@@ -619,7 +694,7 @@ mod tests {
             assert_eq!(
                 row.digest,
                 Some(Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
-                    &row.words[..row.len]
+                    row.packed()
                 )))
             );
         }
@@ -641,7 +716,7 @@ mod tests {
                 PaymentDigest {
                     call: Hash::new(index.to_le_bytes()),
                     words,
-                    len,
+                    len: u8::try_from(len).unwrap(),
                     digest: None,
                 }
             })
@@ -658,7 +733,7 @@ mod tests {
                 assert_eq!(
                     row.digest.take(),
                     Some(Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
-                        &row.words[..row.len]
+                        row.packed()
                     ))),
                     "length {} on {workers} workers",
                     row.len
@@ -687,7 +762,7 @@ mod tests {
                 calls.into_iter().zip([&single, &single, &double]),
                 pool,
             );
-            assert_eq!(hints.0.as_ref().unwrap().first.as_slice().len(), 2);
+            assert_eq!(hints.0.as_ref().unwrap().first.rows.as_slice().len(), 2);
             for call in &calls[..2] {
                 let expected = poseidon_preimage_digest(&delta, call);
                 assert_eq!(
@@ -779,20 +854,74 @@ mod tests {
     }
 
     #[test]
+    fn call_index_checks_full_preimages_and_releases_failed_indexes() {
+        let (payment, delta) = payment();
+        let mut changed = delta.clone();
+        changed.amount = 2_u32.into();
+        let mut scratch = PoseidonDigestScratch::default();
+        let row_bytes = 128 * size_of::<PaymentDigest>();
+        let index_bytes = 256 * size_of::<u16>();
+        // Probe from the last slot through zero. One more collision than
+        // the bound must abandon the entire index, as must a duplicate.
+        for (collisions, duplicate, funded, indexed) in [
+            (48, false, true, true),
+            (49, false, true, false),
+            (48, true, true, false),
+            (48, false, false, false),
+        ] {
+            let call = |index: u8| {
+                let mut bytes = [0; Hash::LENGTH];
+                bytes[0] = if index < collisions { 255 } else { index };
+                bytes[2] = index;
+                Hash::prehashed(bytes)
+            };
+            let mut calls = (0..128).map(call).collect::<Vec<_>>();
+            if duplicate {
+                calls[127] = calls[0];
+            }
+            let budget = AllocationBudget::new(row_bytes + if funded { index_bytes } else { 0 });
+            let plan = PreparedTransferDigests::prepare(
+                calls.iter().map(|&hash| (hash, &payment)),
+                None,
+                &budget,
+            );
+            let run = &plan.0.as_ref().unwrap().first;
+            assert_eq!(run.positions.is_some(), indexed);
+            assert_eq!(
+                budget.reserved_bytes(),
+                row_bytes + if indexed { index_bytes } else { 0 }
+            );
+            for hash in [calls[0], calls[47], calls[48], calls[127]] {
+                let words = scratch.pack(&delta, &hash);
+                assert_eq!(
+                    plan.lookup(&hash, words),
+                    Some(poseidon_preimage_digest(&delta, &hash))
+                );
+                assert_eq!(plan.lookup(&hash, &words[..words.len() - 1]), None);
+                assert_eq!(plan.lookup(&call(255), words), None);
+                assert_eq!(plan.lookup(&hash, scratch.pack(&changed, &hash)), None);
+            }
+            drop(plan);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
     fn ordered_digest_refusal_and_unwind_retire_both_charged_runs() {
         let (payment, _) = payment();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
             .unwrap();
-        let budget = AllocationBudget::new(32 * size_of::<PaymentDigest>());
+        let run_bytes = 128 * size_of::<PaymentDigest>() + 256 * size_of::<u16>();
+        let budget = AllocationBudget::new(2 * run_bytes);
         for unwind in [false, true] {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (plan, pending) = PreparedTransferDigests::pack(
-                    (0_u32..64).map(|i| (Hash::new(i.to_le_bytes()), &payment)),
+                    (0_u32..256).map(|i| (Hash::new(i.to_le_bytes()), &payment)),
                     Some(&pool),
                     &budget,
-                    8,
+                    128,
                     Accounts::default(),
                 );
                 assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
@@ -804,7 +933,7 @@ mod tests {
                 });
                 assert!(plan.0.as_ref().unwrap().rest.is_none());
                 drop(tail);
-                assert_eq!(budget.reserved_bytes(), 8 * size_of::<PaymentDigest>());
+                assert_eq!(budget.reserved_bytes(), run_bytes);
                 refused
             }));
             if unwind {
@@ -824,22 +953,27 @@ mod tests {
     fn full_block_preparation_covers_the_tail_and_releases_its_charge() {
         let (payment, delta) = payment();
         let count = 20_000_usize;
-        let row_bytes = size_of::<PaymentDigest>();
-        assert!(2 * count * row_bytes <= PREPARATION_BUDGET.limit_bytes());
-        let budget = AllocationBudget::new(count * row_bytes);
+        let lead = 3_200;
+        let bytes = count * size_of::<PaymentDigest>() + (8_192 + 65_536) * size_of::<u16>();
+        assert!(2 * bytes <= PREPARATION_BUDGET.limit_bytes());
+        let budget = AllocationBudget::new(bytes);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()
             .unwrap();
         let call = |index: usize| Hash::new(index.to_le_bytes());
-        let hints = PreparedTransferDigests::prepare(
+        let (mut hints, pending) = PreparedTransferDigests::pack(
             (0..count).map(|index| (call(index), &payment)),
             Some(&pool),
             &budget,
+            lead,
+            Accounts::default(),
         );
-        assert_eq!(budget.reserved_bytes(), count * row_bytes);
+        let ((), tail) = pending.unwrap().finish_during(&pool, || ());
+        tail.install(&mut hints);
+        assert_eq!(budget.reserved_bytes(), bytes);
         let mut scratch = PoseidonDigestScratch::default();
-        for index in [0, 2_047, 2_048, 4_096, count - 1] {
+        for index in [0, 2_047, 2_048, lead - 1, lead, 4_096, count - 1] {
             let hash = call(index);
             assert_eq!(
                 hints.lookup(&hash, scratch.pack(&delta, &hash)),

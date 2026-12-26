@@ -236,14 +236,7 @@ internal object JsonWriter {
             is JsonBoolean -> out.append(if (value.value) "true" else "false")
             is JsonNumber -> out.append(value.text)
             is JsonString -> writeString(value.value, out)
-            is JsonArray -> {
-                out.append('[')
-                value.items.forEachIndexed { position, item ->
-                    if (position > 0) out.append(',')
-                    write(item, out)
-                }
-                out.append(']')
-            }
+            is JsonArray -> writeArray(value.items, out) { write(it, out) }
             is JsonObject -> {
                 out.append('{')
                 var first = true
@@ -257,6 +250,27 @@ internal object JsonWriter {
                 out.append('}')
             }
         }
+    }
+
+    inline fun <T> writeArray(items: Iterable<T>, out: StringBuilder, writeItem: (T) -> Unit) {
+        out.append('[')
+        items.forEachIndexed { index, item ->
+            if (index > 0) out.append(',')
+            writeItem(item)
+        }
+        out.append(']')
+    }
+
+    /** Emit members in the caller's key order. */
+    inline fun writeObject(keys: List<String>, out: StringBuilder, writeMember: (String) -> Unit) {
+        out.append('{')
+        keys.forEachIndexed { index, key ->
+            if (index > 0) out.append(',')
+            writeString(key, out)
+            out.append(':')
+            writeMember(key)
+        }
+        out.append('}')
     }
 
     fun writeString(value: String, out: StringBuilder) {

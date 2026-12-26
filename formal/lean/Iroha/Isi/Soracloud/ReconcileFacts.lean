@@ -4,13 +4,15 @@ import Iroha.Isi.Soracloud.Reconcile
 # What reconciliation guarantees
 
 Placement records belong to unexpired current revisions. An inactive lease retains its original
-hosts without making any slot available. Advertisements that stay are live and peer-bound.
+hosts without making any slot available. Every advert that can still host replicas is peer-bound.
+Both owners retain withdrawals. The governed owner also fences older adverts after expiry or
+loss of the peer binding.
 -/
 
 namespace Iroha.Isi.Soracloud
 
 /-- A placement belongs to the current revision of an unexpired lease.
-Suspended and exhausted leases have no eligible hosts or available slots. -/
+Exhausted leases have no eligible hosts or available slots. -/
 def PlacementsCurrent (s : State) : Prop :=
   ∀ k r, s.inrou.placements k = some r → ∃ d ∈ s.svc.deployments, k = (d.service, d.version) ∧
     ∃ l, d.lease = some l ∧ s.env.height < l.expires ∧
@@ -177,15 +179,20 @@ theorem reserveAll_count (v : AccountId) :
     rw [reserveAll_count v (cs := cs) (m := u) hf, reserveList_count v hu]
     simp [List.filter_append, Nat.add_assoc]
 
+/-- A malformed host binding refuses the whole sweep, even when there are no deployments. -/
+theorem reconcile_invalid {s : State} (h : s.env.inrouWatermarks = none) :
+    s.reconcile = none := by
+  simp [State.reconcile, h]
+
 /-- The pieces of a successful reconciliation. -/
 theorem reconcile_spec {s s' : State} (h : s.reconcile = some s') :
     ∃ cs reserved rs, s.contexts = some cs ∧ reserveAll cs (fun _ => {}) = some reserved ∧
       s.placeAll reserved cs reserved = some rs ∧ rs.all (·.valid) = true ∧
-      s' = { s with inrou := { hosts := s.liveHosts, placements := lookupRecord rs
+      s' = { s with inrou := { hosts := s.sweptHosts, placements := lookupRecord rs
                                runtime := keepRuntime rs s.inrou.runtime } } := by
   unfold State.reconcile at h
   simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-  obtain ⟨cs, hc, reserved, hr, rs, hp, h⟩ := h
+  obtain ⟨_, _, cs, hc, reserved, hr, rs, hp, h⟩ := h
   split at h
   · rename_i hv
     exact ⟨cs, reserved, rs, hc, hr, hp, hv, (Option.some.inj h).symm⟩
@@ -219,15 +226,69 @@ theorem reconcile_current {s s' : State} (h : s.reconcile = some s') : Placement
     obtain ⟨_, _, _, rfl⟩ := ho q hq
     rfl
 
-/-- Every surviving host advert is live and bound to an active validator record. -/
+/-- Every advert that can still host replicas was stored before and is bound to an active validator
+record. -/
 theorem reconcile_hosts {s s' : State} (h : s.reconcile = some s') :
-    ∀ x ∈ s'.inrou.hosts, x ∈ s.inrou.hosts ∧ x.canHost s.env.nowMs = true ∧
-      s.env.peerBound x.validator x.peer = true := by
+    ∀ x ∈ s'.inrou.hosts, x.canHost s.env.nowMs = true →
+      x ∈ s.inrou.hosts ∧ s.env.peerBound x.validator x.peer = true := by
+  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := reconcile_spec h
+  intro x hx hc
+  obtain ⟨y, hy, hxy⟩ := List.mem_map.1 (show x ∈ s.sweptHosts from hx)
+  by_cases hb : s.env.peerBound y.validator y.peer = true
+  · rw [if_pos hb] at hxy
+    subst hxy
+    exact ⟨(List.mem_filter.1 hy).1, hb⟩
+  · rw [if_neg hb] at hxy
+    subst hxy
+    rw [Host.withdraw_ended] at hc
+    cases hc
+
+/-- Either sweep preserves every live, peer-bound host unchanged. -/
+theorem reconcile_keeps_live {s s' : State} (h : s.reconcile = some s') :
+    ∀ x ∈ s.inrou.hosts, x.canHost s.env.nowMs = true →
+      s.env.peerBound x.validator x.peer = true → x ∈ s'.inrou.hosts := by
+  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := reconcile_spec h
+  intro x hx hc hb
+  show x ∈ s.sweptHosts
+  exact List.mem_map.2 ⟨x, List.mem_filter.2 ⟨hx, Env.keepAdvert_live hc hb⟩, if_pos hb⟩
+
+/-- The baseline only deletes rows. Every survivor was already withdrawn or is still eligible. -/
+theorem reconcile_baseline {s s' : State} (h : s.reconcile = some s')
+    (base : s.env.inrouWatermarks = some false) :
+    ∀ x ∈ s'.inrou.hosts, x ∈ s.inrou.hosts ∧ (x.withdrawn = true ∨
+      (x.canHost s.env.nowMs = true ∧ s.env.peerBound x.validator x.peer = true)) := by
   obtain ⟨_, _, _, _, _, _, _, rfl⟩ := reconcile_spec h
   intro x hx
-  have := List.mem_filter.1 (show x ∈ s.liveHosts from hx)
-  simp only [Bool.and_eq_true] at this
-  exact ⟨this.1, this.2.1, this.2.2⟩
+  obtain ⟨y, hy, hxy⟩ := List.mem_map.1 (show x ∈ s.sweptHosts from hx)
+  obtain ⟨hmem, hk⟩ := List.mem_filter.1 hy
+  by_cases hw : y.withdrawn = true
+  · have he : y.heartbeatExpires = y.advertisedAt := by simpa [Host.withdrawn] using hw
+    have hw' : y.withdraw = y :=
+      congrArg (fun t => { y with heartbeatExpires := t }) he.symm
+    simp only [hw', ite_self] at hxy
+    subst x
+    exact ⟨hmem, Or.inl hw⟩
+  · have live : y.canHost s.env.nowMs = true ∧ s.env.peerBound y.validator y.peer = true := by
+      simpa [Env.keepAdvert, base, hw] using hk
+    rw [if_pos live.2] at hxy
+    subst x
+    exact ⟨hmem, Or.inr live⟩
+
+/-- A withdrawal always fences delayed adverts until lapse. Other rows have the same
+guarantee only under the governed watermark owner. -/
+theorem reconcile_watermark {s s' : State} (h : s.reconcile = some s') :
+    ∀ x ∈ s.inrou.hosts, (s.env.inrouWatermarks = some true ∨ x.withdrawn = true) →
+      x.lapsed s.env.nowMs = false →
+      ∃ y ∈ s'.inrou.hosts, y.validator = x.validator ∧ y.advertisedAt = x.advertisedAt := by
+  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := reconcile_spec h
+  intro x hx hr hl
+  have hk : s.env.keepAdvert x = true := by
+    unfold Env.keepAdvert
+    rw [if_pos hr]
+    simp [hl]
+  refine ⟨if s.env.peerBound x.validator x.peer = true then x else x.withdraw,
+    List.mem_map.2 ⟨x, List.mem_filter.2 ⟨hx, hk⟩, rfl⟩, ?_⟩
+  split <;> exact ⟨rfl, rfl⟩
 
 /-! ## A retained slot keeps its host -/
 

@@ -79,6 +79,11 @@ structure Env where
   height : Nat
   /-- The governed service permission is selected and unrestricted on this root. -/
   servicePermissionActive : Bool
+  /-- Outcome of `inrou_watermarks_enabled` on the executing root's host advert binding.
+  The projection assumes the catalog's active interface, owner and services checks.
+  Ordinary owners give `some false`, the selected watermark owner gives `some true`,
+  and an inconsistent or unsupported selection gives `none`. -/
+  inrouWatermarks : Option Bool
   /-- `block_unix_timestamp_ms`. -/
   rawMs : Nat
   /-- `current_tx_hash`. -/

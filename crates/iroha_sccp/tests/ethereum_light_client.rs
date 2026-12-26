@@ -1442,7 +1442,7 @@ fn external_sender(network: SccpNetworkV1) -> Vec<u8> {
     let domain = u8::try_from(network.domain_id()).expect("SCCP domains fit in a byte");
     let body = keccak256(&[b"SCCP/FIXTURE/EXTERNAL/V1", &[domain]]);
     match network {
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             let mut bytes = vec![0; 4];
             bytes.extend_from_slice(&body);
             bytes
@@ -1486,8 +1486,8 @@ fn void_normalized(kind: &str, first_nonce: u64, count: u64, message_id: &[u8; 3
 
 fn transfer_vector(network: SccpNetworkV1) -> Value {
     let sender = external_sender(network);
-    let recipient = if network == SccpNetworkV1::TonTestnet {
-        // This row also passes through Core settlement, which opens the recipient's controller.
+    let recipient = if network.source_chain() == SccpNetworkV1::TonTestnet {
+        // These rows also pass through Core settlement, which opens the recipient's controller.
         taira_account(20)
     } else {
         taira_account(1)
@@ -1522,7 +1522,7 @@ fn transfer_vector(network: SccpNetworkV1) -> Value {
             entries.push(("log", log_value(&log)));
             entries.push(("normalized", transfer_normalized(&EMITTER, &payload)));
         }
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             let owner: [u8; 32] = sender[4..].try_into().expect("36-byte TON account");
             let body = ton_transfer_body(
                 &payload.message_id(&TAIRA).expect("id"),
@@ -1731,7 +1731,9 @@ fn ton_verifier_normalized(vector: &Value) -> Value {
     );
     let minter: [u8; 32] = field_bytes(vector, "minter").try_into().expect("32 bytes");
     let t0: u32 = 1_790_000_000;
-    let chain = match ton {
+    // A light client follows a chain, which the two testnet routes share.
+    let source = ton.source_chain();
+    let chain = match source {
         SccpNetworkV1::TonMainnet => SyntheticTonChainV1::new([0x54; 32]),
         SccpNetworkV1::TonTestnet => SyntheticTonChainV1::testnet([0x54; 32]),
         _ => panic!("expected a TON profile"),
@@ -1739,14 +1741,14 @@ fn ton_verifier_normalized(vector: &Value) -> Value {
     let mut memory = SccpLcMemoryStateV1::new();
     let initial = light_client::initialize_light_client(
         &memory,
-        ton,
+        source,
         SccpLcInitExpectationV1::Absent,
-        &SccpLightClientParamsV1::defaults_for(ton).expect("external"),
+        &SccpLightClientParamsV1::defaults_for(source).expect("external"),
         &chain.bootstrap(100, 0, t0, t0 + 65_536),
         u64::from(t0) * 1_000 + 60_000,
     )
     .expect("bootstrap");
-    memory.install(ton, &initial);
+    memory.install(source, &initial);
     let proof = chain.signed_event_proof(minter, event, t0 + 500);
     let event = light_client::verify_proof(&memory, ton, &proof, u64::from(t0 + 2_000) * 1_000)
         .expect("the TON vector verifies")
@@ -1897,9 +1899,10 @@ fn native_transfer_event_fixture_matches_the_verifier() {
             Some("ethereum-mainnet"),
             Some("bsc-mainnet"),
             Some("ton-mainnet"),
-            Some("ton-testnet")
+            Some("ton-testnet"),
+            Some("ton-testnet-kusd")
         ],
-        "one transfer vector per external source"
+        "one transfer vector per route"
     );
     assert_eq!(voids.len(), 2, "the EVM expired and frozen voids");
     assert!(

@@ -70,7 +70,17 @@ impl Drop for StaticSecretKey {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const SECRET_FILE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const SECRET_FILE_O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
+const SECRET_FILE_O_NOFOLLOW_FLAG: i32 = if cfg!(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "m68k",
+    target_arch = "powerpc",
+    target_arch = "powerpc64"
+)) {
+    0x8000
+} else {
+    0x0002_0000
+};
 #[cfg(any(
     target_os = "freebsd",
     target_os = "netbsd",
@@ -1129,6 +1139,19 @@ mod tests {
             };
             assert!(error.to_string().contains("degenerate key"));
         }
+    }
+
+    /// The flag has a different value on ARM Linux, so the open itself must refuse, without the checks
+    /// around it.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_open_of_a_secret_refuses_a_symlink() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+        std::fs::write(&target, b"ab").expect("target");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert!(open_private_secret_file(&target).is_ok());
+        assert!(open_private_secret_file(&link).is_err());
     }
 
     #[cfg(unix)]

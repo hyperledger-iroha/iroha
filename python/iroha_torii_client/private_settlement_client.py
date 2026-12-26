@@ -15,6 +15,7 @@ import re
 from enum import Enum
 from typing import Any, Callable, Optional, Sequence, Union
 
+from ._public_key_multihash import decode_canonical_public_key_multihash
 from .canonical_transport import OperatorRequestHeaderPlan
 
 __all__ = [
@@ -565,19 +566,59 @@ def _canonical_attestation_hash(value: Any, context: str) -> str:
     return value
 
 
-def _validate_bls_normal_signature_literal(value: Any, context: str) -> None:
-    # This is only the allocation-bounded syntax preflight. Every restricted
-    # response is subsequently passed to the mandatory native verifier, which
-    # reconstructs the typed Norito preimage and verifies the roster PoP and
-    # BLS-Normal response signature before this client returns it.
-    if not isinstance(value, str):
+# Committee signature suites of ``PrivateSettlementMemberSignatureV1``: the
+# signature width, then the algorithm prefix a responder PeerId literal may
+# carry and the ``decode_canonical_public_key_multihash`` ordinal of its key
+# (BLS-Normal 2, ML-DSA-65 4). A responder signs in its committee's suite.
+_MEMBER_SIGNATURE_SUITES = {
+    "bls_normal": (96, "bls_normal:", 2),
+    "ml_dsa65": (3309, "ml-dsa:", 4),
+}
+
+
+def _is_responder_of_suite(responder: Any, key_prefix: str, key_ordinal: int) -> bool:
+    if not isinstance(responder, str):
+        return False
+    bare = responder[len(key_prefix) :] if responder.startswith(key_prefix) else responder
+    try:
+        _literal, (ordinal, _payload) = decode_canonical_public_key_multihash(
+            bare, "settlement responder"
+        )
+    except TypeError:
+        return False
+    return ordinal == key_ordinal
+
+
+def _validate_member_signature(value: Any, responder: Any, context: str) -> None:
+    # This is only the allocation-bounded syntax preflight of the suite-tagged
+    # ``PrivateSettlementMemberSignatureV1``. Every restricted response is
+    # subsequently passed to the mandatory native verifier, which reconstructs
+    # the typed Norito preimage and verifies the responder's BLS-Normal (with
+    # its roster PoP) or ML-DSA-65 signature before this client returns it.
+    if not isinstance(value, dict) or frozenset(value) != frozenset({"suite", "signature"}):
+        raise ValueError(f"{context} must be a suite-tagged signature object")
+    suite = value.get("suite")
+    shape = _MEMBER_SIGNATURE_SUITES.get(suite) if isinstance(suite, str) else None
+    if shape is None:
+        raise ValueError(f"{context} names an unknown committee signature suite")
+    signature_bytes, key_prefix, key_ordinal = shape
+    inner = value.get("signature")
+    if not isinstance(inner, dict) or frozenset(inner) != frozenset({"bytes"}):
+        raise ValueError(f"{context} must carry one signature bytes object")
+    encoded = inner.get("bytes")
+    if not isinstance(encoded, str) or len(encoded) != 4 * -(-signature_bytes // 3):
         raise ValueError(f"{context} must be exact standard base64")
     try:
-        decoded = base64.b64decode(value, validate=True)
+        decoded = base64.b64decode(encoded, validate=True)
     except (ValueError, binascii.Error) as error:
         raise ValueError(f"{context} must be exact standard base64") from error
-    if len(decoded) != 96 or base64.b64encode(decoded).decode("ascii") != value:
-        raise ValueError(f"{context} must encode exactly 96 bytes")
+    if (
+        len(decoded) != signature_bytes
+        or base64.b64encode(decoded).decode("ascii") != encoded
+    ):
+        raise ValueError(f"{context} must encode exactly {signature_bytes} bytes")
+    if not _is_responder_of_suite(responder, key_prefix, key_ordinal):
+        raise ValueError(f"{context} suite differs from the responder key")
 
 
 def _u8(value: Any, context: str, *, nonzero: bool = False) -> int:
@@ -771,8 +812,9 @@ def _validate_auditor_capsule_attestation(
         != expected_network_id.json_literal
     ):
         raise ValueError("settlement auditor capsule network binding is invalid")
-    _validate_bls_normal_signature_literal(
+    _validate_member_signature(
         attestation.get("signature"),
+        responder,
         "settlement auditor capsule responder signature",
     )
 
@@ -898,8 +940,9 @@ def _validate_audit_approval_acknowledgement_attestation(
         or body["authority_digest"] != approval_context["authority_digest"]
     ):
         raise ValueError("settlement approval acknowledgement authority is invalid")
-    _validate_bls_normal_signature_literal(
+    _validate_member_signature(
         attestation.get("signature"),
+        responder,
         "settlement approval acknowledgement responder signature",
     )
 

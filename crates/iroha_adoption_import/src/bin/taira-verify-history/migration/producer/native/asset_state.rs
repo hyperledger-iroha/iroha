@@ -378,6 +378,35 @@ fn parse(raw: &str) -> Checked<Storage> {
     Ok(rows)
 }
 
+/// Reopen the exact commissioned image independently of the projection.
+/// A reverted occurrence lock would allow a retired proposal to reappear.
+pub(super) fn verify_reservations(raw: &str) -> Checked<()> {
+    let storage = parse(raw)?;
+    super::multisig_archive::verify_transition(&storage.blocks, storage.revert.keys())
+}
+
+/// A new certificate has no predecessor. No old vote can be resurrected
+/// by undoing it, and no preexisting receipt may be overwritten.
+pub(super) fn check_runtime_receipt(
+    original: &str,
+    target: &str,
+    request: &iroha_core::runtime::lifecycle_activation::taira_migration::Request,
+) -> Checked<()> {
+    use iroha_core::runtime::lifecycle_activation::taira_migration::CERTIFICATE_PATH;
+    let key: StatePath = CERTIFICATE_PATH.parse().map_err(|_| 1334u32)?;
+    let before = parse(original)?;
+    if before.blocks.contains_key(&key) || before.revert.contains_key(&key) {
+        return Err(1334);
+    }
+    let after = parse(target)?;
+    if !matches!(after.revert.get(&key), Some(None)) {
+        return Err(1335);
+    }
+    request
+        .verify_stored(after.blocks.get(&key).ok_or(1335u32)?)
+        .map_err(|_| 1336)
+}
+
 fn convert_assets(raw: &str, addresses: &Addresses) -> Checked<Storage> {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
     let Storage { revert, blocks } = parse(raw)?;

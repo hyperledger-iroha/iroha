@@ -25,6 +25,42 @@ pub(super) fn xor_into(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+/// The four strings of a group of neighbouring leaves and what they are added to.
+pub(super) struct FourStrings<'a> {
+    /// String 0. Receives the sum of all four strings.
+    pub(super) sum: &'a mut [u8],
+    /// Strings 1, 2 and 3.
+    pub(super) others: [&'a [u8]; 3],
+    /// Receives strings 1 and 3, the odd positions of the group.
+    pub(super) level_0: &'a mut [u8],
+    /// Receives strings 2 and 3, the odd pairs of the group.
+    pub(super) level_1: &'a mut [u8],
+}
+
+/// Two fold levels in one pass over four strings of equal length.
+pub(super) fn merge_four(strings: FourStrings<'_>) {
+    let FourStrings {
+        sum,
+        others: [one, two, three],
+        level_0,
+        level_1,
+    } = strings;
+    for (((((sum, one), two), three), level_0), level_1) in sum
+        .iter_mut()
+        .zip(one)
+        .zip(two)
+        .zip(three)
+        .zip(level_0)
+        .zip(level_1)
+    {
+        let odd = one ^ three;
+        *level_0 ^= odd;
+        *level_1 ^= two ^ three;
+        // 0 + 1 + 2 + 3 = 0 + (1 + 3) + 2.
+        *sum ^= odd ^ two;
+    }
+}
+
 /// Bit `position` of `bytes` as zero or one; zero beyond the end.
 pub(super) fn bit(bytes: &[u8], position: usize) -> u64 {
     bytes
@@ -143,6 +179,28 @@ mod tests {
             xor_into(&mut actual, &left);
             for index in 0..short {
                 assert_eq!(actual[index], left[index] ^ right[index]);
+            }
+        }
+    }
+
+    #[test]
+    fn four_strings_merge_into_their_sum_and_two_columns() {
+        for len in [0, 1, 7, 63, 64, 65, 128, 170] {
+            let strings: Vec<Vec<u8>> = (0..4).map(|seed| pattern(len, 2 * seed + 3)).collect();
+            let (column_0, column_1) = (pattern(len, 11), pattern(len, 13));
+            let mut sum = strings[0].clone();
+            let (mut level_0, mut level_1) = (column_0.clone(), column_1.clone());
+            merge_four(FourStrings {
+                sum: &mut sum,
+                others: [&strings[1], &strings[2], &strings[3]],
+                level_0: &mut level_0,
+                level_1: &mut level_1,
+            });
+            for index in 0..len {
+                let [a, b, c, d] = [0, 1, 2, 3].map(|string: usize| strings[string][index]);
+                assert_eq!(sum[index], a ^ b ^ c ^ d, "length {len}");
+                assert_eq!(level_0[index], column_0[index] ^ b ^ d, "length {len}");
+                assert_eq!(level_1[index], column_1[index] ^ c ^ d, "length {len}");
             }
         }
     }

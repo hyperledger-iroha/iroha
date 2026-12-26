@@ -38,6 +38,20 @@ class RequestAccountingTests(unittest.TestCase):
         self.assertFalse(result["source_matched"])
         self.assertIn("changed", result["failure"])
 
+    def test_stale_formula_bytes_are_refused_for_each_helper(self):
+        sources = MODULE.source_inventory(MODULE.ROOT)
+        for name in (MODULE.MODEL_PATH, MODULE.PRODUCTS_PATH):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "changed during loading"):
+                MODULE.load_model(MODULE.ROOT, {**sources, name.as_posix(): "0" * 64})
+
+    def test_changed_sources_at_end_cannot_publish_a_success(self):
+        sources = MODULE.source_inventory(MODULE.ROOT)
+        with patch.object(MODULE, "source_inventory", side_effect=[sources, {**sources, "extra": "changed"}]):
+            result = MODULE.report()
+        self.assertFalse(result["source_matched"])
+        self.assertFalse(result["candidate_request_component_checked"])
+        self.assertIn("changed during accounting", result["failure"])
+
     def test_candidate_maximum_stages_and_exact_margins(self):
         vote = self.result["candidate_cases"][-1]
         self.assertEqual(vote["cold_preparation_keccak"], 7548)

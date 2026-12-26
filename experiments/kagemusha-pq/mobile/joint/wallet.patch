@@ -1,0 +1,947 @@
+--- a/src/codec.rs
++++ b/src/codec.rs
+@@ -121,6 +121,7 @@
+     for _ in 0..3 {
+         cursor.fields(NUM_HASH_OUT_ELTS * cap_len)?;
+     }
++    cursor.fields(8)?; // Mandatory joint root before zeta.
+     for count in counts {
+         cursor.fields(2 * count)?;
+     }
+@@ -256,6 +257,16 @@
+             .write_merkle_cap(&p.plonk_zs_partial_products_cap)
+             .unwrap();
+         prefix.write_merkle_cap(&p.quotient_polys_cap).unwrap();
++        let root = prefix.len();
++        prefix.write_field_vec(&p.joint_root).unwrap();
++        let mut changed = bytes.clone();
++        changed[root..root + 8].copy_from_slice(&F::ORDER.to_le_bytes());
++        assert!(parse(&changed).is_err());
++        for i in 0..8 {
++            let mut changed = proof.clone();
++            changed.proof.joint_root[i] += F::ONE;
++            assert!(circuit.verify(parse(&changed.to_bytes())?).is_err());
++        }
+         let opening = prefix.len();
+         prefix.write_opening_set(&p.openings).unwrap();
+         for cap in &p.opening_proof.commit_phase_merkle_caps {
+--- a/src/multiproof/initial/check.rs
++++ b/src/multiproof/initial/check.rs
+@@ -94,6 +94,7 @@
+     fs.observe_cap::<H>(&caps[2]);
+     assert_eq!(fs.get_n_challenges(count), ch.plonk_alphas);
+     fs.observe_cap::<H>(&caps[3]);
++    fs.observe_elements(&proof.joint_root);
+     let z = fs.get_extension_challenge::<2>();
+     assert_eq!(z, ch.plonk_zeta);
+     let gz = z * E::primitive_root_of_unity(common.degree_bits());
+--- a/src/recursive/compact.rs
++++ b/src/recursive/compact.rs
+@@ -25,6 +25,7 @@
+ };
+ use rayon::prelude::*;
+
++mod joint;
+ mod quotient;
+
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+@@ -368,6 +369,7 @@
+ }
+
+ struct Layout {
++    caps_end: usize,
+     wires_start: usize,
+     prefix: usize,
+     queries: usize,
+@@ -381,10 +383,12 @@
+     fn claims(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+         let stride = 16 * quotient::CHUNKS;
+         let start = self.prefix - FOLD_ROOT_BYTES - quotient::GROUPS * stride;
+-        std::iter::once(self.wires_start..start).chain((0..quotient::GROUPS).map(move |i| {
+-            let offset = start + i * stride;
+-            offset + 16..offset + stride
+-        }))
++        std::iter::once(self.caps_end..self.caps_end + 64)
++            .chain(std::iter::once(self.wires_start..start))
++            .chain((0..quotient::GROUPS).map(move |i| {
++                let offset = start + i * stride;
++                offset + 16..offset + stride
++            }))
+     }
+ }
+
+@@ -425,11 +429,11 @@
+             .length
+             .checked_sub(tail + rows.len())
+             .context("invalid local proof layout")?;
+-        // The three PLONK caps precede the constant and sigma evaluations.
++        // The three PLONK caps and joint root precede the constant and sigma evaluations.
+         // These quadratic-extension words are public functions of zeta.
+         let caps_end =
+             3 * 8 * NUM_HASH_OUT_ELTS * self.data.verifier_only.constants_sigmas_cap.len();
+-        let wires_start = caps_end + 16 * self.data.common.sigmas_range().end;
++        let wires_start = caps_end + 64 + 16 * self.data.common.sigmas_range().end;
+         let common = &self.data.common;
+         let quotients = quotient::GROUPS * quotient::CHUNKS;
+         ensure!(
+@@ -443,6 +447,7 @@
+             "invalid local opening layout"
+         );
+         Ok(Layout {
++            caps_end,
+             wires_start,
+             prefix,
+             queries: rows.len(),
+@@ -673,7 +678,7 @@
+     let mut frame = parse()?;
+     let omitted = 16 * (p.proof.openings.constants.len() + p.proof.openings.plonk_sigmas.len());
+     let caps_end = 3 * HEAD_BYTES;
+-    assert_eq!(layout.wires_start - caps_end, omitted);
++    assert_eq!(layout.wires_start - caps_end - 64, omitted);
+     let (indices, _) = verifier.queries(p)?;
+     let skip = if multiproof::rebuild_final(&verifier.data.common, &indices) {
+         FINAL_BYTES
+@@ -744,7 +749,7 @@
+     // must never be accepted as a second encoding.
+     frame.transcript.splice(
+         HINT_BYTES..HINT_BYTES,
+-        raw[caps_end..layout.wires_start].iter().copied(),
++        raw[caps_end + 64..layout.wires_start].iter().copied(),
+     );
+     reject(&frame)?;
+     let mut frame = parse()?;
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -74,7 +74,7 @@
+     // The backend digest does not commit the source of the gate constraints.
+     // Bind the pinned suite and relation version, and separate the inactive key.
+     let mut domain =
+-        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT/TENSOR-BASIS-1"
++        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT/TENSOR-BASIS-1/JOINT-128-WHIR-1/PAIRED-1"
+             .to_vec();
+     domain.push(role);
+     domain.into_iter().map(F::from_canonical_u8).collect()
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -238,10 +238,10 @@
+         t.payment(grant),
+         request,
+         payment,
+-        engine.proof_bytes(),
++        wire::MAX_FRAME_BYTES,
+     )
+     .context("request substitution or invalid payment")?;
+-    let (incoming, sent) = engine.read(&proof)?;
++    let (incoming, sent) = engine.read_joint(&proof)?;
+     ensure!(
+         sent.op == SEND
+             && sent.root == grant.root()
+@@ -555,9 +555,12 @@
+             opening: t.opening,
+             nonce: t.nonce,
+         };
+-        let (proof, state) = self.advance(&step, None, Some(request))?;
++        let ((proof, state), opening) =
++            plonky2::plonk::hiding::with_opening(|| self.advance(&step, None, Some(request)))?;
+         ensure!(state.tag == t.tag(self.grant), "debit terms changed");
+-        let compact = self.engine.compact(&proof)?;
++        let compact = self
++            .engine
++            .attach_joint(&self.engine.compact(&proof)?, &opening)?;
+         let approvals = self.approvals.seal(
+             t.delivery(),
+             &self.key,
+@@ -833,17 +836,58 @@
+     }
+
+     #[test]
++    fn joint_record_is_mandatory_and_scoped() {
++        use plonky2::plonk::hiding::with_opening;
++        let absent = || with_opening(|| Ok(())).unwrap_err();
++        assert_eq!(absent().to_string(), "mandatory opening missing");
++        let failed = with_opening::<()>(|| {
++            assert!(!absent().to_string().contains("mandatory opening missing"));
++            anyhow::bail!("cancelled")
++        });
++        assert_eq!(failed.unwrap_err().to_string(), "cancelled");
++        assert_eq!(absent().to_string(), "mandatory opening missing");
++    }
++
++    fn altered_round(bytes: &[u8]) -> Result<Vec<u8>> {
++        use norito::{
++            DecodeLimits, NoritoDeserialize, NoritoSchema, NoritoSerialize,
++            core::{WireLayout, WireLayoutGuard, to_bytes_bounded},
++        };
++        #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
++        #[norito_schema(name = "iroha::kagemusha_pq::JointWhirOpeningV1")]
++        struct Record {
++            version: u8,
++            arity: u8,
++            claims: u8,
++            body: Vec<u8>,
++        }
++        let n = bytes.len();
++        let mut record: Record = norito::decode_canonical_with_limits(
++            bytes,
++            DecodeLimits::new(n, n, n, 3 * n + 4096, 8),
++        )?;
++        let _layout = WireLayoutGuard::enter(WireLayout::Compact);
++        assert_eq!(to_bytes_bounded(&record, n)?, bytes);
++        // Preserve the claimed evaluation. Change only a canonical limb of
++        // the first masked sum, then regenerate the nested Norito header.
++        let word = &mut record.body[32..40];
++        let x = u64::from_le_bytes((&*word).try_into()?);
++        word.copy_from_slice(&x.abs_diff(1).to_le_bytes());
++        Ok(to_bytes_bounded(&record, n)?)
++    }
++
++    #[test]
+     fn proved_payment_rejects_changed_ancestors_and_settlement_forks() -> Result<()> {
+         use sha2::Sha384;
+         let original = Engine::compile()?;
+         let bytes = original.public_setup()?;
+         let expected: [u8; 48] = Sha384::digest(&bytes).into();
+         let pin = original.key_id();
+-        // Pinned for the tensor study only. This also checks the mobile
++        // Pinned for the pre-zeta joint commitment. This also checks the mobile
+         // copy cycles, constants, sigma commitments and recursive geometry.
+         assert_eq!(
+             pin.map(|byte| format!("{byte:02x}")).concat(),
+-            "51ec577dd70a38cecbfb3ac609091a8e495e517568ded6230254c104d9008773"
++            "ff84a2b2a1fba534ab8d5100c05f3476ceaeff962c3cf1dd9f195e57bfcaf08a"
+         );
+         let mut changed = bytes.clone();
+         let last = changed.len() - 1;
+@@ -974,6 +1018,34 @@
+                 )
+                 .is_err()
+         );
++        // Change the final sibling on a non-first path in the real
++        // previous proof. Exercise both the initial and the fold tree.
++        for fold in [false, true] {
++            let mut changed = a.proof.clone();
++            let path = changed
++                .proof
++                .opening_proof
++                .query_round_proofs
++                .last_mut()
++                .unwrap();
++            let siblings = if fold {
++                &mut path.steps[2].merkle_proof.siblings
++            } else {
++                &mut path.initial_trees_proof.evals_proofs[1].1.siblings
++            };
++            siblings.last_mut().unwrap().elements[0] += F::ONE;
++            assert!(
++                engine
++                    .prove(
++                        &a.owner,
++                        &Step::empty(LOAD, 0, 100),
++                        Some(&changed),
++                        None,
++                        &signature
++                    )
++                    .is_err()
++            );
++        }
+         a.load()?;
+         assert!(a.load().is_err());
+         assert!(a.request(1, 100, 1).is_err());
+@@ -1057,16 +1129,52 @@
+         altered.proof.wires_cap.0[0].elements[0] += F::ONE;
+         let terms = Terms::parse(&grant, &request)?;
+         let debit = terms.payment(&grant);
+-        let parts = transfer_fields(debit, &request, &payment, engine.proof_bytes())?;
++        let parts = transfer_fields(debit, &request, &payment, wire::MAX_FRAME_BYTES)?;
+         assert_eq!(parts[2].len(), 48);
+         assert_eq!(parts[0], Sha384::digest(&request).as_slice());
+-        assert_eq!(parts[1], engine.compact(&a.proof)?);
++        let (inner, opening) = engine.split_joint(&parts[1])?;
++        assert_eq!(inner, engine.compact(&a.proof)?);
++        assert_eq!(engine.attach_joint(&inner, &opening)?, parts[1]);
++        // Valid owner signatures must never excuse missing or damaged joint openings.
++        assert!(engine.attach_joint(&inner, &[]).is_err());
++        let mut damaged = opening.clone();
++        let middle = damaged.len() / 2;
++        damaged[middle] ^= 1;
++        let false_round = altered_round(&opening)?;
++        let invalid_round = engine.attach_joint(&inner, &false_round)?;
++        let err = engine.read_joint(&invalid_round).unwrap_err();
++        assert!(
++            err.to_string().contains("WHIR verification failed"),
++            "{err:#}"
++        );
++        for invalid in [
++            inner.clone(),
++            engine.attach_joint(&inner, &damaged)?,
++            invalid_round,
++        ] {
++            let signed = reseal(&a.key, debit, &parts[0], &invalid, &parts[2])?;
++            authenticate_transfer(
++                &a.key.public_key(),
++                debit,
++                &request,
++                &signed,
++                wire::MAX_FRAME_BYTES,
++            )?;
++            assert!(b.receive(&signed).is_err());
++            assert_eq!((b.balance(), b.sequence()), (0, 0));
++            assert_eq!(b.pending_request(), Some(request.as_slice()));
++        }
++        let mut changed_root = a.proof.clone();
++        changed_root.proof.joint_root[0] += F::ONE;
++        assert!(engine.verify(&changed_root).is_err());
+         assert_eq!(parts[2], request_prefix(&a.state, false)?);
+         assert_eq!(parts[3], a.approvals.signature()?);
+-        let expanded = wire::wrong_schema(
+-            Domain::Payment,
+-            &[&parts[0], &parts[1], &parts[2], &parts[3]],
+-        )?;
++        // A complete negative fixture also fits when the signed proof
++        // is larger than one slot in the deliberately wrong schema.
++        let mut slots = vec![parts[0].as_slice()];
++        slots.extend(parts[1].chunks(wire::MAX_FIELD_BYTES));
++        slots.extend([parts[2].as_slice(), parts[3].as_slice()]);
++        let expanded = wire::wrong_schema(Domain::Payment, &slots)?;
+         assert!(expanded.len() >= payment.len() + 161);
+         assert!(b.receive(&expanded).is_err());
+         assert!(
+@@ -1075,7 +1183,7 @@
+                 debit,
+                 &changed,
+                 &payment,
+-                engine.proof_bytes()
++                wire::MAX_FRAME_BYTES
+             )
+             .is_err()
+         );
+@@ -1083,7 +1191,10 @@
+             &a.key,
+             debit,
+             &parts[0],
+-            &crate::recursive::test_transport(&public, &a.proof)?,
++            &engine.attach_joint(
++                &crate::recursive::test_transport(&public, &a.proof)?,
++                &opening,
++            )?,
+             &parts[2],
+         )?;
+         authenticate_transfer(
+@@ -1091,7 +1202,7 @@
+             debit,
+             &request,
+             &invalid,
+-            engine.proof_bytes(),
++            wire::MAX_FRAME_BYTES,
+         )?;
+         assert!(b.receive(&invalid).is_err());
+         // Reconstructing the prefix rejects a signature over a false one.
+@@ -1205,7 +1316,7 @@
+             Domain::Request,
+             &quote[..8].iter().map(Vec::as_slice).collect::<Vec<_>>(),
+         )?;
+-        let original = transfer_fields(debit, &request, &payment, engine.proof_bytes())?;
++        let original = transfer_fields(debit, &request, &payment, wire::MAX_FRAME_BYTES)?;
+         let linked = reseal(
+             &a.key,
+             debit,
+--- a/src/wire.rs
++++ b/src/wire.rs
+@@ -14,7 +14,7 @@
+
+ const VERSION: u8 = 1;
+ const MAX_FIELDS: usize = 12;
+-const MAX_FIELD_BYTES: usize = 1 << 20;
++pub(crate) const MAX_FIELD_BYTES: usize = 1 << 20;
+ pub(crate) const MAX_FRAME_BYTES: usize = 2 << 20;
+
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -580,6 +580,15 @@
+ version = "0.13.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
++dependencies = [
++ "either",
++]
++
++[[package]]
++name = "itertools"
++version = "0.15.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+ dependencies = [
+  "either",
+ ]
+@@ -648,10 +657,25 @@
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+ [[package]]
++name = "libm"
++version = "0.2.16"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
++
++[[package]]
+ name = "litemap"
+ version = "0.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
++
++[[package]]
++name = "lock_api"
++version = "0.4.14"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
++dependencies = [
++ "scopeguard",
++]
+
+ [[package]]
+ name = "log"
+@@ -736,7 +760,7 @@
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
+ dependencies = [
+- "num-bigint",
++ "num-bigint 0.4.8",
+  "num-complex",
+  "num-integer",
+  "num-iter",
+@@ -755,6 +779,16 @@
+ ]
+
+ [[package]]
++name = "num-bigint"
++version = "0.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
++dependencies = [
++ "num-integer",
++ "num-traits",
++]
++
++[[package]]
+ name = "num-complex"
+ version = "0.4.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -788,7 +822,7 @@
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
+ dependencies = [
+- "num-bigint",
++ "num-bigint 0.4.8",
+  "num-integer",
+  "num-traits",
+ ]
+@@ -813,10 +847,339 @@
+ ]
+
+ [[package]]
++name = "p3-air"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "be7a317aa82ba3d758229db6dd1e2baa75f9aa6f1179d98b3b1e0c2c6b930d59"
++dependencies = [
++ "p3-field",
++ "p3-matrix",
++ "serde",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-binary-field"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1fae8d58121ed5478834484dc0371302c8a4684287c3e90781d9872580b92c88"
++dependencies = [
++ "num-bigint 0.5.1",
++ "p3-challenger",
++ "p3-field",
++ "p3-maybe-rayon",
++ "p3-symmetric",
++ "rand",
++ "serde",
++ "tracing",
++]
++
++[[package]]
++name = "p3-challenger"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "92cccaed1c107ad279e76dfd10aa71cff1c1898eb282f406288ad556e65e5a8f"
++dependencies = [
++ "p3-field",
++ "p3-keccak",
++ "p3-maybe-rayon",
++ "p3-symmetric",
++ "p3-util",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-commit"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7e53fe56a74c49a5511a68d0953527b8efc7e68d729bf773be5d1f34998b81e7"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-dft",
++ "p3-field",
++ "p3-matrix",
++ "p3-util",
++ "serde",
++ "thiserror",
++]
++
++[[package]]
++name = "p3-dft"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "03c2282e0a50da4b65c508fdcf4b12ce9db65aa0efa9b521a361b8565815d2b8"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-util",
++ "spin",
++ "tracing",
++]
++
++[[package]]
++name = "p3-field"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b7cc6ecaf9cd198bb7d3b07eedf0c1524ca8fff07cffe8928785e302f45156cf"
++dependencies = [
++ "itertools 0.15.0",
++ "num-bigint 0.5.1",
++ "p3-maybe-rayon",
++ "p3-util",
++ "paste",
++ "rand",
++ "serde",
++ "tracing",
++]
++
++[[package]]
++name = "p3-goldilocks"
++version = "0.8.0"
++dependencies = [
++ "num-bigint 0.5.1",
++ "p3-dft",
++ "p3-field",
++ "p3-mds",
++ "p3-poseidon1",
++ "p3-poseidon2",
++ "p3-symmetric",
++ "p3-util",
++ "rand",
++ "serde",
++ "spin",
++]
++
++[[package]]
++name = "p3-keccak"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "649a30fbdf0592023f0964563afc118a22c09eb7c214f87f7fd6ea9080930748"
++dependencies = [
++ "p3-symmetric",
++ "p3-util",
++ "tiny-keccak",
++]
++
++[[package]]
++name = "p3-matrix"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "35016a778f1da67e06a56b26320cdb72fd000045576a92bbf942289cb8be12bb"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-field",
++ "p3-maybe-rayon",
++ "p3-util",
++ "rand",
++ "serde",
++ "tracing",
++]
++
++[[package]]
++name = "p3-maybe-rayon"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fe1d83295d958b3d098e11b7868ac35c866c9c0432ce5266b90f7844dad513de"
++dependencies = [
++ "rayon",
++]
++
++[[package]]
++name = "p3-mds"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b87bac3d0e7f7c5da90e833734062eaaaadf9628047b569077068fae5a2d83f3"
++dependencies = [
++ "p3-dft",
++ "p3-field",
++ "p3-symmetric",
++ "p3-util",
++ "rand",
++]
++
++[[package]]
++name = "p3-merkle-tree"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "004eca9836b55d68f6a9e37a4544100495249dba6ed721763c9fce61534f12cd"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-commit",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-symmetric",
++ "p3-util",
++ "rand",
++ "serde",
++ "spin",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-multilinear-util"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "63ae4486768daec9d5f1af277b3514d839409fb90887a617e4ba721e597a17df"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-util",
++ "rand",
++ "serde",
++]
++
++[[package]]
++name = "p3-poseidon1"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f58309738855348b9a6d9ff1d4009f4cdd04463dfa1e27552dcd25cc75b9513f"
++dependencies = [
++ "p3-field",
++ "p3-mds",
++ "p3-symmetric",
++ "rand",
++]
++
++[[package]]
++name = "p3-poseidon2"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3950061c69b220c60f76c72e6de54be97e2e5dc169a5374e9b57d6118114c8cf"
++dependencies = [
++ "p3-field",
++ "p3-mds",
++ "p3-symmetric",
++ "p3-util",
++ "rand",
++ "thiserror",
++]
++
++[[package]]
++name = "p3-security"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9c20542aa9e2a1249996d4cb0a461a236a58d2cf61fae712cec63c04b3765c03"
++dependencies = [
++ "libm",
++ "p3-air",
++ "p3-commit",
++ "p3-field",
++ "serde",
++ "thiserror",
++]
++
++[[package]]
++name = "p3-sumcheck"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "afcc26cd496671e2d01c89d18a637bad0a4ef2e3b8e56f0b23cb34cf3e943c4b"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-binary-field",
++ "p3-challenger",
++ "p3-commit",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-multilinear-util",
++ "p3-security",
++ "p3-util",
++ "p3-zk-codes",
++ "rand",
++ "serde",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-symmetric"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cb7b7cc37b4f9592c57bfceabc737de757267b23ae956b2e648d24461f93fb42"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-field",
++ "p3-util",
++ "serde",
++ "thiserror",
++]
++
++[[package]]
++name = "p3-util"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b2deb6b0e30be32c696ab3cd443cc6f10b2ffce0faa31d37bd59e58789dd6df1"
++dependencies = [
++ "p3-maybe-rayon",
++ "serde",
++]
++
++[[package]]
++name = "p3-whir"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cc06f2c693397c13aab1b6cf4ac415bb340818a9438f915cc7b3d2431b8790d7"
++dependencies = [
++ "itertools 0.15.0",
++ "libm",
++ "p3-challenger",
++ "p3-commit",
++ "p3-dft",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-merkle-tree",
++ "p3-multilinear-util",
++ "p3-security",
++ "p3-sumcheck",
++ "p3-symmetric",
++ "p3-util",
++ "p3-zk-codes",
++ "rand",
++ "serde",
++ "spin",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-zk-codes"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7758e0589b60e7289fc1750e7ff444ac21201ae79e7143bc6dca64e29047a542"
++dependencies = [
++ "p3-dft",
++ "p3-field",
++ "p3-matrix",
++ "p3-util",
++ "rand",
++]
++
++[[package]]
++name = "paste"
++version = "1.0.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
++
++[[package]]
+ name = "percent-encoding"
+ version = "2.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
++
++[[package]]
++name = "pin-project-lite"
++version = "0.2.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+ [[package]]
+ name = "pkcs8"
+@@ -911,7 +1274,7 @@
+  "anyhow",
+  "critical-section",
+  "hashbrown 0.14.5",
+- "itertools",
++ "itertools 0.13.0",
+  "keccak-hash",
+  "log",
+  "num",
+@@ -926,6 +1289,7 @@
+  "serde",
+  "static_assertions",
+  "unroll",
++ "whir-adapter",
+ ]
+
+ [[package]]
+@@ -937,7 +1301,7 @@
+  "ahash",
+  "anyhow",
+  "hashbrown 0.14.5",
+- "itertools",
++ "itertools 0.13.0",
+  "keccak-hash",
+  "log",
+  "num",
+@@ -956,7 +1320,7 @@
+ checksum = "c0ce829bf2eb688c78079c3c3230da1a1d277cf5e9d19570ccd44be7aa666912"
+ dependencies = [
+  "anyhow",
+- "itertools",
++ "itertools 0.13.0",
+  "num",
+  "plonky2_util",
+  "rand",
+@@ -976,7 +1340,7 @@
+  "anyhow",
+  "critical-section",
+  "hashbrown 0.14.5",
+- "itertools",
++ "itertools 0.13.0",
+  "keccak-hash",
+  "log",
+  "num",
+@@ -1070,6 +1434,12 @@
+ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+ [[package]]
++name = "scopeguard"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
++
++[[package]]
+ name = "semver"
+ version = "1.0.28"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1180,6 +1550,15 @@
+ version = "1.16.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
++
++[[package]]
++name = "spin"
++version = "0.12.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
++dependencies = [
++ "lock_api",
++]
+
+ [[package]]
+ name = "spki"
+@@ -1338,6 +1717,34 @@
+ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+ [[package]]
++name = "tracing"
++version = "0.1.45"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
++dependencies = [
++ "pin-project-lite",
++ "tracing-attributes",
++ "tracing-core",
++]
++
++[[package]]
++name = "tracing-attributes"
++version = "0.1.32"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
++[[package]]
++name = "tracing-core"
++version = "0.1.37"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
++
++[[package]]
+ name = "typenum"
+ version = "1.20.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1470,6 +1877,26 @@
+  "hashbrown 0.15.5",
+  "indexmap",
+  "semver",
++]
++
++[[package]]
++name = "whir-adapter"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "norito",
++ "p3-challenger",
++ "p3-commit",
++ "p3-dft",
++ "p3-field",
++ "p3-goldilocks",
++ "p3-merkle-tree",
++ "p3-multilinear-util",
++ "p3-sumcheck",
++ "p3-symmetric",
++ "p3-whir",
++ "qp-plonky2-field",
++ "rand",
+ ]
+
+ [[package]]
+--- a/tests/stripes.rs
++++ b/tests/stripes.rs
+@@ -349,11 +349,25 @@
+     let mut config = CircuitConfig::standard_recursion_zk_config();
+     config.fri_config.cap_height = 0;
+-    let mut builder = CircuitBuilder::<F, 2>::new(config);
+-    let one = builder.one();
+-    builder.register_public_input(one);
+-    for _ in 0..32 {
+-        builder.add_gate(NoopGate, vec![]);
+-    }
+-    let circuit = builder.build::<C>();
++    let sample = |config| {
++        let mut builder = CircuitBuilder::<F, 2>::new(config);
++        let one = builder.one();
++        builder.register_public_input(one);
++        for _ in 0..32 {
++            builder.add_gate(NoopGate, vec![]);
++        }
++        builder.build::<C>()
++    };
++    // The generic 143-wire fixture with 80 routed columns exceeds the
++    // 2^22-cell WHIR adapter. Never truncate it to a prefix that fits.
++    let oversized = sample(config.clone());
++    let error = oversized.prove(PartialWitness::new()).unwrap_err();
++    assert_eq!(error.to_string(), "joint commitment capacity");
++    // Retain all witness columns, blinding and FRI settings. Only fewer
++    // copy columns are required for this public-input and no-op circuit.
++    config.num_routed_wires = 64;
++    let circuit = sample(config);
++    assert_eq!(circuit.common.degree(), oversized.common.degree());
++    assert_eq!(circuit.common.config.num_wires, 143);
++    assert_eq!(circuit.common.fri_params, oversized.common.fri_params);
+     let mut previous = std::collections::HashSet::new();
+     for _ in 0..2 {

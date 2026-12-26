@@ -39,6 +39,7 @@ def head (c : Codec) (e : Evidence) (a : AccountId) : Check (Option Head) := do
 def preparePlan (c : Codec) (source : Reopen.PolicySource) (s : State) (old new : AccountId) :
     Check (Option (List Policy × AssetKey)) := do
   check (s.retired new).isNone
+  check (!s.m.amx.retained old && !s.m.amx.retained new)
   check (← s.m.wallets new).isNone
   check (← head c s.m.evidence new).isNone
   if (← s.m.wallets old).isNone then return none
@@ -46,7 +47,7 @@ def preparePlan (c : Codec) (source : Reopen.PolicySource) (s : State) (old new 
   check (id == "iroha:validation_fee_policy_registry_v1") .malformed
   let reg ← need raw .malformed
   let p ← need reg.prices.getLast? .policy
-  return some (reg.prices.map Reopen.price, ⟨old,p.asset,.global⟩)
+  return some (reg.prices.map Reopen.price, s.m.amx.paymentAsset old p.asset)
 
 def prepare (c : Codec) (source : Reopen.PolicySource) (old new : AccountId) : Prog State Unit := do
   let w ← view

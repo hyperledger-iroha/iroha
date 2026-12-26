@@ -5,8 +5,9 @@ use windows_sys::Win32::{
     Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE},
     System::Threading::{
         DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        PROC_THREAD_ATTRIBUTE_JOB_LIST, UpdateProcThreadAttribute,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, UpdateProcThreadAttribute,
     },
 };
 
@@ -25,11 +26,16 @@ pub(super) struct Attributes<'a> {
 }
 
 impl<'a> Attributes<'a> {
-    pub(super) fn new(handles: &'a [HANDLE], jobs: &'a [HANDLE]) -> io::Result<Self> {
+    pub(super) fn new(
+        handles: &'a [HANDLE],
+        jobs: &'a [HANDLE],
+        sandbox: Option<&'a super::app_container::Sandbox>,
+    ) -> io::Result<Self> {
+        let count = if sandbox.is_some() { 4 } else { 2 };
         let mut bytes = 0;
         // SAFETY: this is the documented sizing call; no output list is accessed.
         let sized =
-            unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &raw mut bytes) };
+            unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &raw mut bytes) };
         let error = io::Error::last_os_error();
         if sized != 0
             || error.raw_os_error() != Some(i32::try_from(ERROR_INSUFFICIENT_BUFFER).unwrap())
@@ -49,31 +55,42 @@ impl<'a> Attributes<'a> {
             jobs,
         };
         // SAFETY: allocated aligned storage covers the exact measured list extent.
-        if unsafe { InitializeProcThreadAttributeList(value.raw(), 2, 0, &raw mut bytes) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(value.raw(), count, 0, &raw mut bytes) } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         value.initialized = true;
-        for (attribute, entries) in [
-            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, value.handles),
-            (PROC_THREAD_ATTRIBUTE_JOB_LIST, value.jobs),
-        ] {
-            // SAFETY: both borrowed arrays and every original handle outlive this list.
-            if unsafe {
-                UpdateProcThreadAttribute(
-                    value.raw(),
-                    0,
-                    attribute as usize,
-                    entries.as_ptr().cast(),
-                    mem::size_of_val(entries),
-                    ptr::null_mut(),
-                    ptr::null(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+        value.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, value.handles)?;
+        value.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, value.jobs)?;
+        if let Some(sandbox) = sandbox {
+            static RESTRICTED: u32 = windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+            value.add(
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                &sandbox.capabilities,
+            )?;
+            value.add(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &RESTRICTED)?;
         }
         Ok(value)
+    }
+
+    fn add<T: ?Sized>(&mut self, attribute: u32, data: &'a T) -> io::Result<()> {
+        // SAFETY: new pairs each native attribute with the documented value type.
+        // Every array, SID and policy outlives the initialized attribute list.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                self.raw(),
+                0,
+                attribute as usize,
+                ptr::from_ref(data).cast(),
+                mem::size_of_val(data),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub(super) fn raw(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {

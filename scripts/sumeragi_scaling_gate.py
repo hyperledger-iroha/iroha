@@ -34,6 +34,8 @@ each pair share fresh fixture identities independent of the recorded workload se
 keeps generated signing material, configs and raw daemon logs in a private temporary directory
 outside the report. With ``--keep-state``, only the validators' state directories are moved to a
 separate private directory whose path is recorded in ``run.json``.
+After shutdown, the console reports numeric phase summaries for the load command's
+wall-clock interval. These diagnostics are independent of the evidence ledger and verdict.
 
 Measurements (all exact rationals):
 
@@ -107,6 +109,7 @@ sys.path.insert(0, str(NEXUS_DIR))
 import resource_evidence_budget as budget  # noqa: E402
 import sumeragi_soak as soak  # noqa: E402
 import sumeragi_soak_logs as soak_logs  # noqa: E402
+import sumeragi_transfer_phases as phases  # noqa: E402
 
 PLAN_SCHEMA = "iroha.sumeragi.scaling.plan.v1"
 RUN_SCHEMA = "iroha.sumeragi.scaling.run.v1"
@@ -142,6 +145,10 @@ INPUT_SLOTS_METRIC = "sumeragi_global_work_input_slots"
 MIN_LATENCY_SAMPLES = 100
 MAX_ACCOUNTS = 64
 MAX_EFFECTS_PER_ACCOUNT = 1024
+# Matches transaction_load::workload::ACCOUNT_SELECTION in the CLI journal.
+ACCOUNT_SELECTION = (
+    "(zero_based_cohort_sequence + first8le(sha256(scaling-account-offset-v1:seed))) modulo pool_length"
+)
 MAX_REQUESTS = 1_000_000
 LANE_POLICY_PARAMETER = "sumeragi_lane_policy"
 # The model-owned `SumeragiLanePolicy::for_chain` bounds of a chain's first lane policy.
@@ -485,7 +492,9 @@ def measure_trace(
     """
     if not isinstance(trace, Mapping) or trace.get("schema") != TRACE_SCHEMA:
         raise TraceError("not a scaling transaction trace")
-    if (trace.get("pair_index"), trace.get("variant"), trace.get("seed")) != (pair_index, variant, seed):
+    if (_int(trace.get("pair_index"), "trace pair", 1), trace.get("variant"), trace.get("seed")) != (
+        pair_index, variant, seed
+    ):
         raise TraceError("trace belongs to another pair, variant or seed")
     rows = trace.get("transactions")
     if not isinstance(rows, list):
@@ -504,7 +513,8 @@ def measure_trace(
     heights: list[int] = []
     hashes: set[str] = set()
     for row, (cohort, sequence) in zip(rows, expected, strict=True):
-        if not isinstance(row, Mapping) or (row.get("cohort"), row.get("sequence")) != (cohort, sequence):
+        if (not isinstance(row, Mapping) or row.get("cohort") != cohort
+                or _int(row.get("sequence"), "trace sequence", 1) != sequence):
             raise TraceError(f"trace row out of schedule order at {cohort} {sequence}")
         logical_id = hashlib.sha256(f"{seed}:{cohort}:{sequence}".encode()).hexdigest()
         if row.get("logical_id") != logical_id:
@@ -520,7 +530,8 @@ def measure_trace(
         offset = (sequence - 1) * NS * rate.denominator // rate.numerator
         if scheduled != offset + (warmup_start if cohort == "warmup" else 0):
             raise TraceError(f"scheduled offset differs from the plan at {cohort} {sequence}")
-        if not 0 <= offer - scheduled <= max_lag or row.get("submission_lag_ns") != offer - scheduled:
+        if (not 0 <= offer - scheduled <= max_lag
+                or _int(row.get("submission_lag_ns"), "submission lag") != offer - scheduled):
             raise TraceError("trace exceeds or misstates its submission lag")
         acknowledgment = row.get("acknowledgment")
         applied = row.get("applied")
@@ -620,10 +631,42 @@ def _resource_end(request: Mapping[str, Any], response: Mapping[str, Any], sampl
     return end
 
 
+def _matches_fields(record: Any, expected: Mapping[str, Any]) -> bool:
+    """Compare required journal fields without treating booleans or floats as integers."""
+    return isinstance(record, dict) and all(
+        key in record and type(record[key]) is type(value) and record[key] == value
+        for key, value in expected.items()
+    )
+
+
+def _verify_final_request(
+    final: Mapping[str, Any], row: Mapping[str, Any], options: Options, account_offset: int
+) -> None:
+    """Bind a collector Record to its validated trace and the peer-local StateApplied observation."""
+    plan = {key: row[key] for key in ("cohort", "sequence", "logical_id", "scheduled_offset_ns")}
+    plan["account_index"] = (account_offset + row["sequence"] - 1) % options.accounts
+    if not _matches_fields(final.get("plan"), plan):
+        raise TraceError("final request differs from the scheduled account or input")
+    if not _matches_fields(final, {
+        "hash": row["hash"], "offer_offset_ns": row["offer_offset_ns"],
+        "acknowledgment_offset_ns": row["acknowledgment"]["offset_ns"],
+        "applied_offset_ns": row["applied"]["offset_ns"], "block_height": row["applied"]["block_height"],
+        "local_block_height": row["applied"]["block_height"], "submission_finished": True, "failure": None,
+    }):
+        raise TraceError("final request differs from the accepted transaction or applied height")
+    _int(final.get("status_attempts"), "global status attempts", 1)
+    _int(final.get("local_status_attempts"), "local status attempts", 1)
+    local = _int(final.get("local_applied_offset_ns"), "local applied offset", -(1 << 62))
+    last = -1 if row["cohort"] == "warmup" else options.measurement_ns + options.drain_ns
+    if not row["offer_offset_ns"] < local <= last:
+        raise TraceError("local application outside the original offer and drain window")
+
+
 def verified_captures(
-    directory: Path, options: Options, pair: int, variant: str, seed: str, executable_sha256: str
+    directory: Path, options: Options, pair: int, variant: str, seed: str, executable_sha256: str,
+    transactions: Sequence[Mapping[str, Any]],
 ) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
-    """Follow the receipted journal to the workload authorities and every captured body."""
+    """Follow the receipted journal to the authorities, each captured body and the final settlements."""
     captures = directory / "captures"
 
     def verified_file(reference: Any, name: str, limit: int) -> bytes:
@@ -654,13 +697,25 @@ def verified_captures(
         expected = {
             "event": "plan", "schema": JOURNAL_SCHEMA, "pair_index": pair, "variant": variant,
             "seed": seed, "workload": "self_owned_account_metadata_insert_v1",
+            "account_selection": ACCOUNT_SELECTION, "max_effects_per_account": MAX_EFFECTS_PER_ACCOUNT,
             "warmup_ns": options.warmup_ns, "measurement_ns": options.measurement_ns, "drain_ns": options.drain_ns,
+            # Poll resolution and concurrency affect observed commit latency. A valid
+            # receipt alone cannot establish that both collectors used the same bounds.
+            "submission_lag_bound_ns": ns_of_seconds(
+                options.max_submission_lag_ms, "--max-submission-lag-ms", 1_000_000
+            ),
+            "preparation_lookahead": options.preparation_lookahead,
+            "preparation_concurrency": options.preparation_concurrency,
+            "preparation_ahead_ns": options.preparation_ahead_ms * 1_000_000,
+            "max_submissions": options.max_submissions,
+            "max_in_flight": options.max_in_flight,
+            "max_status_requests": options.max_status_requests,
+            "poll_interval_ns": options.poll_interval_ms * 1_000_000,
             "scheduled_requests": sum(
                 cohort_count(ns, options.rate_for(variant)) for ns in (options.warmup_ns, options.measurement_ns)
             ),
         }
-        if (not isinstance(plan, dict) or plan.get("local_applied_required") is not True
-                or any(plan.get(key) != value for key, value in expected.items())):
+        if not _matches_fields(plan, expected) or plan.get("local_applied_required") is not True:
             raise TraceError("collector plan differs from the matched workload")
         accounts = plan.get("accounts")
         if (not isinstance(accounts, list) or len(accounts) != options.accounts
@@ -670,10 +725,27 @@ def verified_captures(
         authorities = tuple(row["authority"] for row in accounts)
         if len(set(authorities)) != len(authorities):
             raise TraceError("collector repeats a signing authority")
-        last = None
+        selector = hashlib.sha256(f"scaling-account-offset-v1:{seed}".encode()).digest()
+        account_offset = int.from_bytes(selector[:8], "little") % options.accounts
+        finalized = 0
+        closed = False
         for line in journal:
             last = json.loads(line)
             event = last.get("event") if isinstance(last, dict) else None
+            if closed:
+                raise TraceError("unexpected journal row after collection finished")
+            if event == "request_final":
+                if not finished or finalized >= len(transactions):
+                    raise TraceError("unexpected final request")
+                _verify_final_request(last, transactions[finalized], options, account_offset)
+                finalized += 1
+                continue
+            if event == "collection_finished":
+                if (not finished or finalized != len(transactions)
+                        or not _matches_fields(last, {"passed": True, "failure": None})):
+                    raise TraceError("collector did not settle every request through drain")
+                closed = True
+                continue
             if not isinstance(event, str) or not event.startswith("resource_"):
                 continue
             sequence = len(manifests)
@@ -716,8 +788,7 @@ def verified_captures(
                         raise TraceError(f"missing {role} capture for peer{index}")
                     verified_file(peer[role].get("body"), f"{prefix}-peer-{index:04}-{role}.body", cap)
             manifests.append(manifest)
-        if (not finished or not isinstance(last, dict) or last.get("event") != "collection_finished"
-                or last.get("passed") is not True):
+        if not closed:
             raise TraceError("collector did not finish through drain")
     return authorities, manifests
 
@@ -1793,10 +1864,35 @@ def run_one(
                         source.rename(state / net.node(index))
             record["finished_at_ms"] = soak.now_ms()
             finish_record(directory, record, options, load_window, net.log_dir)
+            if record["status"] == "complete":
+                print_phase_timings(record, load_window, net.log_dir)
         finally:
             shutil.rmtree(runtime)
     write_bounded_json(directory / "run.json", record, selected.run.run_receipt.max_bytes)
     return record
+
+
+def print_phase_timings(record: Mapping[str, Any], window: tuple[float, float], log_root: Path) -> None:
+    """Report stopped peers' timings without retaining raw logs or changing a run receipt."""
+    prefix = f"phases pair {record['pair_index']} {record['variant']}"
+    try:
+        lanes = record["lanes_after"]
+        if not lane_instances_running(lanes, LANES[record["variant"]]):
+            raise ValueError("unresolved lanes")
+        global_instance, = {record["status_after"][peer]["instance"] for peer in lanes}
+        lane_instances = {s["instance"]["instance"] for s in lanes["peer0"]}
+        # This harness permits no restarts. Never silently mix boots in the summary.
+        logs = [log_root / peer / "boot0.log" for peer in sorted(lanes)]
+        summary = phases.scaling_timings(logs, window, global_instance, lane_instances)
+        if not summary.get("global"):
+            raise ValueError("no global observations")
+        lines = [f"{prefix} {name} {json.dumps(series, sort_keys=True)}" for name, series in sorted(summary.items())]
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError):
+        # Log data and parse exceptions may contain private fixture material.
+        print(f"{prefix} unavailable")
+        return
+    for line in lines:
+        print(line)
 
 
 def finish_record(
@@ -1932,17 +2028,25 @@ def judge(out: Path) -> int:
             binaries = plan.get("binaries")
             daemon = binaries.get("iroha3d") if isinstance(binaries, dict) else None
             digest = daemon.get("sha256") if isinstance(daemon, dict) else None
-            authorities, manifests = verified_captures(directory, options, pair, variant, seed, digest)
+            trace = json.loads(trace_path.read_text())
+            measurement = measure_trace(trace, pair_index=pair, variant=variant, seed=seed, schedule=options)
+            authorities, manifests = verified_captures(
+                directory, options, pair, variant, seed, digest, trace["transactions"]
+            )
             if authorities != authorities_by_pair.setdefault(pair, authorities):
                 raise TraceError("matched runs used different signing authorities or account order")
+            slots = preflight_input_slots(directory / "captures", manifests)
+            cadence = run.get("block_cadence_ms")
+            if (global_ceiling(slots, cadence) is None
+                    or run.get("global_ceiling") != {"input_slots": slots, "block_cadence_ms": cadence}):
+                run["global_ceiling"] = None
+                raise TraceError("global ceiling differs from preflight slots or recorded block cadence")
             run["resources"] = resource_maxima(manifests, options.geometry.sample_count)
             lanes = run.get("lanes") or {}
             used, problems = lanes_used(variant, run.get("lanes_before") or {}, run.get("lanes_after") or {},
                                         lanes.get("applied_lane_blocks") or {})
             run["lanes"] = {**lanes, "used": used, "problems": problems}
-            measurements[(pair, variant)] = measure_trace(
-                json.loads(trace_path.read_text()), pair_index=pair, variant=variant, seed=seed, schedule=options
-            )
+            measurements[(pair, variant)] = measurement
         except (TraceError, ValueError, OSError) as error:
             run["status"] = "failed"
             run["failure"] = f"trace rejected: {error}"

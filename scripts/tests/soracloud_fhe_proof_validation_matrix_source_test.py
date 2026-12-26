@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "crates/iroha_data_model/src/soracloud/tests/proof_validation.rs"
 PROVENANCE_SUFFIX_TESTS = 13
 PROVENANCE_SUFFIX_SHA256 = (
-    "7d5f0d1dadc0d37aa6dcadbab85d5a816f7670ccba4aa4c079604799da2abb76"
+    "8dda2a145668580d380a5ee82ee35da2e4a2154c5cf70e9388760047b6c5703d"
 )
 FHE_PREFIX_NORMALIZED_SHA256 = (
     "9c739709735bfb7ab692b6906e8bf775f799af5c8d2f1b2b15f6c8c0a7df24ea"

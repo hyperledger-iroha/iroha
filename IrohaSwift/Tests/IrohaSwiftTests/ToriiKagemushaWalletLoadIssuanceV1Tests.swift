@@ -134,7 +134,7 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
 
     func testCanonicalNativeFinalityTransportSignsItsExactTargetAndPreservesBytes() async throws {
         let selected = try selection(), signer = try auth()
-        let bytes = Data([0, 255, 1]) + Data(repeating: 7, count: 262_144 - 3)
+        let bytes = Data([0, 255, 1]) + Data(repeating: 7, count: 1_064_960 - 3)
         let publicKey = try Curve25519.Signing.PrivateKey(rawRepresentation: seed).publicKey
         let network = self.network
         let (client, cleanup) = proofClient { request in
@@ -256,6 +256,27 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
         }
     }
 
+    /// Opaque transport bytes, not finality objects. 262,145 bytes stand for the Load finality of
+    /// an epoch boundary with a large ML-DSA committee, which exceeds 256 KiB.
+    func testLoadFinalityBoundIsTheCertificateBoundPlusFraming() async throws {
+        let selected = try selection(), signer = try auth()
+        XCTAssertEqual(ToriiKagemushaWalletLoadSelectionV1.finalityMaximumBytes, 1_064_960)
+        for (count, accepted) in [(262_145, true), (1_064_960, true), (1_064_961, false)] {
+            let original = Data(repeating: 1, count: count)
+            let (client, cleanup) = proofClient { request in
+                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/x-norito"])!, original)
+            }
+            defer { cleanup() }
+            do {
+                let read = try await client.getKagemushaWalletLoadFinalityOriginalV1(
+                    selection: selected, canonicalAuth: signer, requireCurrentOwner: {})
+                XCTAssertTrue(accepted)
+                XCTAssertEqual(read, original)
+            } catch is ToriiClientError { XCTAssertFalse(accepted) }
+        }
+    }
+
     func testEpochBoundsAreSharedAcrossLoadAndLedgerAttempts() async throws {
         let load = try selection(), attempt = try ledgerSelection(), signer = try auth()
         for (count, accepted) in [(1_048_576, true), (1_048_577, false)] {
@@ -369,7 +390,10 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
             (503, ["Content-Type": "application/x-norito"], Data([1])),
         ]
         for epoch in [false, true] {
-            let oversized = epoch ? 1_048_577 : 262_145
+            let maximum = epoch
+                ? ToriiKagemushaWalletLedgerSelectionV1.epochMaximumBytes
+                : ToriiKagemushaWalletLoadSelectionV1.finalityMaximumBytes
+            let oversized = maximum + 1
             for (status, headers, bytes) in variants + [
                 (200, ["Content-Type": "application/x-norito"], Data(repeating: 1, count: oversized)),
                 (200, ["Content-Type": "application/x-norito", "Content-Length": String(oversized)], Data([1])),
@@ -632,7 +656,7 @@ extension ToriiKagemushaWalletLoadIssuanceV1Tests {
                 return
             }
             transport.finish(issuance: Data(repeating: 1, count: oversizedFinality ? 1 : 64 * 1024 + 1),
-                finality: Data(repeating: 2, count: oversizedFinality ? 256 * 1024 + 1 : 1))
+                finality: Data(repeating: 2, count: oversizedFinality ? 1_064_961 : 1))
             await boundedPairCompletion(task, completion: completion, transport: transport)
             do { _ = try await task.value; XCTFail("The pair cannot weaken an endpoint's byte bound") }
             catch is ToriiClientError { }

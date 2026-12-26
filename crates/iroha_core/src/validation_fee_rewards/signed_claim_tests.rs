@@ -140,6 +140,7 @@ fn canonical_network_xor_is_required_before_fee_reward_state_changes() {
                 sbd_minor: 100,
                 min_xor_minor: 100,
                 sequence: 0,
+                reference_observations: Vec::new(),
             };
             let result = reserve_conversion(stx, &binding, &offer, 100);
             if variant == 0 {

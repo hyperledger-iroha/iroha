@@ -37,16 +37,8 @@ class PublishSpaceDirectoryManifestInstruction(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): PublishSpaceDirectoryManifestInstruction {
-            val manifestJson = requireArg(arguments, "manifest_json")
+            val manifestJson = arguments.requiredArgument("manifest_json")
             return PublishSpaceDirectoryManifestInstruction(manifestJson = manifestJson)
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            if (value.isNullOrBlank()) {
-                throw IllegalArgumentException("Instruction argument '$key' is required")
-            }
-            return value
         }
     }
 }

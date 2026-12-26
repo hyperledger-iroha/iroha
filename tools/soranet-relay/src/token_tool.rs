@@ -10,15 +10,17 @@ use rand::{CryptoRng, Rng};
 use soranet_pq::MlDsaSuite;
 #[cfg(any(unix, test))]
 use std::fs;
+#[cfg(unix)]
+use std::io::Write as _;
 use std::{
     collections::{HashSet, TryReserveError},
+    fmt,
     fs::{File, OpenOptions},
     io::{self, Read as _},
-    path::Path,
-    time::{Duration, SystemTime},
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant, SystemTime},
 };
-#[cfg(unix)]
-use std::{io::Write as _, path::PathBuf};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 /// First-release maximum number of revoked token identifiers retained in one list.
@@ -64,31 +66,6 @@ const fn revocation_list_preflight_limits_v1() -> json::JsonPreflightLimits {
         REVOCATION_LIST_MAX_NESTING_DEPTH_V1,
     )
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const REVOCATION_LIST_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const REVOCATION_LIST_O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const REVOCATION_LIST_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-compile_error!("SoraNet revocation-list loading requires a defined no-follow flag");
 #[cfg(windows)]
 fn revocation_file_is_reparse_point(metadata: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
@@ -160,7 +137,7 @@ fn open_revocation_file_direct(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .custom_flags(REVOCATION_LIST_O_NOFOLLOW_FLAG);
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags());
     options.open(path)
 }
 #[cfg(windows)]
@@ -313,7 +290,6 @@ fn canonical_revocation_destination(path: &Path, owner: u32) -> io::Result<(Path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(configured_parent)?;
     let parent = fs::canonicalize(configured_parent)?;
     let named = FileMetadata::symlink_metadata(&parent)?;
     validate_revocation_parent(&named, owner)?;
@@ -421,7 +397,7 @@ impl RevocationFileLock {
             .write(true)
             .create(true)
             .mode(0o600)
-            .custom_flags(REVOCATION_LIST_O_NOFOLLOW_FLAG)
+            .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags())
             .open(&lock_path)?;
         let opened = FileMetadata::of(&file)?;
         validate_revocation_lock_metadata(&opened, owner)?;
@@ -478,6 +454,24 @@ impl RevocationFileLock {
         Ok(())
     }
 }
+/// Give `file` the group and mode of the list it replaces.
+///
+/// An administrator edits the list, but the relay reads it under its own account. Without this
+/// step, the first revocation would leave a file that only the administrator can read, and the
+/// relay would refuse every token.
+#[cfg(unix)]
+fn keep_revocation_file_access(file: &File, replaced: &FileMetadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
+    if FileMetadata::of(file)?.gid() != replaced.gid() {
+        fchown(file, None, Some(replaced.gid())).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot keep the group of the revocation list: {error}"),
+            )
+        })?;
+    }
+    file.set_permissions(fs::Permissions::from_mode(replaced.mode() & 0o777))
+}
 #[cfg(unix)]
 fn write_revocation_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > REVOCATION_LIST_MAX_FILE_BYTES_V1 {
@@ -488,11 +482,14 @@ fn write_revocation_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let owner = current_process_owner_uid()?;
     let (destination, parent) = canonical_revocation_destination(path, owner)?;
-    match FileMetadata::symlink_metadata(&destination) {
-        Ok(metadata) => validate_revocation_file_metadata(&metadata, Some(owner))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+    let replaced = match FileMetadata::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            validate_revocation_file_metadata(&metadata, Some(owner))?;
+            Some(metadata)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
-    }
+    };
     let parent_before = FileMetadata::of(&parent)?;
     validate_revocation_parent(&parent_before, owner)?;
     let destination_parent = destination.parent().ok_or_else(|| {
@@ -507,6 +504,9 @@ fn write_revocation_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     validate_revocation_file_metadata(&FileMetadata::of(temporary.as_file())?, Some(owner))?;
     temporary.write_all(bytes)?;
     temporary.flush()?;
+    if let Some(replaced) = &replaced {
+        keep_revocation_file_access(temporary.as_file(), replaced)?;
+    }
     temporary.as_file().sync_all()?;
     let persisted = temporary
         .persist(&destination)
@@ -673,22 +673,32 @@ pub struct RevocationList {
     entries: Vec<[u8; REVOCATION_TOKEN_ID_BYTES]>,
 }
 impl RevocationList {
-    /// Load a revocation list from disk. Missing files return an empty set.
-    pub fn load_or_default(path: &Path) -> Result<Self, TokenToolError> {
-        let Some(bytes) = read_revocation_file_bounded(path)? else {
-            return Ok(Self::default());
-        };
-        if bytes.is_empty() {
-            return Ok(Self::default());
+    /// Load the list that a verifier enforces and an operator extends.
+    ///
+    /// # Errors
+    ///
+    /// Also fails when the file is missing or empty. Otherwise a lost file would silently make
+    /// every revoked token valid again, and so would the next revocation that replaced it.
+    pub fn load(path: &Path) -> Result<Self, TokenToolError> {
+        match read_revocation_file_bounded(path)? {
+            Some(bytes) if !bytes.is_empty() => Self::decode(&bytes),
+            _ => Err(TokenToolError::RevocationMissing),
         }
-        let profile = json::preflight_slice(&bytes, revocation_list_preflight_limits_v1())
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, TokenToolError> {
+        let profile = json::preflight_slice(bytes, revocation_list_preflight_limits_v1())
             .map_err(TokenToolError::RevocationPreflight)?;
         validate_revocation_profile(profile)?;
         norito::with_decode_limits_scope(REVOCATION_LIST_DECODE_LIMITS_V1, || {
-            decode_revocation_list(&bytes, profile.root_container_entries())
+            decode_revocation_list(bytes, profile.root_container_entries())
         })
     }
-    /// Persist the revocation list to disk, creating parent directories if needed.
+    /// Whether the list names the token.
+    #[must_use]
+    pub fn contains(&self, token_id: &[u8; 32]) -> bool {
+        self.entries.binary_search(token_id).is_ok()
+    }
+    /// Persist the revocation list to disk.
     fn write(&self, path: &Path) -> Result<(), TokenToolError> {
         let bytes = self.to_canonical_json_bytes()?;
         write_revocation_file_atomic(path, &bytes)?;
@@ -698,12 +708,12 @@ impl RevocationList {
     ///
     /// A stable owner-private sibling lock serializes the complete
     /// read-modify-replace transaction so concurrent revocations cannot lose an
-    /// update.
+    /// update. The list must exist: `RevocationMissing` reports a wrong path or a lost list.
     pub fn insert_durable(path: &Path, token_id: [u8; 32]) -> Result<bool, TokenToolError> {
         #[cfg(unix)]
         {
             let (destination, lock) = RevocationFileLock::acquire(path)?;
-            let mut list = Self::load_or_default(&destination)?;
+            let mut list = Self::load(&destination)?;
             let inserted = list.insert(token_id)?;
             if inserted {
                 list.write(&destination)?;
@@ -801,6 +811,94 @@ impl RevocationList {
         output.extend_from_slice(b"\n]\n");
         debug_assert_eq!(output.len(), expected_len);
         Ok(output)
+    }
+}
+/// Time between two attempts to read a list that could not be read.
+const REVOCATION_RETRY_PAUSE: Duration = Duration::from_secs(1);
+/// Revocation list of a running verifier, which follows changes of its file.
+///
+/// While the file cannot be read, [`Self::refresh`] fails and the caller must refuse tokens.
+pub struct RevocationFile {
+    path: PathBuf,
+    refresh: Duration,
+    state: Mutex<RevocationFileState>,
+}
+struct RevocationFileState {
+    list: RevocationList,
+    attempted_at: Instant,
+    readable: bool,
+}
+impl fmt::Debug for RevocationFile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RevocationFile")
+            .field("path", &self.path)
+            .field("refresh", &self.refresh)
+            .finish_non_exhaustive()
+    }
+}
+impl RevocationFile {
+    /// Read the list for the first time.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file is missing, empty, malformed or not in safe custody.
+    pub fn open(path: PathBuf, refresh: Duration) -> Result<Self, TokenToolError> {
+        let list = RevocationList::load(&path)?;
+        Ok(Self {
+            path,
+            refresh,
+            state: Mutex::new(RevocationFileState {
+                list,
+                attempted_at: Instant::now(),
+                readable: true,
+            }),
+        })
+    }
+    /// Path of the list.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Read the list again when it is due.
+    ///
+    /// # Errors
+    ///
+    /// Returns the cause when this call could not read the file, and
+    /// [`TokenToolError::RevocationUnavailable`] for calls until the next attempt.
+    pub fn refresh(&self, now: Instant) -> Result<(), TokenToolError> {
+        let mut state = self.state();
+        let pause = if state.readable {
+            self.refresh
+        } else {
+            REVOCATION_RETRY_PAUSE
+        };
+        if now.saturating_duration_since(state.attempted_at) < pause {
+            return if state.readable {
+                Ok(())
+            } else {
+                Err(TokenToolError::RevocationUnavailable)
+            };
+        }
+        state.attempted_at = now;
+        state.readable = false;
+        state.list = RevocationList::load(&self.path)?;
+        state.readable = true;
+        Ok(())
+    }
+    /// Whether the list, as last read, names the token.
+    #[must_use]
+    pub fn contains(&self, token_id: &[u8; 32]) -> bool {
+        self.state().list.contains(token_id)
+    }
+    /// Token identifiers of the list as last read.
+    #[must_use]
+    pub fn token_ids(&self) -> Vec<[u8; 32]> {
+        self.state().list.entries.clone()
+    }
+    /// Every change of the state is complete before anything can panic.
+    fn state(&self) -> MutexGuard<'_, RevocationFileState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 fn validate_revocation_profile(profile: json::JsonPreflightProfile) -> Result<(), TokenToolError> {
@@ -933,6 +1031,13 @@ pub enum TokenToolError {
     RevocationPreflight(#[source] json::JsonPreflightError),
     #[error("revocation-list JSON admission failed: {0}")]
     RevocationAdmission(&'static str),
+    #[error(
+        "the revocation list is missing or empty; restore a lost list with every token that is \
+         still revoked (a list without entries contains `[]`)"
+    )]
+    RevocationMissing,
+    #[error("the revocation list could not be read and is not due for another attempt")]
+    RevocationUnavailable,
     #[error("revocation list contains {actual} entries; first-release limit is {maximum}")]
     RevocationCapacity { actual: usize, maximum: usize },
     #[error("failed to allocate bounded revocation-list storage for {context}: {source}")]
@@ -1027,10 +1132,9 @@ pub fn encode_token_hex(token: &AdmissionToken) -> String {
     crate::config::clear_sensitive_bytes(&mut encoded);
     output
 }
-/// Helper used by configuration parsing to load revocation IDs from disk.
+/// Read the token identifiers of a list that must exist.
 pub fn read_revocation_file(path: &Path) -> Result<Vec<[u8; 32]>, TokenToolError> {
-    let list = RevocationList::load_or_default(path)?;
-    Ok(list.entries)
+    Ok(RevocationList::load(path)?.entries)
 }
 fn ensure_temporal_bounds(start: SystemTime, end: SystemTime) -> Result<(), TokenToolError> {
     if end <= start {
@@ -1133,6 +1237,60 @@ mod tests {
         }
     }
     #[test]
+    fn a_verifier_refuses_a_missing_or_empty_revocation_file() {
+        let dir = tempdir().expect("tmp");
+        let path = dir.path().join("revocations.json");
+        let open = || RevocationFile::open(path.clone(), Duration::from_secs(30));
+        assert!(matches!(open(), Err(TokenToolError::RevocationMissing)));
+        fs::write(&path, b"").expect("write empty file");
+        assert!(matches!(open(), Err(TokenToolError::RevocationMissing)));
+        fs::write(&path, b"[]\n").expect("write empty list");
+        assert!(open().expect("empty list").token_ids().is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_revocation_file_is_followed_and_blocks_tokens_while_unreadable() {
+        let revoked = [0x11; 32];
+        let dir = tempdir().expect("tmp");
+        let path = dir.path().join("revocations.json");
+        fs::write(&path, b"[]\n").expect("write empty list");
+        let start = Instant::now();
+        let file =
+            RevocationFile::open(path.clone(), Duration::from_secs(30)).expect("open empty list");
+
+        RevocationList::insert_durable(&path, revoked).expect("revoke");
+        file.refresh(start + Duration::from_secs(20))
+            .expect("not due");
+        assert!(!file.contains(&revoked));
+        file.refresh(start + Duration::from_secs(60)).expect("due");
+        assert!(file.contains(&revoked));
+
+        fs::remove_file(&path).expect("remove list");
+        let lost = start + Duration::from_secs(120);
+        assert!(matches!(
+            file.refresh(lost),
+            Err(TokenToolError::RevocationMissing)
+        ));
+        assert!(matches!(
+            file.refresh(lost + Duration::from_millis(500)),
+            Err(TokenToolError::RevocationUnavailable)
+        ));
+        assert!(file.contains(&revoked), "a lost file revokes nothing back");
+
+        // A new list with this entry alone would forget the earlier revocations.
+        let revoke = || RevocationList::insert_durable(&path, [0x22; 32]);
+        assert!(matches!(revoke(), Err(TokenToolError::RevocationMissing)));
+        assert!(!path.exists());
+        fs::write(&path, b"").expect("truncated list");
+        assert!(matches!(revoke(), Err(TokenToolError::RevocationMissing)));
+
+        fs::write(&path, b"[]\n").expect("the operator's decision");
+        revoke().expect("revoke");
+        file.refresh(lost + REVOCATION_RETRY_PAUSE)
+            .expect("the next attempt reads the new file");
+        assert_eq!(file.token_ids(), [[0x22; 32]]);
+    }
+    #[test]
     fn revocation_list_round_trip() {
         let dir = tempdir().expect("tmp");
         let path = dir.path().join("revocations.json");
@@ -1150,7 +1308,7 @@ mod tests {
             assert!(!path.exists());
             fs::write(&path, list.to_canonical_json_bytes().unwrap()).expect("write fixture");
         }
-        let loaded = RevocationList::load_or_default(&path).expect("load");
+        let loaded = RevocationList::load(&path).expect("load");
         assert_eq!(
             loaded.entries().map(hex::encode).collect::<Vec<_>>(),
             vec![hex::encode([0x11; 32]), hex::encode([0x22; 32])]
@@ -1174,6 +1332,21 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn a_revocation_keeps_the_list_readable_for_the_relay_account() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempdir().expect("tmp");
+        let path = dir.path().join("revocations.json");
+        fs::write(&path, b"[]\n").expect("empty list");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("group access");
+        let before = fs::metadata(&path).expect("metadata");
+        assert!(RevocationList::insert_durable(&path, [0x11; 32]).expect("revoke"));
+        let after = fs::metadata(&path).expect("metadata");
+        assert_ne!(before.ino(), after.ino());
+        assert_eq!(after.mode() & 0o777, 0o640);
+        assert_eq!(after.gid(), before.gid());
+    }
+    #[cfg(unix)]
+    #[test]
     fn durable_revocation_insert_serializes_concurrent_writers() {
         use std::{
             os::unix::fs::{MetadataExt as _, PermissionsExt as _},
@@ -1187,6 +1360,7 @@ mod tests {
                 .expect("canonical temporary directory")
                 .join("revocations.json"),
         );
+        fs::write(path.as_path(), b"[]\n").expect("empty list");
         let barrier = Arc::new(Barrier::new(3));
         let handles = [[0x11; 32], [0x22; 32]].map(|token_id| {
             let path = Arc::clone(&path);
@@ -1206,7 +1380,7 @@ mod tests {
                 "each distinct identifier must be inserted"
             );
         }
-        let loaded = RevocationList::load_or_default(path.as_path()).expect("load merged list");
+        let loaded = RevocationList::load(path.as_path()).expect("load merged list");
         assert_eq!(
             loaded.entries().copied().collect::<Vec<_>>(),
             vec![[0x11; 32], [0x22; 32]]
@@ -1289,7 +1463,7 @@ mod tests {
         bytes.resize(REVOCATION_LIST_MAX_FILE_BYTES_V1, b' ');
         std::fs::write(&exact, bytes).expect("write exact file");
         assert_eq!(
-            RevocationList::load_or_default(&exact)
+            RevocationList::load(&exact)
                 .expect("exact file limit must load")
                 .entries()
                 .count(),
@@ -1302,12 +1476,23 @@ mod tests {
                 .expect("fixed file limit fits u64"),
         )
         .expect("size oversized file");
-        let error =
-            RevocationList::load_or_default(&plus_one).expect_err("file limit + 1 must fail");
+        let error = RevocationList::load(&plus_one).expect_err("file limit + 1 must fail");
         assert!(
             matches!(error, TokenToolError::Io(ref source) if source.kind() == io::ErrorKind::InvalidData),
             "unexpected error: {error:?}"
         );
+    }
+    /// The flag has a different value on ARM Linux, so the open itself must refuse, without the
+    /// checks around it.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_open_of_a_revocation_list_refuses_a_symlink() {
+        let dir = tempdir().expect("tempdir");
+        let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+        std::fs::write(&target, b"{}").expect("target");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert!(open_revocation_file_direct(&target).is_ok());
+        assert!(open_revocation_file_direct(&link).is_err());
     }
     #[cfg(unix)]
     #[test]
@@ -1318,7 +1503,7 @@ mod tests {
         let link = dir.path().join("link.json");
         std::fs::write(&target, b"[]").expect("write target");
         symlink(&target, &link).expect("create symlink");
-        let error = RevocationList::load_or_default(&link).expect_err("symlink must fail");
+        let error = RevocationList::load(&link).expect_err("symlink must fail");
         assert!(
             matches!(error, TokenToolError::Io(ref source) if source.kind() == io::ErrorKind::InvalidData),
             "unexpected error: {error:?}"
@@ -1384,8 +1569,7 @@ mod tests {
         *REVOCATION_FILE_READ_REPLACEMENT
             .lock()
             .expect("race hook lock") = Some((configured.clone(), replacement));
-        let error =
-            RevocationList::load_or_default(&configured).expect_err("path replacement must fail");
+        let error = RevocationList::load(&configured).expect_err("path replacement must fail");
         assert!(
             matches!(error, TokenToolError::Io(ref source) if source.kind() == io::ErrorKind::InvalidData),
             "unexpected error: {error:?}"
@@ -1397,7 +1581,7 @@ mod tests {
         let deep = dir.path().join("deep.json");
         std::fs::write(&deep, b"[[\"00\"]]").expect("write deep input");
         assert!(matches!(
-            RevocationList::load_or_default(&deep),
+            RevocationList::load(&deep),
             Err(TokenToolError::RevocationPreflight(_))
         ));
         let long_string = dir.path().join("long-string.json");
@@ -1407,7 +1591,7 @@ mod tests {
         )
         .expect("write long string input");
         assert!(matches!(
-            RevocationList::load_or_default(&long_string),
+            RevocationList::load(&long_string),
             Err(TokenToolError::RevocationPreflight(_))
         ));
         let too_many = dir.path().join("too-many.json");
@@ -1421,7 +1605,7 @@ mod tests {
         assert!(body.len() < REVOCATION_LIST_MAX_FILE_BYTES_V1);
         std::fs::write(&too_many, body).expect("write excessive count input");
         assert!(matches!(
-            RevocationList::load_or_default(&too_many),
+            RevocationList::load(&too_many),
             Err(TokenToolError::RevocationPreflight(_))
         ));
     }
@@ -1435,7 +1619,7 @@ mod tests {
             REVOCATION_LIST_MAX_ENCODED_STRING_BYTES_V1
         );
         std::fs::write(&path, format!("[\"{encoded}\"]")).expect("write escaped id");
-        let loaded = RevocationList::load_or_default(&path).expect("escaped exact string loads");
+        let loaded = RevocationList::load(&path).expect("escaped exact string loads");
         assert_eq!(
             loaded.entries().copied().collect::<Vec<_>>(),
             vec![[0xaa; 32]]
@@ -1454,7 +1638,7 @@ mod tests {
             ),
         )
         .expect("write duplicate list");
-        let error = RevocationList::load_or_default(&path).expect_err("duplicate must fail");
+        let error = RevocationList::load(&path).expect_err("duplicate must fail");
         assert!(
             matches!(error, TokenToolError::DuplicateRevocation { index: 2, ref token_id_hex } if token_id_hex == &duplicate),
             "unexpected error: {error:?}"
@@ -1469,8 +1653,8 @@ mod tests {
             format!("[\"{}\"]", "AA".repeat(REVOCATION_TOKEN_ID_BYTES)),
         )
         .expect("write uppercase list");
-        let error = RevocationList::load_or_default(&path)
-            .expect_err("uppercase token identifiers must be rejected");
+        let error =
+            RevocationList::load(&path).expect_err("uppercase token identifiers must be rejected");
         assert!(matches!(
             error,
             TokenToolError::Hex {
@@ -1496,7 +1680,7 @@ mod tests {
         let path = dir.path().join("exact-count.json");
         std::fs::write(&path, bytes).expect("write exact-count list");
         assert_eq!(
-            RevocationList::load_or_default(&path)
+            RevocationList::load(&path)
                 .expect("exact-count list must load")
                 .entries()
                 .count(),

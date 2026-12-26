@@ -18,10 +18,9 @@ function profileFixture(t, distributionBuilder, testSource) {
   mkdirSync(join(root, "scripts"));
   mkdirSync(join(root, "test"));
   writeFileSync(join(root, "package.json"), '{"type":"module"}\n');
-  copyFileSync(
-    new URL("../scripts/run-test-profile.mjs", import.meta.url),
-    join(root, "scripts", "run-test-profile.mjs"),
-  );
+  for (const script of ["run-test-profile.mjs", "run-tests.mjs"]) {
+    copyFileSync(new URL(`../scripts/${script}`, import.meta.url), join(root, "scripts", script));
+  }
   writeFileSync(join(root, "scripts", "build-dist.mjs"), distributionBuilder);
   writeFileSync(join(root, "test", "publication.test.js"), testSource);
   return root;
@@ -56,6 +55,33 @@ test("reads current distribution", () => {
   const result = runUnitProfile(root);
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.match(result.stdout, /# pass 1/u);
+});
+
+test("unit discovery orders full paths and excludes only the named root files", (t) => {
+  const source = (name) => `import test from "node:test"; test("${name}", () => {});\n`;
+  const root = profileFixture(t, "export function buildDistribution() {}", source("root-file"));
+  const directory = join(root, "test");
+  mkdirSync(join(directory, "publication"));
+  writeFileSync(join(directory, "publication", "integrationTorii.test.js"), source("nested-file"));
+  writeFileSync(join(directory, "z.test.mjs"), source("module-file"));
+  for (const file of ["integrationTorii.test.js", "sorafsChunker.oneGib.test.js", "helper.js"]) {
+    writeFileSync(join(directory, file), 'throw new Error("must not run");');
+  }
+  const result = runUnitProfile(root);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /root-file.*nested-file.*module-file/su);
+  assert.match(result.stdout, /# pass 3/u);
+});
+
+test("unit profile reports both skipped and todo results even when Node succeeds", (t) => {
+  const root = profileFixture(t, "export function buildDistribution() {}", `
+    import test from "node:test";
+    test("first", { skip: true }, () => {});
+    test("last", { todo: true }, () => {});
+  `);
+  const result = runUnitProfile(root);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /reported skipped or todo tests:.*first # SKIP.*last # TODO/su);
 });
 
 test("distribution publication failure prevents the unit corpus from starting", (t) => {

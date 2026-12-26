@@ -178,7 +178,7 @@ impl ReleaseCatalog {
                 *id = *replacement;
             }
         }
-        let added = sorted(added);
+        let added: Vec<DefinitionId> = sorted(added);
         transitions.extend(added.iter().copied().map(SelectionTransitionV1::Activate));
         successor.active.extend(new());
         successor.active.sort_unstable();
@@ -309,6 +309,7 @@ mod tests {
             additions::IVM_C10.module,
             additions::PARLIAMENT_ANONYMOUS.module,
             additions::RUNTIME_RETIREMENT.module,
+            additions::NATIVE_AMX_CAPTURE.module,
         ] {
             let before = migrate(activate(&lifecycle, module, 5));
             let after = activate(&migrate(lifecycle.clone()), module, 5);

@@ -59,8 +59,9 @@ fn ordinary_header(state: &State) -> BlockHeader {
 }
 
 // formal/lean/findings/registry.md — Initial executor denies issuer-only retail enrollment.
+// The issuer capability now reaches the native handler, which still owns every enrollment rule.
 #[test]
-fn initial_executor_denies_issuer_only_retail_enrollment() {
+fn initial_executor_leaves_retail_enrollment_to_the_native_issuer_checks() {
     let state = state();
     let mut block = state.block(ordinary_header(&state));
     let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"issuer enrollment"));
@@ -75,24 +76,48 @@ fn initial_executor_denies_issuer_only_retail_enrollment() {
         .account_mut(&wallet)
         .unwrap()
         .set_label(Some(alias));
+    let key = || RETAIL_FEE_ENROLLMENT_METADATA_KEY.parse().unwrap();
+    let executor = tx.world.executor().clone();
+    let enroll = SetKeyValue::account(wallet.clone(), key(), true).into();
+
+    // Without the issuer capability, and for the wallet itself, the native rule refuses.
+    for authority in [&issuer, &wallet] {
+        let refusal = executor
+            .execute_instruction(&mut tx, authority, &enroll)
+            .unwrap_err();
+        assert!(
+            format!("{refusal:?}").contains("requires an authorized account issuer"),
+            "{refusal:?}"
+        );
+    }
     tx.world
         .add_account_permission(&issuer, CanRegisterAccount { domain: domain() }.into());
     assert!(retail_fee::is_account_issuer_for_primary_alias(&tx.world, &issuer, &wallet).unwrap());
-    let instruction = SetKeyValue::account(
-        wallet.clone(),
-        RETAIL_FEE_ENROLLMENT_METADATA_KEY.parse().unwrap(),
-        true,
-    )
-    .into();
-    let executor = tx.world.executor().clone();
+    // The issuer passes admission and reaches the policy check of a ledger without fee pricing.
     let refusal = executor
-        .execute_instruction(&mut tx, &issuer, &instruction)
+        .execute_instruction(&mut tx, &issuer, &enroll)
         .unwrap_err();
     assert!(
-        matches!(&refusal, ValidationFail::NotPermitted(reason)
-        if reason == "Can't set value to the metadata of another account"),
+        format!("{refusal:?}").contains("requires active Parliament fee policy"),
         "{refusal:?}"
     );
+    // The same capability grants no other metadata write and no removal of the enrollment.
+    for ordinary in [
+        InstructionBox::from(SetKeyValue::account(
+            wallet.clone(),
+            "note".parse().unwrap(),
+            true,
+        )),
+        RemoveKeyValue::account(wallet.clone(), key()).into(),
+    ] {
+        let refusal = executor
+            .execute_instruction(&mut tx, &issuer, &ordinary)
+            .unwrap_err();
+        assert!(
+            matches!(refusal, ValidationFail::NotPermitted(_)),
+            "{refusal:?}"
+        );
+    }
     assert!(
         retail_fee::account_state(&tx.world, &wallet)
             .unwrap()
@@ -478,24 +503,22 @@ fn integer_asset_state() -> (State, AssetDefinitionId) {
     (native_genesis::certified_state_with(config), currency)
 }
 
-// formal/lean/findings/soracloud.md §8 — shared-lease proration ignores the settlement asset's scale.
+// formal/lean/findings/soracloud.md §7 and §8 — a shared-lease join pays whole asset units, and
+// repeated joins neither close the window nor create value.
 #[test]
-fn shared_lease_proration_ignores_the_assets_numeric_specification() {
+fn shared_lease_joins_split_whole_units_and_conserve_value() {
     use iroha_crypto::Signature;
     use iroha_data_model::{
-        isi::{
-            error::{InstructionEvaluationError, InstructionExecutionError, TypeError},
-            soracloud::JoinSoracloudHfSharedLease,
-        },
+        isi::soracloud::{JoinSoracloudHfSharedLease, LeaveSoracloudHfSharedLease},
         smart_contract::manifest::ManifestProvenance,
-        soracloud::encode_hf_shared_lease_join_provenance_payload,
+        soracloud::{
+            encode_hf_shared_lease_join_provenance_payload,
+            encode_hf_shared_lease_leave_provenance_payload,
+        },
         sorafs::pin_registry::StorageClass,
     };
     use iroha_model_base::name::Name;
-    use iroha_primitives::{
-        json::Json,
-        numeric::{NumericSpec, Quantity},
-    };
+    use iroha_primitives::{json::Json, numeric::Quantity};
 
     const REPO: &str = "example/shared-model";
     const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -506,7 +529,7 @@ fn shared_lease_proration_ignores_the_assets_numeric_specification() {
 
     let nominal_fee = Quantity::from(100_u32);
     let service: Name = "shared_model".parse().unwrap();
-    let payload = encode_hf_shared_lease_join_provenance_payload(
+    let join_payload = encode_hf_shared_lease_join_provenance_payload(
         REPO,
         REVISION,
         service.as_ref(),
@@ -517,9 +540,24 @@ fn shared_lease_proration_ignores_the_assets_numeric_specification() {
         &nominal_fee,
     )
     .unwrap();
-    for member in 0..3_u8 {
+    let leave_payload = encode_hf_shared_lease_leave_provenance_payload(
+        REPO,
+        REVISION,
+        StorageClass::Warm,
+        TERM_MS,
+        None,
+        None,
+    )
+    .unwrap();
+    let signed = |member: u8, payload: &[u8]| {
         let signer = KeyPair::from_seed(vec![0xF1, member], Algorithm::Ed25519);
-        let instruction = JoinSoracloudHfSharedLease {
+        ManifestProvenance {
+            signer: signer.public_key().clone(),
+            signature: Signature::try_new(signer.private_key(), payload).unwrap(),
+        }
+    };
+    let join = |member: u8| -> InstructionBox {
+        JoinSoracloudHfSharedLease {
             repo_id: REPO.to_owned(),
             resolved_revision: REVISION.to_owned(),
             service_name: service.clone(),
@@ -528,44 +566,86 @@ fn shared_lease_proration_ignores_the_assets_numeric_specification() {
             lease_term_ms: TERM_MS,
             lease_asset_definition_id: currency.clone(),
             base_fee: nominal_fee.clone(),
-            provenance: ManifestProvenance {
-                signer: signer.public_key().clone(),
-                signature: Signature::try_new(signer.private_key(), &payload).unwrap(),
-            },
+            provenance: signed(member, &join_payload),
         }
-        .into();
-        let mut tx = block.transaction_for_fastpq_testing(Hash::new([member]));
+        .into()
+    };
+    let leave = |member: u8| -> InstructionBox {
+        LeaveSoracloudHfSharedLease {
+            repo_id: REPO.to_owned(),
+            resolved_revision: REVISION.to_owned(),
+            storage_class: StorageClass::Warm,
+            lease_term_ms: TERM_MS,
+            service_name: None,
+            apartment_name: None,
+            provenance: signed(member, &leave_payload),
+        }
+        .into()
+    };
+    // The window opener is the only member that stays. Its third refund exceeds its payment.
+    // The last join splits 33 units between two members.
+    for (step, (member, instruction, balances)) in [
+        (0, join(0), [100_u32, 200, 200, 100]),
+        (1, join(1), [150, 150, 200, 100]),
+        (1, leave(1), [150, 150, 200, 100]),
+        (2, join(2), [200, 150, 150, 100]),
+        (2, leave(2), [200, 150, 150, 100]),
+        (1, join(1), [250, 100, 150, 100]),
+        (2, join(2), [0, 0, 117, 100]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let step = u8::try_from(step).unwrap();
+        let mut tx = block.transaction_for_fastpq_testing(Hash::new([step]));
         tx.world.add_account_permission(
             &account(member),
             Permission::new("CanManageSoracloud".into(), Json::new(())),
         );
         let executor = tx.world.executor().clone();
-        let result = executor.execute_instruction(&mut tx, &account(member), &instruction);
-        if member < 2 {
-            result.expect("whole-unit join and refund must succeed");
-            tx.apply();
-            continue;
-        }
-        let error = result.expect_err("third join requires a fractional refund of whole units");
-        assert!(
-            matches!(&error, ValidationFail::InstructionFailed(InstructionExecutionError::Evaluate(
-                InstructionEvaluationError::Type(TypeError::AssetNumericSpec(mismatch))))
-                if mismatch.expected == NumericSpec::integer() && mismatch.actual == NumericSpec::fractional(9)),
-            "{error:?}"
-        );
-        assert_eq!(
-            tx.world.soracloud_hf_shared_lease_members().iter().count(),
-            2
-        );
-        assert_eq!(
+        executor
+            .execute_instruction(&mut tx, &account(member), &instruction)
+            .unwrap_or_else(|error| panic!("step {step}: {error:?}"));
+        let actual = [0_u8, 1, 2, 3].map(|owner| {
             tx.world
                 .assets()
-                .get(&AssetId::new(currency.clone(), account(member)))
-                .unwrap()
-                .0,
-            Quantity::from(200_u32)
+                .get(&AssetId::new(currency.clone(), account(owner)))
+                .map_or_else(Quantity::zero, |asset| asset.0.clone())
+        });
+        let total = |amounts: &mut dyn Iterator<Item = Quantity>| {
+            amounts.fold(Quantity::zero(), |total, amount| {
+                total.checked_add(&amount).unwrap()
+            })
+        };
+        assert_eq!(total(&mut actual.iter().cloned()), Quantity::from(600_u32));
+        if step < 6 {
+            assert_eq!(actual, balances.map(Quantity::from), "step {step}");
+        } else {
+            // Which member receives the odd unit follows the account order.
+            assert_eq!(actual[2..], balances.map(Quantity::from)[2..]);
+            let mut gains = [
+                actual[0].checked_sub(&Quantity::from(250_u32)).unwrap(),
+                actual[1].checked_sub(&Quantity::from(100_u32)).unwrap(),
+            ];
+            gains.sort();
+            assert_eq!(gains, [16_u32, 17].map(Quantity::from));
+        }
+        // Members together have paid exactly what the fee sink received.
+        let members = tx.world.soracloud_hf_shared_lease_members();
+        let paid = total(&mut members.iter().map(|(_, member)| member.total_paid.clone()));
+        let refunded = total(
+            &mut members
+                .iter()
+                .map(|(_, member)| member.total_refunded.clone()),
         );
+        assert_eq!(paid.checked_sub(&refunded).unwrap(), nominal_fee);
+        tx.apply();
     }
+    let view = block.world.soracloud_hf_shared_lease_members();
+    assert!(
+        view.iter()
+            .any(|(_, member)| member.total_refunded > member.total_paid)
+    );
 }
 fn race_manifest(
     payout_policy: iroha_data_model::game::GamePayoutPolicyV1,

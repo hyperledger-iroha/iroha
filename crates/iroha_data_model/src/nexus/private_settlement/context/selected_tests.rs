@@ -1,5 +1,6 @@
 //! Genuine finality over explicit public fixture preimages; no native execution claim.
 use super::*;
+use crate::nexus::{PrivateSettlementCommitteeSuiteV1, PrivateSettlementValidationError};
 use crate::privacy::{PrivacyProtocolLimitsUpdateV1, PrivateSettlementProtocolClosureDrainV1};
 use crate::{
     consensus::ConsensusKeyStatus,
@@ -9,7 +10,7 @@ use crate::{
     },
     sumeragi_lanes::{SumeragiLaneFrontier, SumeragiLaneMember, SumeragiLaneRecord},
 };
-use iroha_crypto::{Algorithm, KeyPair};
+use iroha_crypto::{Algorithm, HashOf, KeyPair};
 use iroha_model_base::peer::PeerId;
 
 // NativeFinalityFixture::new authenticates H2; certify below extends it to H3.
@@ -28,20 +29,31 @@ fn entry<K: norito::codec::Encode, V: norito::codec::Encode>(
     }
 }
 fn fixture() -> (PrivateSettlementPoolKeyV1, PrivateSettlementContextProofV1) {
-    let (key, pool) = super::super::proof::tests::fixture();
+    fixture_in(Algorithm::BlsNormal)
+}
+fn lane_members(algorithm: Algorithm) -> ([KeyPair; 4], Vec<SumeragiLaneMember>) {
     let keys: [_; 4] = std::array::from_fn(|index| {
         KeyPair::from_seed(
             vec![70 + u8::try_from(index).expect("four fixture keys"); 32],
-            Algorithm::BlsNormal,
+            algorithm,
         )
     });
-    let members: Vec<_> = keys
+    let members = keys
         .iter()
         .map(|key| SumeragiLaneMember {
             peer: PeerId::new(key.public_key().clone()),
-            pop: iroha_crypto::bls_normal_pop_prove(key.private_key()).unwrap(),
+            pop: iroha_crypto::consensus_pop_prove(key.private_key()).unwrap(),
         })
         .collect();
+    (keys, members)
+}
+// The lane's committee signs in `algorithm`; its members carry the consensus proofs of
+// possession the lane admitted.
+fn fixture_in(
+    algorithm: Algorithm,
+) -> (PrivateSettlementPoolKeyV1, PrivateSettlementContextProofV1) {
+    let (key, pool) = super::super::proof::tests::fixture();
+    let (keys, members) = lane_members(algorithm);
     let committee_keys = std::array::from_fn(|index| {
         let id = ConsensusKeyId::new(
             ConsensusKeyRole::Committee,
@@ -190,6 +202,80 @@ fn private_context_authenticates_same_cut_assignment_pending_activation_and_exac
         PrivateSettlementContextProofV1::decode_frame(&bytes).unwrap(),
         proof
     );
+}
+#[test]
+fn private_context_authenticates_an_ml_dsa_lane_committee_without_roster_pops() {
+    let (key, proof) = fixture_in(Algorithm::MlDsa);
+    let (network, block) = certify(&proof);
+    let selected = proof
+        .verify(network, proof.pool.world.schema_hash, key, &block)
+        .unwrap();
+    let authority = selected.authority();
+    assert_eq!(
+        authority.suite().unwrap(),
+        PrivateSettlementCommitteeSuiteV1::MlDsa65
+    );
+    assert!(authority.validator_pops.is_empty());
+    assert_eq!(
+        authority.validators,
+        proof.lanes.lanes[0]
+            .committee
+            .iter()
+            .map(|member| member.peer.clone())
+            .collect::<Vec<_>>()
+    );
+    validate_private_settlement_authority_cryptography_v1(authority).unwrap();
+    // The committed member/key binding still holds for an ML-DSA lane.
+    let mut changed = proof.clone();
+    changed.lanes.lanes[0].committee.swap(0, 1);
+    assert!(
+        changed
+            .verify(network, proof.pool.world.schema_hash, key, &block)
+            .is_err()
+    );
+}
+#[test]
+fn lane_committees_yield_authorities_shaped_by_their_suite() {
+    let (key, _) = super::super::proof::tests::fixture();
+    let (_, bls) = lane_members(Algorithm::BlsNormal);
+    let authority = private_settlement_authority_from_lane_committee_v1(key.route, &bls).unwrap();
+    assert_eq!(authority.route, key.route);
+    assert_eq!(
+        authority.validator_pops,
+        bls.iter()
+            .map(|member| member.pop.clone())
+            .collect::<Vec<_>>()
+    );
+    validate_private_settlement_authority_cryptography_v1(&authority).unwrap();
+    let (_, ml_dsa) = lane_members(Algorithm::MlDsa);
+    let authority =
+        private_settlement_authority_from_lane_committee_v1(key.route, &ml_dsa).unwrap();
+    assert!(authority.validator_pops.is_empty());
+    assert_eq!(
+        authority.validator_set_hash,
+        HashOf::new(&authority.validators)
+    );
+    validate_private_settlement_authority_cryptography_v1(&authority).unwrap();
+    let mut mixed = bls.clone();
+    mixed[3] = ml_dsa[3].clone();
+    let ed25519: Vec<_> = (0..4u8)
+        .map(|seed| SumeragiLaneMember {
+            peer: PeerId::new(
+                KeyPair::from_seed(vec![90 + seed; 32], Algorithm::Ed25519)
+                    .public_key()
+                    .clone(),
+            ),
+            pop: Vec::new(),
+        })
+        .collect();
+    let mut short_pop = bls.clone();
+    short_pop[0].pop.pop();
+    for refused in [mixed, ed25519, bls[..3].to_vec(), short_pop] {
+        assert_eq!(
+            private_settlement_authority_from_lane_committee_v1(key.route, &refused),
+            Err(PrivateSettlementValidationError::InvalidCommitteeAuthority)
+        );
+    }
 }
 #[test]
 fn private_context_rejects_committed_disabled_expired_future_wrong_role_and_missing_index() {

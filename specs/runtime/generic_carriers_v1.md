@@ -192,7 +192,7 @@ identifier grants access: the invocation owns bounded read/write capability
 positions resolved from its authenticated selected implementation.
 
 Fresh carrier execution and artifact validation construct the VM with the original
-allocation pool and no built-in `DefaultHost` or boxed syscall dispatcher. The
+allocation pool and no built-in `DefaultHost`. The
 shared constructor retains ordinary guest-memory, register and program admission.
 Execution supplies its admitted `CoreHost` through `run_with_host`; calling `run`
 without an explicitly installed host preserves the existing `HostUnavailable`

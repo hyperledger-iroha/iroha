@@ -231,6 +231,7 @@ where
     R: RecordStore + ?Sized,
     B: BodyStore + ?Sized,
 {
+    let timing = super::audit::PersistenceTiming::start(&write);
     let result = catch_unwind(AssertUnwindSafe(|| match &write {
         Write::Record(record) => record
             .encode(crypto)
@@ -241,6 +242,9 @@ where
         Write::Release { height, hashes } => bodies.release(*height, hashes),
     }))
     .unwrap_or_else(|_| Err(std::io::Error::other("store panicked")));
+    if let Some(timing) = timing {
+        timing.finish(&write, result.is_ok());
+    }
     match result {
         Ok(()) => {
             if let Write::Record(record) = &write {

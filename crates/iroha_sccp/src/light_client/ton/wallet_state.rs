@@ -1,6 +1,7 @@
 //! Read-only authenticated retirement of an original standard wallet v5r1 sequence.
 
 use super::*;
+use crate::light_client::profile::SccpChainProfilesV1;
 
 /// Native account proof collected from an untrusted TON liteserver.
 #[derive(Clone, Debug, norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
@@ -22,6 +23,7 @@ pub struct VerifiedTonWalletStateV1 {
     account: [u8; 32],
     wallet_id: u32,
     seqno: u32,
+    as_of_s: u32,
     masterchain: TonBlockIdExtV1,
 }
 impl VerifiedTonWalletStateV1 {
@@ -29,6 +31,14 @@ impl VerifiedTonWalletStateV1 {
     #[must_use]
     pub const fn seqno(&self) -> u32 {
         self.seqno
+    }
+
+    /// Generation time (seconds) of the shard block that holds this state. The wallet compares
+    /// a message's deadline with the time of the block that executes it, which is never lower
+    /// in a later block.
+    #[must_use]
+    pub const fn as_of_s(&self) -> u32 {
+        self.as_of_s
     }
 }
 
@@ -48,7 +58,7 @@ pub fn verify_wallet_state<V: SccpLcStateView + ?Sized>(
     let memory = LcMemory::detached();
     let (masterchain, registered) =
         account_anchor(profile, view, proof, account, taira_now_ms, &memory)?;
-    let seqno = native_result(
+    let sequence = native_result(
         &memory,
         crate::ton_native::wallet_state::open_wallet_state(
             profile.network(),
@@ -65,7 +75,8 @@ pub fn verify_wallet_state<V: SccpLcStateView + ?Sized>(
     Ok(VerifiedTonWalletStateV1 {
         account,
         wallet_id,
-        seqno,
+        seqno: sequence.seqno,
+        as_of_s: sequence.as_of_s,
         masterchain: masterchain.block_id,
     })
 }
@@ -141,21 +152,31 @@ pub use crate::ton_native::minter_state::{TonMinterStateV1, TonRecoveryStateV1};
 
 /// Authenticate the locked minter's state directly from native TON account proofs.
 ///
+/// `route` is the profile whose minter this is. The light client and chain profile are those of
+/// its source chain ([`SccpNetworkV1::source_chain`]); the minter's storage must name `route`
+/// itself, because routes that share a chain differ only in that tag.
+///
 /// # Errors
-/// Refuses invalid native finality, substituted accounts/code, and malformed storage.
+/// Refuses invalid native finality, substituted accounts/code, malformed storage and the minter
+/// of another route.
 pub fn verify_minter_state<V: SccpLcStateView + ?Sized>(
-    profile: &TonChainProfileV1,
+    profiles: &SccpChainProfilesV1,
     view: &V,
+    route: SccpNetworkV1,
     proof: &TonAccountStateProofV1,
     account: [u8; 32],
     taira_now_ms: u64,
 ) -> Result<TonMinterStateV1, SccpLcError> {
+    let network = route.source_chain();
+    let profile = profiles
+        .ton_for(network)
+        .ok_or(SccpLcError::UnsupportedNetwork(network))?;
     let memory = LcMemory::detached();
     let (_, registered) = account_anchor(profile, view, proof, account, taira_now_ms, &memory)?;
-    let account_hash = native_result(
+    let entry = native_result(
         &memory,
-        crate::ton_native::wallet_state::authenticated_account_hash(
-            profile.network(),
+        crate::ton_native::wallet_state::authenticated_account(
+            network,
             registered,
             &proof.shard.header_proof,
             &proof.state_proof,
@@ -167,9 +188,9 @@ pub fn verify_minter_state<V: SccpLcStateView + ?Sized>(
     native_result(
         &memory,
         crate::ton_native::minter_state::parse_minter_state(
-            profile.network(),
+            route,
             &proof.account_state,
-            &account_hash,
+            &entry,
             &account,
             memory.native(),
         ),
@@ -199,7 +220,8 @@ mod tests {
         let verify = |proof: &TonAccountStateProofV1, account, wallet_id| {
             verify_wallet_state(&profiles().ton, &memory, proof, account, wallet_id, now)
         };
-        assert_eq!(verify(&proof, wallet, wallet_id).unwrap().seqno(), 8);
+        let verified = verify(&proof, wallet, wallet_id).unwrap();
+        assert_eq!((verified.seqno(), verified.as_of_s()), (8, T0));
         assert!(
             matches!(
                 verify_wallet_state(

@@ -31,6 +31,25 @@ fn rotation_rejects_unadmitted_evidence_before_opening_custody() {
         ),
         Err(Error::InvalidInput)
     ));
+    let directory = tempfile::tempdir().unwrap();
+    let lifecycle = directory.path().join("lifecycle.json");
+    let credentials = directory.path().join("prepare-credentials.json");
+    let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+    for path in [&lifecycle, &credentials] {
+        assert!(matches!(
+            assemble_rotation_command(
+                &proof,
+                &proof.selection_evidence,
+                &[],
+                &lifecycle,
+                Some(path),
+                &budget
+            ),
+            Err(Error::InvalidInput)
+        ));
+        assert!(!credentials.exists());
+        assert!(!lifecycle.exists());
+    }
 }
 
 fn test_finality_limits() -> FinalityLimitsArgs {
@@ -670,6 +689,8 @@ fn every_bootstrap_command_requires_one_explicit_positive_credential_limit() {
                 "signature.json",
                 "--output",
                 "instruction.json",
+                "--credentials-output",
+                "prepare-credentials.json",
             ],
         ),
     ];

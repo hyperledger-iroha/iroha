@@ -9,9 +9,14 @@ the DG-5 roadmap item.
 ## Detection
 
 1. **Prometheus alerts** – `dashboards/alerts/soradns_transparency_rules.yml`
-   raises the `SoradnsProofAgeExceeded` warning and `SoradnsCidDriftDetected`
-   critical alerts. When either fires, capture the Alertmanager entry and add
-   it to the incident ticket.
+   raises the `SoradnsProofAgeExceeded` warning from the resolver's own metrics
+   and the critical `SoradnsCidDriftDetected`. `soradns_gateway_rules.yml` adds
+   stale syncs, expiring proofs and missing bundles. The drift alerts, and the
+   report below, need the transparency log, which no program in this repository
+   writes
+   (`specs/reports/soradns_transparency.md`, "Data Sources"). Without it, silent
+   drift alerts prove nothing. When an alert fires, capture the Alertmanager entry
+   and add it to the incident ticket.
 2. **Transparency report review** – run the weekly report CLI with
    `cargo run -p soradns-resolver --features dev-tools --bin soradns_transparency_report -- \
    --log /var/log/soradns/resolver.transparency.log \

@@ -6,6 +6,7 @@
 //! allocators, including Objective-C allocations, are outside these counters.
 
 mod malformed;
+mod scheduling;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -32,6 +33,8 @@ use iroha_zkp_vole::{
     proof::{self, ProofError},
 };
 use norito::json::JsonSerialize;
+
+use self::scheduling::Usage;
 
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -192,9 +195,12 @@ struct Metric {
     incremental_peak_bytes: usize,
     allocation_calls: usize,
     allocated_bytes: usize,
+    /// Growth of the process counters over the interval. Explains `elapsed_ns`.
+    scheduling: Usage,
 }
 
 fn measured<T>(work: impl FnOnce() -> T) -> (T, Metric) {
+    let usage = Usage::now();
     let base = LIVE.load(Ordering::Relaxed);
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     let allocated_bytes = ALLOCATED_BYTES.load(Ordering::Relaxed);
@@ -202,6 +208,7 @@ fn measured<T>(work: impl FnOnce() -> T) -> (T, Metric) {
     let start = Instant::now();
     let result = work();
     let elapsed = start.elapsed();
+    let scheduling = Usage::now().since(&usage);
     let peak = PEAK.load(Ordering::Relaxed);
     let metric = Metric {
         elapsed_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
@@ -215,6 +222,7 @@ fn measured<T>(work: impl FnOnce() -> T) -> (T, Metric) {
         allocated_bytes: ALLOCATED_BYTES
             .load(Ordering::Relaxed)
             .saturating_sub(allocated_bytes),
+        scheduling,
     };
     (result, metric)
 }
@@ -738,6 +746,7 @@ pub fn run(arguments: &[String], output: &mut impl Write) -> Result<()> {
                 "Warm verification retains the encoded record and decoded statement but recomputes context, digests and transcript through the ordinary public verifier.",
                 "Late invalid flips the first coefficient byte; sample 0 separately confirms backend ChallengeMismatch outside timed phases; every sample checks public Rejected.",
                 "Heap is requested live bytes through this Rust global allocator, including retained input and harness buffers; entry/exit, absolute peak, incremental peak and allocation traffic are reported.",
+                "The scheduling counters of a phase are process-wide and read before its clock starts and after it stops: time on a CPU, runnable time, faults and switches. They explain the elapsed time and never replace it.",
                 "Stack, allocator metadata/fragmentation, native/Objective-C heaps, GPU memory and RSS are excluded. Rust allocations on other concurrent threads can contaminate counters.",
                 "Default allocator realloc uses allocate-copy-free under instrumentation; its transient requested-byte peak is included.",
                 "No cold process/cache, operating-system isolation, production Norito envelope, production adapter, power or hardware qualification is established.",

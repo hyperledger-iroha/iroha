@@ -62,20 +62,35 @@ fn mutate(value: PrivacyOuterDigestV1) -> PrivacyOuterDigestV1 {
 
 #[test]
 fn retained_scalar_cuts_preserve_all_frontier_coordinates_and_skip_unselected_leaves() {
-    for rows in [1, 32, CUT_ROWS_V1, 4 * CUT_ROWS_V1] {
+    for rows in [1, 32, 128, 2048, 4096, 4 * 4096] {
         let tree =
             PrivacyOuterMerkleTreeV1::from_leaves((0..rows).map(digest).collect(), context(), NODE)
                 .unwrap();
         let (original, cut) =
             commit_v1(context(), NODE, rows, &[], true, |index| Ok(digest(index))).unwrap();
         assert_eq!(original.root, tree.root());
-        assert_eq!(cut.is_some(), rows >= CUT_ROWS_V1);
+        assert_eq!(cut.is_some(), rows >= 4096);
         let mut boundary = vec![0, rows - 1];
-        if rows > CUT_ROWS_V1 {
-            boundary.extend([CUT_ROWS_V1 - 1, CUT_ROWS_V1, CUT_ROWS_V1 + 1]);
+        for edge in [128, 4096] {
+            if rows > edge {
+                boundary.extend([edge - 1, edge, edge + 1]);
+            }
         }
         boundary.sort_unstable();
         boundary.dedup();
+        let (direct, direct_cut) = commit_v1(context(), NODE, rows, &boundary, true, |index| {
+            Ok(digest(index))
+        })
+        .unwrap();
+        assert_eq!(direct.root, tree.root());
+        assert_eq!(
+            direct.frontier,
+            canonical_multiproof_frontier_v1(&tree, rows, &boundary).unwrap()
+        );
+        assert_eq!(
+            direct_cut.as_ref().map(|cut| &cut.roots),
+            cut.as_ref().map(|cut| &cut.roots)
+        );
         for indices in [Vec::new(), vec![0], boundary, (0..rows).collect()] {
             let calls = AtomicUsize::new(0);
             let opened = open_v1(
@@ -101,10 +116,10 @@ fn retained_scalar_cuts_preserve_all_frontier_coordinates_and_skip_unselected_le
             let expected = if cut.is_some() {
                 indices
                     .iter()
-                    .map(|index| index / CUT_ROWS_V1)
+                    .map(|index| index / 128)
                     .collect::<BTreeSet<_>>()
                     .len()
-                    * CUT_ROWS_V1
+                    * 128
             } else {
                 rows
             };
@@ -115,7 +130,7 @@ fn retained_scalar_cuts_preserve_all_frontier_coordinates_and_skip_unselected_le
 
 #[test]
 fn retained_scalar_replay_rejects_every_cut_mutation_and_selected_source_substitution() {
-    let rows = 4 * CUT_ROWS_V1;
+    let rows = 4 * TILE_ROWS_V1;
     let (original, mut cut) =
         commit_v1(context(), NODE, rows, &[], true, |index| Ok(digest(index))).unwrap();
     let cut = cut.as_mut().unwrap();
@@ -233,37 +248,69 @@ fn retained_scalar_replay_rejects_every_cut_mutation_and_selected_source_substit
 #[test]
 fn retained_scalar_owners_clear_on_success_failure_and_unwind() {
     let census = Census::begin();
-    let (_, cut) = commit_v1(context(), NODE, 2 * CUT_ROWS_V1, &[], true, |index| {
+    let (_, cut) = commit_v1(context(), NODE, 2 * TILE_ROWS_V1, &[], true, |index| {
         Ok(digest(index))
     })
     .unwrap();
     assert_eq!(
         cut.as_ref().unwrap().allocated_payload_bytes_v1().unwrap(),
-        2 * core::mem::size_of::<PrivacyOuterDigestV1>()
+        64 * core::mem::size_of::<PrivacyOuterDigestV1>()
     );
     drop(cut);
-    assert!(
-        commit_v1(context(), NODE, 2 * CUT_ROWS_V1, &[], true, |index| {
-            if index == CUT_ROWS_V1 {
-                Err(AggregateStarkErrorV1::NonCanonicalField)
-            } else {
-                Ok(digest(index))
-            }
-        })
-        .is_err()
-    );
+    let calls = AtomicUsize::new(0);
+    let result = commit_v1(context(), NODE, 4 * TILE_ROWS_V1, &[], true, |index| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        match index {
+            4096 => Err(AggregateStarkErrorV1::NonCanonicalField),
+            4224 | 8191 => Err(AggregateStarkErrorV1::InvalidLayout),
+            _ => Ok(digest(index)),
+        }
+    });
+    assert_eq!(result.err(), Some(AggregateStarkErrorV1::NonCanonicalField));
+    assert_eq!(calls.load(Ordering::Relaxed), 8192);
     let panic = std::panic::catch_unwind(|| {
-        let (_, _cut) = commit_v1(context(), NODE, 2 * CUT_ROWS_V1, &[], true, |index| {
+        let (_, _cut) = commit_v1(context(), NODE, 2 * TILE_ROWS_V1, &[], true, |index| {
             Ok(digest(index))
         })
         .unwrap();
         panic!("test retained custody unwind");
     });
     assert!(panic.is_err());
-    assert_eq!(census.finish(), vec![2, 1, 2]);
-    assert!(RetainedScalarCutV1::new_v1(CUT_ROWS_V1 - 1).is_err());
+    assert_eq!(census.finish(), vec![64, 32, 64]);
+    assert!(RetainedScalarCutV1::new_v1(TILE_ROWS_V1 - 1).is_err());
     assert!(RetainedScalarCutV1::allocation_bound_v1(0).is_err());
     assert!(RetainedScalarCutV1::allocation_bound_v1(3).is_err());
+}
+
+#[test]
+fn retained_scalar_cut_capture_requires_complete_ordered_tiles_and_exact_capacity() {
+    for rows in [1, 32, 128, 2048] {
+        assert!(RetainedScalarCutV1::new_v1(rows).is_err());
+        assert_eq!(RetainedScalarCutV1::allocation_bound_v1(rows).unwrap(), 0);
+    }
+    let mut cut = RetainedScalarCutV1::new_v1(8192).unwrap();
+    let nodes = [digest(7); 32];
+    let original = cut.roots.as_ptr();
+    assert_eq!(cut.roots.capacity(), 64);
+    for (start, len) in [(0, 0), (0, 31), (1, 32), (usize::MAX, 32)] {
+        assert!(cut.capture_v1(start, &nodes[..len]).is_err());
+        assert!(cut.roots.is_empty());
+    }
+    cut.capture_v1(0, &nodes).unwrap();
+    assert!(cut.allocated_payload_bytes_v1().is_err());
+    assert!(cut.capture_v1(0, &nodes).is_err());
+    assert!(cut.capture_v1(33, &nodes).is_err());
+    cut.capture_v1(32, &nodes).unwrap();
+    assert!(cut.capture_v1(64, &nodes).is_err());
+    assert_eq!(cut.roots.as_ptr(), original);
+    assert_eq!(cut.allocated_payload_bytes_v1().unwrap(), 64 * 48);
+    assert_eq!(
+        RetainedScalarCutV1::allocation_bound_v1(8192).unwrap(),
+        64 * 48
+    );
+    cut.roots.reserve_exact(1);
+    assert!(cut.allocated_payload_bytes_v1().is_err());
+    assert!(cut.capture_v1(64, &nodes).is_err());
 }
 
 fn parameters(commitment_layout: AggregateFriCommitmentLayoutV1) -> AggregateStarkParametersV1 {
@@ -486,5 +533,151 @@ fn retained_fri_replay_rejects_cut_beta_terminal_and_query_tampering() {
             parameters, domains, &layout, 0, changed, &retained, &indices
         )
         .is_err()
+    );
+}
+
+/// Reference only for the paired timing control. Retain the last in-place
+/// digest of each 4096-leaf tile, then rehash those tiles at their old width.
+fn tile_root_reference_v1(
+    rows: usize,
+    indices: &[usize],
+    leaf: &(impl Fn(usize) -> Result<PrivacyOuterDigestV1, AggregateStarkErrorV1> + Sync),
+) -> (
+    StreamingMerkleCommitmentV1,
+    std::time::Duration,
+    std::time::Duration,
+) {
+    use std::time::Instant;
+    use streaming_commitment::{
+        DigestTileV1, append_retained_subtrees_v1, reduce_tile_at_level_v1,
+    };
+
+    let start = Instant::now();
+    let mut original = StreamingMerkleAccumulatorV1::new(context(), NODE, rows, &[]).unwrap();
+    let mut roots = DigestTileV1::new(rows / 4096).unwrap();
+    let mut tile = DigestTileV1::new(4096).unwrap();
+    for root in &mut roots.0 {
+        let first = original.next_leaf;
+        fill_v1(&mut tile, first, leaf).unwrap();
+        let level = reduce_tile_at_level_v1(&mut original, &mut tile.0, first, 0, None).unwrap();
+        assert_eq!(level, 12);
+        *root = tile.0[0];
+        original.append_subtree_v1(level, *root).unwrap();
+        tile.clear_v1();
+    }
+    drop(tile);
+    let expected = original.finish().unwrap().root;
+    let commit = start.elapsed();
+
+    let start = Instant::now();
+    let mut acc = StreamingMerkleAccumulatorV1::new(context(), NODE, rows, indices).unwrap();
+    let mut tile = DigestTileV1::new(4096).unwrap();
+    let mut previous = None;
+    for &index in indices {
+        let block = index / 4096;
+        if previous == Some(block) {
+            continue;
+        }
+        previous = Some(block);
+        let first = block * 4096;
+        fill_v1(&mut tile, first, leaf).unwrap();
+        reduce_tile_at_level_v1(&mut acc, &mut tile.0, first, 0, None).unwrap();
+        assert_eq!(tile.0[0], roots.0[block]);
+        tile.clear_v1();
+    }
+    drop(tile);
+    append_retained_subtrees_v1(&mut acc, &roots.0, 12).unwrap();
+    let opened = acc.finish().unwrap();
+    assert_eq!(opened.root, expected);
+    drop(roots);
+    (opened, commit, start.elapsed())
+}
+
+#[test]
+#[ignore = "release timing of both cut widths at full MAIN composition and paired FRI geometry"]
+fn retained_scalar_q136_replay_compares_original_tiles_and_level_seven() {
+    use std::time::{Duration, Instant};
+
+    assert!(!std::hint::black_box(cfg!(debug_assertions)));
+    let mut times = [Duration::ZERO; 4];
+    let mut leaves = [0_usize; 2];
+    // Public synthetic field encodings with the registered leaf payload sizes.
+    // This control times the cut algorithm alone, including the unchanged
+    // first pass. The full proof measures source scans, actual data and folds.
+    for log in (10..=22).rev() {
+        let rows = 1usize << log;
+        let indices = (0..136).map(|q| q * rows / 136).collect::<Vec<_>>();
+        let catalog = TransparentStarkDigestContextV1::catalog_v1();
+        let domain = context()
+            .domain_v1(&catalog, NODE, b"scalar-cut-control", log, 0, 0)
+            .unwrap();
+        let prefix = PrivacyOuterDomainPrefixV1::new(domain).unwrap();
+        let payload = if log == 22 { 6 * 32 } else { 2 * 32 };
+        let leaf = |index: usize| {
+            prefix
+                .hash_at_with_counter(index as u64, 0, &[&[0; 2], &[0; 2], &[5; 192][..payload]])
+                .ok_or(AggregateStarkErrorV1::InvalidLayout)
+        };
+        let current = || {
+            let start = Instant::now();
+            let (original, cut) = commit_v1(context(), NODE, rows, &[], true, leaf).unwrap();
+            let commit = start.elapsed();
+            let start = Instant::now();
+            let opened = open_v1(
+                context(),
+                NODE,
+                rows,
+                &indices,
+                original.root,
+                cut.as_ref(),
+                leaf,
+            )
+            .unwrap();
+            drop(cut);
+            (opened, commit, start.elapsed())
+        };
+        let reference = || {
+            if rows < 4096 {
+                current()
+            } else {
+                tile_root_reference_v1(rows, &indices, &leaf)
+            }
+        };
+        let (before, after) = if log % 2 == 0 {
+            (reference(), current())
+        } else {
+            let after = current();
+            (reference(), after)
+        };
+        assert_eq!(before.0, after.0);
+        times[0] += before.1;
+        times[1] += before.2;
+        times[2] += after.1;
+        times[3] += after.2;
+        for (count, width) in leaves.iter_mut().zip([4096, 128]) {
+            *count += if rows < 4096 {
+                rows
+            } else {
+                indices
+                    .iter()
+                    .map(|i| i / width)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    * width
+            };
+        }
+        eprintln!(
+            "scalar_cut log={log} q=136 tile_commit={:?} tile_open={:?} cut_commit={:?} cut_open={:?}",
+            before.1, before.2, after.1, after.2
+        );
+    }
+    assert_eq!(leaves, [2_718_720, 171_008]);
+    eprintln!(
+        "scalar_cut q=136 workers={} tile_commit={:?} tile_open={:?} cut_commit={:?} cut_open={:?} leaf_calls={leaves:?}",
+        rayon::current_num_threads(),
+        times[0],
+        times[1],
+        times[2],
+        times[3]
     );
 }

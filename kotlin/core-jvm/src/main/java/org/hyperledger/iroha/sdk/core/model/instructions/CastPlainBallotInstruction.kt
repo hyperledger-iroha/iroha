@@ -104,21 +104,15 @@ class CastPlainBallotInstruction private constructor(
         fun fromArguments(arguments: Map<String, String>): CastPlainBallotInstruction {
             return CastPlainBallotInstruction(
                 referendumId = GovernanceInstructionUtils.requireGovernanceSelectorV1(
-                    require(arguments, "referendum_id"),
+                    arguments.requiredArgument("referendum_id"),
                     "referendum_id",
                 ),
-                ownerAccountId = require(arguments, "owner"),
-                amount = validateAmount(require(arguments, "amount")),
-                durationBlocks = parseLong(require(arguments, "duration_blocks"), "duration_blocks"),
-                direction = parseDirection(require(arguments, "direction")),
+                ownerAccountId = arguments.requiredArgument("owner"),
+                amount = validateAmount(arguments.requiredArgument("amount")),
+                durationBlocks = parseLong(arguments.requiredArgument("duration_blocks"), "duration_blocks"),
+                direction = parseDirection(arguments.requiredArgument("direction")),
                 _arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun parseLong(value: String, field: String): Long {

@@ -86,8 +86,13 @@ fn replay_cursor_store_uses_journal_without_per_record_snapshot_rewrite() {
         "the constant-size journal entry must be durable"
     );
     drop(store);
-    let reopened = ReplayCursorStore::open(fixture.root).expect("recover journal");
+    let reopened = ReplayCursorStore::open(fixture.root.clone()).expect("recover journal");
     assert_replay_cursor_sequences(&reopened, &[(fixture.lane_epoch, 42)]);
+    let next = LaneEpoch::new(LaneId::new(2), fixture.lane_epoch.epoch + 1);
+    reopened.record(next, 7).expect("append after reopening");
+    drop(reopened);
+    let recovered = ReplayCursorStore::open(fixture.root).expect("recover both journal entries");
+    assert_replay_cursor_sequences(&recovered, &[(fixture.lane_epoch, 42), (next, 7)]);
 }
 #[test]
 fn replay_cursor_store_checkpoints_at_bounded_journal_interval() {
@@ -1083,6 +1088,18 @@ fn governance_metadata_accepts_matching_label_ciphertext() {
         MetadataEncryption::chacha20poly1305_with_label(Some("primary"))
     );
 }
+fn streaming_chunk_fixture_path(dir: &tempfile::TempDir) -> PathBuf {
+    let parent = dir
+        .path()
+        .canonicalize()
+        .expect("canonical chunk directory");
+    #[cfg(windows)]
+    let parent = iroha_fs::PrivateDirectory::open_or_create(parent.join("private"))
+        .expect("private streaming sink parent")
+        .path()
+        .to_path_buf();
+    parent.join("chunks")
+}
 #[test]
 fn streaming_chunk_ingest_matches_fixture() {
     let (request, canonical_payload) = sample_request_with_payload();
@@ -1091,11 +1108,7 @@ fn streaming_chunk_ingest_matches_fixture() {
         .expect("plan derivation succeeds");
     let mut streaming_store = ChunkStore::with_profile(chunk_profile);
     let chunk_dir = tempdir().expect("chunk dir");
-    let chunk_path = chunk_dir
-        .path()
-        .canonicalize()
-        .expect("canonical chunk directory")
-        .join("chunks");
+    let chunk_path = streaming_chunk_fixture_path(&chunk_dir);
     let mut payload_cursor: &[u8] = canonical_payload.as_slice();
     let stream_output = streaming_store
         .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, &chunk_path)
@@ -1200,11 +1213,7 @@ fn regenerate_da_ingest_fixtures() {
         .expect("plan derivation succeeds");
     let mut streaming_store = ChunkStore::with_profile(chunk_profile);
     let chunk_dir = tempdir().expect("chunk dir");
-    let chunk_path = chunk_dir
-        .path()
-        .canonicalize()
-        .expect("canonical chunk directory")
-        .join("chunks");
+    let chunk_path = streaming_chunk_fixture_path(&chunk_dir);
     let mut payload_cursor: &[u8] = canonical_payload.as_slice();
     let stream_output = streaming_store
         .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, &chunk_path)

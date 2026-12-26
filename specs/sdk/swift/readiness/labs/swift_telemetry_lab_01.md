@@ -13,11 +13,11 @@ steps required before the IOS7/IOS8 readiness review. Each scenario should take
 
 | Scenario | Objective | Tooling & Commands | Evidence |
 |----------|-----------|--------------------|----------|
-| A — Salt Drift Injection | Prove salt alerts fire + recover cleanly. | `python3 scripts/swift_collect_redaction_status.py --inject-drift --preview` then `--clear-drift`. | Alert screenshot, `swift.telemetry.redaction.salt_version` gauge sample, entry in `archive/2026-03/salt_drift.log`. |
-| B — Override Ledger Workflow | Exercise Norito override creation/removal. | `python3 scripts/swift_status_export.py telemetry-override create …`, confirm exporter counters, then `revoke`. | CLI output, ledger diff, support ticket reference, screenshot of `swift.telemetry.redaction.override`. |
-| C — Exporter Outage Drill | Validate buffered telemetry + alerting. | Stop local OTEL collector (e.g., `pkill -STOP otelcol-swift`), run `swift_status_export.py telemetry --once`, restart collector. | Exporter alert screenshot, buffered queue log, `mobile_parity.swift` capture before/after. |
+| A — Salt Drift Injection | Check salt alerts and recovery. | Set `SALT_COPY` to a scratch copy of `dashboards/data/swift_salt_status.sample.json`. Set `last_rotation` to 72 hours ago and run `python3 scripts/swift_collect_redaction_status.py --salt-config "$SALT_COPY"`. Repeat with the current timestamp. Follow [scenario S2](../../telemetry_chaos_checklist.md#scenarios) to check the dashboard. | Alert screenshot, `salt_rotation_age_hours` before and after, entry in `archive/2026-03/salt_drift.log`. |
+| B — Override Ledger Workflow | Exercise local JSON override creation and revocation. | Run `python3 scripts/swift_status_export.py telemetry-override create …`, refresh the feed, then `revoke` and refresh again as in [scenario S1](../../telemetry_chaos_checklist.md#scenarios). | CLI output, ledger diff, support ticket reference, `overrides_open` before and after. |
+| C — Exporter Outage Drill | Validate buffered telemetry and alerting. | Pause the lab OpenTelemetry collector, generate events from the test app, and inspect the exporter queue. Resume collection and verify recovery. For each feed snapshot run `python3 scripts/swift_status_export.py --parity "$PARITY_FEED" --ci "$CI_FEED" --format json`. | Exporter alert screenshot, buffered queue log, parity and CI summaries before and after. |
 | D — One-shot Ambiguity | Confirm a failed signed submission emits `swift.torii.http.ambiguous`, sends no second POST, and resolves by transaction hash. | Run the one-shot pipeline transport tests, induce an airplane-mode failure, then query pipeline status for the original envelope hash. | Request-count trace, ambiguity event, and hash/status reconciliation capture. |
-| E — Connect Session Fault Injection | Ensure Connect telemetry surfaces latency regressions. | Use mock dApp harness (`examples/ios/NoritoDemoXcode/Tools/ConnectHarness.swift`) to inject artificial delay; watch `swift.connect.frame_latency`. | Histogram capture, log snippet, note in `archive/2026-03/connect_fault.md`. |
+| E — Connect Session Fault Injection | Ensure Connect telemetry surfaces latency regressions. | Inject artificial delay in the lab's mock dApp and compare Connect frame latency with the baseline. | Histogram capture, log snippet, note in `archive/2026-03/connect_fault.md`. |
 
 ## Execution Checklist
 
@@ -36,7 +36,7 @@ Scenario: <A-E>
 Date: 2026-02-28
 Participants: Mei Nakamura, LLM
 Commands executed:
-  - python3 scripts/swift_collect_redaction_status.py --inject-drift --preview
+  - python3 scripts/swift_collect_redaction_status.py --salt-config "$SALT_COPY"
 Findings:
   - Alert fired within 45s, auto-cleared after salt reset.
 Evidence:

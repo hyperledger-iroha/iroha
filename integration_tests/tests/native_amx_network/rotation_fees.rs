@@ -135,16 +135,22 @@ fn genesis_funding(root: &amx::Root) -> Result<(Quantity, Balances)> {
     Ok((supply, balances))
 }
 
-// The independent observer matched both signed carriers to the original AMX
-// transaction and certified Commit. Require those exact executions, once each,
-// through the last handoff, including any blocks after the observer's last cut.
+// Require the exact independently authenticated successful carriers and the
+// separately funded rejection once each, including after the last cold restart.
 fn consume_phase(expected: &mut &[amx::CarrierReceipt], actual: amx::CarrierReceipt) -> Result<()> {
     ensure!(
         expected.first() == Some(&actual),
-        "duplicate or substituted successful AMX carrier at the final rotation cut"
+        "unexpected, duplicate or substituted AMX carrier at the final rotation cut"
     );
     *expected = &expected[1..];
     Ok(())
+}
+
+fn paid_rejections(bank: Option<usize>, replay: &amx::CarrierReceipt) -> &[amx::CarrierReceipt] {
+    match bank {
+        Some(1) => std::slice::from_ref(replay),
+        _ => &[],
+    }
 }
 
 // The banks imported these exact Global results. Each first successor must extend
@@ -191,7 +197,7 @@ pub(super) fn audit(
     root: &amx::Root,
     height: u64,
     runtime: &tokio::runtime::Runtime,
-    receipts: &amx::ExchangeReceipt,
+    rotation: &RotationReceipts,
     handoffs: &evidence::BankHandoffs,
     boundaries: &[evidence::BoundaryId; 3],
     workload: &rotation_payments::CustomerWorkload,
@@ -207,6 +213,8 @@ pub(super) fn audit(
     );
     let (initial_supply, mut bank_balances) = genesis_funding(root)?;
     let bank = root.index.checked_sub(1);
+    let receipts = &rotation.settled;
+    let mut rejected = paid_rejections(bank, &rotation.rejected_replay);
     let mut global_handoffs = if bank.is_none() {
         boundaries.as_slice()
     } else {
@@ -321,6 +329,14 @@ pub(super) fn audit(
                                     move_funding(&mut bank_balances, value)?;
                                 }
                             }
+                        } else {
+                            // No failed dispatch may appear as a charged input.
+                            // Only the separately signed replay may pay for rejection.
+                            consume_phase(&mut rejected, amx::CarrierReceipt {
+                                height: next,
+                                hash: signed.hash(),
+                                wire: Hash::new(signed.encode_wire_v1()?),
+                            })?;
                         }
                         let bucket = AssetId::with_scope(amx::fee_asset(), signed.authority().clone(),
                             AssetBalanceScope::Dataspace(root.scope.dataspace_id()));
@@ -333,6 +349,7 @@ pub(super) fn audit(
         ensure!(charged_carriers > 0 && !burned.is_zero());
         ensure!(global_handoffs.is_empty(), "the final Global history lacks a paid boundary successor");
         ensure!(prepare.is_empty() && settle.is_empty() && handoff.is_empty(), "the final rotation history lacks a recovered AMX execution");
+        ensure!(rejected.is_empty(), "the final rotation history lacks the exact paid rejection");
         let tip = tip.ok_or_else(|| eyre!("rotation has no authenticated final cut"))?;
         let world = cut.world_snapshot.authenticate(&tip)?;
         ensure!(world.schema_hash() == iroha_core::state::State::native_world_schema_hash_v1().map_err(|e| eyre!(e))?);
@@ -389,6 +406,10 @@ pub(super) fn audit(
             ensure!(fee_balances == bank_balances,
                 "every bank fee balance must equal actual genesis funding and successful transfers less every charged carrier");
         }
+        eprintln!(
+            "verified AMX rotation root={} tip={height} charged={charged_carriers} burned={burned} fee_supply={expected_supply}",
+            root.index
+        );
         Ok(())
     })
 }
@@ -470,6 +491,27 @@ fn final_rotation_cut_requires_the_original_signed_phase_once() {
     consume_phase(&mut expected, successor).unwrap();
     assert!(expected.is_empty());
     assert!(consume_phase(&mut expected, original).is_err());
+}
+
+#[test]
+fn only_the_exact_rejected_replay_is_charged_once_on_the_delayed_bank() {
+    let replay = amx::CarrierReceipt {
+        height: 10,
+        hash: iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"replay intent")),
+        wire: Hash::new(b"signed replay"),
+    };
+    let mut original = replay;
+    original.wire = Hash::new(b"other authorization");
+    for bank in [None, Some(0), Some(1)] {
+        let mut expected = paid_rejections(bank, &replay);
+        assert!(consume_phase(&mut expected, original).is_err());
+        assert_eq!(
+            consume_phase(&mut expected, replay).is_ok(),
+            bank == Some(1)
+        );
+        assert!(expected.is_empty());
+        assert!(consume_phase(&mut expected, replay).is_err());
+    }
 }
 
 #[test]

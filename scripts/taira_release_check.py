@@ -421,17 +421,7 @@ STAGES = (
         "taira_public_reset::host::maintenance::tests::maintenance_scope_rejects_unsupported_update_contracts",
         "taira_public_reset::host::maintenance::tests::maintenance_flock_requires_one_exact_live_updater_owner",
         "taira_public_reset::host::maintenance::tests::maintenance_process_identity_handles_names_and_rejects_dead_owner",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cohort_preflight_preserves_workers_until_every_slot_is_admitted",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_releases_only_empty_own_workers_and_replays",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_rejects_live_nested_forged_and_replaced_workers",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_keeps_barriers_when_process_absence_is_unproven",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_lock_rejects_replaced_or_shared_custody",
         "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_authority_requires_exact_config_slot",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_accepts_only_exact_crash_cuts",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_rejects_foreign_references_and_rule_drift",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_cleanup_is_exact_and_idempotent",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_stops_after_command_failure_or_snapshot_drift",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_read_only_never_mutates",
     )),
 )
 
@@ -1372,6 +1362,7 @@ HARNESS_TARGETS = {
     "mv-admitted-map": ("native admitted map custody", "admitted_map_custody", "test", ["-p", "mv", "--test", "admitted_map_custody"]),
     "concread": ("native admitted B+ tree ownership", "concread", "lib", ["-p", "concread", "--lib"]),
     "wallet": ("native wallet resource bounds", "iroha_wallet", "lib", ["-p", "iroha_wallet", "--lib"]),
+    "inrou-owner": ("native Inrou owner custody", "iroha_inrou_owner", "lib", ["-p", "iroha_inrou_owner", "--lib"]),
     "daemon": ("native offline genesis qualification", "irohad", "lib", ["-p", "irohad_lib", "--lib"]),
     "config-fixtures": ("native configuration loading fixtures", "iroha_config_integration", "test", ["-p", "iroha_config", "--test", "iroha_config_integration"]),
     "genesis": ("native signed genesis contracts", "iroha_genesis", "lib", ["-p", "iroha_genesis", "--lib"]),
@@ -2694,6 +2685,31 @@ WALLET_STAGES = (("bounded faucet proof-of-work deadline", (
     "faucet_pow::resource_tests::faucet_preparation_deadline_stops_cpu_work_before_dispatch",
 )),)
 
+# The stopped owner's lock, processes, worker cgroups and firewall belong to one crate,
+# which the reset host and the node supervisor share.
+INROU_OWNER_STAGES = (("dead and stopped Inrou owner custody", (
+    "reclaim::tests::firewall_opens_only_after_the_owner_is_vacant_twice",
+    "reclaim::tests::a_dead_owner_loses_its_empty_workers_before_its_last_process_is_judged",
+    "reclaim::tests::orphaned_worker_is_terminated_released_and_never_confused_with_a_sibling",
+    "slot::tests::slots_are_the_four_canonical_identities",
+    "slot::tests::worker_names_have_one_spelling_per_owner",
+    "slot::tests::lock_is_exclusive_until_its_holder_is_gone",
+    "slot::tests::lock_rejects_shared_linked_or_foreign_files",
+    "slot::tests::census_finds_the_identity_in_every_credential_field",
+    "workers::tests::kernel_tree_rejects_an_ordinary_root_owned_directory",
+    "workers::tests::release_removes_only_empty_workers_of_the_selected_slot",
+    "workers::tests::populated_worker_blocks_release_until_it_is_terminated",
+    "workers::tests::census_rejects_every_ambiguous_hierarchy",
+    "workers::tests::census_leaves_the_workers_of_another_slot_to_their_supervisor",
+    "workers::tests::worker_replaced_after_its_census_is_never_removed",
+    "firewall::tests::listing_accepts_only_states_that_a_crash_can_leave",
+    "firewall::tests::listing_rejects_foreign_references_and_changed_rules",
+    "firewall::tests::installation_is_attested_and_refuses_an_existing_chain",
+    "firewall::tests::interrupted_installation_is_reclaimed_from_every_step",
+    "firewall::tests::an_installation_that_ran_out_of_time_is_still_removed",
+    "firewall::tests::clearing_stops_when_a_command_fails_or_the_chain_drifts",
+)),)
+
 CLIENT_STAGES += (("canonical public faucet advertisement decoder", (
     "account_bootstrap::tests::faucet_discovery_requires_exact_canonical_v1_fields",
 )),)
@@ -2785,11 +2801,11 @@ CORE_ADMISSION_STARTUP_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
 CORE_VALIDATOR_STAKING_STAGES = (
     ("validator consent, principal and historical slash liability", (
         'smartcontracts::isi::staking::tests::global_registration_requires_the_signed_self_bond_before_taking_capacity',
-        'smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_minimum_and_capacity_including_pending',
+        'smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_and_minimum_and_allows_top_ups_during_withdrawal',
         'smartcontracts::isi::staking::tests::bond_preparation_respects_self_only_registration_and_closed_status',
         'smartcontracts::isi::staking::tests::bond_preparation_checks_the_deposit_lane_for_registration_and_top_ups',
         'smartcontracts::isi::staking::tests::bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity',
-        'smartcontracts::isi::staking::tests::bond_preparation_counts_pending_nominations_only_toward_capacity',
+        'smartcontracts::isi::staking::tests::pending_only_nomination_keeps_its_slot_but_does_not_meet_the_floor',
         'smartcontracts::isi::staking::tests::bond_rejects_new_share_at_validator_cap_without_moving_funds',
         'smartcontracts::isi::staking::tests::schedule_unbond_rejects_request_at_share_cap_atomically',
         'smartcontracts::isi::staking::tests::staking_successor_share_cap_rejects_overbooked_positions',
@@ -2806,7 +2822,7 @@ CORE_VALIDATOR_STAKING_STAGES = (
         'state::tests::public_lane_staking_roundtrip_through_state_json',
         'state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window',
         'state::stake_reserves::tests::restored_global_exit_keeps_open_tenure_until_actual_release',
-        'state::stake_reserves::tests::restored_nominations_require_matching_terms_bounded_pending_principal_and_exact_lots',
+        'state::stake_reserves::tests::restored_nominations_require_matching_commission_and_exact_lots',
     )),
     ("validator readiness, retained seats and historical commission", (
         'smartcontracts::isi::staking::tests::missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent',
@@ -2837,7 +2853,7 @@ CORE_STAGES += CORE_VALIDATOR_STAKING_STAGES
 CORE_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
 CORE_ADMISSION_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
 STAGES += (("signed delegation terms and readiness renewal", (
-    'staking::tests::delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides',
+    'staking::tests::commission_flag_accepts_zero_and_refuses_metadata_overrides',
     'staking::tests::bond_rejects_matching_data_space_balances_before_submission',
     'staking::tests::register_candidate_signs_exact_registration_and_network',
     'staking::tests::rebind_renews_the_same_peer_for_the_certified_cutoff',
@@ -2848,7 +2864,8 @@ TORII_UNIT_STAGES += (("public staking terms and verifiable withdrawal readback"
     'openapi::tests::public_lane_staking_schema_closes_status_variants_and_unbond_cutoff',
 )),)
 DATA_MODEL_STAGES += (("signed nomination, withdrawal and historical commission", (
-    'nexus::staking::delegation::tests::delegation_contract_is_explicit_bounded_and_signed_in_metadata',
+    'nexus::staking::delegation::tests::commission_alone_opts_in_and_survives_wire_roundtrip',
+    'nexus::staking::delegation::tests::rejects_invalid_commission_and_obsolete_limits',
     'nexus::staking::monetary_codec_tests::monetary_plan_requires_global_balances_for_every_operation',
     'nexus::staking::monetary_codec_tests::staking_plans_require_whole_xor_minor_units',
     'nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution',
@@ -2915,6 +2932,7 @@ def qualification_stages(qualification_scope: str = "basic") -> dict[str, tuple]
         "crypto": CRYPTO_STAGES, "p2p": P2P_STAGES, "core": CORE_STAGES, "core-zk": CORE_ZK_STAGES,
         "sumeragi": CURRENT_CONSENSUS_STAGES, "schema": SCHEMA_STAGES,
         "test-network": TEST_NETWORK_STAGES, "client": CLIENT_STAGES, "wallet": WALLET_STAGES,
+        "inrou-owner": INROU_OWNER_STAGES,
         "torii-unit": TORII_UNIT_STAGES, "torii": TORII_STAGES,
         "torii-shared": TORII_SHARED_STAGES, "torii-lifecycle": TORII_LIFECYCLE_STAGES,
         "daemon": DAEMON_STAGES, "network": NETWORK_STAGES, "cli": STAGES,

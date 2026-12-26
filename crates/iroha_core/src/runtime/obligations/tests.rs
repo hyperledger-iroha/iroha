@@ -598,6 +598,7 @@ fn native_participant(escrows: &[(u8, Option<AmxOutcomeV1>)]) -> NativeAmxPartic
             AssetBalanceScope::Dataspace(PARTICIPANT),
         ),
         destination: iroha_test_samples::BOB_ID.clone(),
+        retail_assessment: None,
         amount: Quantity::one(),
     };
     let effects_hash = native_transfer_effects_hash(&leg).expect("effects of the leg");

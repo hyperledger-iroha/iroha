@@ -10,6 +10,7 @@
 //! Notes
 //! - JSON parsing uses Norito's serde wrappers via the `NoritoJson` extractor.
 //! - Keep responses stable and explicit; map input errors to 400.
+pub(crate) mod account_reads;
 pub(crate) mod anonymous_drafts;
 pub(crate) mod sorafs_authority;
 
@@ -19,6 +20,7 @@ use crate::{
     routing::{MaybeTelemetry, parse_account_literal_with_state},
 };
 use base64::Engine as _;
+use iroha_core::execution_attempt::ExecutionAttemptError;
 use iroha_core::governance::parliament::ParliamentDecisionModeV1;
 use iroha_core::state::StateReadOnly;
 use iroha_core::state::WorldReadOnly;
@@ -759,6 +761,12 @@ pub async fn handle_gov_capabilities(
             "/v1/validation-fee/proposals".to_owned(),
             "/v1/validation-fee/proposals/{proposal_id}".to_owned(),
             "/v1/validation-fee/proposals/draft".to_owned(),
+            "/v1/gov/referenda".to_owned(),
+            "/v1/gov/parliament/attempts".to_owned(),
+            "/v1/gov/citizenship/release".to_owned(),
+            "/v1/gov/escrows".to_owned(),
+            "/v1/gov/escrows/{escrow_id}".to_owned(),
+            "/v1/gov/court/disputes".to_owned(),
         ],
     }))
 }
@@ -1547,29 +1555,8 @@ fn governance_tally_from_view(
         .validate_context()
         .map_err(crate::routing::conversion_error)?;
     // Project the current standalone referendum tally without mutating state.
-    let mut approve: u128 = 0;
-    let mut reject: u128 = 0;
-    let mut abstain: u128 = 0;
-    match referendum.mode {
-        iroha_core::state::GovernanceReferendumMode::Plain => {
-            [approve, reject, abstain] = iroha_core::state::plain_governance_tally(
-                &referendum,
-                world.governance_locks().get(&rid),
-                evaluated_block_height,
-            )
-            .map_err(crate::routing::conversion_error)?;
-        }
-        iroha_core::state::GovernanceReferendumMode::Zk => {
-            if let Some(e) = world.elections().get(&rid)
-                && e.finalized
-                && e.tally.len() >= 2
-            {
-                approve = e.tally[0];
-                reject = e.tally[1];
-                abstain = e.tally.get(2).copied().unwrap_or(0);
-            }
-        }
-    }
+    let [approve, reject, abstain] =
+        account_reads::referendum_weights(world, &rid, &referendum, evaluated_block_height)?;
     Ok(TallyGetResponse {
         referendum_id: rid,
         evaluated_block_height,
@@ -1584,7 +1571,7 @@ fn governance_tally_from_view(
 #[norito_schema(name = "iroha_torii::gov::ProtectedNamespacesDto")]
 #[derive(Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
 #[norito(deny_unknown_fields)]
-/// Request body for applying protected namespaces parameter.
+/// Request body for drafting a protected namespaces parameter transaction.
 pub struct ProtectedNamespacesDto {
     /// Namespaces to protect (e.g., `["apps", "system"]`).
     pub namespaces: Vec<String>,
@@ -1669,18 +1656,24 @@ pub struct ProtectedNamespacesGetResponse {
 /// GET /v1/gov/protected-namespaces — read current setting from custom parameters.
 ///
 /// # Errors
-/// Returns an internal query error when a present on-chain policy is malformed. Absent parameters
-/// yield `found = false`.
+/// Returns an internal query error when a present on-chain policy is malformed, and a retryable
+/// capacity error when this node could not finish reading it. Absent parameters yield
+/// `found = false`.
 pub async fn handle_gov_protected_get(
     state: Arc<iroha_core::state::State>,
 ) -> Result<JsonBody<ProtectedNamespacesGetResponse>, crate::Error> {
     let world = state.world_view();
     let params = world.parameters();
     let policy = iroha_core::smartcontracts::code::protected_contract_namespaces(params).map_err(
-        |error| {
-            crate::Error::Query(iroha_data_model::ValidationFail::InternalError(
-                error.to_string(),
-            ))
+        |error| match error {
+            ExecutionAttemptError::Rejected(error) => crate::Error::Query(
+                iroha_data_model::ValidationFail::InternalError(error.to_string()),
+            ),
+            ExecutionAttemptError::Deferred(original) => {
+                crate::canonical_history::query_attempt_error(ExecutionAttemptError::Deferred(
+                    original,
+                ))
+            }
         },
     )?;
     let found = policy.is_some();

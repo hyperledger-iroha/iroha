@@ -438,22 +438,6 @@ fn sora_nexus_v1_policy_matches_defaults_taira() {
     expect("soracloud_runtime.inrou.start_grace_ms", 30_000);
     expect("soracloud_runtime.inrou.stop_grace_ms", 10_000);
     expect(
-        "soracloud_runtime.egress.rate_per_minute",
-        u64::from(taira::INROU_EGRESS_RATE_PER_MINUTE),
-    );
-    expect(
-        "soracloud_runtime.egress.max_bytes_per_minute",
-        taira::INROU_EGRESS_MAX_BYTES_PER_MINUTE,
-    );
-    assert_eq!(
-        value_at(policy, "soracloud_runtime.egress.default_allow").as_bool(),
-        Some(false)
-    );
-    assert_eq!(
-        value_at(policy, "soracloud_runtime.egress.allowed_hosts").as_array(),
-        Some(&Vec::new())
-    );
-    expect(
         "nexus.storage.local_budget_bytes",
         taira::NEXUS_STORAGE_BUDGET_BYTES,
     );
@@ -633,9 +617,11 @@ fn digests_are_pinned() {
     );
     // The retired Torii KAGEMUSHA command policy is absent from this canonical input.
     // Native proof-backend selection above does not change this separate policy input.
+    // The Soracloud host egress policy is absent too: a service manifest and its prepaid
+    // lease decide what a guest may send.
     assert_eq!(
         profile.policy_digest().unwrap().to_string(),
-        "601147efec980ac4a4b48ddad0c068ad3c6007350e5dc99904e45a0c6ae296f3"
+        "323cdfc87e86f7c5deddbb24321f3bfd82d354139edcf176a9b54a2433feb4f7"
     );
 }
 

@@ -12,7 +12,7 @@ use iroha_data_model::{
     sumeragi::epoch::MAX_VALIDATORS,
     sumeragi_finality::pq_beacon::{CommitmentV1, ReceiptV1, RoundV1, Word},
 };
-use iroha_fs::{PrivateDirectory, PublishMode};
+use iroha_fs::{CustodyEntryKind, PrivateDirectory, PublishMode};
 use sha2::{Digest as _, Sha384};
 use soranet_pq::MlKemKeyPair;
 use zeroize::Zeroizing;
@@ -38,6 +38,9 @@ pub enum StorageError {
     /// The retained encrypted set is damaged or unauthenticated.
     #[error("invalid PQ beacon custody record")]
     Invalid,
+    /// The round finished and its private records were retired. It never opens again.
+    #[error("retired PQ beacon round")]
+    Retired,
 }
 
 fn invalid() -> io::Error {
@@ -52,7 +55,10 @@ fn pin_digest(bytes: &[u8]) -> Word {
 }
 
 fn name(round: &RoundV1, dealer: u8, recipient: Option<u8>) -> String {
-    let slot = hex::encode(round.slot());
+    record_name(&hex::encode(round.slot()), dealer, recipient)
+}
+
+fn record_name(slot: &str, dealer: u8, recipient: Option<u8>) -> String {
     match recipient {
         None => format!("deal-{slot}-{dealer:02}"),
         Some(seat) => format!("row-{slot}-{dealer:02}-{seat:02}"),
@@ -60,7 +66,23 @@ fn name(round: &RoundV1, dealer: u8, recipient: Option<u8>) -> String {
 }
 
 fn sent_name(round: &RoundV1, dealer: u8, seat: u8) -> String {
-    format!("sent-{}-{dealer:02}-{seat:02}", hex::encode(round.slot()))
+    sent_record_name(&hex::encode(round.slot()), dealer, seat)
+}
+
+fn sent_record_name(slot: &str, dealer: u8, seat: u8) -> String {
+    format!("sent-{slot}-{dealer:02}-{seat:02}")
+}
+
+fn role_name(slot: &str, seat: u8, role: &str) -> String {
+    format!("{role}-{slot}-{seat:02}")
+}
+
+/// Leaf of one seat's signed registration, stored beside its deliveries.
+pub(in crate::sumeragi::pq_beacon) fn registration_name(slot: &Word, seat: u8) -> String {
+    format!(
+        "{}.norito",
+        role_name(&hex::encode(slot), seat, "recipient")
+    )
 }
 
 // Separate records can progress independently. The immutable pin distinguishes
@@ -162,14 +184,9 @@ fn role_key(
     role: &str,
 ) -> Result<MlKemKeyPair, StorageError> {
     let suite = super::KEM;
-    let stem = format!("{}-{seat:02}", hex::encode(round.slot()));
-    let mut record = Record::acquire(
-        keys,
-        &format!("{role}-{stem}"),
-        suite.secret_key_len(),
-        !create,
-    )?;
-    record.leaf = format!("{role}-{stem}.mlkem");
+    let stem = role_name(&hex::encode(round.slot()), seat, role);
+    let mut record = Record::acquire(keys, &stem, suite.secret_key_len(), !create)?;
+    record.leaf = format!("{stem}.mlkem");
     let secret_key = match record.read(!create)? {
         Some(original) => original,
         None if create => {
@@ -215,6 +232,59 @@ pub(in crate::sumeragi::pq_beacon) fn role_keys(
         return Err(StorageError::Invalid);
     }
     Ok((dealer, recipient))
+}
+
+/// Remove every private record one seat kept for a finished round.
+///
+/// The caller holds the operator lock and has already made this round
+/// unopenable. An interrupted removal is repeated with the same inputs. Secret
+/// keys go first, so a partial result never keeps a key without its records.
+///
+/// # Errors
+/// Refuses unsafe or replaced custody and reports every native removal failure.
+pub(in crate::sumeragi::pq_beacon) fn erase(
+    keys: &PrivateDirectory,
+    records: &PrivateDirectory,
+    slot: &Word,
+    seat: u8,
+    seats: u8,
+) -> io::Result<()> {
+    let encoded = hex::encode(slot);
+    for role in ["dealer", "recipient"] {
+        let stem = role_name(&encoded, seat, role);
+        for suffix in ["mlkem", "sha384", "lock"] {
+            remove_present(keys, &format!("{stem}.{suffix}"))?;
+        }
+    }
+    keys.sync()?;
+    remove_present(records, &registration_name(slot, seat))?;
+    let stems =
+        std::iter::once(record_name(&encoded, seat, None)).chain((0..seats).flat_map(|peer| {
+            [
+                sent_record_name(&encoded, seat, peer),
+                record_name(&encoded, peer, Some(seat)),
+            ]
+        }));
+    for stem in stems {
+        for suffix in ["norito", "sha384", "lock"] {
+            remove_present(records, &format!("{stem}.{suffix}"))?;
+        }
+    }
+    records.sync()
+}
+
+/// Remove one entry of an exclusively owned directory if it is still there.
+/// The caller completes the directory sync.
+pub(in crate::sumeragi::pq_beacon) fn remove_present(
+    directory: &PrivateDirectory,
+    leaf: &str,
+) -> io::Result<()> {
+    match directory.custody_entry_kind(leaf) {
+        Ok(CustodyEntryKind::File) => directory.remove_custody_file(leaf),
+        Ok(CustodyEntryKind::Directory | CustodyEntryKind::Other) => Err(invalid()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]

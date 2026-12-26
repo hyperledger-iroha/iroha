@@ -1,5 +1,6 @@
 // The SDK signs its own HTTP requests. Torii reads each proof from Core's published
-// keyed State. Only the initial roster and choice of test root are fixture inputs.
+// keyed State. The call and its roster are made by signed instructions. Only the accounts, the
+// domain and the choice of test root are fixture inputs.
 mod kaigi_membership_http {
     use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -7,31 +8,31 @@ mod kaigi_membership_http {
         client::Client,
         config::{AliasCache, Config, HttpTransportPolicy},
         kaigi::{
-            KaigiMediaError, KaigiMediaOffer, KaigiMediaSession, KaigiMediaView,
+            KaigiMediaError, KaigiMediaIdentity, KaigiMediaOffer, KaigiMediaSession,
+            KaigiMediaView,
             certified::{CertifiedKaigiMediaRoster, CertifiedRosterError},
             group::{KaigiGroupPublisher, KaigiGroupReceiver},
+            room::KaigiRoom,
         },
     };
     use iroha_core::{
-        runtime::{keyed_state, release_catalog},
+        runtime::{activate_additions_for_testing, keyed_state, release_catalog},
         state::{World, WorldReadOnly},
         sumeragi::{
             finality::build_proof,
             test_chain::{CertifiedTestChain, TestChainConfig},
         },
     };
-    use iroha_crypto::KeyPair;
+    use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
         Account, NetworkId, Registrable,
         account::AccountId,
         domain::Domain,
-        isi::{Grant, InstructionBox, Revoke, kaigi::LeaveKaigi},
-        kaigi::{
-            KaigiId, KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiPrivacyMode,
-            KaigiRecord, KaigiRoomPolicy, NewKaigi, kaigi_metadata_key,
-            scalar::KaigiAuthorizationScalarV1,
+        isi::{
+            Grant, InstructionBox, Revoke,
+            kaigi::{CreateKaigi, EndKaigi, JoinKaigi, LeaveKaigi},
         },
-        prelude::Json,
+        kaigi::{KaigiId, NewKaigi, session::KaigiRosterPageKeyV1},
         sumeragi_finality::{
             FinalityValidator, SelectedStateSchemaV1, SumeragiFinalityVerifier,
             VerifiedSumeragiBlock,
@@ -48,32 +49,38 @@ mod kaigi_membership_http {
 
     const CHAIN: &str = "kaigi-membership";
 
-    fn private_room(id: &KaigiId) -> Domain {
-        let mut template = NewKaigi::with_defaults(id.clone(), ALICE_ID.clone());
-        template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
-        template.room_policy = KaigiRoomPolicy::Authenticated;
-        let mut call = KaigiRecord::from_new(&template, 1_000);
-        let scalar = |n| KaigiAuthorizationScalarV1::from_le_bytes([n; 32]).unwrap();
-        call.host_commitment = Some(KaigiParticipantCommitment {
-            commitment: scalar(1),
-        });
-        for (owner, n) in [(&*BOB_ID, 2), (&*CARPENTER_ID, 3)] {
-            let commitment = scalar(n);
-            call.private_participation
-                .commit_join(owner, 1, commitment)
-                .unwrap();
-            call.push_commitment(KaigiParticipantCommitment { commitment });
+    /// Registered, but in nobody's call.
+    fn outsider() -> KeyPair {
+        KeyPair::try_from_seed(vec![77; 32], Algorithm::Ed25519).unwrap()
+    }
+
+    fn id(key: &KeyPair) -> AccountId {
+        AccountId::new(key.public_key().clone())
+    }
+
+    /// The host's invitation if the host signs it, and the member's own join otherwise.
+    fn join(call: &KaigiId, participant: &KeyPair) -> InstructionBox {
+        JoinKaigi {
+            call_id: call.clone(),
+            participant: id(participant),
+            commitment: None,
+            nullifier: None,
+            roster_root: None,
+            proof: None,
         }
-        for n in 4..=6 {
-            call.push_nullifier(KaigiParticipantNullifier { digest: scalar(n) });
+        .into()
+    }
+
+    fn leave(call: &KaigiId, participant: &KeyPair) -> InstructionBox {
+        LeaveKaigi {
+            call_id: call.clone(),
+            participant: id(participant),
+            commitment: None,
+            nullifier: None,
+            roster_root: None,
+            proof: None,
         }
-        iroha_core::smartcontracts::isi::kaigi::validate_kaigi_record_v1(&call).unwrap();
-        let mut domain = Domain::new(id.domain_id.clone()).build(&ALICE_ID);
-        domain.metadata_mut().insert(
-            kaigi_metadata_key(&id.call_name).unwrap(),
-            Json::try_new(&call).unwrap(),
-        );
-        domain
+        .into()
     }
 
     struct Ledger {
@@ -84,10 +91,17 @@ mod kaigi_membership_http {
 
     impl Ledger {
         fn new(id: &KaigiId) -> Self {
-            let accounts = [ALICE_ID.clone(), BOB_ID.clone(), CARPENTER_ID.clone()]
-                .map(|owner| Account::new(owner).build(&ALICE_ID));
-            let mut world = World::with([private_room(id)], accounts, []);
+            let accounts = [
+                ALICE_ID.clone(),
+                BOB_ID.clone(),
+                CARPENTER_ID.clone(),
+                self::id(&outsider()),
+            ]
+            .map(|owner| Account::new(owner).build(&ALICE_ID));
+            let domain = Domain::new(id.domain_id.clone()).build(&ALICE_ID);
+            let mut world = World::with([domain], accounts, []);
             keyed_state::install_for_test(&mut world);
+            activate_additions_for_testing(&world, "iroha.kaigi.sessions.v1").unwrap();
             // Resolve the schema from the fixture's selection and compiled storage
             // definitions before starting Torii. Never trust a response-supplied schema.
             let selection = world.view().runtime_selection().clone();
@@ -126,7 +140,20 @@ mod kaigi_membership_http {
             }
         }
 
-        fn apply(&mut self, instructions: Vec<InstructionBox>) -> VerifiedSumeragiBlock {
+        /// Commit one block with one signed transaction.
+        fn apply(
+            &mut self,
+            signer: &KeyPair,
+            instructions: Vec<InstructionBox>,
+        ) -> VerifiedSumeragiBlock {
+            self.apply_all(vec![(signer, instructions)])
+        }
+
+        /// Commit one block with a transaction of each signer.
+        fn apply_all(
+            &mut self,
+            transactions: Vec<(&KeyPair, Vec<InstructionBox>)>,
+        ) -> VerifiedSumeragiBlock {
             let chain = &mut self.chain;
             let now = chain
                 .committed(chain.height())
@@ -134,8 +161,22 @@ mod kaigi_membership_http {
                 .header()
                 .creation_time_ms
                 + 1;
-            let tx = chain.sign(&ALICE_KEYPAIR, instructions, now);
-            assert_eq!(chain.commit(vec![tx]), [true]);
+            let signed: Vec<_> = transactions
+                .into_iter()
+                .map(|(signer, instructions)| chain.sign(signer, instructions, now))
+                .collect();
+            let accepted = vec![true; signed.len()];
+            if chain.commit(signed) != accepted {
+                let block = chain.committed(chain.height());
+                let verdicts: Vec<_> = (0..accepted.len())
+                    .filter_map(|at| {
+                        let at = u32::try_from(at).unwrap();
+                        let (_, output) = block.block().network_execution_output_at(at)?;
+                        Some(format!("{:?}", output.result()))
+                    })
+                    .collect();
+                panic!("a transaction was refused: {verdicts:?}");
+            }
             let proof = build_proof(&chain.state().view(), chain.height()).unwrap();
             self.verifier.verify(&proof).unwrap()
         }
@@ -188,154 +229,189 @@ mod kaigi_membership_http {
     }
 
     fn group(
+        speaker: &KaigiMediaIdentity,
         host: KaigiMediaView<'_>,
-        listeners: &[(&KeyPair, KaigiMediaView<'_>)],
+        listeners: &[(&KaigiMediaIdentity, KaigiMediaView<'_>)],
     ) -> (KaigiGroupPublisher, Vec<KaigiGroupReceiver>) {
         let mut channels = Vec::new();
         let mut viewers = Vec::new();
-        let host_key = ALICE_KEYPAIR.public_key();
-        for &(key, view) in listeners {
-            let (pending, offer) =
-                KaigiMediaOffer::start(host, &ALICE_KEYPAIR, key.public_key()).unwrap();
-            let publisher = view.host_signer().bind_signer_key(host_key).unwrap();
+        for &(listener, view) in listeners {
+            let (pending, offer) = KaigiMediaOffer::start(host, speaker, listener.owner()).unwrap();
             let (session, answer) =
-                KaigiMediaSession::accept(view, key, publisher, &offer).unwrap();
-            channels.push((
-                key.public_key().clone(),
-                pending.finish(host, &answer).unwrap(),
-            ));
+                KaigiMediaSession::accept(view, listener, speaker.owner(), &offer).unwrap();
+            channels.push(pending.finish(host, &answer).unwrap());
             viewers.push(session);
         }
-        let (sender, packets) = KaigiGroupPublisher::start(host, &ALICE_KEYPAIR, channels).unwrap();
+        let (sender, packets) = KaigiGroupPublisher::start(host, speaker, channels, &[]).unwrap();
         let receivers = listeners
             .iter()
             .zip(viewers)
-            .zip(packets)
-            .map(|((&(key, view), mut session), packet)| {
-                assert_eq!(&packet.recipient, key.public_key());
-                KaigiGroupReceiver::accept(
-                    view,
-                    host_key,
-                    key.public_key(),
-                    &mut session,
-                    &packet.wire,
-                )
-                .unwrap()
+            .map(|(&(listener, view), mut session)| {
+                let packet = packets
+                    .iter()
+                    .find(|packet| packet.recipient == *listener.owner())
+                    .unwrap();
+                KaigiGroupReceiver::accept(view, speaker.owner(), &mut session, &packet.wire)
+                    .unwrap()
             })
             .collect();
         (sender, receivers)
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn signed_roster_grants_revocation_and_eviction_over_http() {
-        let call = KaigiId::new(
+    struct Server {
+        address: SocketAddr,
+        stop: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+        fixture: RuntimeApiRouterFixture,
+    }
+
+    impl Server {
+        async fn start(ledger: &Ledger) -> Self {
+            let fixture = RuntimeApiRouterFixture::with_runtime(
+                CHAIN,
+                Arc::clone(ledger.chain.kura()),
+                Arc::clone(ledger.chain.state()),
+                ToriiRuntimeDeps::new(
+                    crate::build_identity_test_fixture::build_identity(),
+                    crate::routing::MaybeTelemetry::disabled(),
+                ),
+            );
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let router = fixture.router.router();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                axum::serve(
+                    socket,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+            });
+            Self {
+                address,
+                stop,
+                task,
+                fixture,
+            }
+        }
+
+        async fn stop(self) {
+            self.stop.send(()).unwrap();
+            self.task.await.unwrap();
+            self.fixture.shutdown().await;
+        }
+    }
+
+    fn call_id() -> KaigiId {
+        KaigiId::new(
             DomainId::try_new("kaigi", "universal").unwrap(),
             "membership".parse().unwrap(),
-        );
+        )
+    }
+
+    fn create(call: &KaigiId) -> InstructionBox {
+        CreateKaigi {
+            call: NewKaigi::with_defaults(call.clone(), ALICE_ID.clone()),
+            commitment: None,
+            nullifier: None,
+            roster_root: None,
+            proof: None,
+        }
+        .into()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seat_opens_the_roster_and_an_eviction_closes_it_over_http() {
+        let call = call_id();
         let mut ledger = Ledger::new(&call);
-        let fixture = RuntimeApiRouterFixture::with_runtime(
-            CHAIN,
-            Arc::clone(ledger.chain.kura()),
-            Arc::clone(ledger.chain.state()),
-            ToriiRuntimeDeps::new(
-                crate::build_identity_test_fixture::build_identity(),
-                crate::routing::MaybeTelemetry::disabled(),
-            ),
-        );
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = socket.local_addr().unwrap();
-        let router = fixture.router.router();
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            axum::serve(
-                socket,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
-        });
-        let endpoint = |key| reader(address, ledger.chain.network_id(), &call, key);
+        let server = Server::start(&ledger).await;
+        let network = ledger.chain.network_id();
+        let endpoint = |key: &KeyPair| reader(server.address, network, &call, key);
         let mut host = endpoint(&ALICE_KEYPAIR);
         let mut bob = endpoint(&BOB_KEYPAIR);
         let mut guest = endpoint(&CARPENTER_KEYPAIR);
-        let domain = CanReadStateRow {
-            table: "world.domains".into(),
-            key_hex: hex::encode(call.domain_id.encode()),
-        };
-        let account = |id: &AccountId| CanReadStateRow {
-            table: "world.accounts".into(),
-            key_hex: hex::encode(id.encode()),
-        };
-        let grant = |row, who: &AccountId| Grant::account_permission(row, who.clone()).into();
-        let revoke = |row, who: &AccountId| Revoke::account_permission(row, who.clone()).into();
+        let mut stranger = endpoint(&outsider());
+        // The media keys are fresh. No account key takes part in media.
+        let [alice_id, bob_id, guest_id] = [&*ALICE_ID, &*BOB_ID, &*CARPENTER_ID]
+            .map(|owner| KaigiMediaIdentity::generate(owner.clone()).unwrap());
+        let install = |identity: &KaigiMediaIdentity| identity.install(call.clone()).into();
 
-        // A seat alone conveys no read grants. A missing key in the second
-        // batch prevents the entire roster from being used.
-        let partial = ledger.apply(vec![
-            grant(domain.clone(), &BOB_ID),
-            grant(account(&ALICE_ID), &BOB_ID),
-            grant(account(&BOB_ID), &BOB_ID),
+        let created = ledger.apply(
+            &ALICE_KEYPAIR,
+            vec![
+                create(&call),
+                install(&alice_id),
+                join(&call, &BOB_KEYPAIR),
+                join(&call, &CARPENTER_KEYPAIR),
+            ],
+        );
+        // An invitation shows the call, and its header still counts no member.
+        assert_eq!(
+            bob.refresh(&created, &ledger.schema)
+                .await
+                .unwrap()
+                .members()
+                .len(),
+            1
+        );
+        refused(&mut stranger, &created, &ledger.schema, 403).await;
+        // Two members join through two transactions of one block.
+        let full = ledger.apply_all(vec![
+            (
+                &BOB_KEYPAIR,
+                vec![join(&call, &BOB_KEYPAIR), install(&bob_id)],
+            ),
+            (
+                &CARPENTER_KEYPAIR,
+                vec![join(&call, &CARPENTER_KEYPAIR), install(&guest_id)],
+            ),
         ]);
-        refused(&mut guest, &partial, &ledger.schema, 403).await;
-        refused(&mut bob, &partial, &ledger.schema, 403).await;
-        let full = ledger.apply(vec![
-            grant(account(&CARPENTER_ID), &BOB_ID),
-            grant(domain.clone(), &CARPENTER_ID),
-            grant(account(&ALICE_ID), &CARPENTER_ID),
-            grant(account(&BOB_ID), &CARPENTER_ID),
-            grant(account(&CARPENTER_ID), &CARPENTER_ID),
-        ]);
-        refused(&mut host, &partial, &ledger.schema, 503).await;
+        refused(&mut host, &created, &ledger.schema, 503).await;
         let a = host.refresh(&full, &ledger.schema).await.unwrap();
         let b = bob.refresh(&full, &ledger.schema).await.unwrap();
         let c = guest.refresh(&full, &ledger.schema).await.unwrap();
-        assert_eq!(a.signers().len(), 3);
-        let (mut sender, mut receivers) = group(a, &[(&BOB_KEYPAIR, b), (&CARPENTER_KEYPAIR, c)]);
+        assert_eq!(a.members().len(), 3);
+        assert_eq!(a.parties().count(), 3);
+        refused(&mut stranger, &full, &ledger.schema, 403).await;
+        let (mut sender, mut receivers) = group(&alice_id, a, &[(&bob_id, b), (&guest_id, c)]);
         let frame = sender.seal(a, b"before").unwrap();
         assert_eq!(receivers[0].open(b, &frame).unwrap(), b"before");
         assert_eq!(receivers[1].open(c, &frame).unwrap(), b"before");
 
-        // Access disappears, then returns with no change to membership.
-        let revoked = ledger.apply(vec![revoke(account(&ALICE_ID), &BOB_ID)]);
-        refused(&mut bob, &revoked, &ledger.schema, 403).await;
-        let restored = ledger.apply(vec![grant(account(&ALICE_ID), &BOB_ID)]);
-        let a = host.refresh(&restored, &ledger.schema).await.unwrap();
-        let b = bob.refresh(&restored, &ledger.schema).await.unwrap();
-        let c = guest.refresh(&restored, &ledger.schema).await.unwrap();
-        let frame = sender.seal(a, b"after grant").unwrap();
-        assert_eq!(receivers[1].open(c, &frame).unwrap(), b"after grant");
-        assert_eq!(receivers[0].open(b, &frame), Err(KaigiMediaError::Rekey));
+        // Unrelated blocks do not disturb a call.
+        let header = CanReadStateRow {
+            table: "world.kaigi_calls".into(),
+            key_hex: hex::encode(call.encode()),
+        };
+        let later = ledger.apply(
+            &ALICE_KEYPAIR,
+            vec![Grant::account_permission(header.clone(), BOB_ID.clone()).into()],
+        );
+        let a = host.refresh(&later, &ledger.schema).await.unwrap();
+        let c = guest.refresh(&later, &ledger.schema).await.unwrap();
+        let frame = sender.seal(a, b"later block").unwrap();
+        assert_eq!(receivers[1].open(c, &frame).unwrap(), b"later block");
+        ledger.apply(
+            &ALICE_KEYPAIR,
+            vec![Revoke::account_permission(header, BOB_ID.clone()).into()],
+        );
 
-        // Eviction and permission revocation are separate operations.
-        let evicted = ledger.apply(vec![
-            LeaveKaigi {
-                call_id: call.clone(),
-                participant: CARPENTER_ID.clone(),
-                commitment: None,
-                nullifier: None,
-                roster_root: None,
-                proof: None,
-            }
-            .into(),
-            revoke(account(&CARPENTER_ID), &BOB_ID),
-            revoke(domain, &CARPENTER_ID),
-            revoke(account(&ALICE_ID), &CARPENTER_ID),
-            revoke(account(&BOB_ID), &CARPENTER_ID),
-            revoke(account(&CARPENTER_ID), &CARPENTER_ID),
-        ]);
+        // The eviction alone ends the guest's access.
+        let evicted = ledger.apply(&ALICE_KEYPAIR, vec![leave(&call, &CARPENTER_KEYPAIR)]);
         let a = host.refresh(&evicted, &ledger.schema).await.unwrap();
         let b = bob.refresh(&evicted, &ledger.schema).await.unwrap();
-        assert_eq!(a.signers().len(), 2);
-        assert!(b.signers().all(|id| id != &*CARPENTER_ID));
+        assert_eq!(a.members().len(), 2);
+        assert!(b.members().all(|owner| owner != &*CARPENTER_ID));
         assert!(matches!(
-            KaigiMediaOffer::start(a, &ALICE_KEYPAIR, CARPENTER_KEYPAIR.public_key()),
+            KaigiMediaOffer::start(a, &alice_id, &CARPENTER_ID),
             Err(KaigiMediaError::Membership)
         ));
         assert_eq!(sender.seal(a, b"old"), Err(KaigiMediaError::Rekey));
-        let (mut fresh, mut active) = group(a, &[(&BOB_KEYPAIR, b)]);
+        let (mut fresh, mut active) = group(&alice_id, a, &[(&bob_id, b)]);
         let after = fresh.seal(a, b"after eviction").unwrap();
         assert_eq!(active[0].open(b, &after).unwrap(), b"after eviction");
         // Even a listener retaining the old view cannot open the new stream.
@@ -345,8 +421,164 @@ mod kaigi_membership_http {
         );
         refused(&mut guest, &evicted, &ledger.schema, 403).await;
 
-        stop.send(()).unwrap();
-        server.await.unwrap();
-        fixture.shutdown().await;
+        // The host can change its mind. The guest then needs a new handshake.
+        ledger.apply(&ALICE_KEYPAIR, vec![join(&call, &CARPENTER_KEYPAIR)]);
+        let returned = ledger.apply(
+            &CARPENTER_KEYPAIR,
+            vec![join(&call, &CARPENTER_KEYPAIR), install(&guest_id)],
+        );
+        let a = host.refresh(&returned, &ledger.schema).await.unwrap();
+        let c = guest.refresh(&returned, &ledger.schema).await.unwrap();
+        assert_eq!(a.members().len(), 3);
+        assert_eq!(
+            fresh.unlinked(a, Duration::MAX).unwrap(),
+            [CARPENTER_ID.clone()]
+        );
+        assert_eq!(receivers[1].open(c, &after), Err(KaigiMediaError::Rekey));
+        server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_auditor_reads_by_grant_and_never_joins_the_media() {
+        let call = call_id();
+        let mut ledger = Ledger::new(&call);
+        let server = Server::start(&ledger).await;
+        let auditor = outsider();
+        let mut audit = reader(server.address, ledger.chain.network_id(), &call, &auditor);
+        let host = KaigiMediaIdentity::generate(ALICE_ID.clone()).unwrap();
+        let bob = KaigiMediaIdentity::generate(BOB_ID.clone()).unwrap();
+        ledger.apply(
+            &ALICE_KEYPAIR,
+            vec![
+                create(&call),
+                host.install(call.clone()).into(),
+                join(&call, &BOB_KEYPAIR),
+            ],
+        );
+        let joined = ledger.apply(
+            &BOB_KEYPAIR,
+            vec![join(&call, &BOB_KEYPAIR), bob.install(call.clone()).into()],
+        );
+        refused(&mut audit, &joined, &ledger.schema, 403).await;
+        let header = CanReadStateRow {
+            table: "world.kaigi_calls".into(),
+            key_hex: hex::encode(call.encode()),
+        };
+        let page = CanReadStateRow {
+            table: "world.kaigi_roster_pages".into(),
+            key_hex: hex::encode(
+                KaigiRosterPageKeyV1 {
+                    call: call.clone(),
+                    page: 0,
+                }
+                .encode(),
+            ),
+        };
+        let grant = |row: &CanReadStateRow| -> InstructionBox {
+            Grant::account_permission(row.clone(), id(&auditor)).into()
+        };
+        let revoke = |row: &CanReadStateRow| -> InstructionBox {
+            Revoke::account_permission(row.clone(), id(&auditor)).into()
+        };
+        // The header alone is not a roster.
+        let partial = ledger.apply(&ALICE_KEYPAIR, vec![grant(&header)]);
+        refused(&mut audit, &partial, &ledger.schema, 403).await;
+        let full = ledger.apply(&ALICE_KEYPAIR, vec![grant(&page)]);
+        let view = audit.refresh(&full, &ledger.schema).await.unwrap();
+        assert_eq!(view.members().len(), 2);
+        let identity = KaigiMediaIdentity::generate(id(&auditor)).unwrap();
+        assert!(matches!(
+            KaigiMediaOffer::start(view, &identity, &ALICE_ID),
+            Err(KaigiMediaError::Membership)
+        ));
+        // Access disappears, then returns with no change to membership.
+        let revoked = ledger.apply(&ALICE_KEYPAIR, vec![revoke(&page)]);
+        refused(&mut audit, &revoked, &ledger.schema, 403).await;
+        let restored = ledger.apply(&ALICE_KEYPAIR, vec![grant(&page)]);
+        assert_eq!(
+            audit
+                .refresh(&restored, &ledger.schema)
+                .await
+                .unwrap()
+                .members()
+                .len(),
+            2
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rooms_follow_certified_rosters_until_the_call_ends() {
+        fn carry(
+            from: (&mut KaigiRoom, u32),
+            to: &mut KaigiRoom,
+            view: KaigiMediaView<'_>,
+        ) -> Vec<Vec<u8>> {
+            let mut heard = Vec::new();
+            while let Some(message) = from.0.next_outgoing() {
+                if let Ok(Some(frame)) = to.receive(view, from.1, &message.payload) {
+                    heard.push(frame.media);
+                }
+            }
+            heard
+        }
+        let call = call_id();
+        let mut ledger = Ledger::new(&call);
+        let server = Server::start(&ledger).await;
+        let network = ledger.chain.network_id();
+        let mut host = reader(server.address, network, &call, &ALICE_KEYPAIR);
+        let mut bob = reader(server.address, network, &call, &BOB_KEYPAIR);
+        let alice_id = KaigiMediaIdentity::generate(ALICE_ID.clone()).unwrap();
+        let bob_id = KaigiMediaIdentity::generate(BOB_ID.clone()).unwrap();
+        ledger.apply(
+            &ALICE_KEYPAIR,
+            vec![
+                create(&call),
+                alice_id.install(call.clone()).into(),
+                join(&call, &BOB_KEYPAIR),
+            ],
+        );
+        let block = ledger.apply(
+            &BOB_KEYPAIR,
+            vec![
+                join(&call, &BOB_KEYPAIR),
+                bob_id.install(call.clone()).into(),
+            ],
+        );
+        let a = host.refresh(&block, &ledger.schema).await.unwrap();
+        let b = bob.refresh(&block, &ledger.schema).await.unwrap();
+        let (mut speaker, mut listener) = (KaigiRoom::new(alice_id), KaigiRoom::new(bob_id));
+        speaker.joined(a, 1, &[2]).unwrap();
+        listener.joined(b, 2, &[1]).unwrap();
+        speaker.start_speaking(a).unwrap();
+        for _ in 0..4 {
+            carry((&mut speaker, 1), &mut listener, b);
+            carry((&mut listener, 2), &mut speaker, a);
+        }
+        speaker.speak(a, b"over real proofs").unwrap();
+        assert_eq!(
+            carry((&mut speaker, 1), &mut listener, b),
+            [b"over real proofs"]
+        );
+        let ended = ledger.apply(
+            &ALICE_KEYPAIR,
+            vec![
+                EndKaigi {
+                    call_id: call.clone(),
+                    ended_at_ms: None,
+                    commitment: None,
+                    nullifier: None,
+                    roster_root: None,
+                    proof: None,
+                }
+                .into(),
+            ],
+        );
+        assert!(matches!(
+            host.refresh(&ended, &ledger.schema).await,
+            Err(CertifiedRosterError::Media(KaigiMediaError::Inactive))
+        ));
+        assert!(host.view().is_err());
+        server.stop().await;
     }
 }

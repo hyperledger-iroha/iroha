@@ -55,7 +55,7 @@ const MAX_DATAGRAM_INBOX_ENTRIES: usize = 256;
 const DATAGRAM_NEGOTIATING: usize = usize::MAX;
 const DATAGRAM_PROTOCOL_ERROR_CODE: u32 = 0x4e53_4301;
 const MEDIA_PROTOCOL_ERROR_CODE: u32 = 0x4e53_4302;
-const QUIC_DEPENDENCY_BLOCK_REASON: &str = "streaming QUIC is unavailable pending transport requalification of locked quinn-proto 0.11.18; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
+const QUIC_DEPENDENCY_BLOCK_REASON: &str = "streaming QUIC is unavailable pending transport requalification of locked quinn-proto; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
 const SETUP_PENDING: u8 = 0;
 const SETUP_COMPLETE: u8 = 1;
 const SETUP_TIMED_OUT: u8 = 2;
@@ -697,7 +697,7 @@ impl StreamingConnection {
         // Drain Quinn continuously before the control stream is authenticated.
         // The bounded application inbox counts entries as well as bytes and
         // closes the connection on the first empty DATAGRAM.
-        // Locked quinn-proto 0.11.18 independently charges fixed per-entry
+        // Locked quinn-proto independently charges fixed per-entry
         // overhead before this pump polls. TODO: Complete whole-transport
         // qualification before enabling the shipping endpoint constructors.
         let datagram_task = spawn_datagram_pump(
@@ -1946,7 +1946,7 @@ mod tests {
             let Error::TransportConfig(reason) = error else {
                 panic!("unexpected error: {error:?}");
             };
-            assert!(reason.contains("quinn-proto 0.11.18"));
+            assert!(reason.contains("locked quinn-proto;"));
             assert!(reason.contains("transport requalification"));
             assert!(reason.contains("requalification"));
         }

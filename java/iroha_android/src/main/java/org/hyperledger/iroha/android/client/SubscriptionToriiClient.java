@@ -20,19 +20,15 @@ import org.hyperledger.iroha.android.subscriptions.SubscriptionActionResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionJsonParser;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionListParams;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionListResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanListParams;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanListResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionToriiException;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionUsageRequest;
+import org.hyperledger.iroha.sdk.subscriptions.SubscriptionRecord;
 
 /** Lightweight HTTP client for Torii subscription endpoints (`/v1/subscriptions/*`). */
 public final class SubscriptionToriiClient {
 
-  private static final String PLANS_PATH = "/v1/subscriptions/plans";
   private static final String SUBSCRIPTIONS_PATH = "/v1/subscriptions";
 
   private final HttpTransportExecutor executor;
@@ -53,28 +49,9 @@ public final class SubscriptionToriiClient {
     return new Builder();
   }
 
-  public CompletableFuture<SubscriptionPlanListResponse> listSubscriptionPlans(
-      final SubscriptionPlanListParams params) {
-    final TransportRequest request =
-        buildGetRequest(
-            PLANS_PATH, params == null ? Collections.emptyMap() : params.toQueryParameters());
-    notifyRequest(request);
-    return executeHttpRequest(request, SubscriptionJsonParser::parsePlanList);
-  }
-
   public CompletableFuture<SubscriptionPlanCreateResponse> createSubscriptionPlan(
       final SubscriptionPlanCreateRequest request) {
     return unsupportedServerSideSigning("/v1/subscriptions/plans");
-  }
-
-  public CompletableFuture<SubscriptionListResponse> listSubscriptions(
-      final SubscriptionListParams params) {
-    final TransportRequest request =
-        buildGetRequest(
-            SUBSCRIPTIONS_PATH,
-            params == null ? Collections.emptyMap() : params.toQueryParameters());
-    notifyRequest(request);
-    return executeHttpRequest(request, SubscriptionJsonParser::parseSubscriptionList);
   }
 
   public CompletableFuture<SubscriptionCreateResponse> createSubscription(
@@ -85,7 +62,7 @@ public final class SubscriptionToriiClient {
   /**
    * Fetch a single subscription by id. Returns {@code null} when the subscription does not exist.
    */
-  public CompletableFuture<SubscriptionListResponse.SubscriptionRecord> getSubscription(
+  public CompletableFuture<SubscriptionRecord> getSubscription(
       final String subscriptionId) {
     final String normalizedId = requireNonBlank(subscriptionId, "subscription_id");
     final String encodedId = urlEncode(normalizedId);

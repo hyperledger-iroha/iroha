@@ -243,6 +243,7 @@ def test_actual_availability_boundaries_have_separate_strict_kill_tests():
         "MS20c": "signed_inconsistent_codeword_and_payload_commitments_are_rejected",
         "MS20d": "signed_inconsistent_codeword_and_payload_commitments_are_rejected",
         "MS20e": "stored_body_restoration_checks_actual_codeword_without_resigning_or_copying_payload",
+        "MS20f": "availability::artifact::tests::rebuilt_body_shares_the_funded_configuration_of_its_request",
         "MS35": "det_s35_relay_tamper_no_evidence",
     }
     for mutation, test in expected.items():
@@ -739,6 +740,10 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (1020, "sumeragi/lanes/step.rs"),
     (1011, "sumeragi/lanes/step.rs"),
     (1012, "sumeragi/lanes/global.rs"),
+    (1065, "sumeragi/lanes/global.rs"),
+    (1066, "sumeragi/lanes/runner.rs"),
+    (1067, "sumeragi/lanes/global.rs"),
+    (1068, "sumeragi/driver/payload_worker.rs"),
     (890, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -842,6 +847,15 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC1019": {"queue/pending_order.rs"},
         "HC1020": {"sumeragi/lanes/step.rs"},
         "HC1041": {"sumeragi/penalties/funded_actions.rs"},
+        "HC1046": {"sumeragi/penalties.rs"},
+        "HC1047": {"sumeragi/penalties/funded_actions.rs"},
+        "HC1048": {"sumeragi/runtime_availability.rs"},
+        "HC1049": {"sumeragi/runtime_availability.rs"},
+        "HC1061": {"sumeragi/amx/native.rs"},
+        "HC1062": {"smartcontracts/isi/asset.rs"},
+        "HC1064": {"sumeragi/amx/native/retained.rs"},
+        "HC1063": {"smartcontracts/isi/asset.rs"},
+        "HC1060": {"smartcontracts/isi/sccp/reconciliation.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -1195,6 +1209,7 @@ def test_core_registry_refusal_gate_requires_native_fee_host_and_parliament_cont
         'validation_fee::tests::registry_refusal_tests::signed_fee_runtime_read_does_not_turn_scope_refusal_into_a_nonmatching_origin',
         'validation_fee::tests::registry_refusal_tests::original_retained_fee_registry_does_not_publish_local_decode_refusal_as_malformed',
         'smartcontracts::isi::world::isi::tests::signed_payout_scope_refusal_cannot_publish_a_parliament_terminal_outcome',
+        'executor::permission_payload_deferral_tests::payload_constraints_defer_a_local_refusal',
     )
     assert not rule.scenarios
     assert gate.has_switch("HC30", core=True)
@@ -1604,6 +1619,21 @@ def test_replay_configuration_has_a_distinct_original_source_kill_control():
     assert not gate.has_switch("HC94")
 
 
+def test_native_amx_owner_mutation_requires_successful_unauthorized_execution():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC879"]
+    name, = rule.tests
+    expected, = rule.causes
+    message = "a permissive executor cannot stand in for the debit owner"
+    panic = {
+        "thread": name,
+        "source": "crates/iroha_core/src/executor/root_scope/tests/amx_approvals.rs",
+        "message": message + ": Ok(())",
+    }
+    assert gate.expected_test_failure(name, expected, [panic])
+    for detail in ("", ": Err(NotPermitted)"):
+        assert not gate.expected_test_failure(name, expected, [dict(panic, message=message + detail)])
+
+
 def test_native_amx_binding_has_a_distinct_original_paid_restart_kill_control():
     rules = gate.index_mutations(gate.CORE_MUTATIONS)
     rule = rules["HC95"]
@@ -1683,17 +1713,23 @@ def test_current_network_xor_claim_control_owns_actual_public_fee_claim_and_orig
         assert all("signed_xor_claim" not in name for name in current.tests)
 
 
-def test_penalty_demand_mutation_identifies_the_original_registration_control():
-    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1041"]
-    name = "penalty_demand_excludes_unrelated_registrations_of_the_same_peer"
+@pytest.mark.parametrize(("identifier", "name", "marker"), [
+    ("HC1041", "penalty_demand_excludes_unrelated_registrations_of_the_same_peer",
+     "HC1041 unrelated registrations must not consume slash capacity"),
+    ("HC1046", "root_liability_includes_activation_and_excludes_the_deactivation_height",
+     "HC1046 root liability must use the half-open original tenure"),
+    ("HC1047", "lane_liability_excludes_a_later_registration_of_the_peer_on_the_same_owner_lane",
+     "HC1047 a later activation on the owner lane must not consume slash capacity"),
+])
+def test_penalty_demand_mutation_identifies_the_original_registration_control(identifier, name, marker):
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)[identifier]
     assert rule.tests == ("sumeragi::penalties::tests::" + name,)
     path = "crates/iroha_core/src/sumeragi/penalties.rs"
-    marker = "HC1041 unrelated registrations must not consume slash capacity"
     assert rule.causes == (gate.ExpectedFailure(marker, path),)
     body = (ROOT / path).read_text().split("fn " + name + "()", 1)[1].split("#[test]", 1)[0]
     assert marker in body
     rows = (ROOT / "specs/sumeragi.md").read_text().splitlines()
-    assert sum(row.startswith("| HC1041 |") and rule.tests[0] in row for row in rows) == 1
+    assert sum(row.startswith(f"| {identifier} |") and rule.tests[0] in row for row in rows) == 1
 
 
 def test_inline_beacon_sender_is_bound_to_the_original_epoch_seat():
@@ -2427,6 +2463,7 @@ def test_nightly_core_mutations_keep_dependency_instrumentation_and_full_invento
 
 SUMERAGI_CI_JOBS = (
     ("nightly_sumeragi.yml", "simulator"),
+    ("nightly_sumeragi.yml", "native_amx_network"),
     ("nightly_sumeragi.yml", "mutation_gate"),
     ("nightly_sumeragi.yml", "core_mutation_gate"),
     ("nightly_sumeragi.yml", "daemon_mutation_gate"),
@@ -2895,6 +2932,131 @@ def test_main_report_preserves_strict_and_error_semantics_of_grouped_scenarios(
     assert report['summary']['error'] == ([mu.id] if verdict == 'error' else [])
 
 
+def grouped_gate_run(monkeypatch, tmp_path, mutations, terminals, *options):
+    """Run main() over mocked steps; terminals maps (mutation id or None, selectors) to a Step.
+
+    Unlisted steps pass. These doubles exercise accounting and are not native evidence.
+    """
+    monkeypatch.setattr(gate, "MUTATIONS", mutations)
+    monkeypatch.setattr(gate, "has_switch", lambda *args, **kwargs: True)
+    monkeypatch.setattr(gate, "build", lambda *args: gate.Step(status="pass"))
+    def run_step(args, target, mutation, filters, seeds, timeout, log, artifact=None):
+        return terminals.get((mutation, tuple(filters)),
+                             gate.Step(status="pass", selected=list(filters), ran=list(filters)))
+    monkeypatch.setattr(gate, "run_step", run_step)
+    monkeypatch.setattr(sys, "argv", ["gate", "--strict", "--target-dir", str(tmp_path), *options])
+    code = gate.main()
+    report = json.loads((tmp_path / "report.json").read_text())
+    return code, report["summary"], {row["id"]: row for row in report["mutations"]}
+
+
+def failed_step(failed, ran, **options):
+    return gate.Step(status="fail", failed=list(failed), ran=list(ran), selected=list(ran), **options)
+
+
+BOTH = ("tests::a", "tests::b")
+
+
+@pytest.mark.parametrize("jobs", ["1", "4"])
+@pytest.mark.parametrize("unmutated,mutated,verdict,broken", [
+    # The only named control that fails with the mutation also fails without it.
+    (failed_step(["tests::a"], BOTH), ["tests::a"], "not_proven", ["tests::a"]),
+    (failed_step(BOTH, BOTH), BOTH, "not_proven", list(BOTH)),
+    # The other named control passes unmutated and fails with the mutation.
+    (failed_step(["tests::a"], BOTH), BOTH, "killed_by_test", ["tests::a"]),
+    (failed_step(["tests::a"], BOTH), ["tests::b"], "killed_by_test", []),
+    # A baseline step without complete results shows no control passing.
+    (gate.Step(status="timeout", ran=["tests::a"]), BOTH, "not_proven", list(BOTH)),
+    (gate.Step(status="missing-test", ran=["tests::a"]), BOTH, "not_proven", list(BOTH)),
+    (gate.Step(status="execution-error"), BOTH, "not_proven", list(BOTH)),
+])
+def test_only_controls_that_pass_unmutated_can_kill(
+    monkeypatch, tmp_path, jobs, unmutated, mutated, verdict, broken
+):
+    table = [gate.m("SYNTHETIC_A", "broken control fixture", BOTH),
+             gate.m("SYNTHETIC_B", "sound control fixture", ["tests::c"])]
+    code, summary, rows = grouped_gate_run(monkeypatch, tmp_path, table, {
+        (None, BOTH): unmutated,
+        ("SYNTHETIC_A", BOTH): failed_step(mutated, BOTH),
+        ("SYNTHETIC_B", ("tests::c",)): failed_step(["tests::c"], ["tests::c"]),
+    }, "--jobs", jobs)
+    assert code == 1 and summary["baseline"] == "fail"
+    row = rows["SYNTHETIC_A"]
+    assert row["verdict"] == verdict and row["not_passing_unmutated"] == broken
+    assert summary["not_proven"] == (["SYNTHETIC_A"] if verdict == "not_proven" else [])
+    if verdict == "not_proven":
+        assert row["execution_verdict"] == "killed_by_test"
+        assert all(name in row["reason"] for name in broken)
+    # A broken control of one row leaves the proven rows of other controls alone.
+    assert rows["SYNTHETIC_B"]["verdict"] == "killed_by_test"
+    assert summary["killed_by_test"] == [mid for mid in rows if rows[mid]["verdict"] == "killed_by_test"]
+
+
+def test_leaf_selector_kill_requires_the_same_full_test_to_pass_unmutated(monkeypatch, tmp_path):
+    ran = ("one::named", "two::named")
+    table = [gate.m("SYNTHETIC_A", "leaf fixture", ["named"])]
+    _, summary, rows = grouped_gate_run(monkeypatch, tmp_path, table, {
+        (None, ("named",)): failed_step(["one::named"], ran),
+        ("SYNTHETIC_A", ("named",)): failed_step(["one::named"], ran),
+    })
+    assert summary["not_proven"] == ["SYNTHETIC_A"] and summary["killed_by_test"] == []
+    assert rows["SYNTHETIC_A"]["not_passing_unmutated"] == ["one::named"]
+
+
+@pytest.mark.parametrize("broken", [("tests::a",), ()])
+def test_causal_kill_requires_every_declared_control_to_pass_unmutated(monkeypatch, tmp_path, broken):
+    causes = tuple(gate.ExpectedFailure(f"cause of {name}", "crates/fixture.rs") for name in BOTH)
+    table = [gate.m("SYNTHETIC_A", "causal fixture", BOTH, causes=causes),
+             gate.m("SYNTHETIC_B", "unrelated baseline failure", ["tests::c"])]
+    panics = {name: [{"thread": name, "source": cause.source, "message": cause.cause}]
+              for name, cause in zip(BOTH, causes)}
+    terminals = {(None, ("tests::c",)): failed_step(["tests::c"], ["tests::c"]),
+                 ("SYNTHETIC_A", BOTH): failed_step(BOTH, BOTH, panics=panics, panic_owners_valid=True)}
+    if broken:
+        terminals[None, BOTH] = failed_step(broken, BOTH)
+    code, summary, rows = grouped_gate_run(monkeypatch, tmp_path, table, terminals)
+    assert code == 1 and all(rows["SYNTHETIC_A"]["named"]["causal_failures"].values())
+    assert rows["SYNTHETIC_A"]["verdict"] == ("not_proven" if broken else "killed_by_test")
+    assert summary["not_proven"] == (["SYNTHETIC_A"] if broken else [])
+
+
+@pytest.mark.parametrize("scenario_passes", [False, True])
+def test_scenario_kill_requires_that_scenario_to_pass_unmutated(monkeypatch, tmp_path, scenario_passes):
+    first, second = list(gate.SCENARIOS)[:2]
+    broken, sound = (gate.SCENARIOS[first],), (gate.SCENARIOS[second],)
+    table = [gate.m("SYNTHETIC_A", "scenario fixture", ["tests::a"], [first, second])]
+    terminals = {(None, broken): failed_step(broken, broken),
+                 ("SYNTHETIC_A", broken): failed_step(broken, broken)}
+    if scenario_passes:
+        terminals["SYNTHETIC_A", sound] = failed_step(sound, sound)
+    code, summary, rows = grouped_gate_run(monkeypatch, tmp_path, table, terminals)
+    verdict = "killed_by_scenario_only" if scenario_passes else "not_proven"
+    assert code == 1 and rows["SYNTHETIC_A"]["verdict"] == verdict
+    assert rows["SYNTHETIC_A"]["not_passing_unmutated"] == list(broken)
+    assert summary[verdict] == ["SYNTHETIC_A"]
+
+
+def test_progress_never_calls_an_unchecked_or_withdrawn_kill_final(monkeypatch, tmp_path, capsys):
+    table = [gate.m("SYNTHETIC_A", "progress fixture", ["tests::a"])]
+    broken = failed_step(["tests::a"], ["tests::a"])
+    grouped_gate_run(monkeypatch, tmp_path, table, {
+        (None, ("tests::a",)): broken, ("SYNTHETIC_A", ("tests::a",)): broken})
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("[2/2] SYNTHETIC_A: killed_by_test (pending the baseline)") for line in lines)
+    assert "SYNTHETIC_A: not_proven no passing unmutated result for tests::a" in lines
+
+
+def test_skipped_baseline_stays_a_diagnostic_without_withdrawing_kills(monkeypatch, tmp_path):
+    monkeypatch.setattr(gate, "MUTATIONS", [gate.m("SYNTHETIC_A", "diagnostic fixture", ["tests::a"])])
+    monkeypatch.setattr(gate, "evaluate", lambda args, target, mu: {"id": mu.id, "verdict": "killed_by_test"})
+    monkeypatch.setattr(sys, "argv", ["gate", "--skip-baseline", "--target-dir", str(tmp_path)])
+    assert gate.main() == 0
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["summary"]["baseline"] == "skipped"
+    assert report["summary"]["killed_by_test"] == ["SYNTHETIC_A"]
+    assert "not_passing_unmutated" not in report["mutations"][0]
+
+
 @pytest.mark.parametrize('held_name,skip_baseline,refused', [
     ('baseline.build.runtime.json', False, True),
     ('baseline.build.log', True, False),
@@ -3129,7 +3291,10 @@ def test_worker_exception_retains_original_item_and_complete_failed_report(
                               }}
     assert report["summary"]["baseline"] == ("error" if failed_item == "baseline" else "pass")
     assert report["summary"]["error"] == ([] if failed_item == "baseline" else [failed_id])
-    assert report["summary"]["killed_by_test"] == [mu.id for mu in table if mu.id != failed_id]
+    unfailed = [mu.id for mu in table if mu.id != failed_id]
+    # Without any baseline result no control is known to pass unmutated.
+    assert report["summary"]["killed_by_test"] == ([] if failed_item == "baseline" else unfailed)
+    assert report["summary"]["not_proven"] == (unfailed if failed_item == "baseline" else [])
     assert report["summary"]["survived"] == report["summary"]["killed_by_scenario_only"] == []
     assert "[4/4]" in capsys.readouterr().out
 
@@ -3181,7 +3346,8 @@ def test_missing_required_baseline_cannot_be_relabelled_as_skipped(monkeypatch, 
     report = gate.json.loads((tmp_path / "report.json").read_text())
     assert report["baseline"] is None
     assert report["summary"]["baseline"] == "error"
-    assert report["summary"]["killed_by_test"] == [table[0].id]
+    assert report["summary"]["killed_by_test"] == []
+    assert report["summary"]["not_proven"] == [table[0].id]
 
 
 @pytest.mark.parametrize("workflow_name,step_name,expected_argv,explicit_count", (
@@ -6782,7 +6948,13 @@ def test_kaigi_relay_refusals_use_the_same_owned_hc32_classifier():
     assert 'try_into_any_norito' not in manifest
     assert 'registration.relay_id != hop.relay_id' in manifest
     assert 'registration.bandwidth_class == 0' in manifest
-    assert 'registration.hpke_public_key != hop.hpke_public_key' in manifest
+    # Metadata records hold a relay's whole HPKE key, typed calls its hash. One check serves both.
+    assert 'ensure_route_relays_registered(state_transaction, &RouteRelays::from(manifest))' in manifest
+    assert manifest.count('if !hop.key.names(&registration.hpke_public_key) {') == 1
+    assert 'key: RouteRelayKey::Complete(&hop.hpke_public_key),' in manifest
+    assert 'key: RouteRelayKey::Hashed(&hop.hpke_key),' in manifest
+    assert 'Self::Complete(key) => *key == registered,' in manifest
+    assert 'Self::Hashed(hash) => **hash == Hash::new(registered),' in manifest
     assert gate.has_switch('HC32', core=True)
     for selector in required:
         owner = ('crates/iroha_core/src/state/deserialize_world_kaigi_relay_deferral_tests.rs'
@@ -6911,7 +7083,10 @@ def test_live_manifest_dependency_refusal_uses_original_world_bridge_and_hc32():
     assert source.count('validate_indexed_kaigi_dependency(') == 1
     assert '.attempt_error_to_instruction_error(error)' in source and 'state_transaction' in source and '.world' in source
     assert 'sumeragi_core_mutation' not in source
-    assert 'manifest.hops.iter().any(|hop| &hop.relay_id == relay_id)' in source
+    assert 'route.expiry_ms > now_ms && route.hops.iter().any(|hop| hop.relay_id == relay_id)' in source
+    # The guard reads the live route of a metadata record and of a typed call.
+    assert 'record.relay_manifest.as_ref().map(RouteRelays::from)' in source
+    assert 'call.relay_route.as_ref().map(RouteRelays::from)' in source
     tests = (owner.parent / 'relay_typed_deferral_tests.rs').read_text()
     assert tests.count('fn live_manifest_dependency_refusal_preserves_original_route_and_retry(') == 1
     assert 'RegisterKaigiRelay { relay: rotated' in tests
@@ -12329,7 +12504,16 @@ def test_lane_shutdown_mutations_keep_independent_original_owners(identifier, ow
         assert body.index(guard) < body.index("self.request_shutdown();")
         assert "!thread.is_finished()" in body and "joiner.handoff" in body
     elif identifier == "HC394":
-        assert re.search(r'if cfg!\(all\(test, sumeragi_core_mutation = "HC394"\)\)\s*\{\s*self\s*\.\s*running\s*\.\s*lock\(\)\s*\.\s*contains_key\(&key\)\s*\}\s*else\s*\{\s*self\s*\.\s*running\s*\.\s*lock\(\)\s*\.\s*keys\(\)\s*\.\s*any\(\|\(lane, _\)\| \*lane == record\.lane\)\s*\}', code)
+        # The exact incarnation always keeps its running owner. Only the same-lane check is switched.
+        body = code[code.index("fn reconcile(self: &Arc<Self>)"):]
+        exact = re.search(r"if let Some\(lane\) = running\.get_mut\(&key\)\s*\{", body)
+        same_lane = re.search(r'if !cfg!\(all\(test, sumeragi_core_mutation = "HC394"\)\)\s*&&\s*running\s*\.\s*keys\(\)\s*\.\s*any\(\|\(lane, _\)\| \*lane == record\.lane\)\s*\{\s*continue;\s*\}', body)
+        assert exact and same_lane and exact.start() < same_lane.start()
+        assert re.search(r"continue;\s*\}\s*$", body[exact.end():same_lane.start()])
+        # Both checks read the one guard taken directly before the exact-incarnation check.
+        assert len(re.findall(r"let mut running = self\.running\.lock\(\);\s*if let Some\(lane\) = running\.get_mut\(&key\)\s*\{", code)) == 1
+        assert code.count("PendingLane::new(self, key)") == 1
+        assert same_lane.end() < body.index("PendingLane::new(self, key)")
     controls = (ROOT / source).read_text()
     body = named_rust_function(controls, control.rsplit("::", 1)[-1])
     assert body.index("lifecycle.join()") < body.index("joined.unwrap();") < body.index(json.dumps(cause))

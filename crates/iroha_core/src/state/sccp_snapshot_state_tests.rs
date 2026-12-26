@@ -586,7 +586,7 @@ fn installed_risk_tables_restore_with_the_original_pending_claim() {
         revision.activation = SccpRouteActivationV1::InboundOnly;
         revision.ever_activated = true;
         revision.liability = 3;
-        route.escrow = iroha_data_model::sccp::escrow::sccp_xor_route_escrow_account_id_v1(
+        route.escrow = iroha_data_model::sccp::escrow::sccp_network_escrow_account_id_v1(
             &DEFAULT_TEST_NETWORK_ID,
             network,
         )
@@ -932,7 +932,6 @@ fn restore_replays_actual_discharges_without_refreshing_idle_buckets() {
             Some("missing"),
             Some("identity"),
             Some("fee"),
-            Some("height"),
             Some("source"),
         ] {
             let mut world = World::default();
@@ -947,13 +946,7 @@ fn restore_replays_actual_discharges_without_refreshing_idle_buckets() {
                 block.sccp_release_at.insert(hex::encode(id), DAY_MS);
             }
             block.sccp_routes.insert(network, sample_route(network));
-            block.sccp_risk.insert(
-                key,
-                SccpRiskV1 {
-                    latest_verified_height: u64::from(corrupt == Some("height")),
-                    ..old
-                },
-            );
+            block.sccp_risk.insert(key, old);
             block.commit();
             let mut block = world.block();
             let mut first = block.sccp_inbound_messages.get(&[1; 32]).unwrap().clone();
@@ -1316,6 +1309,7 @@ fn sccp_snapshot_preserves_permanent_obligations_across_undo() {
         "rewrite quarantine",
         "activation history",
         "drain",
+        "frozen pause",
         "unwind drain",
         "frozen live",
         "two live",
@@ -1330,6 +1324,10 @@ fn sccp_snapshot_preserves_permanent_obligations_across_undo() {
             }
             "remove live" | "activation history" | "drain" | "frozen live" | "two live" => {
                 prior.activation = SccpRouteActivationV1::Bidirectional;
+                prior.ever_activated = true;
+            }
+            "frozen pause" => {
+                prior.activation = SccpRouteActivationV1::Paused;
                 prior.ever_activated = true;
             }
             "unwind drain" => {
@@ -1360,7 +1358,7 @@ fn sccp_snapshot_preserves_permanent_obligations_across_undo() {
             "activation history" => next.ever_activated = false,
             "drain" => next.activation = SccpRouteActivationV1::InboundOnly,
             "unwind drain" => next.activation = SccpRouteActivationV1::Paused,
-            "frozen live" => next.destination_frozen = true,
+            "frozen live" | "frozen pause" => next.destination_frozen = true,
             "two live" => {
                 let mut second = *next;
                 second.revision = 2;
@@ -1377,7 +1375,10 @@ fn sccp_snapshot_preserves_permanent_obligations_across_undo() {
         let original = encoded(&restored);
         let image = encoded(&world);
         let result = restore(&image, &mut restored);
-        if matches!(change, "same" | "quarantine" | "remove staged" | "drain") {
+        if matches!(
+            change,
+            "same" | "quarantine" | "remove staged" | "drain" | "frozen pause"
+        ) {
             result.unwrap();
             assert_eq!(encoded(&restored), image, "{change}");
         } else {

@@ -48,7 +48,7 @@ extension KaigiInstructionV1 {
   }
 }
 
-/// Exact marked 32-byte Iroha hash used only for a Kaigi roster root.
+/// Exact marked 32-byte Iroha hash of a Kaigi roster root or call instance.
 public struct KaigiHashV1: Equatable, Hashable, Sendable {
   public static let byteCount = 32
 
@@ -648,7 +648,7 @@ public struct ReportKaigiRelayHealthInstructionV1: KaigiInstructionV1, Equatable
   }
 }
 
-private enum KaigiInstructionNoritoV1 {
+enum KaigiInstructionNoritoV1 {
   static func optional<T>(_ value: T?, encode: (T) throws -> Data) rethrows -> Data {
     var writer = CompactNoritoWriter()
     guard let value else {

@@ -4,7 +4,7 @@ const ID = /^[0-9a-f]{64}$/u;
 const MAX_U64 = 18446744073709551615n;
 export const KAGEMUSHA_WALLET_READ_LIMITS_V1 = Object.freeze({
   load: 512,
-  loadFinality: 262_144,
+  loadFinality: 1_064_960,
   loadEpoch: 1_048_576,
   ledgerFinality: 2_113_536,
   ledgerEpoch: 1_048_576,

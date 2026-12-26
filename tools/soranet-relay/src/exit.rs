@@ -1,21 +1,15 @@
 //! Exit-stream framing and first-release routing admission.
 //!
-//! Token-bearing filesystem route publication is intentionally unavailable in
-//! the first release. The relay retains only configured stream labels and the
-//! bounded `RouteOpen` decoder so it can reject requests deterministically.
-//! There is no compiled route catalog, bearer-token cache, or WebSocket bridge
-//! that can be accidentally re-enabled by constructing internal state.
+//! A relay with configured hubs serves Kaigi routes: `runtime::kaigi` verifies the
+//! credential that follows `RouteOpen` and dials nothing but a configured hub.
+//! Norito streams have no such credential, so the relay refuses every one of them.
+//! There is no route catalog and no bearer-token cache.
 
-use crate::config::{
-    ConfigError, ExitRoutingConfig, KaigiStreamRoutingConfig, NoritoStreamRoutingConfig,
-    validate_gar_category_v1, validate_wss_endpoint_v1,
-};
+use crate::config::{ConfigError, ExitRoutingConfig, KaigiStreamRoutingConfig};
 use iroha_data_model::soranet::RelayId;
 use std::{fmt, ops::Deref, sync::Arc};
 use thiserror::Error;
 
-const DEFAULT_GAR_CATEGORY_READ_ONLY: &str = "stream.norito.read_only";
-const DEFAULT_GAR_CATEGORY_AUTH: &str = "stream.norito.authenticated";
 const DEFAULT_KAIGI_CATEGORY_PUBLIC: &str = "stream.kaigi.public";
 const DEFAULT_KAIGI_CATEGORY_AUTH: &str = "stream.kaigi.authenticated";
 const ROUTE_OPEN_FRAME_LEN: usize = 34;
@@ -80,37 +74,24 @@ impl Drop for SensitiveBytes {
 /// Static exit routing configuration derived from user config.
 #[derive(Clone, Debug)]
 pub struct ExitRouting {
-    norito_stream: Option<NoritoStreamRoute>,
     kaigi_stream: Option<KaigiStreamRoute>,
 }
 
 impl ExitRouting {
     /// Validate exit routing without constructing a token publication surface.
     pub fn from_config(cfg: &ExitRoutingConfig) -> Result<Self, ConfigError> {
-        let norito_stream = cfg
-            .norito_stream
-            .as_ref()
-            .map(NoritoStreamRoute::from_config)
-            .transpose()?;
         let kaigi_stream = cfg
             .kaigi_stream
             .as_ref()
             .map(KaigiStreamRoute::from_config)
-            .transpose()?;
-        Ok(Self {
-            norito_stream,
-            kaigi_stream,
-        })
+            .transpose()?
+            .flatten();
+        Ok(Self { kaigi_stream })
     }
 
     /// Bind the non-secret diagnostic routing labels to one relay identity.
     pub fn prepare(&self, _relay_id: RelayId) -> ExitRoutingState {
         ExitRoutingState {
-            norito_stream: self
-                .norito_stream
-                .clone()
-                .map(NoritoStreamState::new)
-                .map(Arc::new),
             kaigi_stream: self
                 .kaigi_stream
                 .clone()
@@ -123,82 +104,17 @@ impl ExitRouting {
 /// Prepared first-release exit routing state.
 #[derive(Clone)]
 pub struct ExitRoutingState {
-    norito_stream: Option<Arc<NoritoStreamState>>,
     kaigi_stream: Option<Arc<KaigiStreamState>>,
 }
 
 impl ExitRoutingState {
-    /// Return configured Norito-stream diagnostic state.
-    pub fn norito_stream(&self) -> Option<Arc<NoritoStreamState>> {
-        self.norito_stream.as_ref().map(Arc::clone)
-    }
-
-    /// Return configured Kaigi-stream diagnostic state.
+    /// Return the Kaigi-stream labels of a relay that serves hubs.
     pub fn kaigi_stream(&self) -> Option<Arc<KaigiStreamState>> {
         self.kaigi_stream.as_ref().map(Arc::clone)
     }
 }
 
-/// Validated Norito-stream labels retained for fail-closed diagnostics.
-#[derive(Clone, Debug)]
-struct NoritoStreamRoute {
-    gar_read_only: String,
-    gar_authenticated: String,
-}
-
-impl NoritoStreamRoute {
-    fn from_config(cfg: &NoritoStreamRoutingConfig) -> Result<Self, ConfigError> {
-        validate_wss_endpoint_v1("norito_stream.torii_ws_url", &cfg.torii_ws_url)?;
-        if cfg.spool_dir.is_some() {
-            return Err(ConfigError::Routing(
-                "norito_stream.spool_dir is disabled until RouteOpen proof and durable route revocation are implemented; remove any previously published token files manually"
-                    .to_owned(),
-            ));
-        }
-        let gar_read_only = cfg
-            .gar_category_read_only
-            .as_deref()
-            .unwrap_or(DEFAULT_GAR_CATEGORY_READ_ONLY)
-            .to_owned();
-        let gar_authenticated = cfg
-            .gar_category_authenticated
-            .as_deref()
-            .unwrap_or(DEFAULT_GAR_CATEGORY_AUTH)
-            .to_owned();
-        validate_gar_category_v1("norito_stream.gar_category_read_only", &gar_read_only)?;
-        validate_gar_category_v1(
-            "norito_stream.gar_category_authenticated",
-            &gar_authenticated,
-        )?;
-        Ok(Self {
-            gar_read_only,
-            gar_authenticated,
-        })
-    }
-}
-
-/// Prepared Norito-stream state without a route catalog or bearer cache.
-#[derive(Clone)]
-pub struct NoritoStreamState {
-    config: NoritoStreamRoute,
-}
-
-impl NoritoStreamState {
-    fn new(config: NoritoStreamRoute) -> Self {
-        Self { config }
-    }
-
-    /// Return the configured GAR label for diagnostics.
-    pub fn gar_category(&self, authenticated: bool) -> &str {
-        if authenticated {
-            &self.config.gar_authenticated
-        } else {
-            &self.config.gar_read_only
-        }
-    }
-}
-
-/// Validated Kaigi-stream labels retained for fail-closed diagnostics.
+/// Validated labels of the Kaigi route.
 #[derive(Clone, Debug)]
 struct KaigiStreamRoute {
     gar_public: String,
@@ -206,13 +122,11 @@ struct KaigiStreamRoute {
 }
 
 impl KaigiStreamRoute {
-    fn from_config(cfg: &KaigiStreamRoutingConfig) -> Result<Self, ConfigError> {
-        validate_wss_endpoint_v1("kaigi_stream.hub_ws_url", &cfg.hub_ws_url)?;
-        if cfg.spool_dir.is_some() {
-            return Err(ConfigError::Routing(
-                "kaigi_stream.spool_dir is disabled until RouteOpen proof and durable route revocation are implemented; remove any previously published token files manually"
-                    .to_owned(),
-            ));
+    /// A section without hubs configures no route.
+    fn from_config(cfg: &KaigiStreamRoutingConfig) -> Result<Option<Self>, ConfigError> {
+        cfg.validate()?;
+        if cfg.hubs.is_empty() {
+            return Ok(None);
         }
         let gar_public = cfg
             .gar_category_public
@@ -224,19 +138,14 @@ impl KaigiStreamRoute {
             .as_deref()
             .unwrap_or(DEFAULT_KAIGI_CATEGORY_AUTH)
             .to_owned();
-        validate_gar_category_v1("kaigi_stream.gar_category_public", &gar_public)?;
-        validate_gar_category_v1(
-            "kaigi_stream.gar_category_authenticated",
-            &gar_authenticated,
-        )?;
-        Ok(Self {
+        Ok(Some(Self {
             gar_public,
             gar_authenticated,
-        })
+        }))
     }
 }
 
-/// Prepared Kaigi-stream state without a route catalog or bearer cache.
+/// Prepared labels of a Kaigi route that serves at least one hub.
 #[derive(Clone)]
 pub struct KaigiStreamState {
     config: KaigiStreamRoute,
@@ -247,7 +156,7 @@ impl KaigiStreamState {
         Self { config }
     }
 
-    /// Return the configured GAR label for diagnostics.
+    /// Return the GAR label of an admitted (`authenticated`) or refused route.
     pub fn gar_category(&self, authenticated: bool) -> &str {
         if authenticated {
             &self.config.gar_authenticated
@@ -349,70 +258,59 @@ pub enum RouteOpenFrameError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn sample_route() -> NoritoStreamRoutingConfig {
-        NoritoStreamRoutingConfig {
-            torii_ws_url: "wss://torii.test/norito/stream".into(),
-            connect_timeout_millis: 750,
-            padding_target_millis: 45,
-            gar_category_read_only: None,
-            gar_category_authenticated: None,
-            spool_dir: None,
-            route_refresh_secs: 5,
-        }
-    }
+    use crate::config::KaigiHubConfig;
+    use iroha_crypto::{Algorithm, KeyPair};
 
     fn sample_kaigi_route() -> KaigiStreamRoutingConfig {
+        let hub = KeyPair::try_from_seed(vec![0x4A; 32], Algorithm::Ed25519).expect("hub key");
+        let (_, hub) = hub.public_key().try_to_bytes().expect("hub public key");
         KaigiStreamRoutingConfig {
-            hub_ws_url: "wss://kaigi.test/hub".into(),
-            connect_timeout_millis: 900,
-            gar_category_public: None,
-            gar_category_authenticated: None,
-            spool_dir: None,
-            route_refresh_secs: 6,
+            hubs: vec![KaigiHubConfig {
+                public_key_hex: hex::encode(hub),
+                ws_url: "wss://kaigi.test/hub".into(),
+                trust_anchor_path: None,
+            }],
+            ..KaigiStreamRoutingConfig::default()
         }
     }
 
     #[test]
     fn route_defaults_apply_without_constructing_catalogs() {
-        let norito = NoritoStreamRoute::from_config(&sample_route()).expect("Norito route config");
-        assert_eq!(norito.gar_read_only, DEFAULT_GAR_CATEGORY_READ_ONLY);
-        assert_eq!(norito.gar_authenticated, DEFAULT_GAR_CATEGORY_AUTH);
-        let kaigi =
-            KaigiStreamRoute::from_config(&sample_kaigi_route()).expect("Kaigi route config");
+        let kaigi = KaigiStreamRoute::from_config(&sample_kaigi_route())
+            .expect("Kaigi route config")
+            .expect("a hub configures the route");
         assert_eq!(kaigi.gar_public, DEFAULT_KAIGI_CATEGORY_PUBLIC);
         assert_eq!(kaigi.gar_authenticated, DEFAULT_KAIGI_CATEGORY_AUTH);
 
         let routing = ExitRouting::from_config(&ExitRoutingConfig {
-            norito_stream: Some(sample_route()),
             kaigi_stream: Some(sample_kaigi_route()),
         })
         .expect("routing config");
         let state = routing.prepare([0xAA; 32]);
-        assert!(state.norito_stream().is_some());
         assert!(state.kaigi_stream().is_some());
     }
 
     #[test]
-    fn filesystem_route_catalog_configuration_is_rejected() {
-        let mut norito = sample_route();
-        norito.spool_dir = Some(PathBuf::from("/disabled/norito"));
-        let error = ExitRouting::from_config(&ExitRoutingConfig {
-            norito_stream: Some(norito),
-            kaigi_stream: None,
-        })
-        .expect_err("Norito token catalog must remain disabled");
-        assert!(error.to_string().contains("durable route revocation"));
-
+    fn kaigi_routing_exists_only_with_valid_hubs() {
         let mut kaigi = sample_kaigi_route();
-        kaigi.spool_dir = Some(PathBuf::from("/disabled/kaigi"));
-        let error = ExitRouting::from_config(&ExitRoutingConfig {
-            norito_stream: None,
-            kaigi_stream: Some(kaigi),
-        })
-        .expect_err("Kaigi token catalog must remain disabled");
-        assert!(error.to_string().contains("durable route revocation"));
+        kaigi.gar_category_public = Some("stream.kaigi.refused".to_owned());
+        kaigi.gar_category_authenticated = Some("stream.kaigi.admitted".to_owned());
+        let routing = |kaigi: &KaigiStreamRoutingConfig| {
+            ExitRouting::from_config(&ExitRoutingConfig {
+                kaigi_stream: Some(kaigi.clone()),
+            })
+            .map(|routing| routing.prepare([0xAA; 32]).kaigi_stream())
+        };
+        let state = routing(&kaigi)
+            .expect("valid hubs")
+            .expect("a hub configures the route");
+        assert_eq!(state.gar_category(false), "stream.kaigi.refused");
+        assert_eq!(state.gar_category(true), "stream.kaigi.admitted");
+
+        kaigi.hubs[0].ws_url = "ws://kaigi.test/hub".to_owned();
+        assert!(routing(&kaigi).is_err());
+        kaigi.hubs.clear();
+        assert!(routing(&kaigi).expect("a section without hubs").is_none());
     }
 
     #[test]

@@ -61,8 +61,12 @@ impl AnchorSource for Anchor {
     fn wait_for(&self, height: u64, _: Duration) -> bool {
         height == 7
     }
-    fn tip(&self) -> (u64, HashOf<BlockHeader>) {
-        (7, self.0)
+    fn proposal_tip(
+        &self,
+        _: &SumeragiLaneRecord,
+        _: u64,
+    ) -> Result<Option<(u64, HashOf<BlockHeader>)>, PublicationError> {
+        Ok(Some((7, self.0)))
     }
 }
 struct IntrinsicComponentCheck;
@@ -106,8 +110,11 @@ impl AvailabilitySchedule for Schedule {
     fn instance(&self) -> Hash32 {
         self.0.instance()
     }
-    fn height_config(&self, _: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
-        Ok(Some(self.0.config().clone()))
+    fn height_config(
+        &self,
+        _: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
+        Ok(Some(self.0.config().clone().into()))
     }
 }
 type Lane = LaneExecutor<Anchor, IntrinsicComponentCheck, NoRows>;

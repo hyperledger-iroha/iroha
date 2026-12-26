@@ -156,6 +156,9 @@ pub mod sns;
 /// Shared Soracloud runtime snapshot types and traits.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod soracloud_runtime;
+/// `Debug` text in committed rejections that does not depend on the compiler.
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod stable_debug;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod state;
 /// Process-local, non-consensus operator diagnostics (Nexus economics, settlement, lanes, queue).
@@ -229,11 +232,6 @@ pub fn with_authenticated_genesis_crypto_policy<R>(
 ) -> Result<R, block::BlockValidationError> {
     let authenticated =
         block::authenticate_genesis_block_intents(source, configured_genesis_account)?;
-    if let Some(legacy) = pipeline_gas_policy::legacy_genesis_policies() {
-        // The same selection refuses a genesis that also signs its own policy.
-        authenticated.initial_policies(source)?;
-        return Ok(inspect(&legacy.crypto));
-    }
     Ok(authenticated
         .initial_crypto_policy(source)?
         .inspect(inspect))

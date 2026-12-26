@@ -4,8 +4,9 @@ use super::*;
 use crate::{
     light_client::{
         SccpLcAdvanceV1, SccpLcEvidenceV1, SccpSourceProofV1, apply_advance_with_profiles,
-        initialize_light_client_with_profiles, is_aged_with_profiles, profile::SccpChainProfilesV1,
-        state::SccpLcMemoryStateV1, verify_equivocation_with_profiles, verify_proof_with_profiles,
+        initialize_light_client_with_profiles, is_aged_with_profiles, prepared::PreparedLcFrameV1,
+        profile::SccpChainProfilesV1, proof_work, state::SccpLcMemoryStateV1,
+        verify_equivocation_with_profiles, verify_proof_with_profiles,
         weak_subjectivity_deadline_ms_admitted, weak_subjectivity_deadline_ms_with_profiles,
     },
     test_support::ton::{SYNTHETIC_STAKE_HELD_FOR, SyntheticTonChainV1, SyntheticTonEventV1},
@@ -80,8 +81,12 @@ fn testnet_accepts_its_own_key_blocks_and_refuses_relabelled_mainnet_headers() {
     .unwrap();
     memory.install(testnet, &initial);
     assert!(memory.light_client(NETWORK).is_none());
-    // A testnet minter burn can carry only the testnet-to-Taira payload.
-    let verify_burn = |payload_network| {
+    // A testnet minter burn can carry only the payload of the route it is proven for. Both
+    // testnet routes read the one testnet light client.
+    let kusd = SccpNetworkV1::TonTestnetKusd;
+    assert!(memory.light_client(kusd).is_none());
+    let pool = iroha_allocation::AllocationBudget::new(64 << 20);
+    let verify_burn = |route, payload_network| {
         let event = SyntheticTonEventV1::Transfer {
             message_id: [7; 32],
             nonce: 3,
@@ -92,16 +97,52 @@ fn testnet_accepts_its_own_key_blocks_and_refuses_relabelled_mainnet_headers() {
         let proof = SccpSourceProofV1::TonTestnet(event_proof(&chain, event, true))
             .to_bytes()
             .unwrap();
-        verify_proof_with_profiles(&profiles(), &memory, testnet, &proof, now)
+        let detached = verify_proof_with_profiles(&profiles(), &memory, route, &proof, now);
+        let admitted = PreparedLcFrameV1::proof(proof.as_bytes(), 4 << 20, &pool)
+            .unwrap()
+            .verify_proof(&profiles(), &memory, route, now)
+            .map(|verified| verified.event.into_detached());
+        match (&detached, &admitted) {
+            (Ok(detached), Ok(admitted)) => assert_eq!(&detached.event, admitted),
+            (Err(_), Err(_)) => {}
+            pair => panic!("detached and admitted verification differ: {pair:?}"),
+        }
+        assert_eq!(proof_work(route, &proof), proof_work(testnet, &proof));
+        detached
     };
-    assert!(matches!(
-        verify_burn(testnet).unwrap().event,
-        SccpNormalizedEventV1::TransferToTaira { nonce: 3, .. }
-    ));
-    assert!(matches!(
-        verify_burn(NETWORK),
-        Err(SccpLcError::Ton(TonLcError::MalformedEvent))
-    ));
+    for route in [testnet, kusd] {
+        assert!(matches!(
+            verify_burn(route, route).unwrap().event,
+            SccpNormalizedEventV1::TransferToTaira { nonce: 3, .. }
+        ));
+    }
+    for (route, payload_network) in [
+        (testnet, NETWORK),
+        (testnet, kusd),
+        (kusd, testnet),
+        (kusd, NETWORK),
+    ] {
+        assert!(
+            matches!(
+                verify_burn(route, payload_network),
+                Err(SccpLcError::Ton(TonLcError::MalformedEvent))
+            ),
+            "{payload_network:?} payload on the {route:?} route"
+        );
+    }
+    // The KUSD route has no light client of its own to install, advance or report.
+    assert_eq!(
+        initialize_light_client_with_profiles(
+            &profiles(),
+            &memory,
+            kusd,
+            SccpLcInitExpectationV1::Absent,
+            &params,
+            &bootstrap,
+            now,
+        ),
+        Err(SccpLcError::UnsupportedNetwork(kusd))
+    );
 
     let hop = chain
         .key_block(200, 100, 0, 1, T0 + 100, T0 + 80_000, 4)
@@ -111,6 +152,10 @@ fn testnet_accepts_its_own_key_blocks_and_refuses_relabelled_mainnet_headers() {
             .to_bytes()
             .unwrap()
     };
+    assert_eq!(
+        apply_advance_with_profiles(&profiles(), &memory, kusd, &advance(hop.clone()), now),
+        Err(SccpLcError::UnsupportedNetwork(kusd))
+    );
     let delta =
         apply_advance_with_profiles(&profiles(), &memory, testnet, &advance(hop), now).unwrap();
     assert_eq!(delta.head.unwrap().latest_set_id, 200);
@@ -127,7 +172,6 @@ fn testnet_accepts_its_own_key_blocks_and_refuses_relabelled_mainnet_headers() {
 
 #[test]
 fn freshness_requires_the_exact_current_epoch_in_the_original_pool() {
-    use crate::light_client::prepared::PreparedLcFrameV1;
     use iroha_allocation::AllocationBudget;
 
     let chain = SyntheticTonChainV1::new([0x53; 32]);
@@ -435,12 +479,7 @@ fn ton_rotation_requires_the_installing_checkpoint_in_the_same_minter_transactio
     let opened = verify_frame(&frame).unwrap();
     let pool = iroha_allocation::AllocationBudget::new(32 << 20);
     {
-        let prepared = crate::light_client::prepared::PreparedLcFrameV1::proof(
-            frame.as_bytes(),
-            4 << 20,
-            &pool,
-        )
-        .unwrap();
+        let prepared = PreparedLcFrameV1::proof(frame.as_bytes(), 4 << 20, &pool).unwrap();
         let native = prepared
             .verify_proof(&profiles(), &memory, NETWORK, LATER_MS)
             .unwrap();
@@ -623,6 +662,7 @@ fn back_links_reach_older_masterchain_blocks() {
     let (_, registered) = verify_proof_native(
         &profiles().ton,
         &memory,
+        NETWORK,
         &linked,
         now,
         &LcMemory::detached(),
@@ -831,7 +871,6 @@ fn captured_mainnet_key_block_bootstraps_and_its_epoch_verifies_a_signed_block()
 
 #[test]
 fn original_pool_refusal_preserves_prepared_ton_proof_for_retry_without_source_clone() {
-    use crate::light_client::prepared::PreparedLcFrameV1;
     use iroha_allocation::AllocationBudget;
     let chain = SyntheticTonChainV1::new([0x61; 32]);
     let (view, _) = installed(&chain);
@@ -850,7 +889,7 @@ fn original_pool_refusal_preserves_prepared_ton_proof_for_retry_without_source_c
         .try_reserve_bytes(budget.limit_bytes() - retained)
         .unwrap();
     assert!(matches!(
-        verify_proof_native(&profiles().ton, &view, input, LATER_MS, &memory),
+        verify_proof_native(&profiles().ton, &view, NETWORK, input, LATER_MS, &memory),
         Err(SccpLcAttemptErrorV1::Buffer(_))
     ));
     assert_eq!(input.transaction.as_ptr(), original);
@@ -858,13 +897,13 @@ fn original_pool_refusal_preserves_prepared_ton_proof_for_retry_without_source_c
     let unrelated_grant = unrelated.try_reserve_bytes(1024).unwrap();
     drop(unrelated_grant);
     assert!(matches!(
-        verify_proof_native(&profiles().ton, &view, input, LATER_MS, &memory),
+        verify_proof_native(&profiles().ton, &view, NETWORK, input, LATER_MS, &memory),
         Err(SccpLcAttemptErrorV1::Buffer(_))
     ));
     drop(blocked);
     assert_eq!(budget.reserved_bytes(), retained);
     let (event, master) =
-        verify_proof_native(&profiles().ton, &view, input, LATER_MS, &memory).unwrap();
+        verify_proof_native(&profiles().ton, &view, NETWORK, input, LATER_MS, &memory).unwrap();
     assert_eq!(master.source_height, 150);
     let TonMasterchainAnchorV1::Signed(block) = &input.masterchain else {
         panic!("signed masterchain fixture");
@@ -948,7 +987,6 @@ fn admitted_ton_hops_match_detached_bytes_and_keep_output_custody_until_drop() {
 
 #[test]
 fn parliament_bootstrap_needs_a_current_key_block_and_a_fresh_epoch_through_enactment() {
-    use crate::light_client::prepared::PreparedLcFrameV1;
     use iroha_allocation::AllocationBudget;
 
     let source_ms = u64::from(T0) * 1_000;

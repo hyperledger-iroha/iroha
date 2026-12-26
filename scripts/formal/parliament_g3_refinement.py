@@ -177,9 +177,9 @@ more("time_stmt", """if at.timestamp_ms < due_ms {return Err(
     "  guard (!(atPass.time < deadline))\n")
 rule("time_stmt", "Ok(())", "  pure ()")
 rule("recognized", """#[must_use] pub fn is_recognized(&self) -> bool {
-    self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 && self.plan != [0;32]
+    (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1) && self.plan != [0;32]
 }""", """def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
-  authorization == c.ownerAuthorization && plan != 0
+  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0
 
 """)
 rule("validate", """fn validate_with(&self, qualification: Option<Digest512>,) ->
@@ -367,12 +367,22 @@ rule("pub_stmt", "transaction.publish_parliament_enactment(selected, receipt, re
 
 # Unprojected State fields are opaque. The three G3 table commits are selected from
 # the actual ordered list of independent field applications in WorldTransaction::apply.
+# The final transfers recycle the emptied event vectors in block-local scratch.
+# Match their conditions and destinations exactly, after all table publications.
 rule("world", """#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Self>) {
     if self.execution_deferral.borrow().is_refused() || !self.triggers.lifecycle_allows_apply() {return;}
     let Self {$($fields:tt)*} = self.as_ref();
     self.dataspace_catalog.apply();
     if !self.external_event_buf.is_empty() {self.external_event_sink.append(&mut self.external_event_buf);}
-    $(self.$field:ident.apply();)*}""",
+    $(self.$field:ident.apply();)*
+    if self.external_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY {
+        self.event_scratch.external = self.external_event_buf;
+    }
+    if self.internal_event_buf.is_empty()
+        && self.internal_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY {
+        self.event_scratch.internal = self.internal_event_buf;
+    }
+}""",
     """def rustWorldApply (h : Host) (world tx : Rows) : Rows := Id.run do
   if !h.executionReady || !h.triggerReady then return world
 """, ("table_sequence", "$($field)*"), "  return world\n\n")
@@ -468,7 +478,7 @@ more("prep_stmt", """if let iroha_data_model::governance::anonymous_ballot::Parl
     bootstrap,) = attempt.purpose() && crate::runtime::taira_parliament_bootstrap::purpose_authority(
     &*tx.world, &tx.chain_id, tx.network_id, tx.block_height(),).map_err(PassError::Execution)? != Some(*bootstrap)
     {return Err(PassError::World($msg:literal,));}""", """  guard ((match cert.purpose with
-    | .bootstrap _ plan => h.authorityReadable && c.activeBootstrap == some plan
+    | .bootstrap owner plan => h.authorityReadable && (owner == c.ownerAuthorization && c.activeBootstrap == some plan)
     | _ => true) : Bool)
 """)
 more("prep_stmt", """enum Effect<'a> {

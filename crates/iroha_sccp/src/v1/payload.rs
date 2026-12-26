@@ -28,8 +28,27 @@ use super::{
     network::{self, account_codec, network_from_domain},
 };
 
-/// Encoded bytes before the sender value (everything through the sender length prefix).
-pub const PAYLOAD_HEAD_BYTES: usize = 59;
+/// `asset_id` text of the lane between two domains: the one asset its route carries (§2.3).
+///
+/// `None` unless exactly one domain is Taira's and the other names an external profile.
+fn lane_asset_id(source_domain: u32, dest_domain: u32) -> Option<&'static str> {
+    let source = network_from_domain(source_domain)?;
+    let target = network_from_domain(dest_domain)?;
+    match (source.is_sora(), target.is_sora()) {
+        (true, false) => network::asset_id(target),
+        (false, true) => network::asset_id(source),
+        _ => None,
+    }
+}
+
+/// Whether `asset_id` is what the lane carries. Domains without a lane pass here: the domain
+/// check of [`SccpTransferPayloadRefV1::validate`] refuses them.
+fn lane_carries(source_domain: u32, dest_domain: u32, asset_id: &[u8]) -> bool {
+    lane_asset_id(source_domain, dest_domain).is_none_or(|expected| asset_id == expected.as_bytes())
+}
+
+/// Encoded bytes before the sender value, besides the `asset_id` value itself.
+const PAYLOAD_HEAD_BYTES: usize = 56;
 
 unit_error! {
     /// Violations of the §3.1/§3.2 payload rules.
@@ -280,7 +299,7 @@ impl<'a> SccpTransferPayloadRefV1<'a> {
         let (asset_codec, asset_id) = reader.field()?;
         if asset_home_domain != 0
             || asset_codec != CODEC_CANONICAL_TEXT
-            || asset_id != ASSET_ID_XOR.as_bytes()
+            || !lane_carries(source_domain, dest_domain, asset_id)
         {
             return Err(PayloadError::BadAsset);
         }
@@ -446,10 +465,20 @@ impl SccpTransferPayloadV1 {
         self.as_borrowed().validate()
     }
 
+    /// `asset_id` text of this payload: the one asset its lane's route carries (§2.3).
+    ///
+    /// A lane without a route has no asset. Such a payload never validates; the XOR text keeps
+    /// [`Self::encode_unvalidated`] total for negative vectors.
+    #[must_use]
+    pub fn asset_id(&self) -> &'static str {
+        lane_asset_id(self.source_domain, self.dest_domain).unwrap_or(ASSET_ID_XOR)
+    }
+
     /// Encoded length of this payload.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         PAYLOAD_HEAD_BYTES
+            + self.asset_id().len()
             + self.sender.bytes.len()
             + 3
             + self.recipient.bytes.len()
@@ -487,7 +516,7 @@ impl SccpTransferPayloadV1 {
         out.extend_from_slice(&self.route_revision.to_be_bytes());
         out.extend_from_slice(&self.deadline_ms.to_be_bytes());
         out.extend_from_slice(&0_u32.to_be_bytes());
-        push_field(&mut out, CODEC_CANONICAL_TEXT, ASSET_ID_XOR.as_bytes())?;
+        push_field(&mut out, CODEC_CANONICAL_TEXT, self.asset_id().as_bytes())?;
         out.extend_from_slice(&self.amount.to_be_bytes());
         push_field(&mut out, self.sender.codec, &self.sender.bytes)?;
         push_field(&mut out, self.recipient.codec, &self.recipient.bytes)?;
@@ -623,7 +652,9 @@ mod tests {
     fn external_account(network: SccpNetworkV1) -> Vec<u8> {
         match network {
             SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => vec![0x22; 20],
-            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+            SccpNetworkV1::TonMainnet
+            | SccpNetworkV1::TonTestnet
+            | SccpNetworkV1::TonTestnetKusd => {
                 let mut bytes = vec![0; 4];
                 bytes.extend_from_slice(&[0x44; 32]);
                 bytes
@@ -651,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn all_six_directions_roundtrip() {
+    fn every_direction_roundtrips() {
         for network in network::EXTERNAL_NETWORKS {
             for payload in [outbound(network), inbound(network)] {
                 let encoded = payload.encode().expect("encode");
@@ -708,6 +739,34 @@ mod tests {
                 same(&vec![0; MAX_PAYLOAD_BYTES + 1]);
             }
         }
+    }
+
+    #[test]
+    fn each_lane_carries_exactly_its_own_asset() {
+        // The `asset_id` length prefix is at 35 and its value starts at 37.
+        for network in network::EXTERNAL_NETWORKS {
+            let own = network::asset_id(network).expect("external route");
+            let other = if own == "xor" { "kusd" } else { "xor" };
+            for payload in [outbound(network), inbound(network)] {
+                assert_eq!(payload.asset_id(), own);
+                let wire = payload.encode().unwrap();
+                assert_eq!(usize::from(wire[36]), own.len());
+                assert_eq!(&wire[37..37 + own.len()], own.as_bytes());
+                let mut foreign = wire[..36].to_vec();
+                foreign.push(u8::try_from(other.len()).unwrap());
+                foreign.extend_from_slice(other.as_bytes());
+                foreign.extend_from_slice(&wire[37 + own.len()..]);
+                assert_eq!(
+                    SccpTransferPayloadV1::decode(&foreign),
+                    Err(PayloadError::BadAsset),
+                    "{network:?}"
+                );
+            }
+        }
+        // The two TON testnet routes never decode as each other.
+        let mut crossed = outbound(SccpNetworkV1::TonTestnetKusd);
+        crossed.route_id = "taira_ton_testnet_xor".to_owned();
+        assert_eq!(crossed.validate(), Err(PayloadError::RouteMismatch));
     }
 
     #[test]

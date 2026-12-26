@@ -1110,6 +1110,52 @@ impl ReplayCursorStore {
         }
         Ok(store)
     }
+    /// Leave the store holding the original journal while a different file occupies its name.
+    #[cfg(test)]
+    pub(super) fn displace_journal_for_test(&self) {
+        let path = replay_cursor_journal_path(&self.dir);
+        let displaced = self.dir.join("displaced.journal");
+        #[cfg(windows)]
+        let mut state = self.lock_state();
+        #[cfg(windows)]
+        {
+            // First exercise the real sharing rule. Then reproduce the same identity
+            // mismatch as a Unix rename by reopening the original under its new name.
+            let denied = fs::rename(&path, &displaced).expect_err("open journal denies rename");
+            assert_eq!(denied.raw_os_error(), Some(32));
+            drop(state.journal.take().expect("original journal"));
+        }
+        fs::rename(&path, &displaced).expect("displace cursor journal");
+        fs::write(&path, b"replacement journal inode").expect("replace cursor journal pathname");
+        #[cfg(windows)]
+        {
+            state.journal = Some(
+                cursor_journal_open_options(false)
+                    .open(displaced)
+                    .expect("open displaced journal"),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn restore_journal_for_test(&self) {
+        let path = replay_cursor_journal_path(&self.dir);
+        #[cfg(windows)]
+        let mut state = self.lock_state();
+        #[cfg(windows)]
+        drop(state.journal.take().expect("displaced journal"));
+        fs::remove_file(&path).expect("remove replacement journal");
+        fs::rename(self.dir.join("displaced.journal"), &path).expect("restore journal");
+        #[cfg(windows)]
+        {
+            state.journal = Some(
+                cursor_journal_open_options(false)
+                    .open(path)
+                    .expect("reopen restored journal"),
+            );
+        }
+    }
+
     /// Create an empty store backed by the provided directory (creating it if missing).
     #[cfg(test)]
     pub fn empty(path: PathBuf) -> eyre::Result<Self> {
@@ -1562,7 +1608,9 @@ fn replay_cursor_journal_path(dir: &Path) -> PathBuf {
 }
 fn cursor_journal_open_options(create_new: bool) -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
-    options.read(true).append(true).create_new(create_new);
+    options.read(true).create_new(create_new);
+    #[cfg(not(windows))]
+    options.append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -1578,6 +1626,9 @@ fn cursor_journal_open_options(create_new: bool) -> fs::OpenOptions {
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_SHARE_READ: u32 = 0x0000_0001;
         options
+            // Append-only handles lack FILE_WRITE_DATA, which set_len needs to
+            // checkpoint and recover torn frames. Seek under the store lock instead.
+            .write(true)
             // The store owns the only writer and keeps this handle for its complete lifetime.
             // Readers may inspect the journal, but replacement and competing mutation are denied.
             .share_mode(FILE_SHARE_READ)
@@ -1725,6 +1776,16 @@ fn append_cursor_journal_record(
     if appended_len > max_len {
         return Err(eyre!(
             "DA replay cursor journal would exceed bounded maximum {max_len} bytes"
+        ));
+    }
+    #[cfg(windows)]
+    if journal
+        .seek(SeekFrom::End(0))
+        .wrap_err("failed to seek DA replay cursor journal")?
+        != current_len
+    {
+        return Err(eyre!(
+            "DA replay cursor journal length changed before append"
         ));
     }
     journal
@@ -3243,12 +3304,15 @@ fn rename_artifact_without_overwrite(tmp_path: &Path, target_path: &Path) -> std
     }
     #[cfg(windows)]
     {
-        // tempfile's Windows implementation uses MoveFileExW without replacement.
+        // tempfile passes both names directly to SetFileAttributesW / MoveFileExW.
+        // Extend long native paths only at that boundary.
+        let source = iroha_fs::windows::native_long_path(&std::path::absolute(tmp_path)?)?;
+        let destination = iroha_fs::windows::native_long_path(&std::path::absolute(target_path)?)?;
         // Keep cleanup explicit in our caller, including on publication failure.
-        let mut temporary = tempfile::TempPath::try_from_path(tmp_path.to_path_buf())?;
+        let mut temporary = tempfile::TempPath::try_from_path(source)?;
         temporary.disable_cleanup(true);
         temporary
-            .persist_noclobber(target_path)
+            .persist_noclobber(destination)
             .map_err(|err| err.error)
     }
     #[cfg(not(any(
@@ -3371,6 +3435,28 @@ mod temp_artifact_tests {
     use iroha_crypto::{Algorithm, KeyPair};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn long_artifact_names_publish_without_replacing_a_competitor() {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        let dir = tempdir().unwrap();
+        let parent = dir.path().join("spool".repeat(22));
+        fs::create_dir(&parent).unwrap();
+        let name = "a".repeat(180);
+        let source = parent.join(format!(".{name}.tmp"));
+        let destination = parent.join(format!("{name}.norito"));
+        assert!(source.as_os_str().encode_wide().count() > 260);
+        fs::write(&source, b"original").unwrap();
+        rename_artifact_without_overwrite(&source, &destination).unwrap();
+        assert!(!source.exists());
+        fs::write(&source, b"competing").unwrap();
+        let error = rename_artifact_without_overwrite(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        assert_eq!(fs::read(&source).unwrap(), b"competing");
+    }
     fn checked_signature(private_key: &iroha_crypto::PrivateKey, payload: &[u8]) -> Signature {
         Signature::try_new(private_key, payload).expect("test fixture signing should succeed")
     }

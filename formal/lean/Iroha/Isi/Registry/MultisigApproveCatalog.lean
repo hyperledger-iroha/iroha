@@ -150,6 +150,13 @@ theorem consumed_first {run : Executor x} {c dec fee who owner i hash w v}
       (owner,(approve who (live c w.fam.approval owner i)).id),.policy) (by simp [MultisigExecute.entryGuards])
     simpa [recorded] using this
 
+/-- A reserved occurrence cannot be approved, whatever row its key holds. -/
+theorem not_reserved {run : Executor x} {c dec fee who owner i hash w v}
+    (h : (exec run c dec fee who owner i hash).run w = .ok ((),v)) :
+    Multisig.unreserved c.proposal w.fam.approval.proposals.base i = true :=
+  ((exec_ok ..).1 h).1 (Multisig.unreserved c.proposal w.fam.approval.proposals.base i,.verification)
+    (by simp [MultisigApproval.before,view',Multisig.Cancel.readGuards])
+
 /-- Totals equal balances after every approval, whatever the inner instructions do. -/
 theorem backed {run : Executor x} {c dec fee who owner i hash w v} {ks : List AssetKey}
     (h : (exec run c dec fee who owner i hash).run w = .ok ((),v))
@@ -162,6 +169,8 @@ isi "iroha.custom" / "Approve" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_approval_outcome(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn maybe_store_terminal_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn read_sized_proposal_state",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn approved_weight_by_subject(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn upsert_subject_approval(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn check_multisig("]
@@ -170,6 +179,6 @@ isi "iroha.custom" / "Approve" where
   effects := [exec_within]
   authority := [authority, dispatch_needs_quorum]
   conservation := [quiet_vote]
-  invariant := [consumed_first, backed]
+  invariant := [consumed_first, backed, not_reserved]
 
 end Iroha.Isi.Registry.MultisigApprove

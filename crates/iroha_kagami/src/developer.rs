@@ -167,6 +167,11 @@ pub struct DataspaceUpArgs {
     /// Canonical owner label leased on the parent as LABEL@ALIAS; retained across retries.
     #[arg(long, default_value = "admin")]
     account_alias: String,
+    /// Sign an explicit revision-1 ChildRuntimeAdminPolicyV1 JSON file into a new
+    /// data space and register separate sponsor custody. Administrators must still
+    /// activate sponsorship. Omit on restart or supply the same original policy.
+    #[arg(long, value_name = "FILE")]
+    child_admin_policy: Option<PathBuf>,
     /// Store-local context name (defaults to the dataspace alias).
     #[arg(long)]
     name: Option<String>,
@@ -539,16 +544,40 @@ impl<T: Write> RunArgs<T> for ContextCommand {
     }
 }
 
+fn read_child_admin_policy(
+    path: &Path,
+) -> Result<iroha_data_model::runtime::child_admin::ChildRuntimeAdminPolicyV1> {
+    use iroha_data_model::runtime::child_admin::{
+        ChildRuntimeAdminPolicyV1, foundation::MAX_CHILD_FOUNDATION_BYTES_V1,
+    };
+    let bytes = iroha_fs::read_regular(path, MAX_CHILD_FOUNDATION_BYTES_V1)
+        .wrap_err("cannot read child administrator policy")?;
+    let policy: ChildRuntimeAdminPolicyV1 =
+        norito::json::from_slice(&bytes).wrap_err("cannot decode child administrator policy")?;
+    ensure!(
+        policy.revision == 1,
+        "initial child administrator policy requires revision 1"
+    );
+    policy.validate()?;
+    Ok(policy)
+}
+
 impl<T: Write> RunArgs<T> for DataspaceCommand {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
         match self {
             Self::Up(args) => {
+                let child_admin_policy = args
+                    .child_admin_policy
+                    .as_deref()
+                    .map(read_child_admin_policy)
+                    .transpose()?;
                 let store = args.store.open()?;
                 let request = DataspaceRequest {
                     name: args.name.unwrap_or_else(|| args.alias.clone()),
                     network: args.network,
                     alias: args.alias,
                     account_alias: args.account_alias,
+                    child_admin_policy,
                     timeout: Duration::from_secs(args.timeout),
                 };
                 tui::status("Authenticating the installed parent and preparing private validators");
@@ -2259,6 +2288,46 @@ mod tests {
     }
 
     #[test]
+    fn dataspace_up_reads_an_explicit_initial_administrator_policy() {
+        use iroha_data_model::runtime::child_admin::ChildRuntimeAdminPolicyV1;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("child-admin.json");
+        let cli = crate::Cli::try_parse_from([
+            "kagami",
+            "dataspace",
+            "up",
+            "privateapp",
+            "--network",
+            "taira",
+            "--child-admin-policy",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::Command::Dataspace(DataspaceCommand::Up(args)) = cli.command else {
+            panic!("expected private data space startup");
+        };
+        assert_eq!(args.child_admin_policy.as_ref(), Some(&path));
+        let admin =
+            iroha_crypto::KeyPair::from_seed(vec![0x71; 32], iroha_crypto::Algorithm::Ed25519);
+        let mut policy = ChildRuntimeAdminPolicyV1 {
+            revision: 1,
+            admins: vec![admin.public_key().clone()],
+            threshold: 1,
+            notice: Default::default(),
+            provenance: None,
+        };
+        std::fs::write(&path, norito::json::to_vec(&policy).unwrap()).unwrap();
+        assert_eq!(read_child_admin_policy(&path).unwrap(), policy);
+        policy.revision = 2;
+        std::fs::write(&path, norito::json::to_vec(&policy).unwrap()).unwrap();
+        assert!(read_child_admin_policy(&path).is_err());
+        policy.revision = 1;
+        policy.threshold = 2;
+        std::fs::write(&path, norito::json::to_vec(&policy).unwrap()).unwrap();
+        assert!(read_child_admin_policy(&path).is_err());
+    }
+
+    #[test]
     fn dataspace_up_needs_only_alias_and_explicit_installed_parent() {
         let cli = crate::Cli::try_parse_from([
             "kagami",
@@ -2275,6 +2344,7 @@ mod tests {
         assert_eq!(args.alias, "privateapp");
         assert_eq!(args.network, "taira");
         assert_eq!(args.account_alias, "admin");
+        assert!(args.child_admin_policy.is_none());
         assert!(args.name.is_none());
         assert_eq!(args.timeout, 60);
         assert!(args.store.state.is_none());

@@ -187,8 +187,14 @@ impl ReadOnlyMmap {
         // Safety: we request a read-only copy-on-write mapping. Callers guarantee that
         // the file is not truncated while the mapping is live, and Iroha invalidates
         // mirrors before resizing files, so the mapped region remains valid.
-        let mmap = unsafe { options.map_copy_read_only(file) }?;
-        let post_map_len = file.metadata()?.len();
+        let mmap = unsafe { options.map_copy_read_only(file) };
+        // Windows can reject an oversized view before returning a mapping. Check
+        // the same handle after either outcome so only a confirmed short file
+        // turns a native mapping refusal into UnexpectedEof.
+        let post_map_len = match file.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(error) => return Err(mmap.err().unwrap_or(error)),
+        };
         if len_u64 > post_map_len {
             drop(mmap);
             return Err(io::Error::new(
@@ -198,7 +204,7 @@ impl ReadOnlyMmap {
                 ),
             ));
         }
-        Ok(Self { mmap })
+        Ok(Self { mmap: mmap? })
     }
     /// Total number of bytes visible through the mapping.
     #[must_use]
@@ -283,5 +289,24 @@ mod tests {
         let err = ReadOnlyMmap::copy_read_only_with_file_len(file.as_file(), len_usize, file_len)
             .expect_err("mapping should detect truncate race");
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        file.as_file_mut().set_len(0).expect("truncate to zero");
+        let err = ReadOnlyMmap::copy_read_only_with_file_len(file.as_file(), len_usize, file_len)
+            .expect_err("an empty file must also fail with a stale cached length");
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapping_preserves_access_denial_when_the_extent_is_intact() {
+        let mut file = NamedTempFile::new().expect("create temp file");
+        file.write_all(b"iroha").expect("write file contents");
+        let writer = File::options()
+            .write(true)
+            .open(file.path())
+            .expect("write-only handle");
+        let error = ReadOnlyMmap::copy_read_only_with_file_len(&writer, 5, 5)
+            .expect_err("write-only handle cannot create a readable mapping");
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(writer.metadata().unwrap().len(), 5);
     }
 }

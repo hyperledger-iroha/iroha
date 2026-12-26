@@ -13,8 +13,6 @@ mod containers_decode;
 mod core_basic;
 #[path = "../core_derive.rs"]
 mod core_derive;
-#[path = "../corpora_parity.rs"]
-mod corpora_parity;
 #[path = "../crc64.rs"]
 mod crc64;
 #[path = "../crc64_prop.rs"]

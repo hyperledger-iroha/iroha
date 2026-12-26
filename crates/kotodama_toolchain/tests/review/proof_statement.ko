@@ -1,0 +1,8 @@
+seiyaku ProofName {
+    view fn check(bool flag) authorize(anyone) -> bool
+        ensures(result == flag)
+    {
+        prove(flag);
+        flag
+    }
+}

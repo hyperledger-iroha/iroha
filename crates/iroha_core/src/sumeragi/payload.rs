@@ -905,7 +905,7 @@ pub(super) fn select_with_input_limit(
     use crate::smartcontracts::isi::sccp::admission::{
         SccpExemptBlockBudgetV1, SccpExemptClassV1, exempt_class_of_entrypoint,
     };
-    use crate::smartcontracts::isi::sccp::keepalive;
+    use crate::smartcontracts::isi::sccp::{keepalive, verifier_budget::SccpVerifierBudgetV1};
     let block_parameters = view.world().parameters().block();
     // The next block executes under the FASTPQ source policy frozen at its start (the
     // committed one): proposal packing honours its Network input cap, as validation does.
@@ -943,12 +943,14 @@ pub(super) fn select_with_input_limit(
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let inputs = routing.inputs(view.world());
+    let mut literals = super::lanes::routing::QueueLiterals::default();
     let mut selected = Vec::<QueuedTransaction>::new();
     let mut bytes = 0usize;
     let mut wire_reserved = 0usize;
     let committed_time_ms = crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
         .map_err(|error| PayloadError::SignatureCustodyInvariant(error.to_string()))?;
     let mut sccp_budget = SccpExemptBlockBudgetV1::new(view.world());
+    let mut verifier_budget = SccpVerifierBudgetV1::new(&view.zk().sccp, view.execution_budget());
     let mut forgery_selected = false;
     let mut future_input = false;
     let mut original_parent = None;
@@ -980,7 +982,9 @@ pub(super) fn select_with_input_limit(
             }
         };
         selection.inspected += 1;
-        let Some(lane) = inputs.route(transaction.as_accepted(), height)? else {
+        let Some(lane) =
+            inputs.route_with_literals(transaction.as_accepted(), height, &mut literals)?
+        else {
             continue;
         };
         // Rescue after 2A global block times supplies the committed load
@@ -1088,7 +1092,9 @@ pub(super) fn select_with_input_limit(
                 continue;
             }
         }
-        if !sccp_budget.admit(class) {
+        // A proof beyond the block's verifier limits would be committed as a failure although
+        // the next block can still execute it.
+        if !sccp_budget.admit(class) || !verifier_budget.admit(transaction.entrypoint(), class) {
             continue;
         }
         forgery_selected |= class == Some(SccpExemptClassV1::ForgeryEvidence);

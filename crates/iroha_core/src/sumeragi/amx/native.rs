@@ -728,23 +728,31 @@ fn execute_prepare_with_transfer(
         .assets
         .get(&transfer.source)
         .is_some_and(|balance| **balance >= transfer.amount);
-    // This host supports ordinary non-retail transfers. Unsupported enrolled-wallet or
-    // protected retail monetary legs record No before any maintenance or payment hook.
+    // The permission above commits to the whole leg, including the owner's exact
+    // customer quote. Missing, stale or overdrawn assessments cannot fund a Yes.
     let supported = crate::retail_fee::native_amx_leg_supported(
         &state.world,
-        &transfer.source,
-        &transfer.destination,
+        transfer,
+        state.block_height(),
+        state.block_unix_timestamp_ms(),
     )
     .map_err(|error| state.attempt_error_to_instruction_error(error.map_rejection(invalid)))?;
     let effects = iroha_data_model::sumeragi_amx::native_transfer_effects_hash(transfer)
         .map_err(|error| super::amx_error(&error, state))?;
-    let record = (!held && available && supported).then_some(EscrowInput {
+    let admitted = !held
+        && available
+        && supported
+        && (cfg!(all(test, sumeragi_core_mutation = "HC1061"))
+            || crate::smartcontracts::isi::asset::isi::admit_native_amx_delivery(state, transfer)?);
+    let record = admitted.then_some(EscrowInput {
         tx,
         effects_hash: effects,
         leg: transfer,
         custody: &source.custody,
         settled: None,
     });
+    #[cfg(test)]
+    retry_probe::before_candidate(budget);
     let mut candidate = Candidate::copy(source, budget, 1, 0, record, None).map_err(|error| {
         #[cfg(test)]
         retry_probe::candidate_refused(&error);

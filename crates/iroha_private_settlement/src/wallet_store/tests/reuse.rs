@@ -1,14 +1,14 @@
 //! Encrypted custody of synthetic settlements under genuine native finality.
 use super::super::test_fixture::{self, Fixture};
 use super::*;
-use iroha_core_privacy::privacy_engines::ivm_private_note::ivm_private_recipient_public_key_v1;
+use iroha_core_privacy::privacy_engines::ivm_private_note::ivm_private_hybrid_recipient_public_key_v1;
 use iroha_data_model::{nexus::PrivateSettlementReceiptV1, privacy::PrivacyCommitmentV1};
 
 const LABEL: &str = "private-wallet-pool-reuse";
 
 fn receive(slot: usize) -> PrivateSettlementReceiveKey<'static> {
-    const VIEWS: [[u8; 32]; 6] = [
-        [0xa1; 32], [0xa2; 32], [0xa3; 32], [0xa4; 32], [0xa5; 32], [0xa6; 32],
+    const VIEWS: [[u8; 64]; 6] = [
+        [0xa1; 64], [0xa2; 64], [0xa3; 64], [0xa4; 64], [0xa5; 64], [0xa6; 64],
     ];
     const SPEND: [[u8; 32]; 3] = [[0x91; 32], [0x92; 32], [0x93; 32]];
     PrivateSettlementReceiveKey {
@@ -132,8 +132,8 @@ pub(super) fn reopen_and_spend() {
     );
     assert!(!format!("{cursor:?}").contains("spendable"));
     let backup = index(&wallet);
-    for secret in [receive(0).view, receive(0).spending] {
-        assert!(!backup.windows(32).any(|bytes| bytes == secret));
+    for secret in [&receive(0).view[..], &receive(0).spending[..]] {
+        assert!(!backup.windows(secret.len()).any(|bytes| bytes == secret));
     }
     drop(wallet);
     let next = cut::advance(original, 0, &pool, None);
@@ -176,7 +176,7 @@ pub(super) fn reopen_and_spend() {
     plaintext.outputs[0].note.value = terms.amount;
     for (slot, output) in (0_u8..).zip(&mut plaintext.outputs) {
         output.recipient_view_key =
-            ivm_private_recipient_public_key_v1(&[0xd0 + slot; 32]).unwrap();
+            ivm_private_hybrid_recipient_public_key_v1(&[0xd0 + slot; 64]).unwrap();
         output.note.rho = [0x60 + slot; 32];
         output.note.blinding = [0x70 + slot; 32];
         output.encryption_opening.ephemeral_secret = [0x80 + slot; 32];

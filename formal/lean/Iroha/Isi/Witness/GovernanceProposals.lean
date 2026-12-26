@@ -32,6 +32,7 @@ def base {R : Type} (r : R) : State R where
   votingAsset := ⟨1⟩
   assets := fun _ => some ⟨true, some 2⟩
   xorAsset := fun d => decide (d = ⟨2⟩)
+  stakingLane := fun l => l == 4
   fees := some (some ⟨some 777, none⟩)
   runtime := r
 
@@ -80,7 +81,13 @@ witness "iroha.instruction.v1::governance::ProposeValidationFeePolicy" := feePol
 
 theorem feePayout_succeeds :
     (ProposeValidationFeePayoutLifecycle.exec codec alice
-      ⟨true, true, ⟨3⟩, ⟨2⟩, bob, bob, alice, 9, 123, 777, 32⟩).succeeds w = true := by
+      ⟨true, true, ⟨3⟩, ⟨2⟩, 4, bob, bob, alice, 9, 123, 777, 32⟩).succeeds w = true := by
+  decide +kernel
+
+/-- The same proposal over a lane that no stake-elected committee owns is refused. -/
+theorem feePayout_unowned_lane_refused :
+    (ProposeValidationFeePayoutLifecycle.exec codec alice
+      ⟨true, true, ⟨3⟩, ⟨2⟩, 5, bob, bob, alice, 9, 123, 777, 32⟩).succeeds w = false := by
   decide +kernel
 witness "iroha.instruction.v1::governance::ProposeValidationFeePayoutLifecycle" := feePayout_succeeds
 
@@ -121,6 +128,7 @@ encoded here as table action 7. The ledger and its captured route value remain u
 def pauseEnv : ProposeSccpRouteGovernance.Env where
   validPayload := fun i => i.bases == [(1, 0)] && i.actions == [.updateTables 7]
   subject := fun _ => 1
+  sourceChain := id
   fingerprint := fun _ => 17
   operatorCertificate := fun _ _ _ => 29
   timestampMs := 5000
@@ -146,8 +154,8 @@ theorem sccp_citizen_closed :
     (ProposeSccpRouteGovernance.exec pauseEnv alice pauseRoute).run operatorWorld =
       .error .closed := rfl
 
-/-- Both table kernels succeed individually. The two distinct subjects are
-the light client of network `n` and the forgery hold of network 2. -/
+/-- Both table kernels succeed individually. The two distinct subjects are the light client of
+network `n` and the forgery hold of route 2. Routes 2 and 5 share the source chain 2. -/
 def progressEnv : ProposeSccpRouteGovernance.Env :=
   { pauseEnv with
     validPayload := fun _ => true
@@ -155,6 +163,7 @@ def progressEnv : ProposeSccpRouteGovernance.Env :=
       | .changeClient n _ => n
       | .attestProgress n _ => 10 + n
       | _ => 0
+    sourceChain := fun n => if n = 5 then 2 else n
     tableAction := fun _ _ tables _ => some (tables + 1) }
 
 def progressBatch (n : Nat) : ProposeSccpRouteGovernance.Input :=
@@ -169,5 +178,16 @@ example :
 
 example : (ProposeSccpRouteGovernance.exec progressEnv bob (progressBatch 3)).succeeds
     operatorWorld = true := by decide +kernel
+
+/-- A progress attestation of route 5 cannot join a change to the client it shares with route 2,
+but can join one to an unrelated client. -/
+def sharedClientBatch (n : Nat) : ProposeSccpRouteGovernance.Input :=
+  ⟨1, [(n, 0), (15, 0)], [.changeClient n 1, .attestProgress 5 7]⟩
+
+example :
+    (ProposeSccpRouteGovernance.exec progressEnv bob (sharedClientBatch 2)).run operatorWorld =
+      .error .policy ∧
+    (ProposeSccpRouteGovernance.exec progressEnv bob (sharedClientBatch 3)).succeeds
+      operatorWorld = true := ⟨rfl, by decide +kernel⟩
 
 end Iroha.Isi.Witness.GovernanceProposals

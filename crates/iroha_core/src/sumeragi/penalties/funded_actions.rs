@@ -121,7 +121,8 @@ impl ActionDemand {
                     } else {
                         binding.is_some_and(|stake| {
                             stake.owner_lane == locator.lane_id()
-                                && stake.activation_height == locator.activation_height
+                                && (stake.activation_height == locator.activation_height
+                                    || cfg!(all(test, sumeragi_core_mutation = "HC1047")))
                         })
                     };
                     if candidate || cfg!(all(test, sumeragi_core_mutation = "HC1041")) {

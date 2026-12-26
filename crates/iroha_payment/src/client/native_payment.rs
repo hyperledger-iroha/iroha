@@ -785,16 +785,8 @@ impl WorkflowDriver for NativePaymentDriver {
             let payload = self
                 .account
                 .prepare(&self.request.intent, &self.request.fee_payment)?;
-            let unsigned_payload = norito::encode_canonical(&payload).map_err(|error| {
-                StepFailure::new(
-                    if matches!(error, norito::Error::AllocationFailed { .. }) {
-                        WorkflowErrorCode::LocalResourceUnavailable
-                    } else {
-                        WorkflowErrorCode::InvalidInput
-                    },
-                    error.to_string(),
-                )
-            })?;
+            let unsigned_payload = crate::workflow::canonical(&payload, WorkflowStage::Prove)
+                .map_err(|error| StepFailure::new(error.code, error.detail))?;
             Ok(BuiltStepPayload {
                 intent_digest: self.request.digest,
                 unsigned_payload,

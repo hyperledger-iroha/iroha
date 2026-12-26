@@ -2543,7 +2543,7 @@ fn normalize_resolved_addresses(
     }
     if addresses
         .iter()
-        .any(|address| !crate::utils::is_public_ip(*address))
+        .any(|address| !iroha_crypto::is_public_ip(*address))
     {
         return Err(GatewayComplianceError::NonPublicAddress);
     }

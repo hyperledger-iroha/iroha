@@ -602,6 +602,17 @@ fn dispatcher_transition_accepts_only_complete_occupied_rollback() {
         Value::String("apply failed".into()),
     );
     admission::validate_rolled_back_records(&f.plan, &lease, &progress, &terminal).unwrap();
+    // A rollback that needed a second attempt keeps the first one as history.
+    let mut resumed = terminal.clone();
+    resumed.as_object_mut().unwrap().insert(
+        "rollback_failures".into(),
+        json::to_value(&vec![format!(
+            "phase=rollback;target=taira-validator-2;class=operation_failed;sha256={}",
+            "a".repeat(64)
+        )])
+        .unwrap(),
+    );
+    admission::validate_rolled_back_records(&f.plan, &lease, &progress, &resumed).unwrap();
 
     for case in 0..10 {
         let (mut lease, mut progress, mut terminal) =
@@ -646,6 +657,48 @@ fn dispatcher_transition_accepts_only_complete_occupied_rollback() {
         assert!(
             admission::validate_rolled_back_records(&f.plan, &lease, &progress, &terminal).is_err(),
             "case {case}"
+        );
+    }
+}
+/// The replacement signs a running predecessor, the capture for the transition a stopped one.
+#[test]
+fn dispatcher_transition_accepts_the_restored_release_of_a_running_predecessor() {
+    use super::super::super::{
+        OccupiedArtifactV1, PriorValidatorServiceStateV1, ValidatorAdmittedReleaseV1,
+        ValidatorStateIdentityV1,
+    };
+    let state = |inode| ValidatorStateIdentityV1 { device: 7, inode };
+    let signed = ValidatorAdmittedReleaseV1 {
+        commit: "4".repeat(40),
+        release_root: "/srv/taira/taira-validator-1/releases/4".into(),
+        argv: vec!["--sora".into()],
+        artifacts: vec![OccupiedArtifactV1 {
+            role: "iroha3d".into(),
+            path: "/srv/taira/taira-validator-1/releases/4/bin/iroha3d_taira".into(),
+            sha256: "a".repeat(64),
+            size: 9,
+            mode: 0o555,
+            source_commit: "4".repeat(40),
+        }],
+        service_state: PriorValidatorServiceStateV1::Running(state(11)),
+    };
+    let mut captured = signed.clone();
+    assert!(!prepare::is_restored_release(&signed, &captured).unwrap());
+    captured.service_state = PriorValidatorServiceStateV1::Stopped(state(11));
+    assert!(prepare::is_restored_release(&signed, &captured).unwrap());
+    assert!(prepare::is_restored_release(&captured, &captured).unwrap());
+    for change in 0..5 {
+        let mut other = captured.clone();
+        match change {
+            0 => other.service_state = PriorValidatorServiceStateV1::Stopped(state(12)),
+            1 => other.commit = "5".repeat(40),
+            2 => other.release_root.push('5'),
+            3 => other.argv.push("--other".into()),
+            _ => other.artifacts[0].sha256 = "b".repeat(64),
+        }
+        assert!(
+            !prepare::is_restored_release(&signed, &other).unwrap(),
+            "change {change}"
         );
     }
 }

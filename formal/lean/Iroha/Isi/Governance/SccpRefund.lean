@@ -90,7 +90,7 @@ def refund (e : Env P) (i : Nat) (may : Bool) : Prog (State P) (Bool × Bool) :=
   let d := decideRefund e w.fam w.ledger i may
   checkAll (refundChecks o d w.fam)
   register (refundNew d)
-  payAll e (((w.fam.routes.get o.network).map Route.escrow).getD ⟨0⟩) (refundPay d)
+  payAll e o.network (((w.fam.routes.get o.network).map Route.escrow).getD ⟨0⟩) (refundPay d)
   modifyFam (refundAfter i o d)
   pure (match d with
     | .hold r new => (false, o.status != .voided (some r) || new.isSome)
@@ -101,7 +101,7 @@ def Refunded (e : Env P) (i : Nat) (may : Bool) (w w' : World (State P)) (b : Bo
   ∃ o, w.fam.outbound i = some o ∧
     let d := decideRefund e w.fam w.ledger i may
     (∀ g ∈ refundChecks o d w.fam, g.1 = true) ∧
-    (∃ p l, PaidAll e w.authz (((w.fam.routes.get o.network).map Route.escrow).getD ⟨0⟩) (refundPay d)
+    (∃ p l, PaidAll e w.authz o.network (((w.fam.routes.get o.network).map Route.escrow).getD ⟨0⟩) (refundPay d)
         w.fam.pol (withAccounts w.ledger (refundNew d)) p l ∧
       w' = ⟨l, w.authz, refundAfter i o d { w.fam with pol := p }⟩) ∧
     b = (match d with

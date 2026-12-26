@@ -27,10 +27,10 @@ use iroha::{
     workflow::{
         AttemptEvidenceKindV1, BuiltStepPayload, CommittedOutcome, DriverIdentityV1,
         FileWorkflowStorage, StepContext, StepDescriptorV1, StepFailure, SystemWorkflowClock,
-        WorkflowClock, WorkflowDriver, WorkflowEngine, WorkflowError, WorkflowErrorCode,
-        WorkflowFuture, WorkflowHandle, WorkflowKindV1, WorkflowLedger, WorkflowPlanV1,
-        WorkflowProgressV1, WorkflowRunOptions, WorkflowStage, WorkflowStatusV1, WorkflowStorage,
-        domain_digest,
+        TransactionIdentityV1, TransactionStateV1, WorkflowClock, WorkflowDriver, WorkflowEngine,
+        WorkflowError, WorkflowErrorCode, WorkflowFuture, WorkflowHandle, WorkflowKindV1,
+        WorkflowLedger, WorkflowPlanV1, WorkflowProgressV1, WorkflowRunOptions, WorkflowStage,
+        WorkflowStatusV1, WorkflowStorage, contract::MAX_DISPATCHES_PER_IDENTITY_V1, domain_digest,
     },
 };
 use iroha_config::parameters::actual::{AmxRelay, AmxRelayRoute};
@@ -42,7 +42,11 @@ use iroha_core::{
 };
 use iroha_data_model::{
     NetworkId,
-    isi::InstructionBox,
+    block::consensus::SumeragiRootScope,
+    isi::{
+        InstructionBox,
+        sumeragi_amx::{RelayGlobalAmxHandoffV1, SettleAmxV1},
+    },
     sumeragi_finality::{
         MAX_SIGNED_GENESIS_BYTES_V1, SignedGenesisPinsV1, SumeragiFinalityVerifier,
         authenticate_signed_genesis_v1, authenticated_genesis,
@@ -58,6 +62,7 @@ mod boundaries;
 #[cfg(any(test, feature = "test-network-disposable-broker"))]
 pub(crate) mod crash;
 mod expiry;
+mod funding;
 #[cfg(test)]
 mod handoff_ack_tests;
 mod ledger;
@@ -259,6 +264,17 @@ struct Route {
     instance: [u8; 32],
 }
 
+// Both accounts share one authenticated source scan and handoff order. An
+// optional recovery account has its own balance, signer and pending quota.
+struct Destination {
+    primary: Route,
+    recovery: Option<Route>,
+}
+
+fn recovery_instruction(instruction: &InstructionBox) -> bool {
+    instruction.as_any().is::<SettleAmxV1>() || instruction.as_any().is::<RelayGlobalAmxHandoffV1>()
+}
+
 fn driver_identity() -> DriverIdentityV1 {
     DriverIdentityV1 {
         id: "native_amx_relay".into(),
@@ -360,7 +376,10 @@ impl WorkflowDriver for RelayDriver {
     }
 }
 
-fn trust(config: &AmxRelayRoute) -> Result<SumeragiFinalityVerifier> {
+fn trust(
+    config: &AmxRelayRoute,
+    destination_discriminant: u16,
+) -> Result<SumeragiFinalityVerifier> {
     let file = File::open(&config.signed_genesis)?;
     if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_SIGNED_GENESIS_BYTES_V1 as u64 {
         return Err(eyre!(
@@ -377,6 +396,10 @@ fn trust(config: &AmxRelayRoute) -> Result<SumeragiFinalityVerifier> {
             "AMX signed genesis differs from its independently configured digest"
         ));
     }
+    // Signed fee-policy account literals belong to the destination. Keep the
+    // caller's profile intact outside this synchronous genesis verification.
+    let _profile =
+        iroha_data_model::account::address::ChainDiscriminantGuard::enter(destination_discriminant);
     let block = iroha_data_model::block::decode_framed_signed_block(&wire)?;
     // Roster and mode are obtained only after the independently pinned exact file digest.
     let (epoch, scope) = authenticated_genesis(&block)?.into_parts();
@@ -399,6 +422,10 @@ fn trust(config: &AmxRelayRoute) -> Result<SumeragiFinalityVerifier> {
             .collect(),
     };
     let authenticated = authenticate_signed_genesis_v1(&wire, &pins)?;
+    if matches!(scope, SumeragiRootScope::Dataspace { .. }) {
+        let policy = iroha_genesis::signed_genesis_root_fee_policy(authenticated.block())?;
+        funding::check_private_policy(config, &policy)?;
+    }
     Ok(SumeragiFinalityVerifier::new(
         authenticated.block(),
         &pins.chain_id,
@@ -408,13 +435,13 @@ fn trust(config: &AmxRelayRoute) -> Result<SumeragiFinalityVerifier> {
 
 fn build_route(
     config: AmxRelayRoute,
+    account_config: iroha::config::Config,
     storage: Arc<dyn WorkflowStorage>,
     reads: usize,
-    journal_dir: &Path,
+    custody_path: PathBuf,
     pending_walks: usize,
+    verifier: SumeragiFinalityVerifier,
 ) -> Result<Route> {
-    let verifier = trust(&config)?;
-    let account_config = iroha::config::Config::load_file(&config.account_config)?;
     let authority_matches = account_config.account == config.authority;
     if !authority_matches
         || account_config.network_id != config.network_id
@@ -425,7 +452,7 @@ fn build_route(
         ));
     }
     let custody = Arc::new(PendingCustody::open(
-        finality_directory(journal_dir, config.network_id)?,
+        custody_path,
         account_config.key_pair.clone(),
         config.authority.clone(),
         verifier.clone(),
@@ -676,13 +703,23 @@ impl Route {
         let digest = plan.request_context_digest;
         let handle = self.engine.workflow(plan)?;
         let (_, instruction) = intent.into_parts();
+        let delivery = if boundary {
+            Delivery::Boundary
+        } else if instruction
+            .as_any()
+            .is::<iroha_data_model::isi::sumeragi_amx::SettleAmxV1>()
+        {
+            Delivery::Settle
+        } else {
+            Delivery::Ordinary
+        };
         let driver = RelayDriver {
             account: self.account.clone(),
             instruction: Mutex::new(Some(instruction)),
             fee_payment: self.config.fee_payment.clone(),
             digest,
         };
-        let progress = run_delivery(&handle, &driver, boundary, cadence, clock).await?;
+        let progress = run_delivery(&handle, &driver, delivery, cadence, clock).await?;
         // A decoded completed journal never substitutes for fresh destination authentication.
         let identity = progress
             .steps
@@ -698,18 +735,50 @@ impl Route {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Boundary,
+    Settle,
+    Ordinary,
+}
+
+// A scheduling hint only. A new signature, a confirmed admission and an
+// exhausted attempt are never candidates for an early retransmission.
+fn uncertain_settlement(progress: &WorkflowProgressV1) -> Option<(TransactionIdentityV1, u8)> {
+    let [step] = progress.steps.as_slice() else {
+        return None;
+    };
+    let attempt = step.identities.last()?;
+    if progress.status != WorkflowStatusV1::InProgress
+        || !matches!(
+            TransactionStateV1::from_id(step.state),
+            Some(TransactionStateV1::Submitting | TransactionStateV1::OutcomeUnknown)
+        )
+        || attempt.evidence.is_some()
+        || !(1..MAX_DISPATCHES_PER_IDENTITY_V1).contains(&attempt.dispatch_ordinal)
+    {
+        return None;
+    }
+    Some((attempt.identity?, attempt.dispatch_ordinal))
+}
+
 // A nonzero first status-read latency leaves less than one full polling interval.
-// A pending boundary would then block its successors until ordinary discovery
-// reaches it again. Spend only the remainder of this visit's cadence on one
-// read-only check, under the same observation lease and proof-read allowance.
+// A pending boundary or a refused lookup of an ambiguous old settlement can
+// then wait for an entire source sweep. Reuse only the remaining cadence,
+// original observation lease, source and proof allowance.
 async fn run_delivery(
     handle: &WorkflowHandle,
     driver: &dyn WorkflowDriver,
-    boundary: bool,
+    delivery: Delivery,
     cadence: Duration,
     clock: &dyn WorkflowClock,
 ) -> Result<WorkflowProgressV1> {
     let started = clock.now_unix_ms();
+    let reopened = if delivery == Delivery::Settle {
+        handle.progress()?.as_ref().and_then(uncertain_settlement)
+    } else {
+        None
+    };
     let pending = match handle
         .run(
             driver,
@@ -724,19 +793,49 @@ async fn run_delivery(
     {
         Ok(progress) => return Ok(progress),
         Err(error)
-            if boundary
+            if delivery == Delivery::Boundary
                 && error.code == WorkflowErrorCode::FinalityPending
                 && error.transaction.is_some() =>
+        {
+            error
+        }
+        Err(error)
+            if error.code == WorkflowErrorCode::SubmissionOutcomeUnknown
+                && reopened.is_some_and(|(id, _)| error.transaction.as_deref() == Some(&id))
+                && error.progress.as_deref().and_then(uncertain_settlement) == reopened =>
         {
             error
         }
         Err(error) => return Err(error.into()),
     };
     let elapsed = Duration::from_millis(clock.now_unix_ms().saturating_sub(started));
-    if elapsed >= cadence || cfg!(all(test, sumeragi_daemon_mutation = "DAMX105")) {
+    if elapsed >= cadence
+        || (delivery == Delivery::Boundary && cfg!(all(test, sumeragi_daemon_mutation = "DAMX105")))
+        || (delivery == Delivery::Settle && cfg!(all(test, sumeragi_daemon_mutation = "DAMX109")))
+    {
         return Err(pending.into());
     }
     clock.sleep(cadence.saturating_sub(elapsed)).await;
+    if delivery == Delivery::Settle {
+        // Only an unchanged dispatch ordinal gets here. The first lookup
+        // consumed no send. Reopen the same journal, with no replacement or
+        // further wait. The engine requires fresh exact absence, durable
+        // dispatch intent and a new preflight before sending identical bytes.
+        if handle.progress()?.as_ref() != pending.progress.as_deref() {
+            return Err(pending.into());
+        }
+        return Ok(handle
+            .run(
+                driver,
+                &WorkflowRunOptions {
+                    observation_timeout: Duration::ZERO,
+                    poll_interval: cadence,
+                    retransmit_identical_bytes: true,
+                    retry_rejected_step: false,
+                },
+            )
+            .await?);
+    }
     // No driver or dispatch permission. Recovery may return unfinished progress.
     // Only the same completed identity can proceed to the fresh ledger check.
     let progress = handle
@@ -824,16 +923,50 @@ pub fn start(
         .into_iter()
         .map(|route| {
             let key = route.network_id;
-            build_route(
+            let account = iroha::config::Config::load_file(&route.account_config)?;
+            let verifier = trust(&route, account.account_chain_discriminant)?;
+            let directory = finality_directory(&config.journal_dir, key)?;
+            let recovery = route
+                .recovery_account
+                .as_ref()
+                .map(|(authority, file)| {
+                    let recovery = iroha::config::Config::load_file(file)?;
+                    if recovery.account_chain_discriminant != account.account_chain_discriminant {
+                        return Err(eyre!(
+                            "AMX recovery and primary destination account profiles differ"
+                        ));
+                    }
+                    build_route(
+                        AmxRelayRoute {
+                            authority: authority.clone(),
+                            account_config: file.clone(),
+                            recovery_account: None,
+                            ..route.clone()
+                        },
+                        recovery,
+                        storage.clone(),
+                        config.max_finality_proof_reads,
+                        directory.with_extension("recovery"),
+                        config.max_pending_finality_walks,
+                        verifier.clone(),
+                    )
+                })
+                .transpose()?;
+            let primary = build_route(
                 route,
+                account,
                 storage.clone(),
                 config.max_finality_proof_reads,
-                &config.journal_dir,
+                directory,
                 config.max_pending_finality_walks,
-            )
-            .map(|route| (key, route))
+                verifier,
+            )?;
+            Ok((key, Destination { primary, recovery }))
         })
-        .collect::<Result<BTreeMap<NetworkId, Route>>>()?;
+        .collect::<Result<BTreeMap<NetworkId, Destination>>>()?;
+    for destination in routes.values() {
+        funding::bind_accounts(&config.journal_dir, &destination.primary.config)?;
+    }
     let runtime = tokio::runtime::Handle::current();
     Ok(routes
         .into_values()
@@ -864,12 +997,17 @@ fn validate_route_set(routes: &[AmxRelayRoute]) -> Result<()> {
             "AMX destinations must have one original-source worker each"
         ));
     }
+    for route in routes {
+        route
+            .validate_fee_authorization()
+            .map_err(|reason| eyre!("AMX {reason}"))?;
+    }
     Ok(())
 }
 
 fn start_route(
     state: Arc<State>,
-    route: Route,
+    destination: Destination,
     max_source_heights_per_pass: usize,
     max_finality_proof_reads: usize,
     cadence: Duration,
@@ -879,8 +1017,10 @@ fn start_route(
     let task = tokio::task::spawn_blocking(move || {
         RouteWorker {
             state,
-            route,
+            route: destination.primary,
+            recovery: destination.recovery,
             admissions: FreshAdmissions::default(),
+            recovery_admissions: FreshAdmissions::default(),
             handoff_order: HandoffOrder::default(),
             historical_handoff: ledger::HistoricalHandoff::default(),
             expiry_recovery: ExpiryRecovery::default(),
@@ -898,10 +1038,8 @@ fn start_route(
 /// Which original intents of a source height a visit offers to the route.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
-    /// Every intent, in source order: the ordinary scan.
-    All,
-    /// Only authenticated pending work beyond the fresh-admission frontier.
-    Pending,
+    /// Each signing account admits fresh work only through its own finite frontier.
+    Ordinary { primary: u64, recovery: u64 },
     /// Epoch-boundary handoffs only: the pass that precedes each ordinary scan.
     Boundaries,
 }
@@ -922,7 +1060,9 @@ enum HeightVisit {
 struct RouteWorker {
     state: Arc<State>,
     route: Route,
+    recovery: Option<Route>,
     admissions: FreshAdmissions,
+    recovery_admissions: FreshAdmissions,
     handoff_order: HandoffOrder,
     historical_handoff: ledger::HistoricalHandoff,
     expiry_recovery: ExpiryRecovery,
@@ -957,7 +1097,10 @@ impl RouteWorker {
                 begin_sweep = false;
             }
             let tip = self.admissions.sweep_tip(observed);
-            let fresh = self.admissions.frontier(observed);
+            let ordinary = Selection::Ordinary {
+                primary: self.admissions.frontier(observed),
+                recovery: self.recovery_admissions.frontier(observed),
+            };
             for _ in 0..max_source_heights_per_pass {
                 if self.shutdown.is_sent() {
                     return;
@@ -988,12 +1131,7 @@ impl RouteWorker {
                 if height > tip {
                     break;
                 }
-                let selection = if height > fresh {
-                    Selection::Pending
-                } else {
-                    Selection::All
-                };
-                match self.visit_height(height, selection) {
+                match self.visit_height(height, ordinary) {
                     HeightVisit::Visited => {}
                     HeightVisit::Unavailable => break,
                     HeightVisit::Shutdown => return,
@@ -1003,6 +1141,7 @@ impl RouteWorker {
             if boundaries.is_none() && height > tip {
                 height = 2;
                 self.admissions.finish_sweep();
+                self.recovery_admissions.finish_sweep();
                 self.handoff_order.restart_scan();
                 begin_sweep = true;
             }
@@ -1054,6 +1193,29 @@ impl RouteWorker {
         intent: NativeAmxRelayIntentV1,
         selection: Selection,
     ) -> bool {
+        let recovery = self
+            .recovery
+            .as_ref()
+            .filter(|_| recovery_instruction(intent.instruction()));
+        let (route, admissions) = if let Some(route) = recovery {
+            (route, &mut self.recovery_admissions)
+        } else {
+            (&self.route, &mut self.admissions)
+        };
+        let pending_only = match selection {
+            Selection::Ordinary {
+                primary,
+                recovery: frontier,
+            } => {
+                height
+                    > if recovery.is_some() {
+                        frontier
+                    } else {
+                        primary
+                    }
+            }
+            Selection::Boundaries => false,
+        };
         let position = loop {
             match ledger::instruction_digest(intent.instruction())
                 .and_then(|digest| ScanPosition::from_descriptor(intent.descriptor(), digest))
@@ -1077,11 +1239,11 @@ impl RouteWorker {
         // Neither absence here nor a cursor grants a new signature or an outcome.
         let pending = match self
             .expiry_recovery
-            .reservation(position.identity, self.route.has_pending(&intent))
+            .reservation(position.identity, route.has_pending(&intent))
         {
             Ok(pending) => pending,
             Err(error) => {
-                admission_refused(&mut self.admissions, admission, &error);
+                admission_refused(admissions, admission, &error);
                 if self.handoff_order.permits(position) {
                     self.handoff_order.observed(position, false);
                 }
@@ -1091,10 +1253,10 @@ impl RouteWorker {
         };
         let permitted = self.handoff_order.permits_visit(position, pending);
         if !permitted && !pending {
-            self.admissions.skip(admission);
+            admissions.skip(admission);
             return false;
         }
-        if selection == Selection::Pending && !pending {
+        if pending_only && !pending {
             // The boundary pass alone may initiate a fresh handoff beyond the
             // frontier. A missed boundary must still block later dispatch.
             self.handoff_order.observed(position, false);
@@ -1105,7 +1267,7 @@ impl RouteWorker {
             .descriptor()
             .ready_at_ms()
             .is_none_or(|wake| now >= wake);
-        if !pending && !position.boundary && !self.admissions.consider(admission, ready) {
+        if !pending && !position.boundary && !admissions.consider(admission, ready) {
             return false;
         }
         let observation = if pending {
@@ -1113,10 +1275,10 @@ impl RouteWorker {
         } else {
             Observation::Admit
         };
-        let lease = match self.route.admit(&intent, observation) {
+        let lease = match route.admit(&intent, observation) {
             Ok(lease) => lease,
             Err(error) => {
-                admission_refused(&mut self.admissions, admission, &error);
+                admission_refused(admissions, admission, &error);
                 if permitted
                     && position.boundary
                     && !pending
@@ -1129,7 +1291,7 @@ impl RouteWorker {
                     // a newly verified destination effect can advance this barrier.
                     let shutdown = &self.shutdown;
                     let check = self.historical_handoff.applied(
-                        &self.route.ledger,
+                        &route.ledger,
                         position.identity,
                         intent.instruction(),
                     );
@@ -1159,7 +1321,7 @@ impl RouteWorker {
                 return false;
             }
         };
-        self.admissions.admitted(admission);
+        admissions.admitted(admission);
         // Read-only original-carrier recovery can bypass the authority barrier.
         // It does not update HandoffOrder, even when an older carrier finishes.
         let decided = if permitted {
@@ -1191,8 +1353,7 @@ impl RouteWorker {
         };
         // The opaque source and observation lease survive the delivery; no State
         // view does. Shutdown never reports a successful observation.
-        let (route, shutdown, cadence, clock) =
-            (&self.route, &self.shutdown, self.cadence, &self.clock);
+        let (shutdown, cadence, clock) = (&self.shutdown, self.cadence, &self.clock);
         let result = self.runtime.block_on(async {
             tokio::select! {
                 () = shutdown.receive() => None,
@@ -1215,7 +1376,10 @@ impl RouteWorker {
                 .observed(position, route.ledger.handoff_applied(&lease, &result));
         }
         if let Err(error) = result {
-            iroha_logger::warn!(height, %error, "AMX workflow remains resumable");
+            iroha_logger::warn!(
+                height, target = %position.target, boundary = position.boundary,
+                pending, permitted, %error, "AMX workflow remains resumable"
+            );
         }
         false
     }
@@ -1344,8 +1508,7 @@ mod tests {
     use super::*;
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{
-        account::AccountId, block::consensus::SumeragiRootScope,
-        sumeragi_finality::test_fixtures::NativeFinalityFixture,
+        account::AccountId, sumeragi_finality::test_fixtures::NativeFinalityFixture,
     };
 
     // Stand-in discovery job: yields scripted results and records when it is dropped.
@@ -1967,6 +2130,7 @@ mod tests {
 
     #[test]
     fn relay_trust_requires_exact_original_and_independent_signer() {
+        let profile = iroha_data_model::account::address::chain_discriminant();
         let fixture = NativeFinalityFixture::start("amx-route-trust");
         let root = tempfile::tempdir().unwrap();
         let genesis = root.path().join("genesis.nrt");
@@ -1979,6 +2143,7 @@ mod tests {
             scope: SumeragiRootScope::Global,
             authority: AccountId::new(key.public_key().clone()),
             account_config: root.path().join("account.toml"),
+            recovery_account: None,
             signed_genesis: genesis,
             signed_genesis_sha256: Sha256::digest(&wire).into(),
             genesis_public_key: key.public_key().clone(),
@@ -2011,24 +2176,24 @@ mod tests {
                 .contains("worker bound")
         );
         assert_eq!(
-            trust(&route).unwrap().instance(),
+            trust(&route, profile).unwrap().instance(),
             fixture.verifier().instance()
         );
         let mut wrong = route.clone();
         wrong.signed_genesis_sha256[0] ^= 1;
-        assert!(trust(&wrong).is_err());
+        assert!(trust(&wrong, profile).is_err());
         wrong = route.clone();
         wrong.genesis_public_key = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519)
             .public_key()
             .clone();
-        assert!(trust(&wrong).is_err());
+        assert!(trust(&wrong, profile).is_err());
         wrong = route.clone();
         wrong.network_id =
             NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
                 iroha_crypto::Hash::new(b"foreign genesis identity"),
             ));
-        assert!(trust(&wrong).is_err());
+        assert!(trust(&wrong, profile).is_err());
         std::fs::write(&route.signed_genesis, &wire[..wire.len() - 1]).unwrap();
-        assert!(trust(&route).is_err());
+        assert!(trust(&route, profile).is_err());
     }
 }

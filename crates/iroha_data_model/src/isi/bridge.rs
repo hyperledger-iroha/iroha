@@ -35,39 +35,12 @@ impl RecordBridgeReceipt {
         Self { receipt }
     }
 }
-fn bridge_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for SubmitBridgeProof {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = bridge_decode_flags();
-        let mut offset = 0usize;
-        let proof = super::decode_aos_canonical_field::<crate::bridge::BridgeProof>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { proof }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RecordBridgeReceipt {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = bridge_decode_flags();
-        let mut offset = 0usize;
-        let receipt = super::decode_aos_canonical_field::<crate::bridge::BridgeReceipt>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { receipt }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(SubmitBridgeProof {
+    proof: crate::bridge::BridgeProof,
+});
+super::impl_aos_decode_from_slice!(RecordBridgeReceipt {
+    receipt: crate::bridge::BridgeReceipt,
+});
 #[cfg(test)]
 mod tests {
     use super::*;

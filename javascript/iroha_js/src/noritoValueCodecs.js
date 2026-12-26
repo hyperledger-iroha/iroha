@@ -8,6 +8,7 @@ import {
 } from "./accountId.js";
 import { AccountIdBytes, algorithmOfAccountCurveId } from "./accountIdCommitment.js";
 import {
+  isStandardBase64Text,
   parseStrictLosslessJson,
   stringifyStrictLosslessIntegerJson,
 } from "./strictLosslessJson.js";
@@ -601,7 +602,7 @@ function decodeExactStandardBase64(value, context) {
     value.length === 0 ||
     value.trim() !== value ||
     value.length % 4 !== 0 ||
-    !/^[A-Za-z0-9+/]*={0,2}$/u.test(value)
+    !isStandardBase64Text(value)
   ) {
     rejectType(`${context}${TEXT_MUST_BE_EXACT_STANDARD_BASE64}`);
   }

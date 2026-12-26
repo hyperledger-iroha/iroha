@@ -1,11 +1,12 @@
 """Control mutations and source cross-checks for the retained ARM64 expansion paths."""
 
-import hashlib
 import json
 from pathlib import Path
 import struct
 
 import pytest
+
+from parliament_ballot_measurement import measured_tool_digest
 
 import parliament_ballot_worker_expansion as audit
 
@@ -59,6 +60,23 @@ def test_normalized_portable_body_rejects_retargeted_call(monkeypatch):
         audit.check_portable_body("fixture", words[:-4], addr)
 
 
+def retained_constructors(keys):
+    """Independent operation counts for the archived 960-byte boxed providers only.
+
+    Each 256-bit seed supplies the first two round keys. The remaining 13
+    updates use the software word helpers or the ARM substitution instruction.
+    The archived ARM constructor also prepared an inverse schedule.
+    """
+    updates = (15 - 2) * keys
+    return {"provider_drops": keys, "alternative_provider_paths": {
+        "soft_u64": {"forward_key_schedule_calls": keys,
+                     "key_expansion": {"memshift32": updates, "xor_columns": updates,
+                                       "bitslices": 2 * keys, "sub_bytes": updates}},
+        "aarch64_aes": {"forward_key_schedule_calls": keys,
+                        "key_expansion": {"inverse_mix_columns": updates, "sub_word_aese": updates}},
+    }}
+
+
 def test_portable_helpers_and_source_dispatch():
     result = audit.portable_expansion()
     schedule = 32 + len(range(0x80, 0x3b0, 0x88)) * 47 + 25 + 13
@@ -66,14 +84,51 @@ def test_portable_helpers_and_source_dispatch():
     assert schedule == 880
     assert result["instruction_visits"] == 2 + schedule + 350 + 13 * (47 + 149 + 174)
     assert result["native_bzero_bytes"] == result["native_memcpy_bytes"] == 960
-    paths = audit.provider.schedule._provider_dispatch([3] * 8, 2)
-    detail = {"alternative_provider_paths": paths, "provider_drops": 2}
+    detail = retained_constructors(2)
     assert audit.compose("portable", result, detail)["instruction_visits"] == 12_084
     for k in ("sub_bytes", "xor_columns", "bitslices", "memshift32"):
         with pytest.raises(ValueError, match="operation"):
             audit.compose("portable", {**result, k: result[k] - 1}, detail)
     with pytest.raises(ValueError, match="constructor"):
         audit.compose("portable", result, {**detail, "provider_drops": 1})
+
+
+@pytest.mark.parametrize("mode", ["accel", "portable"])
+def test_allocation_and_publication_path_checks_every_instruction(mode):
+    arm = mode == "accel"
+    begin, store, end = (206, 262, 274) if arm else (15, 57, 69)
+    addr = {"ctor": 0x2000, "alloc": 0x1000, "shim": 0x400, "memcpy": 0x8000}
+    shim = struct.pack("<I", 0xd65f03c0)
+    words = [0] * end
+    words[begin:begin + 10] = [
+        0, 0x52807800, 0x52800201 if arm else 0x52800101, 0, 0xb4000880 if arm else 0xb4000740,
+        0xaa0003f4, 0x910003e1 if arm else 0x911803e1, 0x52807802, 0, 0x52800048,
+    ]
+    for offset, target in ((0, "shim"), (3, "alloc"), (8, "memcpy")):
+        i = begin + offset
+        words[i] = 0x94000000 + (((addr[target] - addr["ctor"]) // 4 - i) % 2**26)
+    ret = list(audit.RETURN_PATHS[mode])
+    if not arm:
+        ret.insert(6, 0)  # skipped invalid-length store
+    words[store:] = ret
+    code = bytearray(struct.pack(f"<{end}I", *words))
+    assert audit.allocation_path(mode, code, addr, shim) == {
+        "constructor_overhead_instructions": 39 if arm else 38, "box_requests": 1,
+        "box_requested_bytes": 960, "box_memcpy_bytes": 960,
+    }
+    for i in [*range(begin, begin + 10), *range(store, end)]:
+        if i != 63:
+            code[4 * i] ^= 1
+            with pytest.raises(ValueError):
+                audit.allocation_path(mode, code, addr, shim)
+            code[4 * i] ^= 1
+    for delta in (1, 1 << 28, -(1 << 28)):
+        with pytest.raises(ValueError, match="target"):
+            audit.allocation_path(mode, code, {**addr, "alloc": addr["alloc"] + delta}, shim)
+    with pytest.raises(ValueError, match="truncated"):
+        audit.allocation_path(mode, code[:-1], addr, shim)
+    with pytest.raises(ValueError, match="shim"):
+        audit.allocation_path(mode, code, addr, bytes(4))
 
 
 def test_refuse_ambiguous_or_truncated_routines(monkeypatch):
@@ -101,9 +156,14 @@ def test_measured_cases_and_analysis_sources_match():
                                                "production_qualified", "complete_workspace_certificate",
                                                "complete_native_cost_certificate"))
     for name in (*audit.provider.TOOLS, Path(audit.__file__).name):
-        assert result["tool_sha256"][name] == hashlib.sha256((ROOT / "scripts" / name).read_bytes()).hexdigest()
-    cases = {c["row"] + "/" + c["role"]: c["backend"]["prg_detail"]
-             for c in audit.provider.schedule.report()["cases"]}
+        assert result["tool_sha256"][name] == measured_tool_digest(name)
+    # The tree's key bound is still comparable. Current workers have no
+    # provider boxes, so the historical constructor costs stay in this test.
+    schedule = audit.provider.schedule.report()
+    assert schedule["source"]["proof_and_provider_sha256"] != result["proof_and_provider_sha256"]
+    assert all("prg_detail" not in c["backend"] for c in schedule["cases"])
+    cases = {c["row"] + "/" + c["role"]: retained_constructors(c["backend"]["prg"]["aes256_keys_upper_bound"])
+             for c in schedule["cases"]}
     assert len(result["workers"]) == 4
     for key, record in result["workers"].items():
         family, mode = key.split("/")
@@ -115,12 +175,24 @@ def test_measured_cases_and_analysis_sources_match():
         for label, case in totals.items():
             assert case == audit.compose(mode, record["per_key"], cases[label])
             assert case["instruction_visits"] == (809 if mode == "accel" else 6042) * case["keys"]
+            assert case["constructor_overhead_instructions"] == (39 if mode == "accel" else 38) * case["keys"]
+            assert case["box_requests"] == case["keys"]
+            assert case["box_requested_bytes"] == case["box_memcpy_bytes"] == case["keys"] * 960
+            assert case["box_requested_bytes"] == baseline["ordinary_case_ceilings"][label]["drop_byte_stores"]
         assert totals["candidate/vote"]["keys"] == 19_133
 
 
-def test_refuse_absent_images_and_preserve_output(tmp_path):
+def test_refuse_absent_images_and_preserve_output(tmp_path, monkeypatch):
     output = tmp_path / "existing"
     output.write_bytes(b"existing")
+    # Current source cannot produce this historical audit. Exercise the
+    # missing-image check separately with an inert fixture of the old shape.
+    fresh = tmp_path / "new"
+    assert audit.main(["--root", str(tmp_path), "--output", str(fresh)]) == 1 and not fresh.exists()
+    assert audit.main(["--root", str(tmp_path), "--output", str(output)]) == 1
+    assert output.read_bytes() == b"existing"
+    case = {"row": "candidate", "role": "vote", "backend": {"prg_detail": retained_constructors(2)}}
+    monkeypatch.setattr(audit.provider.schedule, "report", lambda: {"cases": [case]})
     with pytest.raises(OSError):
         audit.report(tmp_path)
     assert audit.main(["--root", str(tmp_path), "--output", str(output)]) == 1

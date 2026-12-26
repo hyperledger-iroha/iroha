@@ -62,7 +62,7 @@ asset incarnation or old genesis fixture.
    Activate or foreign genesis must be refused by the producer.
 3. The actual producer must execute/finalize that exact target, then export the canonical
    `KagemushaWalletLoadReceiptV1` (maximum 512 bytes) and
-   `KagemushaWalletLoadFinalityV1` (maximum 262,144 bytes, one receipt certificate and event path).
+   `KagemushaWalletLoadFinalityV1` (maximum 1,064,960 bytes, one receipt certificate and event path).
    The historical ordinary firstLoad
    fixture targets a different wallet/asset and is not a substitute.
 4. Run `actual_native_a_to_b_to_c_then_unload_with_restart_and_replay` with a fresh

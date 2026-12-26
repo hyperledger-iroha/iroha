@@ -17,8 +17,9 @@
 //! and later requests start at the next endpoint. When a whole round fails,
 //! the next round starts after an exponential backoff whose jitter is derived
 //! from a caller-provided seed, so retries are deterministic in tests and
-//! spread out across nodes. Callers that find an endpoint's data unusable
-//! after verification move on with [`EndpointSet::rotate_preferred`].
+//! spread out across nodes. A caller that finds one answer unusable after
+//! verification moves on with [`EndpointSet::rotate_preferred`]. One whose whole
+//! build failed goes through the selections of [`SourceSelection`].
 //!
 //! Lists start at their first endpoint unless seeded
 //! ([`EndpointSet::with_seeded_start`], [`start_index`]): the in-node keeper
@@ -604,7 +605,7 @@ impl EndpointSet {
 
     /// Index of the endpoint the next request starts at.
     pub fn preferred(&self) -> usize {
-        self.preferred.load(Ordering::Relaxed) % self.endpoints.len().max(1)
+        self.selection()
     }
 
     /// The endpoint the next request starts at.
@@ -634,8 +635,42 @@ impl EndpointSet {
     }
 
     fn set_preferred(&self, index: usize) {
+        self.select(index);
+    }
+}
+
+impl SourceSelection for EndpointSet {
+    fn selections(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    fn selection(&self) -> usize {
+        self.preferred.load(Ordering::Relaxed) % self.selections().max(1)
+    }
+
+    fn select(&self, index: usize) {
         self.preferred.store(index, Ordering::Relaxed);
     }
+}
+
+/// Where the requests of a build start: one endpoint of every list it reads.
+///
+/// Requests move between endpoints by themselves, so a failed build does not
+/// tell which one served the bad data, and moving on from the endpoint that
+/// answered last can skip a good one or come back to a bad one. A caller
+/// instead notes the selection its first attempt started from and tries every
+/// selection after it in turn. If some endpoint of each list serves the whole
+/// build, one of the attempts starts at exactly those.
+pub trait SourceSelection {
+    /// Number of distinct selections (at least one).
+    fn selections(&self) -> usize;
+
+    /// The selection the next request starts from, below [`Self::selections`].
+    fn selection(&self) -> usize;
+
+    /// Start the next request from selection `index`, taken modulo
+    /// [`Self::selections`]. Does no I/O.
+    fn select(&self, index: usize);
 }
 
 /// Domain separator of [`start_index`].

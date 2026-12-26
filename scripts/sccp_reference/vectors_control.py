@@ -15,7 +15,7 @@ from .common import (
 from .destination import ControlProof, Deployment
 from .keccak import event_topic, keccak256
 from .merkle import control_leaf, control_leaf_preimage, control_leaf_ton_builders, tree_path
-from .payload import BSC, ETHEREUM, TAIRA, TON, TON_GLOBAL_IDS, TON_TESTNET, lane_bytes
+from .payload import BSC, ETHEREUM, EXTERNAL, TAIRA, TON, TON_GLOBAL_IDS, TON_TESTNET, TON_TESTNET_KUSD, lane_bytes
 from .scenario import CertificatePool, Scenario
 from .taira import Committee, TairaSim
 
@@ -43,8 +43,9 @@ DESTINATION_WORDS = {
     ETHEREUM.name: bytes(12) + rep(0x22, 20),
     BSC.name: bytes(12) + rep(0x24, 20),
     TON.name: rep(0x35),
-    # The same placeholder minter account id: a harness replays both TON profiles at one pinned address.
+    # The same placeholder minter account id: a harness replays every TON profile at one pinned address.
     TON_TESTNET.name: rep(0x35),
+    TON_TESTNET_KUSD.name: rep(0x35),
 }
 
 
@@ -87,7 +88,7 @@ def spec_examples() -> list[dict]:
 def matrix() -> list[dict]:
     rows = []
     until = T0 + 10 * DAY
-    for target in (ETHEREUM, BSC, TON, TON_TESTNET):
+    for target in EXTERNAL:
         for revision, nonce in ((1, 1), (7, (1 << 32) + 5)):
             for track, pp, fp in ((1, 1, 0), (1, 0, 0), (1, 1, until), (1, 0, until), (2, 0, until), (2, 1, until)):
                 tag = bytes([target.tag, revision & 0xFF, track, pp]) + nonce.to_bytes(8, "big")

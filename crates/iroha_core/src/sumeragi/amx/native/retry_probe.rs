@@ -19,6 +19,7 @@ struct State {
     dispatched: Option<usize>,
     borrowed: usize,
     occupy: bool,
+    before_candidate: bool,
     blocker: Option<AllocationReservation>,
     candidate: Option<iroha_allocation::AllocationRefusal>,
     partial_replay: bool,
@@ -56,18 +57,35 @@ pub(super) fn decoded(
         }
         if probe.occupy {
             probe.occupy = false;
-            probe.blocker = Some(
-                budget
-                    .try_reserve_bytes(
-                        budget
-                            .limit_bytes()
-                            .checked_sub(budget.reserved_bytes())
-                            .unwrap(),
-                    )
-                    .unwrap(),
-            );
+            occupy_pool(&mut probe, budget);
         }
     });
+}
+
+/// Occupy the real pool after the recipient precheck, only for the candidate refusal control.
+pub(super) fn before_candidate(budget: &AllocationBudget) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.before_candidate {
+            assert_eq!(probe.completions, 1);
+            probe.before_candidate = false;
+            occupy_pool(&mut probe, budget);
+        }
+    });
+}
+
+fn occupy_pool(probe: &mut State, budget: &AllocationBudget) {
+    assert!(probe.blocker.is_none());
+    probe.blocker = Some(
+        budget
+            .try_reserve_bytes(
+                budget
+                    .limit_bytes()
+                    .checked_sub(budget.reserved_bytes())
+                    .unwrap(),
+            )
+            .unwrap(),
+    );
 }
 
 /// Capture the live slot only for the synchronous execution borrow. The signed
@@ -155,6 +173,17 @@ impl Observation {
             *probe.borrow_mut() = State {
                 active: true,
                 occupy: true,
+                ..State::default()
+            };
+        });
+        Self
+    }
+    pub(crate) fn occupy_before_candidate() -> Self {
+        PROBE.with(|probe| {
+            assert!(!probe.borrow().active);
+            *probe.borrow_mut() = State {
+                active: true,
+                before_candidate: true,
                 ..State::default()
             };
         });

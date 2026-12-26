@@ -49,7 +49,7 @@ def manifest : Manifest :=
 
 def wire : Wire :=
   ⟨fun _ => some 7, fun _ => some 55, fun _ => some 66, fun _ => none, fun _ => 0, fun _ _ => none,
-    fun _ => true, fun _ _ => true, fun _ _ _ => true, fun _ _ _ _ => none⟩
+    fun _ => some .bls, fun _ _ => true, fun _ _ _ => true, fun _ _ _ => true, fun _ _ _ _ => none⟩
 
 def material : Material :=
   ⟨wire, crypto, ⟨fun _ => none, fun _ => none, fun _ => none⟩, fun _ _ => some 77, fun _ _ => none,

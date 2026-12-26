@@ -181,6 +181,21 @@ fn default_ticket_ttl_uses_full_future_skew_window() {
 }
 
 #[test]
+fn the_default_ticket_store_cannot_be_filled_through_the_puzzle_gate() {
+    let actual = actual::SoranetPow::default_const();
+    assert_eq!(
+        u64::try_from(actual.revocation_store_capacity).expect("capacity"),
+        SoranetHandshakePow::default_revocation_store_capacity()
+    );
+    // One check of the default puzzle fills 64 MiB twice. A fast host needs longer than this.
+    let check = Duration::from_millis(20);
+    let gate = u128::try_from(actual.inbound_verify_capacity.get()).expect("gate");
+    let admitted = actual.max_future_skew.as_millis() / check.as_millis() * gate;
+    let capacity = u128::try_from(actual.revocation_store_capacity).expect("capacity");
+    assert!(capacity > admitted, "{admitted} tickets in one lifetime");
+}
+
+#[test]
 fn parse_accepts_first_release_pow_boundaries() {
     let mut lower = test_pow_config();
     lower.difficulty = NonZeroU16::new(1).expect("non-zero difficulty");

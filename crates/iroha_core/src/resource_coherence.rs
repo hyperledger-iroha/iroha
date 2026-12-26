@@ -206,8 +206,7 @@ fn validate_policy_with_caps(
     .map_err(|error| error.map_rejection(|_| PolicyCoherenceError::PrivateSettlementPolicy))?;
     validate_successor_resource_limits(
         committed_height,
-        parameters.transaction().max_tx_bytes(),
-        parameters.transaction().max_signatures(),
+        &parameters.transaction,
         next,
         after_next,
         world.privacy_consensus_policy(),

@@ -34,6 +34,36 @@ pub(super) const OPERATION_BUDGET: Duration = Duration::from_secs(300);
 /// window is half the policy validity plus this lead.
 const PREDECESSOR_MIDPOINT_LEAD_MS: u64 = 2_000;
 
+/// The longest interval a slow host stretches a short one to: the validity these fixtures use
+/// when no short interval is wanted.
+const PACED_INTERVAL_LIMIT_MS: u64 = 120_000;
+
+/// A short interval, long enough for the host that runs the test.
+///
+/// Custody intervals are absolute UTC instants chosen before signing, as in production, and a
+/// body, its request and its wallet operation must all finish inside them. That work is proof
+/// checking and durable file writes, which can take tens of seconds on a loaded host. `setup`
+/// is how long the test's own fixture has just taken for work of the same kind. The interval
+/// is `nominal_ms`, or three times that setup up to [`PACED_INTERVAL_LIMIT_MS`] when longer.
+/// It is still chosen once, before signing, and every expiry check applies to it unchanged.
+pub(super) fn paced_interval_ms(nominal_ms: u64, setup: Duration) -> u64 {
+    let paced = u64::try_from(setup.as_millis())
+        .unwrap()
+        .saturating_mul(3)
+        .min(PACED_INTERVAL_LIMIT_MS);
+    nominal_ms.max(paced)
+}
+
+#[test]
+fn paced_interval_follows_a_slow_setup_and_never_shortens_the_nominal_one() {
+    let paced = |nominal, setup| paced_interval_ms(nominal, Duration::from_secs(setup));
+    assert_eq!(paced(8_000, 0), 8_000);
+    assert_eq!(paced(8_000, 2), 8_000);
+    assert_eq!(paced(8_000, 10), 30_000);
+    assert_eq!(paced(8_000, 3_600), PACED_INTERVAL_LIMIT_MS);
+    assert_eq!(paced(600_000, 3_600), 600_000);
+}
+
 /// The role a fixture's initial enrollment plays in its test.
 #[derive(Clone, Copy)]
 enum InitialInterval {
@@ -43,7 +73,8 @@ enum InitialInterval {
     /// issue time still lies inside the provider's admission interval: the fixture selects it
     /// only once that interval has been open long enough.
     Predecessor,
-    /// The interval itself is under test: this validity, issued at its selection.
+    /// The interval itself is under test: this validity, paced by [`paced_interval_ms`] and
+    /// issued at its selection.
     Exact(u64),
 }
 
@@ -65,7 +96,8 @@ impl Fixture {
     pub(super) fn predecessor() -> Self {
         Self::predecessor_with_renewal_validity(120_000)
     }
-    /// [`Self::predecessor`] under a policy whose enrollments last `renewal_validity_ms`.
+    /// [`Self::predecessor`] under a policy whose enrollments last `renewal_validity_ms`, paced
+    /// by [`paced_interval_ms`]. Tests take the selected validity from the policy.
     pub(super) fn predecessor_with_renewal_validity(renewal_validity_ms: u64) -> Self {
         Self::predecessor_with_policy_lifetime(renewal_validity_ms, Duration::from_secs(600))
     }
@@ -82,7 +114,7 @@ impl Fixture {
         )
     }
     /// Enrolled custody whose initial interval is itself under test: `validity_ms` from its
-    /// selection, under the two-minute policy validity.
+    /// selection, paced by [`paced_interval_ms`], under the two-minute policy validity.
     pub(super) fn enrolled(validity_ms: u64) -> Self {
         Self::build(
             InitialInterval::Exact(validity_ms),
@@ -90,7 +122,8 @@ impl Fixture {
             Duration::from_secs(600),
         )
     }
-    fn build(role: InitialInterval, renewal_validity_ms: u64, policy_lifetime: Duration) -> Self {
+    fn build(role: InitialInterval, nominal_validity_ms: u64, policy_lifetime: Duration) -> Self {
+        let started = Instant::now();
         let temporary = tempfile::tempdir().unwrap();
         let ports = crate::managed::LocalnetPorts::reserve().unwrap();
         let prepared = crate::localnet::prepare_localnet_at(
@@ -117,6 +150,18 @@ impl Fixture {
             ))],
         );
         assert_eq!(native.chain.commit(vec![log]), vec![true]);
+        // Generating and executing genesis is work of the kind the short intervals must hold.
+        let setup = started.elapsed();
+        let (role, renewal_validity_ms) = match role {
+            InitialInterval::Predecessor => (role, paced_interval_ms(nominal_validity_ms, setup)),
+            InitialInterval::Exact(validity_ms) => (
+                InitialInterval::Exact(paced_interval_ms(validity_ms, setup)),
+                nominal_validity_ms,
+            ),
+        };
+        // The policy covers as many consecutive bodies as it does at their nominal validity.
+        let policy_lifetime = policy_lifetime
+            * u32::try_from(renewal_validity_ms.div_ceil(nominal_validity_ms)).unwrap();
         // Every enrollment body lies inside its provider's admission interval, which opens at
         // the generated network's creation, in whole seconds (`Selection::matches_unsigned`).
         let provider_from = owner
@@ -142,7 +187,8 @@ impl Fixture {
                 Duration::from_millis(selectable_from.saturating_sub(setup_done) + 2_000),
             );
             eprintln!(
-                "fixture predecessor timing: provider_open_ms={} waited_ms={}",
+                "fixture predecessor timing: setup_ms={} validity_ms={renewal_validity_ms} provider_open_ms={} waited_ms={}",
+                setup.as_millis(),
                 setup_done.saturating_sub(provider_from),
                 selectable_from.saturating_sub(setup_done),
             );
@@ -243,6 +289,22 @@ impl Fixture {
         wait_until(
             renewable,
             Duration::from_millis(renewable.saturating_sub(now_ms().unwrap()) + 2_000),
+        );
+    }
+    /// Wait for the actual expiry of the initial interval, which has already started.
+    fn wait_initial_expiry(&self) {
+        let validity_ms = self.initial.expires_at_unix_ms - self.initial.issued_at_unix_ms;
+        wait_until(
+            self.initial.expires_at_unix_ms,
+            Duration::from_millis(validity_ms + 2_000),
+        );
+    }
+    /// Wait for the actual expiry of a renewal body, which has already started and lasts at
+    /// most the policy validity.
+    pub(super) fn wait_body_expiry(&self, expires_at_unix_ms: u64) {
+        wait_until(
+            expires_at_unix_ms,
+            Duration::from_millis(self.policy.max_validity_ms + 2_000),
         );
     }
     /// The I/O deadline of the native operation in progress.
@@ -385,7 +447,7 @@ fn generated_renewal_changes_native_head_and_preserves_initial_and_renewed_histo
     let initial_bytes = initial.bytes().to_vec();
     // Arithmetic-only selections do not produce proof or modify the genuine native head.
     let old = initial.statement();
-    let midpoint = old.issued_at_unix_ms + 10_000;
+    let midpoint = fixture.renewable_at();
     assert!(
         renewal::renewal_interval(
             old,
@@ -447,7 +509,7 @@ fixture.deadline(),
 
     // Native current-use verification consumes real time. The clock may already have passed
     // the original midpoint: classify the genuine selection's own observation, rather than
-    // assuming every host still reaches this call in the first ten seconds. The exact
+    // assuming every host still reaches this call before it. The exact
     // midpoint-minus-one refusal above remains unconditional.
     let selection_started = now_ms().unwrap();
     let selection = fixture.owner.select_renewal_unsigned(
@@ -510,10 +572,7 @@ fixture.deadline(),
             .join(renewal::directory_name(2).unwrap())
             .exists()
     );
-    wait_until(
-        fixture.initial.issued_at_unix_ms + 10_000,
-        Duration::from_secs(12),
-    );
+    fixture.wait_renewable();
     let original = fixture.select(2);
     let (directory, original, signed) = fixture.prepare(&original);
     let wire = signed.encode_wire_v1().unwrap();
@@ -856,7 +915,7 @@ fixture.deadline(),
             crate::managed::native_operation::test_support::provider_id(&fixture.prepared, 0),
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + OPERATION_BUDGET;
         let progress = owner.recover_renewal(2, deadline).unwrap().unwrap();
         assert_eq!(progress.transaction_status, OperationStatus::Applied);
         assert_eq!(progress.finalized, Some(finalized));
@@ -918,7 +977,7 @@ fixture.deadline(),
 fn expired_unrevoked_head_can_renew_but_real_revocation_invalidates_the_original_cas() {
     let _guard = crate::managed::native_test_guard();
     let mut fixture = Fixture::enrolled(8_000);
-    wait_until(fixture.initial.expires_at_unix_ms, Duration::from_secs(10));
+    fixture.wait_initial_expiry();
     let retained = fixture
         .owner
         .retained_initial_enrollment(&fixture.policy, fixture.initial, fixture.deadline())
@@ -1121,7 +1180,7 @@ fn missing_renewal_and_out_of_range_sequences_have_no_http_or_journal_effect() {
     .unwrap();
     drop(ports);
     let mut peers = UnavailablePeers::start(&prepared);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + OPERATION_BUDGET;
     assert!(owner.recover_renewal(2, deadline).unwrap().is_none());
     assert!(
         !owner
@@ -1149,15 +1208,17 @@ fn unprepared_renewal_expires_without_replacing_original_or_creating_wallet_on_r
     let directory = PrivateDirectory::open_exact(directory.path()).unwrap();
     let account = AccountService::new(fixture.owner.authority.config.clone()).unwrap();
     // The journal writes the real wallet request before recovery can observe it.
-    // Allow that I/O and the first recovery to finish while the request is live.
-    let request_window = Duration::from_secs(30);
+    // Allow that I/O and the first recovery to finish while the request is live, and the
+    // second recovery to finish while the body still is.
     fixture.begin_operation();
-    let utc = now_ms().unwrap() + u64::try_from(request_window.as_millis()).unwrap();
     let Action::Enroll { validity, .. } = &original.action else {
         panic!("expected an enrollment body");
     };
     let body_expiry = validity.expires_at_unix_ms;
-    assert!(utc < body_expiry);
+    let now = now_ms().unwrap();
+    let request_window_ms = body_expiry.checked_sub(now).expect("renewal body is live") / 2;
+    let utc = now + request_window_ms;
+    assert!(now < utc && utc < body_expiry);
     journal::explicit(
         &directory,
         original,
@@ -1180,12 +1241,12 @@ fn unprepared_renewal_expires_without_replacing_original_or_creating_wallet_on_r
     let mut peers = fixture.unavailable_peers();
     let report = fixture
         .owner
-        .recover_renewal(2, Instant::now() + Duration::from_secs(10))
+        .recover_renewal(2, Instant::now() + OPERATION_BUDGET)
         .unwrap()
         .unwrap();
     assert_eq!(report.transaction_status, OperationStatus::Absent);
     assert!(report.finalized.is_none() && report.current.is_none());
-    wait_until(utc, request_window);
+    wait_until(utc, Duration::from_millis(request_window_ms + 2_000));
     drop(fixture.owner);
     let mut owner = ManagedStreamTokenCustody::open(
         &fixture.prepared,
@@ -1193,7 +1254,7 @@ fn unprepared_renewal_expires_without_replacing_original_or_creating_wallet_on_r
     )
     .unwrap();
     let report = owner
-        .recover_renewal(2, Instant::now() + Duration::from_secs(30))
+        .recover_renewal(2, Instant::now() + OPERATION_BUDGET)
         .unwrap()
         .unwrap();
     assert_eq!(report.transaction_status, OperationStatus::Expired);
@@ -1560,7 +1621,7 @@ fn expired_unsigned_renewal_uses_new_closed_epoch_same_body_and_recovers_exact_n
     let _guard = crate::managed::native_test_guard();
     let mut fixture = Fixture::enrolled(8_000);
     // Expired unrevoked use is refused, while its exact material remains a native predecessor.
-    wait_until(fixture.initial.expires_at_unix_ms, Duration::from_secs(10));
+    fixture.wait_initial_expiry();
     let initial = fixture
         .owner
         .retained_initial_enrollment(&fixture.policy, fixture.initial, fixture.deadline())
@@ -1601,7 +1662,9 @@ fn expired_unsigned_renewal_uses_new_closed_epoch_same_body_and_recovers_exact_n
         .read("original.nrt", journal::MAX_ORIGINAL_BYTES)
         .unwrap();
     let account = fixture.owner.wallet().unwrap();
-    let old_utc = now_ms().unwrap() + 2_000;
+    // Two seconds at the nominal validity, and as much longer as the fixture was paced.
+    let request_ms = (fixture.initial.expires_at_unix_ms - fixture.initial.issued_at_unix_ms) / 4;
+    let old_utc = now_ms().unwrap() + request_ms;
     journal::explicit(
         &directory,
         original,
@@ -1625,7 +1688,7 @@ fn expired_unsigned_renewal_uses_new_closed_epoch_same_body_and_recovers_exact_n
             .phase(),
         NativePreparationPhase::RequestOnly
     );
-    wait_until(old_utc, Duration::from_secs(3));
+    wait_until(old_utc, Duration::from_millis(request_ms + 1_000));
     let mut peers = fixture.unavailable_peers();
     let progress = fixture
         .owner
@@ -1851,7 +1914,14 @@ fn renewal_selection_commitment_refuses_lost_body_and_uncertain_epoch_cannot_rei
     std::fs::rename(&held, directory.path().join("original.nrt")).unwrap();
     let name = renewal::directory_name(2).unwrap();
     let moved = fixture.temporary.path().join("held-renewal-directory");
-    std::fs::rename(history.root().path(), &moved).unwrap();
+    let root = history.root().path().to_owned();
+    let root_identity = history.root().identity().unwrap();
+    let body_identity = directory.identity().unwrap();
+    // Windows denies rename while the selected body retains its ancestry. Model loss
+    // between invocations, then prove the exact original directories were restored.
+    drop(directory);
+    drop(history);
+    std::fs::rename(&root, &moved).unwrap();
     assert!(matches!(
         fixture.owner.original_renewal_if_present(2),
         Err(crate::managed::Error::Bootstrap(
@@ -1868,6 +1938,12 @@ fn renewal_selection_commitment_refuses_lost_body_and_uncertain_epoch_cannot_rei
             .exists()
     );
     std::fs::rename(&moved, fixture.owner.authority.directory.path().join(&name)).unwrap();
+    let history = BodyHistory::open(&fixture.owner, CustodyPurpose::Renewal(2))
+        .unwrap()
+        .unwrap();
+    let directory = history.dispatch().unwrap().0;
+    assert_eq!(history.root().identity().unwrap(), root_identity);
+    assert_eq!(directory.identity().unwrap(), body_identity);
     let mut turn = fixture.renewal_turn();
     let epochs = history.root().ensure_child("epochs").unwrap();
     epochs
@@ -1955,7 +2031,7 @@ fn expired_original_attester_body_is_terminal_without_epoch_or_wallet_replacemen
         .read("original.nrt", journal::MAX_ORIGINAL_BYTES)
         .unwrap();
     let inventory = wallet.entries(8).unwrap();
-    wait_until(expires, Duration::from_secs(32));
+    fixture.wait_body_expiry(expires);
     let mut peers = fixture.unavailable_peers();
     // Explicit one-intent calls cannot refresh the retained dispatch UTC or replace this body.
     // Semantic replacement requires a separate live generated issuer and native predecessor join.

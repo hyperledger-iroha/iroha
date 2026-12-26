@@ -30,12 +30,15 @@ pub(super) fn policy() -> RelayEpochPolicyV1 {
         auditor: auditor().public_key().clone(),
         measurement_verifiers: vec![AccountId::new(verifier().public_key().clone())],
         measurements_per_verifier: 1,
+        measurement_confidence_floor_per_mille: 900,
+        verified_share_floor_per_mille: 500,
     }
 }
 pub(super) fn evidence(metrics: &RelayEpochMetricsV1) -> RelayEpochEvidenceV1 {
     let verifier = verifier();
     let proof = RelayBandwidthProofV1::try_sign(
         RelayBandwidthProofPayloadV1 {
+            network_id: policy().network_id,
             relay_id: metrics.relay_id,
             measurement_id: [1; 32],
             epoch: metrics.epoch,
@@ -58,6 +61,7 @@ pub(super) fn evidence(metrics: &RelayEpochMetricsV1) -> RelayEpochEvidenceV1 {
         uptime_seconds: metrics.uptime_seconds,
         compliance: metrics.compliance,
         proofs: vec![proof],
+        missed: Vec::new(),
     }
 }
 pub(super) fn report(metrics: &RelayEpochMetricsV1, budget: [u8; 32]) -> Vec<u8> {
@@ -83,8 +87,6 @@ pub(super) fn reward_config(
             minimum_exit_bond: 1_000_u32.into(),
             bond_asset_id: payout_routes[0].bond.bond_asset_id.clone(),
             uptime_floor_per_mille: 900,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 0,
         },
         payout_routes,
         base_reward: 100_u32.into(),

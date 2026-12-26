@@ -33,15 +33,16 @@
 //! [`Session`], [`SessionHandle`], [`PhaseGuard`], [`PhaseParent`] and
 //! [`AllocationCounter`] returns `()` or an opaque guard, so instrumented
 //! code has nothing to branch on. A finished record leaves only through the
-//! [`RecordSink`] given at [`Session::begin`]. The checks in [`report`] take
-//! a finished record and are for reporting tools and tests.
+//! [`RecordSink`] given to [`Session::begin`] or [`Session::begin_operation`].
+//! The checks in [`report`] take a finished record and are for reporting
+//! tools and tests.
 //! `tests/public_api.rs` compares every public recorder function with a
 //! reviewed list, and `fixtures/consumers.json` lists every workspace member
 //! and source file that uses the recorder; both tests fail on drift.
 //!
 //! # Public-only recording interface
 //!
-//! After [`Session::begin`] the recorder accepts only `&'static str` labels
+//! After a session starts the recorder accepts only `&'static str` labels
 //! from a closed grammar, enumerated kinds and unsigned integers. There is no
 //! parameter of type `&[u8]`, `String`, `&str` with a shorter lifetime, or
 //! `impl Display`, so witness bytes, secret keys, hidden programs and

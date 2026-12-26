@@ -130,8 +130,9 @@ hashes. It remains covered by the complete artifact hash and manifest signature.
 
 ## Header
 
-The Norito header is always present on wire and on disk. It frames the payload
-and supplies the schema hash and checksum needed for deterministic decoding.
+A Norito frame includes the header below, which identifies the schema and
+payload layout and carries the checksum. A bare payload omits this header.
+Its enclosing protocol must specify the layout explicitly.
 
 | Field | Size (bytes) | Notes |
 | --- | --- | --- |
@@ -272,19 +273,19 @@ The final header byte carries the layout flags. V1 defines one flag:
 | `COMPACT_LEN` | `0x02` | Per-value length prefixes are compact varints. |
 
 All other bits (`0x01`, `0x04`, `0x08`, `0x10`, `0x20`, `0x40`, `0x80`) are
-reserved; decoders reject them in headers, encoders never emit them, and
-ambient layout guards mask them.
+reserved and rejected in headers. In Rust, `WireLayout::code()` identifies
+the layout in memory. The dense context code is never a header flag byte.
 
 `COMPACT_LEN` affects per-value length prefixes only. Sequence and map entry
 counts remain fixed 8-byte little-endian `u64` headers in both minor-0 layouts. A dense
 frame (minor `1`) has no flags; see [Dense layout](#dense-layout-header-minor-1).
 
-Default v1 payloads use `COMPACT_LEN` (`flags = 0x02`) while keeping the minor
-version byte fixed at `0x00`. The header flag byte is therefore the source of
-truth for compact per-value lengths; decoders must not infer compactness from
-the version or from payload heuristics. Fixed-width per-value prefixes are a
-distinct advertised V1 mode when a caller explicitly encodes with
-`flags = 0x00`.
+The default minor-0 encoder uses compact per-value lengths. It records
+`COMPACT_LEN` (`flags = 0x02`) when a compact prefix was emitted and clears
+the flag when no such prefix was needed, as for a standalone `u64`. An
+explicit fixed-width encoding also carries `flags = 0x00`. Decoders use
+the declared minor version and flags without inspecting payload bytes to
+guess the layout.
 Nested tuple and metadata-entry serializers inherit that exact selection.
 They do not merge defaults into an active layout: changing length formats
 after an enclosing field has been written would make the frame internally
@@ -543,6 +544,12 @@ count allowance and compact-length marker of the per-element path. Their
 decoders accept canonical `[len = 1][byte]` runs in one pass with the same
 checks and charges in the original order; any other input takes the
 per-element decoder and its original rejection. The bytes are unchanged.
+
+Element sequences of derived records whose only encoded field is a `[u8; N]`,
+`N <= 126`, emit their `[len = N + 1][len = N][N raw bytes]` elements from a
+stack block in the layouts with compact lengths. Bounded work and count scopes
+keep the per-element path, which charges every element. The bytes are unchanged.
+
 The signature decoder admits the sequence once and inspects every one-byte
 prefix under the declared layout. For an exact run, one stateless field
 ceiling check covers the entire run and the last prefix records the furthest
@@ -1125,8 +1132,10 @@ same decision. Unknown fields then use the same strict iterative subtree
 grammar, so an individually valid subtree cannot exceed the global limit by
 hiding beneath a typed outer object or array.
 
-Lexical preflight keeps one fixed-stack entry per open array or object. Each
-entry records the container kind, starting offset and entry count. Document
+Lexical preflight keeps one fixed-stack entry per open array or object. The
+native `Value` parser retains the first 64 container counts in opening order
+and refills this fixed buffer at the next unrecorded subtree. It still charges
+each count immediately before reserving that container's storage. Document
 and single-value scans reject trailing commas immediately. When counting
 entries for a typed visitor, the scanner leaves that error to the visitor
 to report on the next entry request or when the visitor finishes.
@@ -1329,8 +1338,14 @@ tags use the ordinary advertised Norito layout; there is no retired-layout
 decoder. Generated-record frame fixtures cover candidate admission and both
 rebind consent forms.
 
-The only supported SDK/node compatibility handshake is
-`DATA_MODEL_VERSION = 4`. Validation-fee policy and payout-lifecycle proposal
+Torii advertises `DATA_MODEL_VERSION = 5` at `GET /v1/node/capabilities`.
+SDKs require that value before submission. The Norito frame name and schema
+identity alone cannot distinguish the account layout. Norito encodes
+`AccountId` as a byte sequence containing the [50-byte commitment](specs/account_id_commitment.md).
+`SignedTransaction` carries the authority witness outside the signed payload.
+The envelope hash covers the witness, while the transaction ID covers the payload.
+
+Validation-fee policy and payout-lifecycle proposal
 preimages bind the canonical `proposal_operator`; policy proposals also bind
 the exact payout-lifecycle proposal when a payout binding is present. Enacted
 authorization retains the operator, native proposal fingerprint, canonical
@@ -1339,8 +1354,7 @@ Admission validates and derives those bindings rather than accepting a
 validation-fee-specific electorate, snapshot, window, or finalization-evidence
 layout. Proposal-owned `u64` values encoded as JSON numbers are bounded by
 `9,007,199,254,740,991`; canonical decimal-string fields retain the full `u64`
-range. Peers and SDKs reject every other data-model version instead of
-attempting a compatibility decode.
+range.
 
 Admission schedules a mixed batch as one global live-state barrier. Items run
 in canonical input order against the same transaction view, and failure of any
@@ -2202,6 +2216,10 @@ order. The record adds no header, field count, offset table or presence bitset:
   payload length encoded per `COMPACT_LEN` (a compact varint when set, a fixed
   8-byte little-endian `u64` otherwise).
 - A `[u8; N]` field is `[len = N][N raw bytes]`, with no per-byte prefixes.
+  The derive macro goes by the type as it is written. A field declared through an
+  alias, such as `RelayId` for `[u8; 32]`, has the generic array form instead: one
+  element prefix before each byte in minor-0 layouts, and raw bytes only in the
+  dense layout. Replacing an alias by its type therefore changes the encoding.
 - A `#[norito(flatten)]` field is inlined with no prefix of its own, and its
   nested fields follow the frame's layout flags. Flattening never switches a
   frame to compact lengths: a `0x00` frame containing a flattened field carries
@@ -2276,12 +2294,13 @@ by 100. Checked writers send a leading minus sign separately, write zero as
 a single character, and send each nonzero magnitude as a single string.
 
 Named enum fields honor `#[norito(json = "module")]` and
-`#[norito(with = "module")]` in both `JsonDeserialize` and explicit `FastJson`
-derives, matching their serializers. A helper-owned field does not require its
-type to implement the default JSON trait. Missing, duplicate and trailing-field
-checks still apply to the enclosing enum, as does unknown-field rejection when
-`deny_unknown_fields` is selected. Helper selection does not change binary
-layouts or schema identities.
+`#[norito(with = "module")]` in `JsonDeserialize`, matching their serializers.
+That derive also provides the only `FastFromJson` reader of an enum; the
+explicit `FastJson` derive accepts only structs with named fields. A
+helper-owned field does not require its type to implement the default JSON
+trait. Missing, duplicate and trailing-field checks still apply to the enclosing
+enum, as does unknown-field rejection when `deny_unknown_fields` is selected.
+Helper selection does not change binary layouts or schema identities.
 
 ## Compression Selection and Validation
 

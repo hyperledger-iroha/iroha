@@ -8,11 +8,11 @@ use crate::{
     message::BlockHeader,
     types::{Hash32, HeightConfig},
 };
-use iroha_allocation::{AllocationBudget, ChargedBuffer};
+use iroha_allocation::{AllocationBudget, ChargedBuffer, shared::ErasedShared};
 use iroha_primitives::erasure::rs16::compact::{
     CodecAllocationError, encode_funded, reconstruct_funded,
 };
-use std::borrow::Borrow;
+use std::{borrow::Borrow, fmt, ops::Deref};
 
 /// Immutable original-funded body usable after the existing durable-body barrier.
 /// Construction consumes exact authenticated reconstruction. A custom source owner may retain
@@ -133,7 +133,7 @@ impl VerifiedManifest<'_> {
             instance: self.table.header.instance,
             height: self.table.header.height,
             block_hash: self.table.block_hash,
-            config: self.config.clone(),
+            config: self.config.source_config(),
         }
     }
     /// The single authenticated reconstruction-to-custody boundary. The codec checks
@@ -195,6 +195,67 @@ impl RestorationError {
         }
     }
 }
+/// Height configuration held by one availability source.
+///
+/// A schedule that already funded its configuration shares that original allocation: clones
+/// allocate nothing, and the original pool regains its credit only after the last one drops.
+/// An owned configuration is not funded here; its allocations remain the caller's obligation.
+#[derive(Clone)]
+pub struct SourceConfig(ConfigOwner);
+#[derive(Clone)]
+#[cfg_attr(target_pointer_width = "32", allow(variant_size_differences))]
+enum ConfigOwner {
+    Owned(HeightConfig),
+    Shared(ErasedShared<HeightConfig>),
+}
+impl From<HeightConfig> for SourceConfig {
+    fn from(config: HeightConfig) -> Self {
+        Self(ConfigOwner::Owned(config))
+    }
+}
+impl From<ErasedShared<HeightConfig>> for SourceConfig {
+    fn from(config: ErasedShared<HeightConfig>) -> Self {
+        Self(ConfigOwner::Shared(config))
+    }
+}
+impl Deref for SourceConfig {
+    type Target = HeightConfig;
+    fn deref(&self) -> &HeightConfig {
+        match &self.0 {
+            ConfigOwner::Owned(config) => config,
+            ConfigOwner::Shared(config) => config,
+        }
+    }
+}
+impl PartialEq for SourceConfig {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for SourceConfig {}
+impl fmt::Debug for SourceConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, formatter)
+    }
+}
+/// Authority a verified manifest was checked under: a plain borrow, or the configuration a
+/// retained source already holds.
+#[derive(Clone, Copy)]
+pub(super) enum ManifestConfig<'a> {
+    Borrowed(&'a HeightConfig),
+    Retained(&'a SourceConfig),
+}
+impl ManifestConfig<'_> {
+    /// Configuration for a reconstructed body. A retained source shares its own handle, so a
+    /// funded configuration is not copied outside its pool.
+    fn source_config(self) -> SourceConfig {
+        match self {
+            Self::Retained(config) if !cfg!(sumeragi_mutation = "MS20f") => config.clone(),
+            Self::Retained(config) => HeightConfig::clone(config).into(),
+            Self::Borrowed(config) => config.clone().into(),
+        }
+    }
+}
 /// Immutable independent acquisition expectation. The caller supplies `config` from the
 /// authenticated historical schedule, never from the stored artifact being checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,7 +263,7 @@ pub struct AvailabilitySource {
     instance: Hash32,
     height: u64,
     block_hash: Hash32,
-    config: HeightConfig,
+    config: SourceConfig,
 }
 impl AvailabilitySource {
     /// Bind one expected identity to its already authenticated complete height authority.
@@ -213,8 +274,9 @@ impl AvailabilitySource {
         instance: Hash32,
         height: u64,
         block_hash: Hash32,
-        config: HeightConfig,
+        config: impl Into<SourceConfig>,
     ) -> Result<Self, AvailabilityError> {
+        let config = config.into();
         if !config.epoch.contains(height) {
             return Err(AvailabilityError::Source);
         }
@@ -240,6 +302,9 @@ impl AvailabilitySource {
     /// Exact authoritative configuration used for every signature and geometry decision.
     pub fn config(&self) -> &HeightConfig {
         &self.config
+    }
+    pub(super) fn manifest_config(&self) -> ManifestConfig<'_> {
+        ManifestConfig::Retained(&self.config)
     }
     pub(super) fn check_header(
         &self,

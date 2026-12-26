@@ -238,17 +238,17 @@ private struct ToriiSortSpecificationParser {
                 tokens.append((.quoted(segment), start))
                 index = close + 1
             default:
-                guard Self.isWordStart(byte) else {
+                guard ToriiFieldPath.isWordStart(byte) else {
                     let character = String(decoding: bytes[start...], as: UTF8.self).first.map(String.init) ?? "?"
                     throw failure(at: start, "unexpected character `\(character)`")
                 }
                 var end = index + 1
-                while end < bytes.count, Self.isWordContinue(bytes[end]) {
+                while end < bytes.count, ToriiFieldPath.isWordContinue(bytes[end]) {
                     end += 1
                 }
-                if end + 1 < bytes.count, bytes[end] == UInt8(ascii: "-"), Self.isASCIILetter(bytes[end + 1]) {
+                if end + 1 < bytes.count, bytes[end] == UInt8(ascii: "-"), ToriiFieldPath.isASCIILetter(bytes[end + 1]) {
                     var wordEnd = end
-                    while wordEnd < bytes.count, Self.isWordContinue(bytes[wordEnd]) || bytes[wordEnd] == UInt8(ascii: "-") {
+                    while wordEnd < bytes.count, ToriiFieldPath.isWordContinue(bytes[wordEnd]) || bytes[wordEnd] == UInt8(ascii: "-") {
                         wordEnd += 1
                     }
                     let word = String(decoding: bytes[start..<wordEnd], as: UTF8.self)
@@ -258,18 +258,6 @@ private struct ToriiSortSpecificationParser {
                 index = end
             }
         }
-    }
-
-    private static func isASCIILetter(_ byte: UInt8) -> Bool {
-        (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte) || (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte)
-    }
-
-    private static func isWordStart(_ byte: UInt8) -> Bool {
-        isASCIILetter(byte) || byte == UInt8(ascii: "_")
-    }
-
-    private static func isWordContinue(_ byte: UInt8) -> Bool {
-        isWordStart(byte) || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
     }
 
     private mutating func advance() -> (token: Token, start: Int) {
@@ -476,23 +464,16 @@ public struct ToriiAggregate: Hashable, Sendable {
     }
 
     func writeJSON(into out: inout String) {
-        out += "{\"group_by\":["
-        for (index, field) in groupBy.enumerated() {
-            if index > 0 {
-                out += ","
-            }
+        out += "{\"group_by\":"
+        ToriiCanonicalJSON.writeArray(groupBy, into: &out) { field, out in
             ToriiCanonicalJSON.writeString(field.rawValue, into: &out)
         }
-        out += "]"
         if let having {
             out += ",\"having\":"
             having.writeJSON(into: &out)
         }
-        out += ",\"metrics\":["
-        for (index, metric) in metrics.enumerated() {
-            if index > 0 {
-                out += ","
-            }
+        out += ",\"metrics\":"
+        ToriiCanonicalJSON.writeArray(metrics, into: &out) { metric, out in
             out += "{\"alias\":"
             ToriiCanonicalJSON.writeString(metric.alias, into: &out)
             if let field = metric.field {
@@ -503,7 +484,7 @@ public struct ToriiAggregate: Hashable, Sendable {
             ToriiCanonicalJSON.writeString(metric.function.rawValue, into: &out)
             out += "}"
         }
-        out += "]}"
+        out += "}"
     }
 }
 
@@ -723,25 +704,15 @@ public struct ToriiListQuery: Hashable, Sendable {
         }
         if let select {
             member("select")
-            out += "["
-            for (index, field) in select.enumerated() {
-                if index > 0 {
-                    out += ","
-                }
+            ToriiCanonicalJSON.writeArray(select, into: &out) { field, out in
                 ToriiCanonicalJSON.writeString(field.rawValue, into: &out)
             }
-            out += "]"
         }
         if !sort.isEmpty {
             member("sort")
-            out += "["
-            for (index, key) in sort.enumerated() {
-                if index > 0 {
-                    out += ","
-                }
+            ToriiCanonicalJSON.writeArray(sort, into: &out) { key, out in
                 ToriiCanonicalJSON.writeString(key.description, into: &out)
             }
-            out += "]"
         }
         out += "}"
         return Data(out.utf8)

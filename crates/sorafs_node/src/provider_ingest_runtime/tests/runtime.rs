@@ -42,6 +42,18 @@ impl ProviderIngestLocalStorageV1<Vec<u8>> for TestStorage {
             if authorization.order_id() == [0x45; 32] {
                 return Err(ProviderIngestLocalStorageErrorV1::Quarantined);
             }
+            if authorization.order_id() == [0x47; 32] {
+                return Err(ProviderIngestLocalStorageErrorV1::SourceInterrupted);
+            }
+            if authorization.order_id() == [0x48; 32] {
+                return Err(ProviderIngestLocalStorageErrorV1::Full);
+            }
+            if authorization.order_id() == [0x49; 32] {
+                return Ok(ProviderIngestLocalStoredV1::generic(hex::encode([0; 32])));
+            }
+            if authorization.order_id() == [0x4A; 32] {
+                return Ok(ProviderIngestLocalStoredV1::generic(String::new()));
+            }
             Ok(ProviderIngestLocalStoredV1::generic(hex::encode(
                 authorization.manifest_digest(),
             )))
@@ -194,6 +206,26 @@ struct TestIngress {
     events: Mutex<Vec<&'static str>>,
     exposed: Mutex<Option<SignedTransaction>>,
 }
+impl TestIngress {
+    /// The durable state of the job that `transaction` completes.
+    fn job_state(&self, transaction: &SignedTransaction) -> ProviderIngestDeliveryStateV1 {
+        let iroha_data_model::transaction::Executable::Instructions(instructions) =
+            transaction.instructions()
+        else {
+            panic!("a completion carries instructions");
+        };
+        let order_id = instructions[0]
+            .as_any()
+            .downcast_ref::<CompleteReplicationOrder>()
+            .expect("a completion instruction")
+            .order_id;
+        let jobs = self.outbox.statuses_page(None, 32).unwrap().rows;
+        jobs.into_iter()
+            .find(|job| job.order_id == *order_id.as_bytes())
+            .expect("the job of the completed order")
+            .state
+    }
+}
 impl ProviderIngestTransactionIngressV1 for TestIngress {
     type Prepared = SignedTransaction;
     fn prepare<'a>(
@@ -201,7 +233,7 @@ impl ProviderIngestTransactionIngressV1 for TestIngress {
         transaction: SignedTransaction,
     ) -> ProviderIngestFutureV1<'a, Result<Self::Prepared, ProviderIngestIngressPrepareErrorV1>>
     {
-        let state = self.outbox.status(self.job_id).unwrap().state;
+        let state = self.job_state(&transaction);
         assert!(matches!(
             state,
             ProviderIngestDeliveryStateV1::LocalStored {
@@ -226,7 +258,7 @@ impl ProviderIngestTransactionIngressV1 for TestIngress {
     ) -> ProviderIngestFutureV1<'a, ProviderIngestIngressDispositionV1> {
         assert_eq!(prepared, transaction);
         *self.exposed.lock().unwrap() = Some(transaction.clone());
-        let state = self.outbox.status(self.job_id).unwrap().state;
+        let state = self.job_state(&transaction);
         assert!(matches!(
             state,
             ProviderIngestDeliveryStateV1::LocalStored {
@@ -300,13 +332,13 @@ fn test_runtime_with_network_id(
         result: Mutex::new(fetch_result),
         delay_ms: fetch_delay_ms,
         calls: AtomicUsize::new(0),
+        sources: Mutex::new(vec![SOURCE_PROVIDER]),
     });
     let storage = Arc::new(TestStorage {
         existing: AtomicBool::new(existing),
     });
     let outbox = ProviderIngestOutbox::in_memory(outbox_policy()).expect("outbox");
-    let validated =
-        validate_assignment(&row, finalized_cursor, LOCAL_PROVIDER, runtime_policy()).unwrap();
+    let validated = validate_assignment(&row, finalized_cursor, LOCAL_PROVIDER).unwrap();
     let ingress = Arc::new(TestIngress {
         outbox: outbox.clone(),
         job_id: validated.authorization.job_id(),
@@ -441,23 +473,13 @@ fn finalized_cursor_and_order_lifecycle_fail_closed_on_substitution() {
             8,
         ));
     assert!(matches!(
-        validate_assignment(
-            &unassigned_completion,
-            cursor(8),
-            LOCAL_PROVIDER,
-            runtime_policy(),
-        ),
+        validate_assignment(&unassigned_completion, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
     let mut inconsistent_status = fixture_row(0x31);
     inconsistent_status.order.status = ReplicationOrderStatus::Completed(8);
     assert!(matches!(
-        validate_assignment(
-            &inconsistent_status,
-            cursor(8),
-            LOCAL_PROVIDER,
-            runtime_policy(),
-        ),
+        validate_assignment(&inconsistent_status, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
     let mut decreasing_completion_epochs = fixture_row(0x39);
@@ -467,12 +489,7 @@ fn finalized_cursor_and_order_lifecycle_fail_closed_on_substitution() {
     ];
     decreasing_completion_epochs.order.status = ReplicationOrderStatus::Completed(7);
     assert!(matches!(
-        validate_assignment(
-            &decreasing_completion_epochs,
-            cursor(8),
-            LOCAL_PROVIDER,
-            runtime_policy(),
-        ),
+        validate_assignment(&decreasing_completion_epochs, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
 }
@@ -508,15 +525,15 @@ fn finalized_claim_factory_and_runtime_reject_musubi_binding_substitution() {
     assert_eq!(claim.archive_id(), binding.archive_id);
     row.musubi_archive = Some(claim);
     assert!(matches!(
-        validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()),
+        validate_assignment(&row, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
     row.order.musubi_archive = Some(binding.archive_id);
     assert!(
-        validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok(),
+        validate_assignment(&row, cursor(8), LOCAL_PROVIDER).is_ok(),
         "an exact finalized claim must remain usable"
     );
-    let validated = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()).unwrap();
+    let validated = validate_assignment(&row, cursor(8), LOCAL_PROVIDER).unwrap();
     let receipt = test_verified_musubi_receipt(
         row.musubi_archive.as_ref().unwrap(),
         &validated.authorization,
@@ -529,7 +546,7 @@ fn finalized_claim_factory_and_runtime_reject_musubi_binding_substitution() {
     let mut missing_claim = row.clone();
     missing_claim.musubi_archive = None;
     assert!(matches!(
-        validate_assignment(&missing_claim, cursor(8), LOCAL_PROVIDER, runtime_policy(),),
+        validate_assignment(&missing_claim, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
     let other_order = fixture_row(0x33);
@@ -546,7 +563,7 @@ fn finalized_claim_factory_and_runtime_reject_musubi_binding_substitution() {
     );
     row.pin.manifest.content_length = row.pin.manifest.content_length.saturating_add(1);
     assert!(matches!(
-        validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()),
+        validate_assignment(&row, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
 }
@@ -567,7 +584,7 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
         Err(ProviderIngestFinalizedLedgerErrorV1::Rejected),
         "a pending local provider cannot receive a completed-row capability"
     );
-    assert!(validate_assignment(&pending, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok());
+    assert!(validate_assignment(&pending, cursor(8), LOCAL_PROVIDER).is_ok());
     let mut completed_other = pending.clone();
     completed_other
         .order
@@ -578,13 +595,7 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
             8,
         ));
     assert!(
-        validate_assignment(
-            &completed_other,
-            cursor(8),
-            LOCAL_PROVIDER,
-            runtime_policy(),
-        )
-        .is_ok(),
+        validate_assignment(&completed_other, cursor(8), LOCAL_PROVIDER).is_ok(),
         "another provider's completion must not require a local completed claim"
     );
     pending.order.provider_completions.push(completion_record(
@@ -643,7 +654,7 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
     );
     pending.completed_musubi_archive = Some(completed);
     assert!(
-        validate_assignment(&pending, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok(),
+        validate_assignment(&pending, cursor(8), LOCAL_PROVIDER).is_ok(),
         "a completed Musubi row must carry its exact post-completion capability"
     );
     let mut substituted_claim = pending.clone();
@@ -653,18 +664,13 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
         .expect("completed claim")
         .observed_finalized_cursor = cursor(7);
     assert!(matches!(
-        validate_assignment(
-            &substituted_claim,
-            cursor(8),
-            LOCAL_PROVIDER,
-            runtime_policy(),
-        ),
+        validate_assignment(&substituted_claim, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
     let mut missing = pending.clone();
     missing.completed_musubi_archive = None;
     assert!(matches!(
-        validate_assignment(&missing, cursor(8), LOCAL_PROVIDER, runtime_policy()),
+        validate_assignment(&missing, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
     let mut generic = fixture_row(0x35);
@@ -674,19 +680,19 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
         8,
     ));
     assert!(
-        validate_assignment(&generic, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok(),
+        validate_assignment(&generic, cursor(8), LOCAL_PROVIDER).is_ok(),
         "a generic finalized completion must not carry a Musubi capability"
     );
     generic.completed_musubi_archive = pending.completed_musubi_archive;
     assert!(matches!(
-        validate_assignment(&generic, cursor(8), LOCAL_PROVIDER, runtime_policy()),
+        validate_assignment(&generic, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
 }
 #[test]
 fn musubi_claims_and_receipts_remain_valid_across_later_finalized_scans() {
     let row = fixture_musubi_row(0x38, 0x85);
-    let admission = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    let admission = validate_assignment(&row, cursor(8), LOCAL_PROVIDER)
         .expect("validate admission")
         .authorization;
     let admitted_claim = row.musubi_archive.as_ref().expect("Musubi admission claim");
@@ -1537,7 +1543,7 @@ async fn local_existing_path_skips_network_and_preflights_before_ambiguity() {
 #[test]
 fn musubi_local_stored_without_verifier_receipt_is_never_checkpointed() {
     let row = fixture_musubi_row(0x6A, 0xB1);
-    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER)
         .expect("valid Musubi assignment")
         .authorization;
     let (runtime, _, _, ingress) = test_runtime(
@@ -1586,7 +1592,7 @@ async fn recovery_sources_rotate_across_durable_claims_without_hiding_invalid_ta
         ProviderIngestIngressDispositionV1::Submitted,
         false,
     );
-    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER)
         .unwrap()
         .authorization;
     let peers = vec![[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
@@ -1727,7 +1733,7 @@ async fn deferring_an_unstaged_source_never_spends_the_retry_budget() {
         ProviderIngestIngressDispositionV1::Submitted,
         false,
     );
-    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER)
         .unwrap()
         .authorization;
     runtime.outbox.enqueue(authorization.clone()).unwrap();
@@ -1793,29 +1799,189 @@ async fn corrupt_authenticated_source_is_retryable_not_a_permanent_dead_letter()
         }
     ));
 }
-#[tokio::test]
-async fn authenticated_source_binding_rejection_is_terminal_for_the_tick() {
-    let row = fixture_row(0x34);
-    let (mut runtime, _, fetch, ingress) = test_runtime(
-        row,
+#[tokio::test(start_paused = true)]
+async fn a_source_binding_rejection_stays_with_its_own_assignment() {
+    let first = fixture_row(0x34);
+    let second = fixture_row(0x35);
+    let (mut runtime, ledger, fetch, ingress) = test_runtime(
+        first.clone(),
         false,
         Err(ProviderIngestSourceFetchErrorV1::Rejected),
         0,
         ProviderIngestIngressDispositionV1::Submitted,
         false,
     );
+    let second_job = validate_assignment(&second, cursor(8), LOCAL_PROVIDER)
+        .unwrap()
+        .authorization
+        .job_id();
+    ledger.page.lock().unwrap().rows = vec![first, second];
+    let outcome = runtime.tick().await.expect("the scan itself is sound");
+    assert_eq!(outcome.rows_scanned, 2);
+    assert_eq!(outcome.rows_failed, 2);
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 2);
+    for job_id in [ingress.job_id, second_job] {
+        assert!(matches!(
+            runtime.outbox.status(job_id).unwrap().state,
+            ProviderIngestDeliveryStateV1::RetryScheduled {
+                failure_class: ProviderIngestFailureClassV1::SourceRejected,
+                ..
+            }
+        ));
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn an_invalid_row_hides_no_other_row_and_withdraws_no_job() {
+    let retained = fixture_row(0x36);
+    let healthy = fixture_row(0x37);
+    let (mut runtime, ledger, _, ingress) = test_runtime(
+        healthy.clone(),
+        true,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    // Admitted at an older head, so absence from this page would withdraw it.
+    let mut admitted = retained.clone();
+    admitted.pin.finalized_cursor = PinManifestFinalizedCursorV1 {
+        height: 7,
+        block_hash: cursor(7).block_hash,
+    };
+    let admitted = validate_assignment(&admitted, cursor(7), LOCAL_PROVIDER)
+        .unwrap()
+        .authorization;
+    let retained_job = admitted.job_id();
+    runtime.outbox.enqueue(admitted).unwrap();
+    let mut invalid = retained;
+    invalid.order.assignment_revision = 0;
+    ledger.page.lock().unwrap().rows = vec![invalid, healthy];
+    let outcome = runtime
+        .tick()
+        .await
+        .expect("one invalid row is not a bad page");
+    assert_eq!(outcome.rows_scanned, 2);
+    assert_eq!(outcome.rows_failed, 1);
+    assert_eq!(outcome.jobs_cancelled, 0);
+    assert_eq!(outcome.manifests_stored, 1);
     assert!(matches!(
-        runtime.tick().await,
-        Err(ProviderIngestRuntimeErrorV1::SourceProtocolViolation)
+        runtime.outbox.status(retained_job).unwrap().state,
+        ProviderIngestDeliveryStateV1::PendingSource { attempts: 0 }
     ));
-    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
         runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::RetryScheduled {
-            failure_class: ProviderIngestFailureClassV1::SourceRejected,
-            ..
-        }
+        ProviderIngestDeliveryStateV1::LocalStored { .. }
     ));
+}
+#[tokio::test(start_paused = true)]
+async fn a_full_outbox_defers_new_rows_until_a_job_ends() {
+    let newcomer = fixture_row(0x70);
+    let (mut runtime, ledger, _, ingress) = test_runtime(
+        newcomer.clone(),
+        true,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    let limit = u8::try_from(runtime.outbox.policy().max_active_entries).unwrap();
+    for seed in 0x40..0x40 + limit {
+        let admitted = validate_assignment(&fixture_row(seed), cursor(8), LOCAL_PROVIDER)
+            .unwrap()
+            .authorization;
+        runtime.outbox.enqueue(admitted).expect("fill active");
+    }
+    let outcome = runtime
+        .tick()
+        .await
+        .expect("a full outbox is not a failure");
+    assert_eq!(outcome.rows_deferred, 1);
+    assert_eq!(outcome.rows_failed, 0);
+    assert!(matches!(
+        runtime.outbox.status(ingress.job_id),
+        Err(ProviderIngestOutboxError::UnknownJob)
+    ));
+
+    // One earlier order expires, so its job ends and the newcomer fits.
+    let mut expired = fixture_row(0x40);
+    expired.order.status = ReplicationOrderStatus::Expired(21);
+    ledger.page.lock().unwrap().rows = vec![expired, newcomer];
+    let outcome = runtime.tick().await.expect("next scan");
+    assert_eq!(outcome.jobs_cancelled, 1);
+    assert_eq!(outcome.rows_deferred, 0);
+    assert_eq!(outcome.jobs_inserted, 1);
+    assert_eq!(outcome.manifests_stored, 1);
+}
+#[tokio::test(start_paused = true)]
+async fn an_assignment_with_more_sources_than_one_fetch_is_still_ingested() {
+    let mut row = fixture_row(0x34);
+    let mut order = decode_bound_replication_order(&row.order).unwrap();
+    for provider in 0xD0..0xD8 {
+        order.assignments.push(ReplicationAssignmentV1 {
+            provider_id: [provider; 32],
+            slice_gib: 1,
+            lane: None,
+        });
+    }
+    order
+        .assignments
+        .sort_by_key(|assignment| assignment.provider_id);
+    order.validate().expect("valid wide order");
+    assert!(order.assignments.len() - 1 > runtime_policy().max_source_providers);
+    row.order.canonical_order = norito::encode_canonical(&order).unwrap();
+    let (mut runtime, _, fetch, _) = test_runtime(
+        row,
+        false,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    let limit = runtime_policy().max_source_providers;
+    *fetch.sources.lock().unwrap() = std::iter::once(SOURCE_PROVIDER)
+        .chain((0xD0..0xD8).map(|provider| [provider; 32]))
+        .take(limit)
+        .collect();
+    let outcome = runtime.tick().await.expect("wide assignment");
+    assert_eq!(outcome.rows_failed, 0);
+    assert_eq!(outcome.manifests_stored, 1);
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+}
+#[tokio::test]
+async fn a_refused_position_or_untrusted_page_restarts_the_scan() {
+    let row = fixture_row(0x3B);
+    let (mut runtime, ledger, _, _) = test_runtime(
+        row,
+        true,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    // The reader refuses a scan retained at another head than its own.
+    runtime.scan_cursor = Some(cursor(7));
+    runtime.scan_after_order_id = Some([0x10; 32]);
+    assert!(matches!(
+        runtime.tick().await,
+        Err(ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable)
+    ));
+    assert_eq!(runtime.scan_cursor, None);
+    assert_eq!(runtime.scan_after_order_id, None);
+
+    // The reader answers at the right head, but the page cannot be trusted.
+    let time = std::mem::take(&mut ledger.page.lock().unwrap().finalized_block_time_ms);
+    runtime.scan_cursor = Some(cursor(8));
+    runtime.scan_after_order_id = Some([0x10; 32]);
+    assert!(matches!(
+        runtime.tick().await,
+        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage)
+    ));
+    assert_eq!(runtime.scan_cursor, None);
+    assert_eq!(runtime.scan_after_order_id, None);
+
+    ledger.page.lock().unwrap().finalized_block_time_ms = time;
+    let outcome = runtime.tick().await.expect("a fresh scan");
+    assert_eq!(outcome.rows_scanned, 1);
 }
 #[tokio::test]
 async fn ineligible_early_source_does_not_consume_fair_work_budget() {
@@ -1830,10 +1996,9 @@ async fn ineligible_early_source_does_not_consume_fair_work_budget() {
         false,
     );
     ledger.page.lock().unwrap().rows = vec![first.clone(), second.clone()];
-    let first_authorization =
-        validate_assignment(&first, cursor(8), LOCAL_PROVIDER, runtime_policy())
-            .unwrap()
-            .authorization;
+    let first_authorization = validate_assignment(&first, cursor(8), LOCAL_PROVIDER)
+        .unwrap()
+        .authorization;
     runtime.outbox.enqueue(first_authorization.clone()).unwrap();
     let claim = runtime
         .outbox
@@ -1857,10 +2022,9 @@ async fn ineligible_early_source_does_not_consume_fair_work_budget() {
     let outcome = runtime.tick().await.expect("fair source tick");
     assert_eq!(outcome.source_jobs_claimed, 1);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
-    let second_authorization =
-        validate_assignment(&second, cursor(8), LOCAL_PROVIDER, runtime_policy())
-            .unwrap()
-            .authorization;
+    let second_authorization = validate_assignment(&second, cursor(8), LOCAL_PROVIDER)
+        .unwrap()
+        .authorization;
     assert!(matches!(
         runtime
             .outbox
@@ -2046,10 +2210,9 @@ async fn finalized_completion_first_row_bypasses_full_active_capacity() {
     );
     for seed in 0x40_u8..=0x5F {
         let pending = fixture_row(seed);
-        let authorization =
-            validate_assignment(&pending, cursor(8), LOCAL_PROVIDER, runtime_policy())
-                .unwrap()
-                .authorization;
+        let authorization = validate_assignment(&pending, cursor(8), LOCAL_PROVIDER)
+            .unwrap()
+            .authorization;
         runtime.outbox.enqueue(authorization).expect("fill active");
     }
     assert_eq!(
@@ -2660,10 +2823,23 @@ async fn expired_source_claim_consumes_one_slot_and_requires_fresh_local_evidenc
     // A native writer may have finished publishing before its join returned.
     // The new claim must verify that publication instead of fetching again.
     runtime.storage.existing.store(true, Ordering::SeqCst);
-    let recovered = runtime.tick().await.expect("reclaim expired lease");
-    assert_eq!(recovered.source_jobs_claimed, 1);
-    assert_eq!(recovered.manifests_stored, 1);
-    assert_eq!(recovered.completions_signed, 1);
+    // The later order waited for the only slot, so its turn comes first.
+    for (order, attempts) in [(0x40, 0), (0x3E, 1)] {
+        let job = job_of(&fixture_row(order));
+        assert!(!matches!(
+            runtime.outbox.status(job).unwrap().state,
+            ProviderIngestDeliveryStateV1::LocalStored { .. }
+        ));
+        let recovered = runtime.tick().await.expect("claim one source");
+        assert_eq!(recovered.source_jobs_claimed, 1);
+        assert_eq!(recovered.manifests_stored, 1);
+        assert_eq!(recovered.completions_signed, 1);
+        assert!(matches!(
+            runtime.outbox.status(job).unwrap().state,
+            ProviderIngestDeliveryStateV1::LocalStored { .. }
+        ));
+        assert_eq!(runtime.outbox.source_attempts(job), attempts);
+    }
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
 }
 #[tokio::test(start_paused = true)]
@@ -2742,8 +2918,37 @@ async fn newly_admitted_quarantine_is_a_receipt_bound_terminal() {
         } if observed_finalized_cursor == cursor(8)
     ));
 }
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_transfer_never_uses_up_the_retry_budget() {
+    let (mut runtime, _, fetch, ingress) = test_runtime(
+        fixture_row(0x47),
+        false,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    let limit = usize::try_from(runtime.outbox.policy().max_attempts).unwrap();
+    for attempt in 1..=limit + 2 {
+        let outcome = runtime.tick().await.expect("interrupted transfer");
+        assert_eq!(outcome.rows_failed, 0);
+        assert_eq!(fetch.calls.load(Ordering::SeqCst), attempt);
+        let ProviderIngestDeliveryStateV1::RetryScheduled {
+            attempts: 0,
+            next_attempt_at_ms,
+            failure_class: ProviderIngestFailureClassV1::SourceUnavailable,
+        } = runtime.outbox.status(ingress.job_id).unwrap().state
+        else {
+            panic!("an interrupted transfer must wait without a charge");
+        };
+        runtime
+            .clock
+            .base_ms
+            .store(next_attempt_at_ms, Ordering::SeqCst);
+    }
+}
 #[tokio::test]
-async fn wrong_owner_signer_is_released_and_fails_the_supervised_runtime() {
+async fn wrong_owner_signer_is_released_and_fails_only_its_own_row() {
     let row = fixture_row(0x36);
     let (mut runtime, _, _, ingress) = test_runtime(
         row,
@@ -2753,10 +2958,11 @@ async fn wrong_owner_signer_is_released_and_fails_the_supervised_runtime() {
         ProviderIngestIngressDispositionV1::Submitted,
         true,
     );
-    assert!(matches!(
-        runtime.tick().await,
-        Err(ProviderIngestRuntimeErrorV1::SignerProtocolViolation)
-    ));
+    let outcome = runtime.tick().await.expect("the scan itself is sound");
+    assert_eq!(outcome.rows_failed, 1);
+    assert_eq!(outcome.completions_signed, 0);
+    assert_eq!(outcome.completion_submissions, 0);
+    assert!(ingress.events.lock().unwrap().is_empty());
     assert!(matches!(
         runtime.outbox.status(ingress.job_id).unwrap().state,
         ProviderIngestDeliveryStateV1::LocalStored {
@@ -2771,7 +2977,7 @@ async fn wrong_owner_signer_is_released_and_fails_the_supervised_runtime() {
 #[tokio::test]
 async fn finalized_expiry_cancels_retained_work_without_fetching() {
     let mut row = fixture_row(0x37);
-    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER)
         .unwrap()
         .authorization;
     row.pin.manifest.retire(21, None);
@@ -2798,7 +3004,7 @@ async fn finalized_expiry_cancels_retained_work_without_fetching() {
 #[tokio::test]
 async fn finalized_order_cancellation_closes_retained_work_without_fetching() {
     let mut row = fixture_row(0x38);
-    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER)
         .unwrap()
         .authorization;
     row.pin.manifest.retire(8, None);
@@ -2823,14 +3029,13 @@ async fn finalized_order_cancellation_closes_retained_work_without_fetching() {
     ));
 }
 #[tokio::test(start_paused = true)]
-async fn cooperative_shutdown_drains_active_store_before_skipping_next_row() {
+async fn cooperative_shutdown_drains_an_active_store_and_admits_no_further_row() {
     let first = fixture_row(0x3E);
     let second = fixture_row(0x40);
-    let second_authorization =
-        validate_assignment(&second, cursor(8), LOCAL_PROVIDER, runtime_policy())
-            .expect("second assignment")
-            .authorization;
-    let (mut runtime, ledger, fetch, _) = test_runtime(
+    let second_authorization = validate_assignment(&second, cursor(8), LOCAL_PROVIDER)
+        .expect("second assignment")
+        .authorization;
+    let (mut runtime, ledger, fetch, ingress) = test_runtime(
         first.clone(),
         false,
         Ok(vec![0xA5]),
@@ -2838,20 +3043,31 @@ async fn cooperative_shutdown_drains_active_store_before_skipping_next_row() {
         ProviderIngestIngressDispositionV1::Submitted,
         false,
     );
-    ledger.page.lock().unwrap().rows = vec![first, second];
     let shutdown_requested = AtomicBool::new(false);
-    let request_shutdown = async {
-        tokio::time::sleep(Duration::from_millis(270)).await;
-        shutdown_requested.store(true, Ordering::Release);
-    };
-    let (result, ()) = tokio::join!(
-        runtime.tick_with_shutdown(&shutdown_requested),
-        request_shutdown
-    );
-    let outcome = result.expect("drained cooperative shutdown");
-    assert_eq!(outcome.manifests_stored, 1);
+    let outcome = runtime
+        .tick_with_shutdown(&shutdown_requested)
+        .await
+        .expect("start the first transfer");
     assert_eq!(outcome.rows_scanned, 1);
+    // The store takes 300 ms, and the request arrives while it writes.
+    tokio::time::sleep(Duration::from_millis(270)).await;
+    ledger.page.lock().unwrap().rows = vec![first, second];
+    shutdown_requested.store(true, Ordering::Release);
+    let outcome = runtime
+        .tick_with_shutdown(&shutdown_requested)
+        .await
+        .expect("a scan that starts nothing");
+    assert_eq!(outcome, ProviderIngestTickOutcomeV1::default());
+    let outcome = runtime
+        .finish_transfers()
+        .await
+        .expect("drained cooperative shutdown");
+    assert_eq!(outcome.manifests_stored, 1);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        runtime.outbox.status(ingress.job_id).unwrap().state,
+        ProviderIngestDeliveryStateV1::LocalStored { .. }
+    ));
     assert!(matches!(
         runtime.outbox.status(second_authorization.job_id()),
         Err(ProviderIngestOutboxError::UnknownJob)
@@ -2860,7 +3076,7 @@ async fn cooperative_shutdown_drains_active_store_before_skipping_next_row() {
 #[tokio::test]
 async fn pre_signalled_shutdown_returns_without_detaching_work() {
     let row = fixture_row(0x38);
-    let (runtime, _, _, _) = test_runtime(
+    let (mut runtime, _, _, _) = test_runtime(
         row,
         true,
         Ok(vec![0xA5]),
@@ -2868,9 +3084,11 @@ async fn pre_signalled_shutdown_returns_without_detaching_work() {
         ProviderIngestIngressDispositionV1::Submitted,
         false,
     );
-    let (sender, receiver) = watch::channel(true);
-    runtime.run(receiver).await.expect("clean shutdown");
-    drop(sender);
+    let outcome = runtime
+        .tick_with_shutdown(&AtomicBool::new(true))
+        .await
+        .expect("clean shutdown");
+    assert_eq!(outcome, ProviderIngestTickOutcomeV1::default());
 }
 
 // Component runtime control: TestLedger/TestIngress remain explicit non-native test owners.

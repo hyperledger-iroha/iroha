@@ -24,6 +24,7 @@ mod codec;
 mod facade;
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 mod fixture;
+mod hybrid_wallet;
 mod relation;
 pub(super) mod stark;
 #[cfg(any(test, feature = "test-utils"))]
@@ -48,6 +49,13 @@ pub use facade::{
 pub use fixture::{
     ivm_private_note_network_fixture_v1, ivm_private_note_release_fixture_v1,
     ivm_private_note_release_invalid_path_fixture_v1,
+};
+pub(crate) use hybrid_wallet::decrypt_profiled_hybrid_note_v1;
+pub use hybrid_wallet::{
+    IVM_PRIVATE_HYBRID_VIEW_SECRET_BYTES_V1, derive_ivm_private_hybrid_recipient_id_v1,
+    encrypt_ivm_private_hybrid_note_with_opening_v1, ivm_private_hybrid_recipient_public_key_v1,
+    validate_ivm_private_hybrid_encrypted_output_v1,
+    validate_ivm_private_hybrid_encryption_opening_v1,
 };
 pub(crate) use relation::{
     HASH_FRAME_DOMAIN_V1, IVM_PRIVATE_NOTE_ENGINE_DESCRIPTOR_V1,
@@ -81,11 +89,6 @@ pub use wallet::{
     IvmPrivateNoteWalletErrorV1, derive_ivm_private_recipient_id_v1,
     encrypt_ivm_private_wallet_note_v1, encrypt_ivm_private_wallet_note_with_os_rng_v1,
     ivm_private_recipient_public_key_v1, validate_ivm_private_encrypted_output_v1,
-};
-pub(crate) use wallet::{
-    decrypt_profiled_wallet_note_v1,
-    encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1,
-    validate_ivm_private_wallet_encryption_opening_v1,
 };
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]

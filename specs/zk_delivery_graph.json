@@ -4835,14 +4835,21 @@
       ],
       "status": "in_progress",
       "evidence": {
-        "source": "bf7defad2bac0079209de1802351ec4a0d343ff4 plus the adopted reviewed implementation union and the exact I.2 inline-binding lint correction. The current branch is optimizations. dist/zk-delivery-handoff/reports/current-i2-matrix-native-retry-root-2026-10-25/command-0.stdout records the actual selected outcomes; the enclosing command failed 101 (53 passed, 10 failed), because all ten X509 provider fixtures fail at startup with OriginalGenesisExecution(BlockInTheFuture). This is bounded component evidence, not a passed batch or whole-source/release qualification. The running queue is not assumed complete.",
+        "source": "537c5673430e77cdbccb7ef0d034a08c53e85a61 plus reviewed working-tree files recorded by path and hash; its Kaigi files are identical in bd26e1af75. Local diagnostics on macOS arm64 from debug builds, 2026-12-24 and 2026-12-25. This is component evidence, not whole-source or release qualification. Commands marked not_run have no result on this source.",
         "paths": [
+          "crates/iroha_core/src/privacy_release_evidence/kaigi/tests.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
           "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs",
           "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi/relay_lifecycle_guard_v1.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi/relay_restore_key_tests.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi/session/tests.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement/tests.rs",
           "crates/iroha_core/tests/kaigi_privacy.rs",
+          "crates/iroha_core_zk/examples/kaigi_sdk_fixtures.rs",
           "crates/iroha_core_zk/src/kaigi_authorization_v1_tests.rs",
+          "crates/iroha_core_zk/src/kaigi_client_v1.rs",
           "crates/iroha_core_zk/src/kaigi_usage_v1_tests.rs",
-          "crates/iroha_core_zk/src/lib.rs",
           "crates/iroha_core_zk/src/native_pipa_r.rs",
           "crates/iroha_data_model/src/kaigi/authorization.rs",
           "crates/iroha_js_host/src/kaigi_authorization_v1.rs",
@@ -4855,42 +4862,67 @@
           "crates/kaigi_zk/src/tests.rs",
           "crates/kaigi_zk/src/usage_v1.rs",
           "crates/kaigi_zk/src/usage_v1/tests.rs",
-          "specs/kaigi_privacy_design.md"
+          "fixtures/kaigi/private_proofs_v1.json",
+          "integration_tests/tests/kaigi_privacy_network.rs",
+          "integration_tests/tests/taira_keyed_state_campaign/parliament/kaigi.rs",
+          "specs/kaigi_four_validator_lifecycle_v1.md",
+          "specs/kaigi_privacy_design.md",
+          "specs/kaigi_sessions.md"
         ],
         "commands": [
           {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core --lib --features zk-tests,privacy-release-evidence -- world_state_snapshot::zk_x509::tests:: attachment_host_ actual_host_ executor::attachment_custody::tests:: smartcontracts::isi::kaigi::privacy:: --nocapture --test-threads=1",
-            "outcome": "failed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_data_model --lib --release -- kaigi::authorization::tests --nocapture --test-threads=1",
+            "command": "cargo test --locked --lib -p iroha_data_model -p iroha -p iroha_core -p iroha_torii -p iroha_cli_lib --features iroha/kaigi-soranet -- kaigi",
             "outcome": "passed"
           },
           {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p kaigi_zk --lib --release -- --nocapture --test-threads=1",
+            "command": "cargo test --locked -p iroha_core --lib --features privacy-release-evidence -- privacy_release_evidence::kaigi",
             "outcome": "passed"
+          },
+          {
+            "command": "cargo test --locked -p iroha_core_zk --lib -- kaigi",
+            "outcome": "passed"
+          },
+          {
+            "command": "cargo run --locked -p iroha_core_zk --example kaigi_sdk_fixtures -- verify fixtures/kaigi/private_proofs_v1.json SDK_PROOF_FOLDER",
+            "outcome": "passed"
+          },
+          {
+            "command": "cargo test --locked -p kaigi_zk --lib",
+            "outcome": "not_run"
+          },
+          {
+            "command": "cargo test --locked -p iroha_core --features zk-tests --test kaigi_privacy",
+            "outcome": "not_run"
+          },
+          {
+            "command": "IROHA_TEST_REQUIRE_NETWORK=1 network_functional --ignored --exact kaigi_privacy_network::four_validator_kaigi_private_lifecycle_replay_and_restart",
+            "outcome": "not_run"
+          },
+          {
+            "command": "IROHA_TEST_REQUIRE_NETWORK=1 taira_keyed_state_campaign --ignored --exact parliament::kaigi::four_validators_enact_typed_calls_and_certify_membership_media_and_payment",
+            "outcome": "not_run"
           }
         ],
         "acceptance": [
           {
             "clause": "Complete authorization/usage relations, retained account participation, canonical key/schema/HPKE binding, bounded accounting and authenticated relay recovery.",
             "state": "partial",
-            "proof": "crates/kaigi_zk/src/authorization_v1.rs and crates/kaigi_zk/src/usage_v1.rs now have actual current native32 controls: all 28 kaigi_zk tests pass, including all four roles, full public identity words, private blinding, range constraints and genuine PIPA-R authorization/usage proofs. crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs passes real ledger projection/role/original-subject controls in the eight-test Core subset. Complete participation/key/HPKE binding, relay recovery and shipping accounting remain open."
+            "proof": "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs keeps the original subject through a leave and a successor rejoin; crates/iroha_core/src/smartcontracts/isi/kaigi.rs checks exact HPKE suite framing, counter overflow and relay registration; crates/iroha_core/src/smartcontracts/isi/kaigi/relay_restore_key_tests.rs and crates/iroha_core/src/smartcontracts/isi/kaigi/relay_lifecycle_guard_v1.rs check leases, key rotation and restored routes. crates/iroha_core_zk/src/kaigi_authorization_v1_tests.rs and crates/iroha_core_zk/src/kaigi_usage_v1_tests.rs bind all public rows, key and schema with real proofs. The tests of the relations themselves (cargo test --locked -p kaigi_zk --lib) have no result on this source."
           },
           {
             "clause": "Ship operation-v1 with genuine maximum proofs, direct witness/constraint mutations, all supported SDKs, four-peer effects and current-genesis restart/replay.",
             "state": "partial",
-            "proof": "crates/kaigi_zk/src/authorization_v1/tests.rs and crates/kaigi_zk/src/usage_v1/tests.rs exercise genuine proof roundtrips and context mutations, but these are component proofs, not the complete operation-v1 maximum workload delivered through all SDKs, direct/prepared/Kotodama and four-validator restart/current-genesis replay. Those are feasible local implementation and validation work."
+            "proof": "Kotlin, Swift, C#, Python and JavaScript each made proofs of five statements, and crates/iroha_core_zk/examples/kaigi_sdk_fixtures.rs verified all 25. The C# tests ran in a .NET 8 copy, not on the pinned .NET 10 runner. The four-validator lifecycle and the typed calls after a Parliament vote (IROHA_TEST_REQUIRE_NETWORK=1 taira_keyed_state_campaign --ignored --exact parliament::kaigi::four_validators_enact_typed_calls_and_certify_membership_media_and_payment) have no result on this source, so four-peer effects, restart and strict replay remain open."
           },
           {
             "clause": "Test backend/semantic-role/key substitution, authorization/usage lifecycle, revoked participants, replay and rollback.",
             "state": "partial",
-            "proof": "crates/kaigi_zk/src/native.rs and crates/kaigi_zk/src/authorization_v1/tests.rs exercise wrong proving kind, context and all public rows; crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs tests original subject across leave/rejoin. Complete revoked-participant, native effect rollback, relay and cross-SDK lifecycle flows still require execution."
+            "proof": "crates/iroha_core_zk/src/kaigi_authorization_v1_tests.rs rejects relabelled keys, retired labels and wrong shapes; crates/iroha_core/src/smartcontracts/isi/kaigi/session/tests.rs and crates/iroha_core/src/smartcontracts/isi/kaigi/settlement/tests.rs cover the lifecycle, eviction, vouchers and former keys, and refused calls leave State unchanged. The replay test against the ledger with real proofs (cargo test --locked -p iroha_core --features zk-tests --test kaigi_privacy) and the four-validator replay have no result on this source."
           },
           {
             "clause": "Canonical native digests and committed relation-selecting VK identities cannot depend on local config; private material is never logged.",
             "state": "partial",
-            "proof": "crates/iroha_data_model/src/kaigi/authorization.rs binds canonical framed native digest bytes; crates/iroha_core_zk/src/native_pipa_r.rs delegates k to the relation owner. Tests keep witness storage redacted and owned. Full committed key/HPKE/schema selection and global weakest-composition review remain unfinished; no local-config or source-hash identity claim is introduced."
+            "proof": "crates/iroha_data_model/src/kaigi/authorization.rs binds canonical framed native digest bytes; crates/iroha_core_zk/src/native_pipa_r.rs binds the curve, schema, relation, length and compiled key of each key record. crates/kaigi_zk/src/authorization_v1.rs redacts and owns its witness, and crates/iroha_core_zk/src/kaigi_client_v1.rs clears blindings on success and refusal. The configuration contract test and the global weakest-composition review remain open."
           }
         ]
       }
@@ -4916,6 +4948,9 @@
       "evidence": {
         "source": "5d63ed789acb8ad9bd2d9db968a9b36920746450 plus the uncommitted P8-0 hygiene packet of 2026-10-19 (accurate standalone refusal and Torii capability, stale gate documentation, single constant definitions). The plan author ruled on 2026-10-19 that P.8 carries two subtracks: Parliament anonymous public ballots, and standalone private elections (roadmap P13, blocker F11). Both remain open; no relation is delivered.",
         "paths": [
+          "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs",
+          "crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs",
+          "crates/iroha_core/src/governance/parliament_anonymous/ballot_lifecycle.rs",
           "crates/iroha_core/src/smartcontracts/isi/world.rs",
           "crates/iroha_parliament_ballot/src/lib.rs",
           "crates/iroha_torii/src/gov.rs",
@@ -4939,13 +4974,13 @@
         "acceptance": [
           {
             "clause": "Complete credential-linked ballots and closed-corpus tally relations, correct backend/role dispatch, nullifiers, weights/revotes, encryption and key custody across the real election phases.",
-            "state": "unmet",
-            "proof": "The Parliament anonymous ballot exists only as the protocol crate crates/iroha_parliament_ballot/src/lib.rs, whose own tests pass (`CARGO_TARGET_DIR=target/claude-p8-20261019 CARGO_INCREMENTAL=0 nice -n 10 cargo test --locked --offline --jobs 6 -p iroha_parliament_ballot`); no node path registers, seals, casts, nullifies or closes it, and the standalone-election construction (blocker F11) has no relation."
+            "state": "partial",
+            "proof": "The Parliament subtrack has a node path: on a root whose committed selection installs the anonymous Parliament family, crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs decides each ballot, and its nullifier, with the protocol crate crates/iroha_parliament_ballot/src/lib.rs against the board that World keeps, and crates/iroha_core/src/governance/parliament_anonymous/ballot_lifecycle.rs opens and closes that board together with the attempt. This release compiles no production qualification, so only a candidate purpose from signed genesis or a recognized bootstrap for its own runtime upgrades starts an attempt. The protocol crate's own tests passed (`CARGO_TARGET_DIR=target/claude-p8-20261019 CARGO_INCREMENTAL=0 nice -n 10 cargo test --locked --offline --jobs 6 -p iroha_parliament_ballot`); the node path was read for this clause, not run. The standalone-election construction (blocker F11) has no relation."
           },
           {
             "clause": "Ship operation-v1 with genuine maximum proofs, direct witness/constraint mutations, all supported SDKs, four-peer effects and current-genesis restart/replay.",
             "state": "unmet",
-            "proof": "No operation-v1 surface exists: specs/zk_resource_contract.json declares proof.anonymous_ballot_verifier_budget with no node comparison site, and there is no SDK, four-peer or current-genesis restart and replay evidence."
+            "proof": "No operation-v1 surface exists: the Swift, Kotlin and JavaScript anonymous-ballot clients use their own Torii routes. specs/zk_resource_contract.json still records proof.anonymous_ballot_verifier_budget as not implemented, because Core charges the committed budget but no value is a listed bound with its node site and boundary tests. The four-validator activation and replay test in integration_tests/tests/governed_activation.rs is ignored and no run of it is recorded here."
           },
           {
             "clause": "Replace the unconditional ballot rejection with real relations and permissions, not a removed safety check alone.",
@@ -4954,8 +4989,8 @@
           },
           {
             "clause": "Test invalid credential/weight/tally corpus, replay/revote rules, deadlines, custody and restoration; one call exposes durable distributed progress without pretending one consensus round.",
-            "state": "unmet",
-            "proof": "None of these tests exist outside the protocol crate; `/opt/homebrew/bin/python3.12 scripts/formal/check_sora_parliament_source_contract.py` passes only because it records the retired timed-OVN surfaces as retired and asserts no anonymous-ballot entrypoint, route or relation."
+            "state": "partial",
+            "proof": "Core tests of the Parliament node path exist and were not run for this clause: crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs covers the casting window and duplicate nullifiers, and ballot_lifecycle_tests.rs beside it covers closure and restoration. `/opt/homebrew/bin/python3.12 scripts/formal/check_sora_parliament_source_contract.py` passes; it requires the anonymous-ballot submission and read routes and records the retired timed-OVN surfaces as retired. The standalone private election has none of these tests, and no single call exposes durable distributed progress."
           }
         ]
       }

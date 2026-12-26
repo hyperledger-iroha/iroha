@@ -15,7 +15,12 @@ Explicit local demo builds may set ``MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG`` to an
 absolute external JSONL evidence path. Source changes are then observations
 rather than build failures; artifact/tool/configuration checks remain strict.
 This option never asserts that a concurrently edited checkout was compiled
-atomically, and grants no runtime or monetary authority.
+atomically, and grants no runtime or monetary authority. An artifact carries no
+mark of the recorded drift, and Android packaging compares an AAR with its own
+generated original, not with the current source. The release paths therefore
+refuse to start with the option set: the scripts through
+``refuse_demo_source_drift`` or the same check in shell, and the
+``:client-android`` release and publish tasks before Gradle runs any task.
 """
 
 from __future__ import annotations
@@ -69,6 +74,15 @@ def record_demo_source_drift(label: str, selected: object, observed: object) -> 
         os.close(descriptor)
     print(f"WARNING: {label}; demo source observations retained at {path}", file=sys.stderr)
     return True
+
+
+def refuse_demo_source_drift(operation: str) -> None:
+    """Stop a release operation that would only log a source mismatch."""
+    if os.environ.get("MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG"):
+        raise RuntimeError(
+            f"{operation} refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG: "
+            "demo source drift is never release evidence"
+        )
 
 
 APPLE_TARGETS = (

@@ -223,6 +223,76 @@ fn historical_route_and_both_images_retain_original_transfer_bytes() {
 }
 
 #[test]
+fn transfer_review_rederives_owner_and_requires_unchanged_burn_and_refund_state() {
+    use iroha_data_model::sccp::{
+        inbound::{
+            SccpInboundRecordV1, SccpInboundStatusV1, SccpPendingReasonV1, SccpSourceLocatorV1,
+        },
+        outbound::SccpStatusHeightV1,
+    };
+    let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let ids = accounts();
+    let (id, mut msg) = message(signer(1));
+    msg.height = 21_679;
+    let stable = |s: String| {
+        let (_, blocks) = s.split_once(",\"blocks\":").unwrap();
+        format!("{{\"revert\":[],\"blocks\":{blocks}")
+    };
+    let stores = |outbox: String, burns: &str| {
+        format!(
+            r#"{{"sccp_outbound_messages":{outbox},"sccp_outbound_by_nonce":{{}},"sccp_block_leaves":{{}},"sccp_inbound_messages":{burns}}}"#
+        )
+    };
+    let empty = r#"{"revert":[],"blocks":[]}"#;
+    let old = stable(raw(&id, &msg, true));
+    let source = stores(old.clone(), empty);
+    let mut mapped = outbound(&ids, &id, msg).unwrap();
+    let project = |row: &SccpOutboundMessageRecordV1| stable(raw(&id, row, true));
+    let target = stores(project(&mapped), empty);
+    assert_eq!(verify_transfers(&source, &target), Ok(()));
+    assert_eq!(
+        verify_transfers(
+            &source,
+            &target.replace("\"sccp_block_leaves\":{}", "\"sccp_block_leaves\":null")
+        ),
+        Err(657)
+    );
+    assert_eq!(
+        verify_transfers(&source, &stores(raw(&id, &mapped, true), empty)),
+        Err(656)
+    );
+    let pending = SccpInboundRecordV1 {
+        network: NETWORK,
+        revision: 1,
+        payload: vec![0; 32],
+        source_locator: SccpSourceLocatorV1 {
+            source_height: 2,
+            block_hash: [1; 32],
+            index_in_block: 0,
+        },
+        proven_at_height: 21_694,
+        fee_due: 1,
+        status: SccpInboundStatusV1::pending(SccpPendingReasonV1::Held),
+    };
+    let burns = stable(raw(&[3u8; 32], &pending, true));
+    assert_eq!(
+        verify_transfers(&stores(old, &burns), &stores(project(&mapped), &burns)),
+        Err(658)
+    );
+    mapped.sender = controller(&ids, &signer(2)).unwrap();
+    assert_eq!(
+        verify_transfers(&source, &stores(project(&mapped), empty)),
+        Err(656)
+    );
+    mapped.sender = controller(&ids, &signer(1)).unwrap();
+    mapped.status = SccpOutboundStatusV1::Refunded(SccpStatusHeightV1 { height: 22_436 });
+    assert_eq!(
+        verify_transfers(&source, &stores(project(&mapped), empty)),
+        Err(656)
+    );
+}
+
+#[test]
 fn payload_sender_key_and_commitment_must_all_agree() {
     let _network = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
     let ids = accounts();

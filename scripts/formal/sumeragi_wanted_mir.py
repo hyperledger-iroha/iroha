@@ -3,8 +3,10 @@
 Requires the pinned reducer MIR produced by sumeragi_reducer_refinement.py.
 The generated decision keeps the original block-hash result, the height taken
 from the want, both original-funded byte domains and the actual closure used by
-Option::is_none_or. Rust allocation pool identity, hash and equality operations
-retain their primitive interpretations.
+Option::is_none_or. A source reads its configuration through SourceConfig, whose
+plain and shared owners both yield the one stored value. Rust allocation pool
+identity, shared-owner dereference, hash and equality operations retain their
+primitive interpretations.
 """
 
 import re
@@ -30,6 +32,7 @@ METHODS = {
     "bytes": (SHARED, "admitted_to", "&ByteSequence<SharedBytes<D>>, _2: &AllocationBudget"),
     "instance": (CUSTODY, "instance", "&AvailabilitySource"),
     "sourceConfig": (CUSTODY, "config", "&AvailabilitySource"),
+    "sourceDeref": (CUSTODY, "deref", "&SourceConfig"),
     "config": (MACHINE, "config", "&Core, _2: u64"),
     "ready": (TYPES, "ready", "&ConfigSlot"),
 }
@@ -70,7 +73,7 @@ def programs(mir):
             ),
         ],
         "instance": [("AvailabilitySource", "instance", 1, "types::Hash32")],
-        "sourceConfig": [("AvailabilitySource", "config", 1, "types::HeightConfig")],
+        "sourceConfig": [("AvailabilitySource", "config", 1, "availability::artifact::custody::SourceConfig")],
         "config": [("Core", "configs", 1, "std::collections::BTreeMap<u64, types::ConfigSlot>")],
     }
     layouts = {
@@ -135,7 +138,15 @@ bb4: return;""",
     "instance": """Hash32
 bb0: _0 = copy AvailabilitySource.instance; return;""",
     "sourceConfig": """&HeightConfig
-bb0: _0 = &AvailabilitySource.config; return;""",
+bb0: _2 = &AvailabilitySource.config; _0 = <SourceConfig as Deref>::deref(copy _2) => bb1;
+bb1: return;""",
+    "sourceDeref": """&HeightConfig
+bb0: _3 = &((*_1).0: availability::artifact::custody::ConfigOwner); _4 = discriminant((*_3)); switchInt(move _4) -> [0: bb3, 1: bb2, otherwise: bb1];
+bb1: unreachable;
+bb2: _6 = &(((*_3) as Shared).0: iroha_allocation::shared::ErasedShared<types::HeightConfig>); _7 = <ErasedShared<HeightConfig> as Deref>::deref(copy _6) => bb4;
+bb3: _5 = &(((*_3) as Owned).0: types::HeightConfig); _2 = copy _5; goto -> bb5;
+bb4: _2 = copy _7; goto -> bb5;
+bb5: _0 = copy _2; return;""",
     "config": SIGNER_PROGRAMS["config"],
     "ready": SIGNER_PROGRAMS["ready"],
     "different": """bool

@@ -101,6 +101,14 @@ tasks.test {
             .file("fixtures/norito_rpc/transaction_fixtures.dense.json"),
     )
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/musubi/sdk_v1.json"))
+    // Kaigi proofs, typed-call instructions, vouchers and refusals shared by every SDK.
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kaigi/private_proofs_v1.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kaigi/session_instructions_v1.json"))
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .file("fixtures/sdk/sorafs_transport_admission_v1.json"),
+    )
     inputs.file(
         rootProject.layout.projectDirectory
             .dir("..")
@@ -129,6 +137,7 @@ tasks.test {
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kagemusha/wallet_account_check_code_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kagemusha/nearby_picture_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kagemusha/enrollment_service_v1_vectors.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kagemusha/spartan_pq_ml_dsa_65.properties"))
     // Current identifier contracts consume the genuine Native DATA frame/signature fixtures.
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/soracloud/identifier_owner_execute_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/soracloud/identifier_receipt_vectors_v1.json"))
@@ -256,10 +265,14 @@ tasks.register<JavaExec>("confidentialRedemptionExample") {
 }
 
 // Explicit local replay of public proof artifacts. No fixture is bundled with the SDK.
+// The same-source JNI bridge verifies every signature.
 tasks.register<JavaExec>("replaySpartanPqExchange") {
     description = "Verify the signed_spartan_exchange export supplied through --args."
     group = "verification"
     dependsOn(tasks.testClasses)
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass.set("org.hyperledger.iroha.sdk.offline.SpartanPqExchangeReplay")
+    val nativeDirectory = providers.environmentVariable("IROHA_NATIVE_LIBRARY_PATH")
+        .orElse(rootProject.projectDir.parentFile.resolve("target/debug").absolutePath)
+    systemProperty("java.library.path", nativeDirectory.get())
 }

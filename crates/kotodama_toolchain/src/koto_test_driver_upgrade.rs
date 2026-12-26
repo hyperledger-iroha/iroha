@@ -169,6 +169,63 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_fixture_requires_establishing_new_invariants_before_ordinary_calls() {
+        let previous = r"seiyaku Settings {
+            state bool enabled;
+            hajimari() { enabled = false; }
+            view fn active() authorize(anyone) -> bool { enabled }
+        }";
+        let current = r#"seiyaku Settings {
+            state bool enabled;
+            invariant live(enabled);
+            hajimari() { enabled = true; }
+            view fn active() authorize(anyone) -> bool ensures(result) { enabled }
+            fixture upgrade {
+                state_set("enabled", false);
+                upgrade_from("prior.to");
+                actor("app");
+                grant_seiyaku_lifecycle_permission("app", "kaizen");
+            }
+            #[test(fixture = "upgrade")]
+            fn active_after_upgrade() {
+                test::assert_eq(actual: test::invoke_kotoage(kotoage: "active", arguments: {}), expected: true);
+            }
+        }"#;
+        let root = SourceModuleUnit {
+            source_name: "contracts/current.ko".into(),
+            source: current.into(),
+        };
+        let graph = KotoTestModuleGraphV1 {
+            artifacts: vec![SourceContractArtifact {
+                source_name: "contracts/prior.to".into(),
+                artifact: kotodama_lang::compiler::Compiler::new()
+                    .compile_source(previous)
+                    .unwrap(),
+            }],
+            ..Default::default()
+        };
+        let error = run_tests_structured_source_with_modules_v1(
+            &KotoTestRunRequestV1::new(&root.source_name, 753),
+            &root,
+            &graph,
+        )
+        .expect_err("cannot assume the old flag is true");
+        assert_eq!(error.phase, KotoTestRunPhaseV1::Compilation);
+        assert!(error.message.contains("E_VERIFY_REFUTED"), "{error}");
+
+        let migrated = current
+            .replace("view fn", "kaizen() { enabled = true; } view fn")
+            .replace(
+                "test::assert_eq(",
+                r#"test::expect_any_reject_as(actor: "app", kotoage: "active", arguments: {});
+                test::invoke_kotoage_as(actor: "app", kotoage: "kaizen", arguments: {});
+                test::assert_eq("#,
+            );
+        let report = run(&migrated, Some(previous));
+        assert!(report.is_success(), "{report:#?}");
+    }
+
+    #[test]
     fn upgrade_fixtures_reject_incompatible_and_uninitialized_prior_state() {
         for (prior, current, expected) in [
             (

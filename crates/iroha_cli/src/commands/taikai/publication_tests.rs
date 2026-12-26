@@ -1222,8 +1222,24 @@ fn summary_reservation_rejects_replacement_and_truncation_without_writing() -> R
     drop(replacement);
     fs::remove_file(&path)?;
     fs::rename(&original, &path)?;
+    #[cfg(windows)]
+    {
+        // The publisher's append-only handle cannot truncate on Windows. An
+        // independent writer must shorten the exact object we reserved.
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true);
+        set_policy_no_follow(&mut options);
+        let writer = options.open(&path)?;
+        assert_eq!(
+            iroha_fs::FileIdentity::of(&writer)?.local_parts(),
+            reserved.identity
+        );
+        writer.set_len(2)?;
+    }
+    #[cfg(not(windows))]
     log.file.set_len(2)?;
-    assert!(log.append_entry(next, &reserved).is_err());
+    let error = log.append_entry(next, &reserved).unwrap_err();
+    assert!(error.to_string().contains("summary was truncated"));
     assert_eq!(fs::read(&path)?, &first[..2]);
     Ok(())
 }

@@ -13,6 +13,7 @@ use norito::{
 };
 
 use super::{
+    canonical,
     contract::{
         AttemptEvidenceKindV1, CUSTODY_HANDLE_RECORD_BYTES_V1, IDENTITY_RECORD_BYTES_V1,
         JOURNAL_FIXED_RECORD_BYTES_V1, MAX_CUSTODY_HANDLES_PER_ROUND_V1,
@@ -28,6 +29,7 @@ use super::{
         workflow_transition,
     },
     error::WorkflowError,
+    local_read_refusal,
 };
 
 /// A 32-byte Iroha hash (Blake2b-256 with the hash marker bit set) or opaque 32-byte digest.
@@ -76,24 +78,6 @@ pub fn authority_binding_text(canonical_account_address: &[u8]) -> String {
         AUTHORITY_BINDING_DOMAIN_V1,
         &[canonical_account_address],
     ))
-}
-
-fn canonical<T: norito::NoritoSerialize>(
-    value: &T,
-    stage: WorkflowStage,
-) -> Result<Vec<u8>, WorkflowError> {
-    norito::encode_canonical(value).map_err(|error| canonical_error(&error, stage))
-}
-
-fn canonical_error(error: &norito::Error, stage: WorkflowStage) -> WorkflowError {
-    // A writer has no decoder scope. Preserve its actual allocator error without
-    // manufacturing a decode attempt or inferring refusal from diagnostic text.
-    let code = if matches!(error, norito::Error::AllocationFailed { .. }) {
-        WorkflowErrorCode::LocalResourceUnavailable
-    } else {
-        WorkflowErrorCode::InvalidInput
-    };
-    WorkflowError::new(code, stage, format!("canonical encoding failed: {error}"))
 }
 
 fn journal_record_error(
@@ -1848,6 +1832,7 @@ impl WorkflowJournalV1 {
     /// # Errors
     /// `InvalidInput` for a journal that violates an invariant or has sequence zero and
     /// `ResourceLimitExceeded` when the record exceeds the journal bound.
+    /// Local allocation or encoding work exhaustion remains retryable.
     pub fn encode_record(&self) -> Result<Vec<u8>, WorkflowError> {
         if self.sequence == 0 {
             return Err(WorkflowError::new(
@@ -1896,16 +1881,17 @@ impl WorkflowJournalV1 {
                 bytes.len()
             )));
         }
+        let before = norito::core::encode_work_refusal();
         let record: WorkflowJournalRecordV1 =
             norito::core::classify_decode_attempt(|| norito::decode_canonical(bytes)).map_err(
-                |error| match error.kind() {
-                    norito::core::DecodeAttemptErrorKind::Allocator
-                    | norito::core::DecodeAttemptErrorKind::EnclosingLimit => WorkflowError::new(
-                        WorkflowErrorCode::LocalResourceUnavailable,
-                        WorkflowStage::Load,
-                        "the original journal decoder could not finish within local resources",
-                    ),
-                    norito::core::DecodeAttemptErrorKind::Invalid => {
+                |error| {
+                    if local_read_refusal(before, &error) {
+                        WorkflowError::new(
+                            WorkflowErrorCode::LocalResourceUnavailable,
+                            WorkflowStage::Load,
+                            "the original journal decoder could not finish within local resources",
+                        )
+                    } else {
                         corrupted(format!("journal record is not canonical: {error}"))
                     }
                 },

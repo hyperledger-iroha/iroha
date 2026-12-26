@@ -303,7 +303,7 @@ pub(super) fn check_new_exposure(
         .and_then(|end| end.checked_add(params.forgery_evidence_grace_ms))
         .ok_or_else(|| refuse("SCCP refund horizon overflow"))?;
     if profiles
-        .supported_until_ms(network)
+        .supported_until_ms(network.source_chain())
         .is_none_or(|end| end <= horizon)
     {
         return Err(refuse(
@@ -327,7 +327,9 @@ pub(super) fn check_new_exposure(
 }
 
 /// A single coalition can affect several destinations. Compare their combined live caps
-/// with each reachable committee independently. Never count delegation, pending exits or
+/// with each reachable committee independently. Caps add up in Taira units whatever the
+/// route's asset: no on-chain price converts KUSD, so one KUSD needs the bond of one XOR
+/// (§9.11). Never count delegation, pending exits or
 /// the same registration twice within a committee.
 fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Result<(), Error> {
     let unavailable = || refuse("SCCP self-bonded XOR collateral is unavailable");
@@ -358,7 +360,7 @@ fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Re
     if first > current || store::committee_generations::get(world, &current).is_none() {
         return Err(unavailable());
     }
-    let required = escrow::xor_quantity(total)?;
+    let required = escrow::unit_quantity(total)?;
     // Storage admission and snapshot restoration validate generation structure, including
     // subgroup membership. Ordinary locks must not re-run BLS verification for every
     // retained key. A heartbeat with the same bindings also shares this invocation's

@@ -424,6 +424,55 @@ impl PrivateSettlementContextSource for AccountClient {
         })
     }
 }
+/// Public context originals that this wallet has already read, for the same cut and pools.
+///
+/// A wallet reads the selected cut to scan its pools and choose notes. Its authorizations then
+/// name that height. Torii serves only the current cut, so an operation that reads the same cut
+/// again is refused as soon as any other block commits. This source returns the first read
+/// instead and makes no request.
+///
+/// It grants no authority. The operation verifies these originals against its own certified
+/// block, exactly as it verifies a response, before it opens the wallet or stores them.
+pub struct RetainedPrivateSettlementContexts {
+    height: u64,
+    selectors: PrivateSettlementContextRequestV1,
+    originals: PrivateSettlementContextsProofV1,
+}
+impl RetainedPrivateSettlementContexts {
+    /// Keep `originals` as the response to `selectors` at `height`.
+    #[must_use]
+    pub fn new(
+        height: u64,
+        selectors: PrivateSettlementContextRequestV1,
+        originals: PrivateSettlementContextsProofV1,
+    ) -> Self {
+        Self {
+            height,
+            selectors,
+            originals,
+        }
+    }
+}
+impl PrivateSettlementContextSource for RetainedPrivateSettlementContexts {
+    /// Return the retained originals.
+    /// # Errors
+    /// `Binding` for another height, other pools or another pool order.
+    fn fetch(
+        &self,
+        height: u64,
+        selectors: PrivateSettlementContextRequestV1,
+    ) -> WorkflowFuture<
+        '_,
+        std::result::Result<PrivateSettlementContextsProofV1, OneCallPrivateSettlementError>,
+    > {
+        Box::pin(async move {
+            if height != self.height || selectors != self.selectors {
+                return Err(OneCallPrivateSettlementError::Binding);
+            }
+            Ok(self.originals.clone())
+        })
+    }
+}
 /// Wallet-owned durable reservation, secret custody and verified terminal reconciliation.
 ///
 /// `round` and `leg` identify one original reservation. A resumed call must reopen the same

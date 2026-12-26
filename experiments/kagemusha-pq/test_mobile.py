@@ -39,7 +39,8 @@ class MobileTests(unittest.TestCase):
         self.archive = self.home / "registry/cache/local-index" / f"{mobile.PACKAGE}.crate"
         self.archive.parent.mkdir(parents=True)
         self.member = f"{mobile.PACKAGE}/src/fri/mod.rs"
-        self.blob = crate([(self.member, tarfile.REGTYPE)])
+        self.blob = crate([(self.member, tarfile.REGTYPE),
+                           (f"{mobile.PACKAGE}/Cargo.toml", tarfile.REGTYPE)])
         self.archive.write_bytes(self.blob)
         digest = hashlib.sha256(self.blob).hexdigest()
 
@@ -186,6 +187,367 @@ class MobileTests(unittest.TestCase):
         self.assertFalse((ordinary / "src/recursive/direct").exists())
         self.assertFalse((ordinary / "src/control.rs").exists())
         self.assertFalse((ordinary.parent / mobile.PACKAGE / "src/control.rs").exists())
+
+    def test_tensor_is_a_separately_staged_cyclic_wallet(self):
+        for option in ("opening_study", "path_study", "direct_study", "hiding_study"):
+            with self.assertRaisesRegex(ValueError, "only one"):
+                mobile.stage(self.out, tensor_study=True, **{option: True})
+        overlay = self.exp / "mobile/tensor"
+        overlay.mkdir()
+        for name, target in (("backend", "plonk/mod"), ("wallet", "recursive")):
+            (self.exp / f"mobile/tensor-{name}.patch").write_text(
+                f"--- /dev/null\n+++ b/src/{target}.rs\n@@ -0,0 +1 @@\n+// Tensor\n"
+            )
+        for file in ("mod.rs", "circuit.rs", "dot.rs", "dot_test.rs"):
+            (overlay / file).write_text(f"// {file}\n")
+        with self.assertRaisesRegex(ValueError, "check.rs"):
+            mobile.stage(self.out, tensor_study=True)
+        self.assertFalse(self.out.exists())
+        (overlay / "check.rs").write_text("// check.rs\n")
+        moved = overlay.rename(self.base / "moved-tensor")
+        overlay.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular tensor"):
+            mobile.stage(self.out, tensor_study=True)
+        self.assertFalse(self.out.exists())
+        overlay.unlink()
+        moved.rename(overlay)
+        wallet = mobile.stage(self.out, tensor_study=True)
+        plonk = self.out / mobile.PACKAGE / "src/plonk"
+        for target, file in (
+            (wallet / "tests/tensor_dot.rs", "dot_test.rs"),
+            (wallet / "src/multiproof/initial/check.rs", "check.rs"),
+            (plonk / "dot.rs", "dot.rs"),
+            (plonk / "tensor/mod.rs", "mod.rs"),
+            (plonk / "tensor/circuit.rs", "circuit.rs"),
+        ):
+            self.assertEqual(target.read_text(), f"// {file}\n")
+        self.assertEqual((wallet / "src/recursive.rs").read_text(), "// Tensor\n")
+        ordinary = mobile.stage(self.base / "ordinary")
+        self.assertFalse((ordinary.parent / mobile.PACKAGE / "src/plonk/tensor").exists())
+        self.assertFalse((ordinary / "tests/tensor_dot.rs").exists())
+
+    def test_hiding_adds_only_verified_crate_to_an_isolated_tensor_stage(self):
+        for option in ("opening_study", "path_study", "direct_study", "tensor_study",
+                       "joint_study", "fold_study", "mask_study", "packed_study", "cycle_study",
+                       "padded_study", "functional_study", "sealed_study", "affine_study", "setup_study",
+                       "rank_two_study", "line_study"):
+            with self.assertRaisesRegex(ValueError, "only one"):
+                mobile.stage(self.out, hiding_study=True, **{option: True})
+        tensor = self.exp / "mobile/tensor"
+        tensor.mkdir()
+        for file in ("mod.rs", "circuit.rs", "dot.rs", "dot_test.rs", "check.rs"):
+            (tensor / file).write_text(f"// {file}\n")
+        overlay = self.exp / "mobile/hiding"
+        (overlay / "src").mkdir(parents=True)
+        (overlay / "src/lib.rs").write_text("// Adapter\n")
+        (overlay / "hiding.rs").write_text("// Measure\n")
+        (overlay / "Cargo.toml.in").write_text("path = @NORITO@\n")
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, joint_study=True, fold_study=True)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, mask_study=True, fold_study=True)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, mask_study=True, packed_study=True)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, cycle_study=True, packed_study=True)
+        cycle = self.exp / "mobile/cycle"
+        cycle.mkdir()
+        padded = self.exp / "mobile/padded"
+        padded.mkdir()
+        functional = self.exp / "mobile/functional"
+        functional.mkdir()
+        (functional / "terminal.rs").write_text("// Transposed\n")
+        sealed = self.exp / "mobile/sealed"
+        sealed.mkdir()
+        line = self.exp / "mobile/line"
+        line.mkdir()
+        (line / "anchor.rs").write_text("// Coset check\n")
+        (line / "line.rs").write_text("// Line reducer\n")
+        (line / "tests.rs").write_text("// Line checks\n")
+        rank = self.exp / "mobile/rank-two"
+        rank.mkdir()
+        (rank / "endpoint.rs").write_text("// Shared verifier\n")
+        setup = self.exp / "mobile/setup"
+        setup.mkdir()
+        for name in ("setup.rs", "endpoint.rs", "symbolic.rs"):
+            (setup / name).write_text(f"// {name}\n")
+        affine = self.exp / "mobile/affine"
+        affine.mkdir()
+        for name in ("linear.rs", "opening.rs", "control-wallet.rs"):
+            (affine / name).write_text(f"// {name}\n")
+        (sealed / "pair.rs").write_text("// Parent records\n")
+        for name in ("padding.rs", "pad_circuit.rs"):
+            (padded / name).write_text(f"// {name}\n")
+        packed = self.exp / "mobile/packed"
+        packed.mkdir()
+        (packed / "top.rs").write_text("// frontier\n")
+        files = ("mod", "table", "tree", "fri", "wire", "circuit", "mask_test")
+        for name in files:
+            (packed / f"{name}.rs").write_text(f"// {name}\n")
+        mask = self.exp / "mobile/mask"
+        mask.mkdir()
+        (mask / "coverage.rs").write_text("// Coverage\n")
+        fold = self.exp / "mobile/fold"
+        fold.mkdir()
+        for name in ("paired", "gate_tests", "rotated", "circuit"):
+            (fold / f"{name}.rs").write_text(f"// {name}\n")
+        joint = self.exp / "mobile/joint"
+        joint.mkdir()
+        (self.exp / "src/recursive/compact").mkdir(parents=True)
+        (joint / "circuit.rs").write_text("// Parents\n")
+        (joint / "hiding.rs").write_text("// Commit\n")
+        (joint / "joint.rs").write_text("// Send\n")
+        for kind, name in (("tensor-backend", "plonk/mod"), ("tensor-wallet", "recursive"),
+                           ("hiding/backend", "backend"), ("hiding/wallet", "wallet"),
+                           ("joint/backend", "roots"), ("joint/wallet", "payment"),
+                           ("joint/adapter", "reduction"),
+                           ("fold/backend", "folded"), ("fold/wallet", "decision"),
+                           ("mask/backend", "layout"), ("mask/wallet", "verify_only"),
+                           ("packed/backend", "interleaved"), ("packed/wallet", "receive"),
+                           ("cycle/wallet", "cyclic"), ("root-pairs", "paths"),
+                           ("padded/backend", "projection"), ("padded/wallet", "mask_axis"),
+                           ("functional/wallet", "scalar"), ("sealed/wallet", "commitment"),
+                           ("affine/wallet", "affine"), ("setup/wallet", "setup"),
+                           ("rank-two/wallet", "joint_opening"), ("line/wallet", "power_line"),
+                           ("hiding/goldilocks", "field")):
+            (self.exp / f"mobile/{kind}.patch").write_text(
+                f"--- /dev/null\n+++ b/src/{name}.rs\n@@ -0,0 +1 @@\n+// {name}\n"
+            )
+        gold = self.archive.with_name(f"{mobile.GOLDILOCKS}.crate")
+        data = crate([(f"{mobile.GOLDILOCKS}/src/extension.rs", tarfile.REGTYPE)])
+        with patch.object(mobile, "GOLDILOCKS_SHA256", hashlib.sha256(data).hexdigest()):
+            with self.assertRaisesRegex(ValueError, mobile.GOLDILOCKS):
+                mobile.stage(self.out, hiding_study=True)
+            self.assertFalse(self.out.exists())
+            gold.write_bytes(data + b"extra")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                mobile.stage(self.out, hiding_study=True)
+            self.assertFalse(self.out.exists())
+            gold.write_bytes(data)
+            moved = overlay.rename(self.base / "moved-hiding")
+            overlay.symlink_to(moved, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "regular hiding"):
+                mobile.stage(self.out, hiding_study=True)
+            self.assertFalse(self.out.exists())
+            overlay.unlink()
+            moved.rename(overlay)
+            wallet = mobile.stage(self.out, hiding_study=True)
+            target = self.base / "one opening"
+            moved = joint.rename(self.base / "moved-joint")
+            joint.symlink_to(moved, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "regular joint"):
+                mobile.stage(target, joint_study=True)
+            self.assertFalse(target.exists())
+            joint.unlink()
+            moved.rename(joint)
+            combined = mobile.stage(target, joint_study=True)
+        self.assertEqual((combined / "src/recursive/compact/joint.rs").read_text(), "// Send\n")
+        self.assertTrue((combined / "src/payment.rs").is_file())
+        self.assertTrue((combined / "hiding/src/reduction.rs").is_file())
+        self.assertFalse((wallet / "hiding/src/reduction.rs").exists())
+        self.assertFalse((combined / "src/wallet.rs").exists())
+        joint_backend = target / mobile.PACKAGE / "src"
+        self.assertEqual((joint_backend / "plonk/hiding.rs").read_text(), "// Commit\n")
+        self.assertTrue((joint_backend / "roots.rs").is_file())
+        self.assertEqual((joint_backend / "plonk/tensor/circuit/joint.rs").read_text(), "// Parents\n")
+        self.assertTrue((joint_backend / "paths.rs").is_file())
+        dst = self.base / "rotated"
+        moved = fold.rename(self.base / "moved-fold")
+        fold.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular fold"):
+            mobile.stage(dst, fold_study=True)
+        self.assertFalse(dst.exists())
+        fold.unlink()
+        moved.rename(fold)
+        folded = mobile.stage(dst, fold_study=True)
+        self.assertFalse((folded / "hiding").exists())
+        self.assertFalse((dst / mobile.GOLDILOCKS).exists())
+        self.assertTrue((folded / "src/paired_gate_cases.rs").is_file())
+        self.assertTrue((folded / "src/decision.rs").is_file())
+        fold_backend = dst / mobile.PACKAGE / "src"
+        for name in ("paths", "folded", "plonk/paired", "plonk/tensor/rotated"):
+            self.assertTrue((fold_backend / f"{name}.rs").is_file())
+        self.assertEqual((fold_backend / "plonk/tensor/circuit/joint.rs").read_text(), "// circuit\n")
+        self.assertFalse((folded / "src/recursive/coverage.rs").exists())
+        self.assertFalse((fold_backend / "layout.rs").exists())
+        pair = self.base / "pair"
+        moved = packed.rename(self.base / "moved-packed")
+        packed.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular packed"):
+            mobile.stage(pair, packed_study=True)
+        self.assertFalse(pair.exists())
+        packed.unlink()
+        moved.rename(packed)
+        paired = mobile.stage(pair, packed_study=True)
+        for name in files:
+            self.assertEqual((paired / f"src/recursive/packed/{name}.rs").read_text(), f"// {name}\n")
+        self.assertEqual((paired / "src/recursive/packed/circuit/top.rs").read_text(), "// frontier\n")
+        self.assertTrue((paired / "src/receive.rs").is_file())
+        self.assertTrue((paired / "src/paired_gate_cases.rs").is_file())
+        self.assertTrue((pair / mobile.PACKAGE / "src/interleaved.rs").is_file())
+        self.assertFalse((folded / "src/recursive/packed").exists())
+        self.assertFalse((paired / "src/recursive/coverage.rs").exists())
+        loop = self.base / "loop"
+        moved = cycle.rename(self.base / "moved-cycle")
+        cycle.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular cycle"):
+            mobile.stage(loop, cycle_study=True)
+        self.assertFalse(loop.exists())
+        cycle.unlink()
+        moved.rename(cycle)
+        cyclic = mobile.stage(loop, cycle_study=True)
+        self.assertEqual((cyclic / "src/cyclic.rs").read_text(), "// cyclic\n")
+        self.assertTrue((cyclic / "src/recursive/packed/circuit/top.rs").is_file())
+        self.assertFalse((paired / "src/cyclic.rs").exists())
+        pad = self.base / "pad"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(pad, cycle_study=True, padded_study=True)
+        moved = padded.rename(self.base / "moved-padding")
+        padded.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular padded"):
+            mobile.stage(pad, padded_study=True)
+        self.assertFalse(pad.exists())
+        padded.unlink()
+        moved.rename(padded)
+        result = mobile.stage(pad, padded_study=True)
+        self.assertTrue((result / "src/cyclic.rs").is_file())
+        self.assertTrue((result / "src/mask_axis.rs").is_file())
+        self.assertTrue((pad / mobile.PACKAGE / "src/projection.rs").is_file())
+        for name in ("padding.rs", "pad_circuit.rs"):
+            rel = "src/recursive/packed/" + name
+            self.assertEqual((result / rel).read_text(), f"// {name}\n")
+            self.assertFalse((cyclic / rel).exists())
+        trial = self.base / "trial"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(trial, padded_study=True, functional_study=True)
+        moved = functional.rename(self.base / "moved-functional")
+        functional.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular functional"):
+            mobile.stage(trial, functional_study=True)
+        self.assertFalse(trial.exists())
+        functional.unlink()
+        moved.rename(functional)
+        scalar = mobile.stage(trial, functional_study=True)
+        self.assertTrue((scalar / "src/scalar.rs").is_file())
+        self.assertTrue((scalar / "src/mask_axis.rs").is_file())
+        rel = "src/recursive/packed/terminal.rs"
+        self.assertEqual((scalar / rel).read_text(), "// Transposed\n")
+        self.assertFalse((result / rel).exists())
+        private = self.base / "private"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(private, sealed_study=True, functional_study=True)
+        moved = sealed.rename(self.base / "moved-sealed")
+        sealed.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular sealed"):
+            mobile.stage(private, sealed_study=True)
+        self.assertFalse(private.exists())
+        sealed.unlink()
+        moved.rename(sealed)
+        committed = mobile.stage(private, sealed_study=True)
+        self.assertTrue((committed / "src/commitment.rs").is_file())
+        self.assertTrue((committed / "src/mask_axis.rs").is_file())
+        self.assertFalse((committed / rel).exists())
+        rel = "src/recursive/packed/pair.rs"
+        self.assertEqual((committed / rel).read_text(), "// Parent records\n")
+        self.assertFalse((result / rel).exists())
+        self.assertFalse((scalar / rel).exists())
+        linear = self.base / "linear"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(linear, sealed_study=True, affine_study=True)
+        moved = affine.rename(self.base / "moved-affine")
+        affine.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular affine"):
+            mobile.stage(linear, affine_study=True)
+        self.assertFalse(linear.exists())
+        affine.unlink()
+        moved.rename(affine)
+        linear_wallet = mobile.stage(linear, affine_study=True)
+        self.assertEqual((linear_wallet / rel).read_text(), "// Parent records\n")
+        self.assertTrue((linear_wallet / "src/affine.rs").is_file())
+        self.assertTrue((linear_wallet / "src/bin/control-wallet.rs").is_file())
+        for name in ("linear.rs", "opening.rs"):
+            path = Path("src/recursive/packed") / name
+            self.assertEqual((linear_wallet / path).read_text(), f"// {name}\n")
+            self.assertFalse((committed / path).exists())
+        for name in ("padding.rs", "pad_circuit.rs"):
+            self.assertFalse((linear_wallet / "src/recursive/packed" / name).exists())
+        accumulated = self.base / "accumulated"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(accumulated, affine_study=True, setup_study=True)
+        moved = setup.rename(self.base / "moved-setup")
+        setup.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular setup"):
+            mobile.stage(accumulated, setup_study=True)
+        self.assertFalse(accumulated.exists())
+        setup.unlink()
+        moved.rename(setup)
+        child = mobile.stage(accumulated, setup_study=True)
+        for name in ("setup", "affine", "commitment"):
+            self.assertTrue((child / f"src/{name}.rs").is_file())
+        for name in ("setup.rs", "endpoint.rs", "endpoint/symbolic.rs"):
+            path = Path("src/recursive/packed") / name
+            self.assertEqual((child / path).read_text(), f"// {path.name}\n")
+            self.assertFalse((linear_wallet / path).exists())
+        target = self.base / "rank"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(target, setup_study=True, rank_two_study=True)
+        moved = rank.rename(self.base / "moved-rank")
+        rank.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular rank-two"):
+            mobile.stage(target, rank_two_study=True)
+        self.assertFalse(target.exists())
+        rank.unlink()
+        moved.rename(rank)
+        joint = mobile.stage(target, rank_two_study=True)
+        self.assertTrue((joint / "src/joint_opening.rs").is_file())
+        self.assertFalse((child / "src/joint_opening.rs").exists())
+        folder = joint / "src/recursive/packed"
+        self.assertTrue((folder / "setup.rs").is_file())
+        self.assertFalse((folder / "endpoint/symbolic.rs").exists())
+        self.assertEqual((folder / "endpoint.rs").read_text(), "// Shared verifier\n")
+        fresh = self.base / "power-line"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(fresh, rank_two_study=True, line_study=True)
+        moved = line.rename(self.base / "moved-line")
+        line.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular line"):
+            mobile.stage(fresh, line_study=True)
+        self.assertFalse(fresh.exists())
+        line.unlink()
+        moved.rename(line)
+        staged = mobile.stage(fresh, line_study=True)
+        sub = staged / "src/recursive/packed"
+        self.assertEqual((sub / "line/anchor.rs").read_text(), "// Coset check\n")
+        self.assertEqual((sub / "line.rs").read_text(), "// Line reducer\n")
+        self.assertEqual((sub / "line/tests.rs").read_text(), "// Line checks\n")
+        self.assertTrue((staged / "src/power_line.rs").exists())
+        self.assertTrue((staged / "src/joint_opening.rs").exists())
+        self.assertFalse((folder / "line.rs").exists())
+        masked = self.base / "mask"
+        moved = mask.rename(self.base / "moved-mask")
+        mask.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular mask"):
+            mobile.stage(masked, mask_study=True)
+        self.assertFalse(masked.exists())
+        mask.unlink()
+        moved.rename(mask)
+        diagnostic = mobile.stage(masked, mask_study=True)
+        self.assertEqual((diagnostic / "src/recursive/coverage.rs").read_text(), "// Coverage\n")
+        self.assertTrue((diagnostic / "src/verify_only.rs").is_file())
+        self.assertTrue((diagnostic / "src/decision.rs").is_file())
+        self.assertTrue((masked / mobile.PACKAGE / "src/layout.rs").is_file())
+        self.assertFalse((masked / mobile.GOLDILOCKS).exists())
+        self.assertEqual((self.out / mobile.GOLDILOCKS / "src/field.rs").read_text(), "// field\n")
+        self.assertEqual((wallet / "hiding/src/lib.rs").read_text(), "// Adapter\n")
+        self.assertIn(str(self.norito), (wallet / "hiding/Cargo.toml").read_text())
+        self.assertIn('members = ["hiding"]', (wallet / "Cargo.toml").read_text())
+        backend = self.out / mobile.PACKAGE
+        self.assertEqual((backend / "src/plonk/hiding.rs").read_text(), "// Measure\n")
+        self.assertTrue((backend / "src/plonk/tensor/mod.rs").is_file())
+        plain = mobile.stage(self.base / "tensor", tensor_study=True)
+        self.assertFalse((plain / "hiding").exists())
+        self.assertFalse((plain.parent / mobile.GOLDILOCKS).exists())
+        self.assertNotIn("whir-adapter", (plain.parent / mobile.PACKAGE / "Cargo.toml").read_text())
 
     def test_missing_overlay_test_does_not_create_partial_stage(self):
         (self.exp / "mobile/stripes_test.rs").unlink()

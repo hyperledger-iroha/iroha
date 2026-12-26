@@ -3,18 +3,48 @@
 //!
 //! The plan names the exact change set, which Core recomputes from committed State with the
 //! release catalog, and the one runtime proposer the activated certificate stands in for. The
-//! change set's predecessor is whatever Taira selects when the plan is drafted, so this module
-//! checks only State-independent invariants; the roster, exact change set, expiry and once-only
-//! scheduling belong to Core.
+//! 2536 authorization also pins the installed predecessor, notice and proposer. Core checks
+//! the roster, exact change set, expiry and once-only scheduling.
 
 use iroha_crypto::{Hash, PublicKey, Signature};
 use iroha_model_base::chain::ChainId;
 
 use super::lifecycle::{ChangeSetV1, RootScopeV1, RuntimeNoticeV1};
 use crate::{
-    NetworkId, account::AccountId,
-    governance::anonymous_ballot::TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
+    NetworkId,
+    account::AccountId,
+    governance::anonymous_ballot::{
+        TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
+        TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
+    },
 };
+
+// These commitments name only the 2536 Parliament bootstrap. Other certified
+// transitions keep their own deployment checks.
+const TAIRA_2536_NETWORK: [u8; 32] = [
+    0x25, 0x36, 0xf5, 0x96, 0x28, 0xad, 0x89, 0x45, 0x1c, 0x8b, 0x54, 0xa4, 0x3a, 0xd3, 0x7d, 0x59,
+    0xc7, 0xa0, 0x02, 0x38, 0x1d, 0x38, 0x04, 0x1a, 0x68, 0x26, 0x24, 0x62, 0x4f, 0xfa, 0xee, 0x5b,
+];
+const TAIRA_2536_PREDECESSOR: [u8; 32] = [
+    0x65, 0xda, 0x35, 0x00, 0xa8, 0xb7, 0xd8, 0x50, 0xc0, 0xf6, 0xb3, 0x02, 0xc5, 0x92, 0xc2, 0x9a,
+    0xe8, 0x6e, 0x73, 0x1c, 0xd2, 0x44, 0x35, 0x6b, 0xba, 0xcf, 0x52, 0x61, 0x53, 0x9a, 0xf2, 0x91,
+];
+const TAIRA_2536_PROPOSER_SHA256: [u8; 32] = [
+    0x43, 0x18, 0xb7, 0x2a, 0x8f, 0x67, 0xe4, 0xd2, 0xf8, 0xc4, 0x70, 0xef, 0x98, 0x27, 0x2e, 0x6e,
+    0x54, 0x80, 0x0f, 0xd1, 0xb9, 0x85, 0x91, 0x4e, 0xf1, 0x0e, 0x16, 0x32, 0x75, 0xcd, 0x84, 0x3a,
+];
+const TAIRA_2536_NOTICE: RuntimeNoticeV1 = RuntimeNoticeV1 {
+    blocks: 100,
+    ms: 86_400_000,
+    approval_cushion_ms: 3_600_000,
+};
+
+/// Exact network covered by the 2536 Parliament decision.
+#[must_use]
+pub fn is_taira_2536_parliament_deployment(chain: &ChainId, network: NetworkId) -> bool {
+    chain.as_str() == "fc56984b-2be7-431d-840e-21514d1883f0"
+        && network.as_bytes() == &TAIRA_2536_NETWORK
+}
 
 /// Sole supported certificate version.
 pub const TAIRA_PARLIAMENT_BOOTSTRAP_VERSION_V1: u16 = 1;
@@ -66,8 +96,7 @@ pub struct TairaParliamentBootstrapPlanV1 {
     pub committee: [PublicKey; TAIRA_PARLIAMENT_BOOTSTRAP_COMMITTEE_SIZE_V1],
     /// Last block timestamp, in Unix milliseconds, that may schedule this plan.
     pub expires_at_unix_ms: u64,
-    /// Digest of the owner authorization being exercised,
-    /// [`TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1`].
+    /// SHA-256 of the owner decision for this deployment.
     pub authorization_digest: [u8; 32],
     /// Digest of the reviewed release artifact evidence.
     pub release_digest: [u8; 32],
@@ -126,6 +155,14 @@ pub enum TairaParliamentBootstrapErrorV1 {
 }
 
 impl TairaParliamentBootstrapPlanV1 {
+    fn matches_2536_decision(&self, proposer_sha256: [u8; 32]) -> bool {
+        is_taira_2536_parliament_deployment(&self.chain_id, self.network_id)
+            && self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+            && self.change_set.predecessor.0 == TAIRA_2536_PREDECESSOR
+            && self.notice == TAIRA_2536_NOTICE
+            && proposer_sha256 == TAIRA_2536_PROPOSER_SHA256
+    }
+
     /// Validate all State-independent invariants and the encoded size bound.
     ///
     /// # Errors
@@ -137,7 +174,13 @@ impl TairaParliamentBootstrapPlanV1 {
         if self.version != TAIRA_PARLIAMENT_BOOTSTRAP_VERSION_V1 {
             return Err(Shape("unsupported version"));
         }
-        if self.authorization_digest != TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 {
+        if self.network_id.as_bytes() == &TAIRA_2536_NETWORK {
+            use sha2::{Digest, Sha256};
+            let proposer = Sha256::digest(self.runtime_proposer.id_bytes().as_bytes());
+            if !self.matches_2536_decision(proposer.into()) {
+                return Err(Shape("plan differs from the Taira 2536 owner decision"));
+            }
+        } else if self.authorization_digest != TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 {
             return Err(Shape(
                 "the owner authorization is not the one this release names",
             ));

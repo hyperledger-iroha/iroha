@@ -1,11 +1,11 @@
 use super::*;
 use iroha_primitives::numeric::Quantity;
 
-use norito::json::{FastJsonWrite, JsonSerialize};
 use std::fmt::Display;
 isi! {
     /// Generic instruction for a mint of an object to the identifiable destination.
     #[norito_schema(name = "iroha_data_model::isi::mint_burn::Mint")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct Mint<O, D: Identifiable> {
         /// Object which should be minted.
         pub object: O,
@@ -50,6 +50,7 @@ impl_into_box! {
 isi! {
     /// Generic instruction for a burn of an object to the identifiable destination.
     #[norito_schema(name = "iroha_data_model::isi::mint_burn::Burn")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct Burn<O, D: Identifiable> {
         /// Object which should be burned.
         pub object: O,
@@ -92,71 +93,6 @@ impl_into_box! {
 => BurnBox
 }
 
-impl<O, D> FastJsonWrite for Mint<O, D>
-where
-    O: JsonSerialize,
-    D: Identifiable,
-    D::Id: JsonSerialize,
-{
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"object\":");
-        JsonSerialize::json_serialize(&self.object, out);
-        out.push_str(",\"destination\":");
-        JsonSerialize::json_serialize(&self.destination, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"object\":")?;
-            JsonSerialize::json_serialize_to(&self.object, out)?;
-            out.push_str(",\"destination\":")?;
-            JsonSerialize::json_serialize_to(&self.destination, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl<O, D> FastJsonWrite for Burn<O, D>
-where
-    O: JsonSerialize,
-    D: Identifiable,
-    D::Id: JsonSerialize,
-{
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"object\":");
-        JsonSerialize::json_serialize(&self.object, out);
-        out.push_str(",\"destination\":");
-        JsonSerialize::json_serialize(&self.destination, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"object\":")?;
-            JsonSerialize::json_serialize_to(&self.object, out)?;
-            out.push_str(",\"destination\":")?;
-            JsonSerialize::json_serialize_to(&self.destination, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
 isi_box! {
     /// Enum with all supported [`Mint`] instructions.
     ///
@@ -212,8 +148,7 @@ macro_rules! impl_mint_burn_slice_decode {
             Self: norito::codec::Decode,
         {
             fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = norito::core::effective_decode_flags()
-                    .unwrap_or_else(norito::core::default_encode_flags);
+                let flags = super::instruction_tuple_flags();
                 let mut offset = 0usize;
                 let object = super::decode_aos_canonical_field::<O>(
                     super::read_aos_field(bytes, &mut offset, flags)?,
@@ -240,62 +175,14 @@ macro_rules! impl_mint_burn_slice_decode {
 }
 impl_mint_burn_slice_decode!(Mint);
 impl_mint_burn_slice_decode!(Burn);
-impl<'a> norito::core::DecodeFromSlice<'a> for MintBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Asset(super::decode_aos_slice_field::<Mint<Quantity, Asset>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::TriggerRepetitions(super::decode_aos_slice_field::<Mint<u32, Trigger>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid MintBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for BurnBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Asset(super::decode_aos_slice_field::<Burn<Quantity, Asset>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::TriggerRepetitions(super::decode_aos_slice_field::<Burn<u32, Trigger>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid BurnBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
+super::impl_box_decode_from_slice!(MintBox {
+    0 => Asset(Mint<Quantity, Asset>),
+    1 => TriggerRepetitions(Mint<u32, Trigger>),
+});
+super::impl_box_decode_from_slice!(BurnBox {
+    0 => Asset(Burn<Quantity, Asset>),
+    1 => TriggerRepetitions(Burn<u32, Trigger>),
+});
 // Stable wire IDs for encoding
 impl MintBox {
     /// Norito wire identifier for boxed mint instructions.
@@ -443,16 +330,16 @@ mod tests {
 mod checked_container_cleanup_tests {
     //! Original owning writer refusal and nested-depth controls.
     use super::*;
-    use crate::checked_container_refusal_controls::{asset, audit};
+    use crate::checked_container_refusal_controls::{asset, audit_object};
 
     #[test]
     fn original_mint_checked_container_retains_bytes_errors_and_depth() {
-        audit(&Mint::asset_quantity(7_u32, asset()));
+        audit_object!(Mint::asset_quantity(7_u32, asset()), object, destination);
     }
 
     #[test]
     fn original_burn_checked_container_retains_bytes_errors_and_depth() {
-        audit(&Burn::asset_quantity(7_u32, asset()));
+        audit_object!(Burn::asset_quantity(7_u32, asset()), object, destination);
     }
 
     #[test]

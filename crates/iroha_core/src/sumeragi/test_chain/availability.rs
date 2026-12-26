@@ -5,7 +5,7 @@ use std::io;
 
 use iroha_allocation::ChargedBuffer;
 use iroha_sumeragi::{
-    availability::{AuthoringError, PayloadAuthoring, PayloadBytes},
+    availability::{AuthoringError, PayloadAuthoring, PayloadBytes, SourceConfig},
     types::HeightConfig,
 };
 
@@ -14,8 +14,8 @@ use super::*;
 /// A publishing State writer can defer the fixture's read. Other refusals, including
 /// unrelated `WouldBlock` errors, must reach the caller without another attempt.
 fn read_schedule(
-    mut read: impl FnMut() -> Result<Option<HeightConfig>, Attempt<io::Error>>,
-) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    mut read: impl FnMut() -> Result<Option<SourceConfig>, Attempt<io::Error>>,
+) -> Result<Option<SourceConfig>, Attempt<io::Error>> {
     let busy_until = std::time::Instant::now() + super::STATE_VIEW_BUSY_HANG_GUARD;
     loop {
         match read() {
@@ -45,9 +45,10 @@ impl CertifiedTestChain {
 
     /// Resolve the same authenticated height for both queued and direct fixture payloads.
     pub(super) fn scheduled_height_config(&self, height: u64) -> HeightConfig {
-        read_schedule(|| self.availability.height_config(height))
+        let config = read_schedule(|| self.availability.height_config(height))
             .expect("read original authenticated historical availability authority")
-            .expect("exact height has a ready authenticated configuration")
+            .expect("exact height has a ready authenticated configuration");
+        HeightConfig::clone(&config)
     }
 
     /// Author the exact supplied payload with this chain's independently scheduled proposer.

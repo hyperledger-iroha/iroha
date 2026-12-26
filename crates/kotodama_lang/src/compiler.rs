@@ -5270,10 +5270,20 @@ impl Compiler {
                             push_syscall(&mut code, syscalls::SYSCALL_QUERY_EXECUTE_NORITO);
                             spill_syscall_result(dest, &mut code)?;
                         }
-                        Instr::QueryGet { dest, key, syscall } => {
+                        Instr::QueryGet {
+                            dest,
+                            key,
+                            normalize_bytes,
+                            syscall,
+                        } => {
                             let r = src_reg(key, scratch1, &mut code)?;
                             push_word(&mut code, isa::encode_addi(10, r, 0)?);
                             code.extend_from_slice(&publish_tlv);
+                            // Preserve the payload for Core's strict ContractAddress or
+                            // ContractArtifactId decoder, including runtime byte arguments.
+                            if *normalize_bytes {
+                                push_syscall(&mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
+                            }
                             push_syscall(&mut code, *syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }
@@ -9436,6 +9446,7 @@ fn private_literal_candidates(typed: &TypedProgram) -> BTreeMap<String, ir::Data
                 authorization,
                 is_test,
                 test_fixture,
+                ..
             } = &function.modifiers;
             if *kind != FunctionKind::Private
                 || authorization.is_some()
@@ -12131,7 +12142,7 @@ fn validate_codegen_supported(tp: &semantic::TypedProgram) -> Result<(), Vec<ir:
                 S::Let { value, .. } => expr_ok(value)?,
                 S::Expr(e) => expr_ok(e)?,
                 S::Return(Some(e)) => expr_ok(e)?,
-                S::Return(None) | S::Break | S::Continue | S::Prove(_) => {}
+                S::Return(None) | S::Break | S::Continue | S::Prove(_) | S::Ghost { .. } => {}
                 S::If {
                     cond,
                     then_branch,

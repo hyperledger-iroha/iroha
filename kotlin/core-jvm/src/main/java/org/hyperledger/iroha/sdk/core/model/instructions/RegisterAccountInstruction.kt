@@ -54,17 +54,11 @@ class RegisterAccountInstruction(
                 }
             }
             return RegisterAccountInstruction(
-                accountId = requireArgument(arguments, "account"),
+                accountId = arguments.requiredArgument("account"),
                 metadata = metadata,
                 uaid = arguments["uaid"],
                 arguments = arguments,
             )
-        }
-
-        private fun requireArgument(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

@@ -51,6 +51,12 @@ tasks.withType<Test>().configureEach {
         rootProject.layout.projectDirectory
             .dir("..")
             .dir("..")
+            .file("fixtures/sdk/sorafs_transport_admission_v1.json"),
+    )
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
             .file("fixtures/musubi/instructions_v1.json"),
     )
     inputs.file(

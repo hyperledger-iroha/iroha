@@ -103,11 +103,9 @@ fn observe(
         return Ok(None);
     };
     let state = verify_minter_state(
-        source
-            .profiles
-            .ton_for(lite.network())
-            .ok_or_else(|| eyre!("missing TON profile"))?,
+        &source.profiles,
         source.replay.state(),
+        lite.network(),
         &source.proof,
         minter,
         source.now,
@@ -223,6 +221,60 @@ pub(super) fn deployment(
         return Ok(None);
     };
     Ok(deployment_ready(&projection.state, initial, max_supply)?.then_some(projection.evidence))
+}
+
+/// What the minter's recovery book says of a nonce.
+pub(super) struct BookEntry {
+    pub(super) effect: flows::TonEffect,
+    /// Logical time of the minter's last transaction in the proven state, or 0 without a proof.
+    /// An operation that finished earlier left the book, but the history up to here has its event.
+    pub(super) last_lt: u64,
+}
+
+/// What the minter's recovery book says of an outbound `nonce` without a settlement. An operation
+/// there can still mint it, void it or give it back, and so may one that no proof rules out. The
+/// book has to be of `since_s` (Unix seconds) or later to rule one out.
+pub(super) fn unsettled(
+    client: &BlockingClient,
+    original: &origin::AuthenticatedOrigin,
+    lite: &LiteClient,
+    minter: [u8; 32],
+    revision: u32,
+    (nonce, since_s): (u64, u32),
+) -> BookEntry {
+    let unproven = |reason| BookEntry {
+        effect: flows::TonEffect::Open(reason),
+        last_lt: 0,
+    };
+    match observe(client, original, lite, minter, revision) {
+        Ok(Some(projection)) => BookEntry {
+            effect: book_effect(&projection.state, nonce, since_s),
+            last_lt: projection.state.last_lt,
+        },
+        Ok(None) => unproven("no liteserver proves the minter's recovery book yet".to_owned()),
+        Err(error) => unproven(format!(
+            "the minter's recovery book cannot be verified: {error}"
+        )),
+    }
+}
+
+fn book_effect(state: &TonMinterStateV1, nonce: u64, since_s: u32) -> flows::TonEffect {
+    if let Some(row) = state.recovery.iter().find(|row| row.covers(nonce)) {
+        return flows::TonEffect::Open(format!(
+            "operation {id} of the minter's recovery book still works on nonce {nonce}. If it \
+             does not finish, fund it with `iroha sccp ton-retry --operation-id {id}`, then run \
+             the same command again",
+            id = row.operation_id
+        ));
+    }
+    if state.as_of_s < since_s {
+        return flows::TonEffect::Open(
+            "the minter's proven state is from before the message must have arrived; run the \
+             same command again in a few minutes"
+                .to_owned(),
+        );
+    }
+    flows::TonEffect::Absent
 }
 
 /// Original recovery row together with its authenticated bounded account evidence.

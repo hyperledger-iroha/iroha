@@ -13,7 +13,8 @@ use iroha_data_model::{
         PrivateSettlementAuditApprovalV1, PrivateSettlementAuditCapsuleV1,
         PrivateSettlementAuditPolicyV1, PrivateSettlementPoolGovernanceLifecycleV1,
         PrivateSettlementPoolGovernanceV1, PrivateSettlementSidecarAvailabilityBodyV1, SwapSlotV1,
-        private_settlement_proof_digest_v1, private_settlement_sidecar_material_bytes_len_v1,
+        priced_authority_catalog_from_leg_authorities_v1, private_settlement_proof_digest_v1,
+        private_settlement_sidecar_material_bytes_len_v1,
         private_settlement_sidecar_material_digest_v1,
     },
 };
@@ -40,7 +41,7 @@ use crate::{
         },
         ivm_private_note::{
             PrivateNotePlaintextV1, derive_note_authority_v1, derive_note_commitment_v1,
-            ivm_private_recipient_public_key_v1,
+            ivm_private_hybrid_recipient_public_key_v1,
         },
     },
     private_settlement::{
@@ -221,7 +222,7 @@ fn prove_leg(
         };
         output.note.spending_authority = derive_note_authority_v1(&[key; 32]).unwrap();
         output.recipient_view_key =
-            ivm_private_recipient_public_key_v1(&[seed + 11 + n; 32]).unwrap();
+            ivm_private_hybrid_recipient_public_key_v1(&[seed + 11 + n; 64]).unwrap();
         output.encryption_opening = aps::encryption_opening(seed + 14 + n);
     }
     let accounts = &leg.accounts;
@@ -741,6 +742,28 @@ fn certify_leg(
         }
         share
     });
+    // A collector counts a share only once it verifies at its own roster index against
+    // the upload it asked about.
+    let terms = upload.share_terms().expect("the sponsor's own terms");
+    assert_eq!(terms.authority(), &authority);
+    for share in &shares {
+        let at = authority
+            .validators
+            .iter()
+            .position(|validator| validator == &share.signer)
+            .expect("roster member");
+        share.verify_member(&terms, at).unwrap();
+        assert_eq!(share.verify_member(&terms, (at + 1) % 4), Err(Rejected));
+        let mut tampered = share.clone();
+        crate::private_settlement::protocol::corrupt_member_signature_for_tests_v1(
+            &mut tampered.signature,
+            0,
+        );
+        assert_eq!(tampered.verify_member(&terms, at), Err(Rejected));
+        let mut misbound = share.clone();
+        misbound.body.shared_bytes -= 1;
+        assert_eq!(misbound.verify_member(&terms, at), Err(Rejected));
+    }
     let aggregate = |shares: &[PricedAvailabilityShareV1]| {
         PricedAvailabilityCertificateV1::aggregate(&authority, shares)
     };
@@ -749,7 +772,10 @@ fn certify_leg(
     duplicate[1] = duplicate[0].clone();
     assert_eq!(aggregate(&duplicate), Err(Rejected));
     let mut bad = shares.clone();
-    bad[1].signature[0] ^= 1;
+    crate::private_settlement::protocol::corrupt_member_signature_for_tests_v1(
+        &mut bad[1].signature,
+        0,
+    );
     assert_eq!(aggregate(&bad), Err(Rejected));
     let mut mixed = shares.clone();
     mixed[1].body.shared_bytes -= 1;
@@ -1168,7 +1194,10 @@ pub(crate) fn check_prepare_refusals(
         refuse(changed, height);
     };
     let mut forged = proof.availability.clone();
-    forged.aggregate_signature[0] ^= 1;
+    crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+        &mut forged.quorum_signature,
+        0,
+    );
     refuse_certificate(forged);
     // The altered sizes or deadline have authentic test signatures and the
     // right manifest digest. The member must rebuild the body from custody.
@@ -1195,4 +1224,112 @@ pub(crate) fn check_prepare_refusals(
             PricedAvailabilityCertificateV1::aggregate(&authority, &shares).unwrap(),
         );
     }
+}
+
+/// One member of the committee answers first with its genuine share for another upload, or
+/// with a retention height of its own. The other three shares still form the certificate.
+fn a_share_for_another_upload_does_not_block(suite: Algorithm) {
+    use crate::private_swap::tests::{collect_replies, in_roster_order, ml_dsa_committee};
+
+    let (fixture, evidence, audits) = exchange_with_proofs(ExchangeProofsV1::CustodyOnly);
+    let requests = [0, 1].map(|leg| evidence.request(leg));
+    let uploads = [0, 1].map(|leg| fixture_upload(&requests[leg], &audits[leg]));
+    let routes = requests[0].manifest.routes();
+    let bls = [0, 1].map(|leg| fixture.authority(&fixture.market, leg));
+    let (ml_dsa_keys, _) = ml_dsa_committee(routes[0]);
+    let ml_dsa = routes.map(|route| ml_dsa_committee(route).1);
+    let (authorities, keys) = match suite {
+        Algorithm::MlDsa => (&ml_dsa, &ml_dsa_keys[..]),
+        _ => (&bls, &fixture.keys[..]),
+    };
+    let catalog = priced_authority_catalog_from_leg_authorities_v1(&routes, authorities).unwrap();
+    let authority = &authorities[0];
+    let keys = in_roster_order(authority, keys);
+    let terms = uploads.each_ref().map(|(upload, _)| {
+        PricedAvailabilityRequestV1 {
+            authorities: &catalog,
+            ..*upload
+        }
+        .share_terms()
+        .unwrap()
+    });
+    assert_eq!(terms[0].authority(), authority);
+    let mut body = uploads[0].1;
+    body.local.authority_digest = authority.digest().unwrap();
+    // The same committee's genuine share for another bundle.
+    let mut foreign = body;
+    foreign.local.bundle_id = Hash::new(b"another bundle");
+    foreign.local.payload_digest = Hash::new(b"another payment");
+    foreign.shared_evidence_digest = Hash::new(b"another price");
+    // A genuine share for this upload with a retention height of the member's own.
+    let mut longer = body;
+    longer.local.retention_until_height += 1;
+    let sign =
+        |body: PricedAvailabilityBodyV1| keys.map(|key| body.sign_after_custody(key).unwrap());
+    let (shares, longer) = (sign(body), sign(longer));
+    for (elsewhere, verifies) in [(&sign(foreign), false), (&longer, true)] {
+        for faulty in 0..4 {
+            let first = &elsewhere[faulty];
+            let arrivals = std::iter::once((faulty, first.clone())).chain(
+                (0..4)
+                    .filter(|member| *member != faulty)
+                    .map(|member| (member, shares[member].clone())),
+            );
+            let quorum = collect_replies(arrivals, |member, share| {
+                share
+                    .verify_member(&terms[0], member)
+                    .is_ok()
+                    .then_some(share.body)
+            })
+            .expect("three members certify one body of this upload");
+            let (members, chosen): (Vec<_>, Vec<_>) = quorum.into_iter().unzip();
+            assert!(!members.contains(&faulty));
+            let certificate = PricedAvailabilityCertificateV1::aggregate(authority, &chosen)
+                .expect("the collected quorum forms a certificate");
+            assert_eq!(certificate.body, body);
+            assert_eq!(certificate.signers_bitmap, 0b1111 ^ (1 << faulty));
+            assert_eq!(first.verify_member(&terms[0], faulty).is_ok(), verifies);
+        }
+    }
+    // Two members against two on the one open field certify nothing.
+    let split = (0..4).map(|member| {
+        let side = if member < 2 { &shares } else { &longer };
+        (member, side[member].clone())
+    });
+    assert!(collect_replies(split, |_, share| Some(share.body)).is_none());
+
+    // Every other field is fixed by the upload, and retention must outlast the expiry.
+    assert!(shares[0].verify_member(&terms[1], 0).is_err());
+    let stray = Hash::new(b"another field");
+    let changes: [fn(&mut PricedAvailabilityBodyV1, Hash); 8] = [
+        |body, stray| body.local.bundle_id = stray,
+        |body, _| body.local.leg_ordinal = 1,
+        |body, stray| body.local.payload_digest = stray,
+        |body, _| body.local.payload_bytes += 1,
+        |body, _| body.local.authority_context_height += 1,
+        |body, stray| body.shared_evidence_digest = stray,
+        |body, _| body.shared_bytes += 1,
+        |body, _| body.local.retention_until_height = EXPIRY_HEIGHT,
+    ];
+    for change in changes {
+        let mut changed = body;
+        change(&mut changed, stray);
+        assert_eq!(
+            changed
+                .sign_after_custody(keys[0])
+                .unwrap()
+                .verify_member(&terms[0], 0),
+            Err(Rejected)
+        );
+    }
+}
+
+#[test]
+fn a_bls_share_for_another_upload_does_not_block() {
+    a_share_for_another_upload_does_not_block(Algorithm::BlsNormal);
+}
+
+#[test]
+fn an_ml_dsa_share_for_another_upload_does_not_block() {
+    a_share_for_another_upload_does_not_block(Algorithm::MlDsa);
 }

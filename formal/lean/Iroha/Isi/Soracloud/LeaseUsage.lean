@@ -39,8 +39,8 @@ def liveKeys (s : State) (d : Deployment) : Option (List (List Nat)) :=
 
 def row (d : Deployment) (l : Lease) : Deployment := { d with lease := some l }
 
-def event (d : Deployment) (rolled : Bool) (n height : Nat) : ServiceEvent :=
-  { d.event (if rolled then .epochRollover else .leaseUsage) n height with
+def event (d : Deployment) (rolled : Bool) (n : Nat) (env : Env) : ServiceEvent :=
+  { d.event (if rolled then .epochRollover else .leaseUsage) n env with
     fromVersion := some d.version, lease := d.lease }
 
 /-- A changed terminal report retires only its own runtime observation. -/
@@ -72,7 +72,7 @@ def placementAfter (s : State) (d : Deployment) (l l' : Lease) : Option InrouTab
   else some s.inrou
 
 def after (s : State) (d : Deployment) (rolled : Bool) (n : Nat) (hosts : InrouTables) : State :=
-  { s.commitService d (event d rolled n s.env.height) with inrou := hosts }
+  { s.commitService d (event d rolled n s.env) with inrou := hosts }
 
 /-- Persist the outcome; an unchanged report writes nothing. -/
 def commit (a : AccountId) (x : Report) (d : Deployment) : Outcome → Prog State Unit
@@ -82,7 +82,7 @@ def commit (a : AccountId) (x : Report) (d : Deployment) : Outcome → Prog Stat
     let st ← expect d.storage .arithmetic
     let l' ← expect (finish l w.fam.env.height st) .arithmetic
     let n ← expect w.fam.next .policy
-    require (x.single && (event (row d l') rolled n w.fam.env.height).valid) .malformed
+    require (x.single && (event (row d l') rolled n w.fam.env).valid) .malformed
     let b ← expect (w.fam.activeBundle d) .notFound
     require ((row d l').matches b) .malformed
     let hosts ← expect (placementAfter w.fam d l l') .policy
@@ -93,7 +93,7 @@ def Committed (a : AccountId) (x : Report) (d : Deployment) (o : Outcome) (w w' 
   | .unchanged => w' = w
   | .changed l rolled => ∃ st, d.storage = some st ∧
       ∃ l', finish l w.fam.env.height st = some l' ∧ ∃ n, w.fam.next = some n ∧ x.single = true ∧
-      (event (row d l') rolled n w.fam.env.height).valid = true ∧
+      (event (row d l') rolled n w.fam.env).valid = true ∧
       ∃ b, w.fam.activeBundle d = some b ∧ (row d l').matches b = true ∧
       ∃ hosts, placementAfter w.fam d l l' = some hosts ∧
       w' = { w with fam := after w.fam (row d l') rolled n (retireRuntime a x hosts) }

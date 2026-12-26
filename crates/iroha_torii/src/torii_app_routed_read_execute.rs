@@ -646,6 +646,12 @@ async fn execute_torii_read_request_locally(
         return hold_query_fanout_memory_in_response_body(response, reservation);
     }
     let response_format = read_request.response_format;
+    let public_lane = match pin_public_lane_read(app, read_request.endpoint, routing_decision) {
+        Ok(pin) => pin,
+        Err(error) => {
+            return hold_query_fanout_memory_in_response_body(error.into_response(), reservation);
+        }
+    };
     let response = COLLECTION_READ_MEMORY_RESERVATION
         .scope(
             reservation.clone(),
@@ -657,10 +663,16 @@ async fn execute_torii_read_request_locally(
             ),
         )
         .await;
-    let response =
-        match bound_torii_single_route_response(response, response_format, &mut budget).await {
-            Ok(response) | Err(response) => response,
-        };
+    let response = match bound_torii_single_route_response(
+        response,
+        response_format,
+        &mut budget,
+        public_lane,
+    )
+    .await
+    {
+        Ok(response) | Err(response) => response,
+    };
     hold_query_fanout_memory_in_response_body(response, reservation)
 }
 #[cfg(feature = "app_api")]

@@ -27,6 +27,7 @@ use iroha::{
 };
 use iroha_fs::PrivateDirectory;
 use iroha_parliament_ballot::{
+    ballot::CastingWindowStatusV1,
     board::BallotBoardV1,
     context::ScopedBallotContextV1,
     wallet::{
@@ -88,6 +89,17 @@ fn relay_exit(result: Result<()>, resume: bool) -> Result<ExitCode> {
         }
         Err(error) => Err(error),
     }
+}
+
+// Consent, proving, mining and durable publication can each outlast the current
+// window. Never publish or dispatch after a closing time we already know.
+fn check_window(board: &BallotBoardV1, now: SystemTime) -> Result<()> {
+    let now_ms = now.duration_since(UNIX_EPOCH)?.as_millis().try_into()?;
+    ensure!(
+        board.status_at(now_ms) == CastingWindowStatusV1::Open,
+        "casting window closed before submission"
+    );
+    Ok(())
 }
 
 fn main() -> Result<ExitCode> {
@@ -163,6 +175,7 @@ fn cast(
         let mut answer = String::new();
         input.read_line(&mut answer)?;
         ensure!(answer.trim_end() == "submit", "relay cancelled");
+        check_window(&board, SystemTime::now())?;
         return client.submit_anonymous_ballot(submission.envelope());
     }
     let job = spawn_ballot_preparation_v1(
@@ -190,8 +203,10 @@ fn cast(
         JobOutcomeV1::WorkerPanicked => return Err(eyre!("ballot preparation worker failed")),
     };
     if resume {
+        check_window(&board, SystemTime::now())?;
         confirm_submission_v1(directory, &submission)?;
     }
+    check_window(&board, SystemTime::now())?;
     client.submit_anonymous_ballot(submission.envelope())
 }
 
@@ -307,7 +322,13 @@ mod tests {
         let bytes = norito::core::to_bytes_bounded(&opened, BALLOT_BOARD_RECORD_MAX_BYTES_V1)
             .expect("Torii board response");
         let decoded = norito::decode_canonical(&bytes).expect("decode Torii frame");
-        assert!(checked_open_board_v1(&sealed, decoded, at).is_ok());
+        let mut board = checked_open_board_v1(&sealed, decoded, at).expect("open board");
+        board.establish_casting_clock(11, at).expect("clock");
+        let closing = board.closing_ms().unwrap();
+        let time = |ms| UNIX_EPOCH + std::time::Duration::from_millis(ms);
+        check_window(&board, time(closing - 1)).expect("still open");
+        assert!(check_window(&board, time(closing)).is_err());
+        assert!(check_window(&board, time(closing + 1)).is_err());
         opened.context.list_digest = Digest512::new([0; 64]);
         assert!(checked_open_board_v1(&sealed, opened.clone(), at).is_err());
         // Even matching expected bytes must pass the protocol's recomputation.
@@ -354,10 +375,10 @@ mod tests {
         assert!(persist_choice_v1(&owner, context, choice, &acknowledgement).is_err());
     }
 
-    #[derive(Debug)]
+    #[derive(Clone, Debug)]
     struct Peer {
         opened: BallotBoardV1,
-        handled: AtomicUsize,
+        handled: Arc<AtomicUsize>,
         expected: Option<Vec<u8>>,
     }
 
@@ -385,6 +406,10 @@ mod tests {
     }
 
     impl HttpTransport for Peer {
+        fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+            Some(Arc::new(self.clone()))
+        }
+
         fn send_blocking(&self, request: TransportRequest) -> Result<Response<Vec<u8>>> {
             let board = &self.opened;
             ensure!(
@@ -470,7 +495,7 @@ mod tests {
         });
         let peer = Arc::new(Peer {
             opened: BallotBoardV1::restore(opened)?,
-            handled: AtomicUsize::new(0),
+            handled: Arc::new(AtomicUsize::new(0)),
             expected,
         });
         let mut builder = Client::builder(config).api_token(None);

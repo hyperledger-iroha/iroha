@@ -3,17 +3,10 @@
 //! These tests compare bare-codec (`codec::Encode/DecodeAll`) and header-framed
 //! (`core::to_bytes/from_bytes`) paths to surface any discrepancies in layouts
 //! for string wrappers, simple structs, and mixed types.
-//!
-//! They are ignored by default to keep the suite green; run them explicitly to
-//! inspect differences while iterating on derives and/or Norito flags.
 use iroha_data_model::events::time::TimeInterval;
 use iroha_model_base::name::Name;
 #[test]
 fn repro_name_bare_vs_header_valid() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!("Skipping: manual derive repro test. Set IROHA_RUN_IGNORED=1 to run.");
-        return;
-    }
     let name: Name = "valid".parse().expect("valid name");
     // Bare path
     let bare = norito::codec::Encode::encode(&name);
@@ -28,11 +21,10 @@ fn repro_name_bare_vs_header_valid() {
 }
 #[test]
 fn repro_ipfs_bare_vs_header_valid() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!("Skipping: manual derive repro test. Set IROHA_RUN_IGNORED=1 to run.");
-        return;
-    }
-    let path: iroha_data_model::ipfs::IpfsPath = "/ipld".parse().expect("valid");
+    let path: iroha_data_model::ipfs::IpfsPath =
+        "/ipld/QmQqzMTavQgT4f4T5v6PWBp7XNKtoPmC9jvn12WPT3gkSE"
+            .parse()
+            .expect("valid");
     let bare = norito::codec::Encode::encode(&path);
     let path_bare: iroha_data_model::ipfs::IpfsPath =
         norito::codec::DecodeAll::decode_all(&mut &bare[..]).expect("bare decode");
@@ -45,10 +37,6 @@ fn repro_ipfs_bare_vs_header_valid() {
 }
 #[test]
 fn repro_timeinterval_bare_vs_header() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!("Skipping: manual derive repro test. Set IROHA_RUN_IGNORED=1 to run.");
-        return;
-    }
     let ti = TimeInterval::new(
         core::time::Duration::from_millis(10),
         core::time::Duration::from_millis(20),
@@ -67,10 +55,6 @@ fn repro_blocksignature_bare_vs_header() {
     use iroha_crypto::{KeyPair, SignatureOf};
     use iroha_data_model::block::BlockHeader;
     use iroha_primitives::nonzero;
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!("Skipping: manual derive repro test. Set IROHA_RUN_IGNORED=1 to run.");
-        return;
-    }
     let kp = KeyPair::try_random().expect("test fixture random key generation should succeed");
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let sig = SignatureOf::try_from_hash(kp.private_key(), header.hash())

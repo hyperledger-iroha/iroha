@@ -32,7 +32,7 @@ The build emits `build/api-service.to` plus
 ## Offline verification
 
 ```bash
-KOTO_BIN=/absolute/path/to/koto ./verify-build.sh
+KOTO_BIN=/absolute/path/to/koto KOTO_BIN_SHA256=<lowercase-sha256> ./verify-build.sh
 ```
 
 `verify-build.sh` recompiles `contract/api_service.ko` with `koto build` and

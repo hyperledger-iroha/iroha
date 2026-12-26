@@ -32,7 +32,7 @@ fn refuse(reason: impl core::fmt::Display) -> Error {
 ///   Missing original monetary authority cannot be replaced by local configuration
 ///   or a pending transaction write; the Taira parameters require at least 21 d;
 /// * the lower bound of `fast_pause_hold_ms` reads the Parliament attempt latency through
-///   [`super::parliament_iface::parliament_sccp_attempt_latency_ms`]; while the Parliament pipeline
+///   `super::parliament_iface::parliament_sccp_attempt_latency_ms`; while the Parliament pipeline
 ///   provides none, that bound is deferred, never treated as met by a zero latency.
 ///
 /// Parliament attempts and registration independently require a covered bound (§10.2).
@@ -164,7 +164,7 @@ mod tests {
     use iroha_data_model::{
         bridge::SccpNetworkV1,
         parameter::{Parameter, system::SumeragiNposParameters},
-        sccp::{params::SccpParametersError, registry::SCCP_ROUTE_NETWORKS_V1},
+        sccp::params::SccpParametersError,
     };
     use mv::storage::StorageReadOnly as _;
 
@@ -327,15 +327,15 @@ mod tests {
             (1, 4_000, 4_000)
         );
         assert_eq!(generation.keys.len(), original.committee.len());
-        assert_eq!(SCCP_ROUTE_NETWORKS_V1.len(), 4, "four route escrows");
-        for network in SCCP_ROUTE_NETWORKS_V1 {
+        for network in escrow::BASELINE_ROUTES {
             let route = store::routes::get(&*stx.world, &network).expect("route");
             assert!(route.revisions.is_empty(), "genesis registers no route");
         }
-        assert_eq!(
-            store::routes::len(&*stx.world),
-            SCCP_ROUTE_NETWORKS_V1.len()
-        );
+        assert_eq!(store::routes::len(&*stx.world), 4);
+        let kusd = SccpNetworkV1::TonTestnetKusd;
+        assert!(store::routes::get(&*stx.world, &kusd).is_none());
+        let account = escrow::escrow_account(stx.network_id(), kusd).unwrap();
+        assert!(stx.world.account(&account).is_err());
         assert!(store::routes::get(&*stx.world, &SccpNetworkV1::SoraTaira).is_none());
         let again = refusal(execute_initialize(instruction, &authority(1), &mut stx));
         assert!(again.contains("already initialized"), "{again}");

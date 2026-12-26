@@ -15,6 +15,8 @@ pub mod asset_uid_reader;
 pub mod block;
 /// Native bond-servicing kernel handlers.
 pub mod bond;
+/// Public referenda that citizens create and vote in.
+pub mod citizen_referendum;
 /// Content lane instruction handlers.
 pub mod content;
 /// DeFi-native instruction handlers.
@@ -479,6 +481,13 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::game_partition::CancelGameUnitExportRequestV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::game_partition::CancelReservedGameUnitImportV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::account_signing_key::SetAccountSigningKeyV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::SetKaigiMediaKeyV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::PruneKaigiV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::SetKaigiTariffV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::FundKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     // The anonymous Parliament family records facts, intents and credentials; it moves no
     // asset. Core derives every authority its reducer needs (design §8.1).
     dispatch_instruction::<iroha_data_model::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
@@ -1020,6 +1029,34 @@ fn dispatch_sorafs_reliability(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
+/// Keep new Kaigi calls in the typed tables. The typed handlers take a call that is stored there,
+/// and every new one; relay registration and calls in domain metadata stay with the first ones.
+fn dispatch_kaigi_sessions(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    kaigi::session::dispatch(instruction, authority, state_transaction).or_else(|| {
+        NATIVE_INSTRUCTIONS
+            .get(instruction)
+            .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+    })
+}
+
+/// Let every citizen vote in a referendum of the citizen table. A ballot for any other selector
+/// stays with the first handlers.
+fn dispatch_citizen_referenda(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    citizen_referendum::dispatch(instruction, authority, state_transaction).or_else(|| {
+        NATIVE_INSTRUCTIONS
+            .get(instruction)
+            .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+    })
+}
+
 /// Resolve the five rebound SCCP entry points together. Check the complete selection,
 /// including both storage owners, before dispatching any proof or monetary effect.
 fn dispatch_sccp_risk(
@@ -1080,6 +1117,18 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
     let reliability: InstructionHandler = dispatch_sorafs_reliability;
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
+    let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
+    // Candidate admission, signature checks and escrow stay identical. The bound
+    // implementation changes how the epoch boundary draws from the admitted pool.
+    let candidate: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::staking::RegisterPublicLaneCandidate>;
+    // Both candidate and direct registration read this owner in their common admission path.
+    let validator: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::staking::RegisterPublicLaneValidator>;
+    // The handler resolves the same binding during advert admission and placement reconciliation.
+    let inrou_advert: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::soracloud::AdvertiseSoracloudInrouHost>;
+    let citizen_referenda: InstructionHandler = dispatch_citizen_referenda;
     let unclassified_pool: InstructionHandler = private_settlement::refuse_unclassified_pool;
     let native_game_import: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ImportGameUnitV1>;
@@ -1101,12 +1150,49 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .collect(),
         ),
         (
+            crate::runtime::catalog::additions::KAIGI_SESSIONS.module,
+            crate::runtime::catalog::additions::KAIGI_SESSIONS
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, kaigi_sessions))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::CITIZEN_REFERENDA.module,
+            crate::runtime::catalog::additions::CITIZEN_REFERENDA
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, citizen_referenda))
+                .collect(),
+        ),
+        (
             crate::runtime::catalog::additions::SORAFS_RELIABILITY.module,
             crate::runtime::catalog::additions::SORAFS_RELIABILITY
                 .rebinds
                 .iter()
                 .map(|wire| (*wire, reliability))
                 .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::NPOS_ELECTION.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::NPOS_ELECTION.rebinds[0],
+                candidate,
+            )]),
+        ),
+        (
+            crate::runtime::catalog::additions::STAKING_COMMISSION.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::STAKING_COMMISSION.rebinds[0],
+                validator,
+            )]),
+        ),
+        (
+            crate::runtime::catalog::additions::INROU_WATERMARKS.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::INROU_WATERMARKS.rebinds[0],
+                inrou_advert,
+            )]),
         ),
         (
             crate::runtime::catalog::additions::MULTISIG_REGISTRATION.module,
@@ -1459,6 +1545,30 @@ mod registry_dispatch_tests {
                 >(),
             ])),
         );
+    }
+    #[test]
+    fn typed_kaigi_calls_have_reviewed_authority_and_numeric_effects() {
+        use iroha_data_model::isi::kaigi_session::{
+            ClaimKaigiUsageV1, FundKaigiUsageV1, RefundKaigiUsageV1,
+        };
+        let family = "iroha_data_model::isi::kaigi_session::";
+        assert_reviewed_initial_family(family, &BTreeSet::new());
+        // Only the three deposit steps move money.
+        assert_reviewed_asset_effect_family(
+            family,
+            6,
+            &(BTreeSet::from([
+                core::any::type_name::<FundKaigiUsageV1>(),
+                core::any::type_name::<ClaimKaigiUsageV1>(),
+                core::any::type_name::<RefundKaigiUsageV1>(),
+            ])),
+        );
+    }
+    #[test]
+    fn citizen_referendum_creation_has_reviewed_authority_and_no_numeric_effect() {
+        let family = "iroha_data_model::isi::citizen_referendum::";
+        assert_reviewed_initial_family(family, &BTreeSet::new());
+        assert_reviewed_asset_effect_family(family, 1, &BTreeSet::new());
     }
     #[test]
     fn every_soracloud_wire_instruction_has_a_reviewed_initial_disposition() {

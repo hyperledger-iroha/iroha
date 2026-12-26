@@ -19,11 +19,6 @@ unsafe extern "C" {
     fn geteuid() -> std::os::raw::c_uint;
 }
 
-#[cfg(target_os = "linux")]
-const OPERATOR_PRESEED_OPEN_NOFOLLOW: std::os::raw::c_int = 0x2_0000;
-#[cfg(target_os = "macos")]
-const OPERATOR_PRESEED_OPEN_NOFOLLOW: std::os::raw::c_int = 0x100;
-
 use sorafs_manifest::operator_preseed::{
     OPERATOR_PRESEED_SESSION_MAX_STORES_V1, OPERATOR_PRESEED_SESSION_RECEIPT_VERSION_V1,
     OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1, OperatorPreseedSessionReceiptV1,
@@ -161,17 +156,7 @@ fn decode_canonical_operator_preseed_receipt(
     Ok(receipt)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_operator_preseed_file_nofollow(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(OPERATOR_PRESEED_OPEN_NOFOLLOW)
-        .open(path)
-}
-
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn open_operator_preseed_file_nofollow(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -1192,6 +1177,19 @@ mod tests {
                 .expect_err("the 4097th qualification must fail before store mutation")
                 .contains("maximum of 4096 qualifications")
         );
+    }
+
+    // Without the metadata checks of the receipt reader, only the open flag refuses the link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn preseed_open_itself_refuses_final_component_symlink() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let target = temp.path().join("target.json");
+        let link = temp.path().join("link.json");
+        fs::write(&target, b"{}").expect("write symlink target");
+        std::os::unix::fs::symlink(&target, &link).expect("link target");
+        open_operator_preseed_file_nofollow(&target).expect("open direct file");
+        open_operator_preseed_file_nofollow(&link).expect_err("open must not follow the symlink");
     }
 
     #[cfg(unix)]

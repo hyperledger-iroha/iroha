@@ -556,7 +556,7 @@ impl Run for Args {
                     SccpDeploymentV1::Ton(deployment) => {
                         let reader = super::ton::TonDestination::monitor_connect(
                             &config,
-                            deployment.master_account,
+                            &deployment,
                             destination,
                         )?;
                         (
@@ -716,7 +716,7 @@ impl Run for Args {
                     match super::reconcile::hold_row(&client, network, number)
                         .and_then(|row| original.verified_progress(
                             network, number, row.risk,
-                            &client.sccp().light_client(network)?.light_client,
+                            &client.sccp().light_client(network.source_chain())?.light_client,
                             &client.sccp().governance_revisions()?,
                         ))
                     {

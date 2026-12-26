@@ -73,17 +73,15 @@ theorem publish {ctx world g cert cs existingReceipt proposed notice} {e : Recei
     cases hp : cert.purpose <;> simp_all [G3Rust.rustProduction, G3Rust.rustValidate,
       G3Rust.rustRecognized, authorized, c, RustRefinement.custodyContext, ScheduleAdmission.context]
   have authority : (match cert.purpose with
-      | .bootstrap _ plan => g.authorityReadable && c.activeBootstrap == some plan
+      | .bootstrap owner plan => g.authorityReadable && (owner == c.ownerAuthorization && c.activeBootstrap == some plan)
       | _ => true) = true := by
     have ok := conditions.authorized
     cases hp : cert.purpose with
     | candidate | qualified => rfl
     | bootstrap a p =>
       have read := conditions.available.authority a p hp
-      have active : (ctx.activeBootstrap == some p) = true := by
-        simp only [hp, Enactment.authorized, Bool.and_eq_true] at ok
-        exact ok.2
-      exact Bool.and_eq_true_iff.mpr ⟨read, active⟩
+      simp only [hp, Enactment.authorized, Bool.and_eq_true] at ok
+      exact Bool.and_eq_true_iff.mpr ⟨read, Bool.and_eq_true_iff.mpr ⟨ok.1.1, ok.2⟩⟩
   have admit : c.admitSchedule cs = .accept := by
     change ScheduleAdmission.admission (ScheduleAdmission.check world cs) = .accept
     rw [(ScheduleAdmission.check_iff ..).2 conditions.admitted]

@@ -1533,7 +1533,22 @@ fn lsp_project_with_open_overlays(
     ))
 }
 fn lsp_path_file_uri(path: &Path) -> Option<String> {
-    let text = path.to_str()?;
+    path.to_str()?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        // Only local absolute drive paths have a matching local file URI.
+        let Component::Prefix(prefix) = path.components().next()? else {
+            return None;
+        };
+        if !path.is_absolute()
+            || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        {
+            return None;
+        }
+    }
+    let text = crate::diagnostics::source_path_text(path);
     let mut uri = String::from("file://");
     if !text.starts_with('/') {
         uri.push('/');
@@ -1605,10 +1620,16 @@ fn lsp_file_uri_path(uri: &str) -> Option<PathBuf> {
     }
     let decoded = String::from_utf8(decoded).ok()?;
     #[cfg(windows)]
-    let decoded = decoded
-        .strip_prefix('/')
-        .filter(|path| path.as_bytes().get(1) == Some(&b':'))
-        .unwrap_or(&decoded);
+    let decoded = {
+        // Reject drive-relative and UNC paths before touching the filesystem.
+        let [b'/', drive, b':', b'/', ..] = decoded.as_bytes() else {
+            return None;
+        };
+        if !drive.is_ascii_alphabetic() || decoded.contains(['\\', '\0']) {
+            return None;
+        }
+        &decoded[1..]
+    };
     let path = PathBuf::from(decoded);
     path.canonicalize().ok().or_else(|| {
         let mut normalized = PathBuf::new();
@@ -1623,7 +1644,20 @@ fn lsp_file_uri_path(uri: &str) -> Option<PathBuf> {
                 component => normalized.push(component.as_os_str()),
             }
         }
-        normalized.is_absolute().then_some(normalized)
+        if !normalized.is_absolute() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            // A new editor buffer has no file to canonicalize. Resolve its existing
+            // ancestor so it shares the verbatim drive prefix of the loaded graph.
+            for ancestor in normalized.ancestors().skip(1) {
+                if let Ok(parent) = ancestor.canonicalize() {
+                    return Some(parent.join(normalized.strip_prefix(ancestor).ok()?));
+                }
+            }
+        }
+        Some(normalized)
     })
 }
 fn decode_hex_digit(byte: u8) -> Option<u8> {
@@ -2623,10 +2657,7 @@ mod tests {
             manifest_text,
             "value",
         );
-        let app_uri = format!(
-            "file://{}",
-            app.canonicalize().expect("canonical app path").display()
-        );
+        let app_uri = lsp_path_file_uri(&app.canonicalize().expect("canonical app path")).unwrap();
         let overlay =
             "seiyaku App { view fn run() authorize(anyone) -> int { return Math::missing(); } }"
                 .to_owned();

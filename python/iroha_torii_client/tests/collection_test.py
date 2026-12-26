@@ -243,6 +243,30 @@ def test_pages_accept_a_query_value_and_stop_on_the_last_page() -> None:
     assert pages[0].items[0].metadata == {"k": 1}
 
 
+@pytest.mark.parametrize(("method", "options", "expected"), [
+    ("list", {"include_total": False}, {}),
+    ("pages", {"include_total": False}, {}),
+    ("iter", {}, {"include_total": True}),
+    ("rows", {"select": ["id"], "include_total": False}, {"select": ["id"]}),
+    ("iter_rows", {"select": ["id"]}, {"select": ["id"], "include_total": True}),
+])
+def test_collection_controls_override_only_supplied_query_fields(
+    method: str, options: dict, expected: dict
+) -> None:
+    client, session = _client(_response())
+    query = ListQuery(filter="id is not null", sort="-id", limit=10, include_total=True)
+    original = query.to_json()
+
+    result = getattr(client.domains, method)(query, sort=[], limit=2, cursor="resume", **options)
+    if method in ("pages", "iter", "iter_rows"):
+        assert session.calls == []
+        list(result)
+    assert [_body(call) for call in session.calls] == [
+        {"filter": "id is not null", "limit": 2, "cursor": "resume", **expected}
+    ]
+    assert query.to_json() == original
+
+
 def test_quantities_are_exact_decimals_and_reject_floats() -> None:
     client, _ = _client(
         _response(
@@ -654,12 +678,14 @@ def test_explorer_collections_share_bounded_queries_and_pages(name: str, path: s
         _response(payload={"items": [{"id": "one"}], "next_cursor": None}),
     )
     collection = getattr(client, name)
+    assert collection.path == f"/v1/explorer/{path}"
+    assert repr(collection) == f"<Collection Explorer {path} {collection.path}>"
     assert list(collection.iter_rows(filter='status = "active"', limit=5)) == [{"id": "one"}]
     assert [call["path"] for call in session.calls] == [f"/v1/explorer/{path}/query"] * 2
     assert _body(session.calls[0]) == {"filter": 'status = "active"', "limit": 5}
     assert _body(session.calls[1])["cursor"] == "older"
     for controls in [{"sort": "id"}, {"include_total": True}, {"aggregate": AggregateSpec(metrics=[AggregateMetric("n", "count")])}]:
-        with pytest.raises(ListQueryError):
+        with pytest.raises(ListQueryError, match=f"`{name}`"):
             collection.rows(**controls)
     assert len(session.calls) == 2
 

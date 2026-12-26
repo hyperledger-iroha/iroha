@@ -288,6 +288,15 @@ fn native_models_originals_exclude_write_delete_and_rename_until_decode_finishes
     assert!(fs::OpenOptions::new().write(true).open(&path).is_ok());
 }
 
+fn publish_late_model_entry(parent: &Path) {
+    // Two ordinary creates can share an NTFS timestamp. The native publish
+    // sync advances the directory write time observed by the retained reader.
+    iroha_fs::OwnerDirectory::open(parent)
+        .unwrap()
+        .write_atomic("late-entry", b"mutation", iroha_fs::PublishMode::CreateNew)
+        .unwrap();
+}
+
 #[test]
 fn native_models_refuse_post_open_acl_and_directory_changes() {
     for kind in [
@@ -313,8 +322,9 @@ fn native_models_refuse_post_open_acl_and_directory_changes() {
                     "file-acl" => native_model_grant_write(opened),
                     "root-acl" => native_model_grant_write(&root),
                     "nested-acl" => native_model_grant_write(&nested),
-                    "root-entry" => fs::write(root.join("new-entry"), b"mutation").unwrap(),
-                    _ => fs::write(nested.join("new-entry"), b"mutation").unwrap(),
+                    "root-entry" => publish_late_model_entry(&root),
+                    "nested-entry" => publish_late_model_entry(&nested),
+                    _ => unreachable!(),
                 }
             })
             .is_err()
@@ -384,7 +394,7 @@ fn native_models_decode_error_precedes_later_custody_failure_and_releases_origin
     fs::write(&path, invalid).unwrap();
     let validated = validate_artifact_root(&root).unwrap();
     let error = windows::load_model_with_post_open_hook(&validated, &fingerprint, |_| {
-        fs::write(root.join("late-entry"), b"root changed").unwrap();
+        publish_late_model_entry(&root);
     })
     .unwrap_err();
     assert!(matches!(

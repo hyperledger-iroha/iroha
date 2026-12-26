@@ -120,6 +120,80 @@ async fn status_uses_async_transport_and_one_catalog_route_with_exact_negotiatio
 }
 
 #[tokio::test]
+async fn amx_height_hint_reads_one_ledger_header_without_telemetry() {
+    let header = iroha_data_model::block::BlockHeader::new(
+        std::num::NonZeroU64::new(27).unwrap(),
+        None,
+        None,
+        1_000,
+        0,
+    );
+    for (preference, media, body) in [
+        (
+            WireFormatPreference::JsonOnly,
+            "application/json",
+            norito::json::to_vec(&vec![header]).unwrap(),
+        ),
+        (
+            WireFormatPreference::NoritoOnly,
+            "application/x-norito",
+            norito::to_bytes(&vec![header]).unwrap(),
+        ),
+    ] {
+        let (client, requests, _) = attach(
+            move |_| Ok(response(body.clone(), media)),
+            Duration::ZERO,
+            Duration::from_secs(1),
+            preference,
+        );
+        assert_eq!(client.status().latest_ledger_height().await.unwrap(), 27);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, Method::GET);
+        assert_eq!(
+            request.url.path(),
+            route_catalog::core::LEDGER_HEADERS.path()
+        );
+        assert_eq!(request.url.query(), Some("limit=1"));
+        assert_eq!(request.max_response_bytes, status::MAX_TIP_BYTES);
+        assert_eq!(request.timeout, Some(Duration::from_secs(1)));
+    }
+}
+
+#[tokio::test]
+async fn amx_height_hint_refuses_empty_ambiguous_malformed_or_oversized_pages() {
+    let header =
+        iroha_data_model::block::BlockHeader::new(std::num::NonZeroU64::MIN, None, None, 1_000, 0);
+    for body in [
+        b"[]".to_vec(),
+        norito::json::to_vec(&vec![header, header]).unwrap(),
+        br#"[{"height":7}]"#.to_vec(),
+        vec![b'x'; status::MAX_TIP_BYTES + 1],
+    ] {
+        let (client, requests, _) = attach(
+            move |_| Ok(response(body.clone(), "application/json")),
+            Duration::ZERO,
+            Duration::ZERO,
+            WireFormatPreference::JsonOnly,
+        );
+        assert!(client.status().latest_ledger_height().await.is_err());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+    let (client, _, _) = attach(
+        |_| Ok(response(vec![0xff], "application/x-norito")),
+        Duration::ZERO,
+        Duration::ZERO,
+        WireFormatPreference::NoritoOnly,
+    );
+    let error = client.status().latest_ledger_height().await.unwrap_err();
+    assert!(
+        matches!(error, Error::Decode { operation: "ledger.headers", ref details }
+        if details.contains("ledger headers"))
+    );
+}
+
+#[tokio::test]
 async fn status_and_version_deadlines_cancel_pending_custom_dispatch() {
     for version in [false, true] {
         let (client, requests, completed) = attach(
@@ -583,6 +657,18 @@ fn blocking_status_uses_the_shared_async_implementation_and_rejects_async_runtim
             Ok(
                 if request.url.path() == route_catalog::diagnostic::STATUS.path() {
                     status_response()
+                } else if request.url.path() == route_catalog::core::LEDGER_HEADERS.path() {
+                    let header = iroha_data_model::block::BlockHeader::new(
+                        std::num::NonZeroU64::MIN,
+                        None,
+                        None,
+                        1_000,
+                        0,
+                    );
+                    response(
+                        norito::json::to_vec(&vec![header]).unwrap(),
+                        "application/json",
+                    )
                 } else {
                     response(b" 1\n".to_vec(), "text/plain")
                 },
@@ -595,7 +681,8 @@ fn blocking_status_uses_the_shared_async_implementation_and_rejects_async_runtim
     let facade = blocking::Client::from_client(client).unwrap();
     assert_default_status(&facade.status().get().unwrap());
     assert_eq!(facade.clone().status().version().unwrap(), "1");
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(facade.status().latest_ledger_height().unwrap(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 3);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -603,9 +690,13 @@ fn blocking_status_uses_the_shared_async_implementation_and_rejects_async_runtim
     runtime.block_on(async {
         assert!(matches!(facade.status().get(), Err(Error::Blocking(_))));
         assert!(matches!(facade.status().version(), Err(Error::Blocking(_))));
+        assert!(matches!(
+            facade.status().latest_ledger_height(),
+            Err(Error::Blocking(_))
+        ));
         drop(facade);
     });
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Deterministic settlement receipts serialised via Norito.
+//! Norito records of settlement quotes.
 use crate::{Quantity, ShadowPrice};
 use norito::{
     NoritoDeserialize, NoritoSerialize,
@@ -13,7 +13,7 @@ pub enum SettlementReceiptError {
     #[error("settlement receipt timestamp is out of range")]
     TimestampOutOfRange,
 }
-/// Receipt produced once a transaction has been admitted with an associated shadow price.
+/// Timestamped quote amounts. A receipt alone proves neither admission nor payment.
 #[derive(
     Clone,
     Debug,
@@ -29,13 +29,13 @@ pub enum SettlementReceiptError {
 pub struct SettlementReceipt {
     /// Identifier emitted by the caller (for example, a transaction hash).
     pub source_id: [u8; 32],
-    /// Exact local gas-token amount debited from the user or sponsor.
+    /// Local-token amount supplied for the quote.
     pub local_amount: Quantity,
-    /// Exact XOR amount booked immediately.
+    /// Quoted XOR amount including the safety margin, before the haircut.
     pub xor_due: crate::XorQuantity,
-    /// Exact XOR expected after applying the configured haircut.
+    /// Quoted XOR amount after applying the haircut to `xor_due`.
     pub xor_with_haircut: crate::XorQuantity,
-    /// Timestamp (UTC) when the receipt was generated.
+    /// Quote timestamp in milliseconds since the Unix epoch.
     pub timestamp: crate::TimestampMs,
 }
 impl SettlementReceipt {
@@ -59,7 +59,8 @@ impl SettlementReceipt {
             timestamp,
         })
     }
-    /// Build a receipt using the current UTC timestamp rounded to milliseconds.
+    /// Read the UTC clock and truncate to whole seconds before encoding milliseconds.
+    /// Use [`Self::new_with_timestamp_ms`] to replay a quote with its original timestamp.
     #[must_use]
     pub fn new(source_id: [u8; 32], local_amount: Quantity, shadow: &ShadowPrice) -> Self {
         let now = OffsetDateTime::now_utc()

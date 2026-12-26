@@ -1,7 +1,7 @@
 //! Lanes on real peers (`specs/sumeragi_lanes.md`): four validators run the global chain and a
 //! fixed lane over P2P. A transaction routed to the lane is carried by a certified lane block,
 //! merged by the global chain and committed on every peer, before and after the whole cluster
-//! restarts.
+//! restarts. The certified lane frames on every peer's disk survive that restart unchanged.
 use std::time::{Duration, Instant};
 
 use eyre::{Result, bail};
@@ -14,8 +14,8 @@ use iroha::data_model::{
     isi::{Log, Register, SetParameter},
     parameter::{Parameter, system::SumeragiParameters},
     sumeragi_lanes::{
-        SumeragiFixedLane, SumeragiLaneMember, SumeragiLanePolicy, SumeragiLaneRoute,
-        SumeragiLaneStatus,
+        SumeragiFixedLane, SumeragiLaneMember, SumeragiLanePolicy, SumeragiLaneRecord,
+        SumeragiLaneRoute, SumeragiLaneStatus,
     },
 };
 use iroha_data_model::level::Level;
@@ -32,6 +32,10 @@ mod soak;
 /// Independent native committees, stalled-lane isolation and retained-history restart.
 #[path = "sumeragi_lanes_disjoint.rs"]
 mod disjoint;
+
+/// Certified lane frames on the disks of stopped validators.
+#[path = "sumeragi_lanes_frames.rs"]
+mod frames;
 
 const TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES: i64 = 1024 * 1024 * 1024;
 const LANE: LaneId = LaneId::new(2);
@@ -318,11 +322,28 @@ fn require_merged_input(
     Ok(())
 }
 
-/// Submit a `Log` transaction (routed to lane 2) and wait until every peer merged a lane block
-/// beyond `merged`.
-fn log_through_the_lane(network: &Network, message: &str, merged: u64) -> Result<u64> {
+type InputHash = iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>;
+
+/// One input merged from lane 2.
+struct LaneWork {
+    input: InputHash,
+    /// Every peer's committed lane record, in peer order; each frontier covers `input`.
+    records: Vec<SumeragiLaneRecord>,
+}
+
+impl LaneWork {
+    /// The lowest merged lane height among the peers.
+    fn merged(&self) -> u64 {
+        let heights = self.records.iter().map(|record| record.merged.height);
+        heights.min().unwrap_or_default()
+    }
+}
+
+/// Submit a `Log` transaction (routed to lane 2) and wait until every peer merged the lane block
+/// that carries it, beyond `merged`.
+fn log_through_the_lane(network: &Network, message: &str, merged: u64) -> Result<LaneWork> {
     let source = running_peer(network)?;
-    let hash = source.client().submit(
+    let input = source.client().submit(
         Log::new(Level::INFO, message.to_owned()),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
@@ -333,9 +354,14 @@ fn log_through_the_lane(network: &Network, message: &str, merged: u64) -> Result
             .iter()
             .map(|status| status.record.merged.height)
             .collect::<Vec<_>>();
-        if frontiers.iter().all(|height| *height > merged) {
-            require_merged_input(source, &statuses[0].record, hash)?;
-            return Ok(frontiers.into_iter().min().unwrap_or(merged));
+        // `source` is the first peer: its frontier ends the merge that carries the input.
+        if frontiers
+            .iter()
+            .all(|height| *height > merged && *height >= frontiers[0])
+        {
+            require_merged_input(source, &statuses[0].record, input)?;
+            let records = statuses.into_iter().map(|status| status.record).collect();
+            return Ok(LaneWork { input, records });
         }
         if Instant::now() >= deadline {
             bail!("lane {LANE} did not merge past {merged}: frontiers {frontiers:?}");
@@ -359,20 +385,23 @@ fn a_fixed_lane_carries_transactions_over_p2p_across_a_restart() -> Result<()> {
         register_account_everywhere(&network)?;
         register_account_everywhere(&network)?;
         wait_for_lane_instances(&network, Duration::from_secs(60))?;
-        let merged = log_through_the_lane(&network, "through the lane", 0)?;
+        let first = log_through_the_lane(&network, "through the lane", 0)?;
         // The whole cluster restarts: replay merges from the lane stores on disk, the lane
         // instances resume, and the lane keeps carrying transactions.
         let height = committed_height(&network)?;
-        for peer in network.peers() {
-            rt.block_on(stop_lane_peer(peer))?;
-        }
+        let before = frames::stop_and_inspect(&network, &rt, &first)?;
         for peer in network.peers() {
             rt.block_on(restart_peer(&network, peer))?;
         }
         wait_for_committed(&network, height, Duration::from_secs(60))?;
         wait_for_lane_instances(&network, Duration::from_secs(60))?;
-        log_through_the_lane(&network, "through the lane after the restart", merged)?;
-        Ok(())
+        let second = log_through_the_lane(
+            &network,
+            "through the lane after the restart",
+            first.merged(),
+        )?;
+        let after = frames::stop_and_inspect(&network, &rt, &second)?;
+        frames::require_restart_appended(&before, &after, second.input)
     })();
     rt.block_on(async { network.shutdown().await });
     result

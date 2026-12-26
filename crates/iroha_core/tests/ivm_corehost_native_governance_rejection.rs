@@ -22,7 +22,7 @@ use iroha_executor_data_model::permission::governance::{
 use iroha_primitives::json::Json;
 use iroha_primitives::nonzero;
 use iroha_test_samples::ALICE_ID;
-use ivm::{IVM, PointerType, ProgramMetadata, encoding, instruction, syscalls as ivm_sys};
+use ivm::{IVM, PointerType, ProgramMetadata, encoding, syscalls as ivm_sys};
 use ivm_abi::error::VmTrap;
 use mv::storage::StorageReadOnly as _;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};

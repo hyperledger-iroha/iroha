@@ -194,9 +194,9 @@ structure AuthoredIn where
   otherResult : Bool
   /-- `fresh_build.admission.take()` is `Some`. -/
   admission : Bool
-  /-- The original owner reports that publication superseded the selection. -/
-  superseded : Bool
-  /-- The local retry wake computed by `wait_for_work(req, false, false)`. -/
+  /-- The original owner requests a retry before reservation. -/
+  deferReservation : Bool
+  /-- Deferred authoring wakes at now plus the smaller of the build timeout and payload retry interval, saturating. -/
   retryWake : UInt64
   /-- The authored body. -/
   body : Nat
@@ -217,7 +217,7 @@ def authoredCandidate (i : AuthoredIn) : Option (Nat × Option TcHead) :=
 
 /-- Only a current candidate reaches `propose_block` with its stored justification. -/
 def onPayloadAuthored (i : AuthoredIn) : Option (Nat × Option TcHead) :=
-  if i.superseded then none else authoredCandidate i
+  if i.deferReservation then none else authoredCandidate i
 
 /-- `RecordedProposal`. -/
 structure Recorded where
@@ -379,6 +379,10 @@ def stateWriters : List String := [
   "propose.rs::request_authoring | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
+  "propose.rs::on_payload_authored | drop(Core.fresh_build);",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.build = move _;",
   "propose.rs::propose_block | Core.build = move _;",
   "propose.rs::propose_block | drop(Core.fresh_build);",
   "propose.rs::propose_block | Core.fresh_build = move _;",

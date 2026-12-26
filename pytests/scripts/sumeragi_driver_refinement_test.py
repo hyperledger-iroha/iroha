@@ -1,8 +1,10 @@
 """Exercise the reducer-to-driver source bindings on the production files and isolated mutations."""
 
+import ast
 import hashlib
 import importlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -38,6 +40,51 @@ def test_live_driver_correspondence(gate, live, lean):
     manifest = json.loads((ROOT / "formal/lean/sumeragi_anchors.json").read_text())
     gate.check_wiring(pins, manifest[gate.MODEL])
     gate.match_rust_tokens(rules, lean, ROOT)
+
+
+def repeated_keys(source):
+    """Name each key that a dict display gives twice; Python keeps only the last value."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Dict):
+            keys = [ast.unparse(key) for key in node.keys if key is not None]
+            found += [key for index, key in enumerate(keys) if key in keys[:index]]
+    return found
+
+
+def test_no_check_table_loses_an_entry_to_a_repeated_key(gate):
+    assert repeated_keys("T = {'a': 1, 'b': 2, 'a': 3}") == ["'a'"]
+    for path in sorted((ROOT / "scripts/formal").glob("*.py")):
+        assert repeated_keys(path.read_text(encoding="utf-8")) == [], path.name
+    # The Kura tables are merged into the literals of the script with update().
+    source = (ROOT / "scripts/formal/sumeragi_driver_refinement.py").read_text(encoding="utf-8")
+    literal = {
+        node.targets[0].id: len(node.value.keys)
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
+    }
+    for table in ("RULES", "WIRING", "BINDING_TOKENS"):
+        merged = [getattr(module, table) for module in (gate.kura_append, gate.kura_disk)]
+        assert len(getattr(gate, "_" + table)) == literal["_" + table] + sum(map(len, merged)), table
+
+
+def test_the_proof_guide_names_existing_rendered_rules():
+    """Each rule that the guide calls rendered in part is a rule of the named script's Lean tool."""
+    guide = (ROOT / "formal/lean/README.md").read_text(encoding="utf-8")
+    table = guide.split("| Script | Rules rendered in part |", 1)[1].split("\n\n", 1)[0]
+    rows = re.findall(r"^\| `(\w+\.py)` \| (.+) \|$", table, re.M)
+    assert [script for script, _ in rows] == [
+        f"sumeragi_{name}_refinement.py" for name in ("driver", "signing", "timeout")
+    ]
+    modules = "".join(path.read_text(encoding="utf-8") for path in (ROOT / "formal/lean/Sumeragi").glob("*.lean"))
+    for script, names in rows:
+        (tool,) = set(re.findall(r"tools/(\w+\.lean)", (ROOT / "scripts/formal" / script).read_text(encoding="utf-8")))
+        text = (ROOT / "formal/lean/tools" / tool).read_text(encoding="utf-8")
+        if tool == "SumeragiDriver.lean":
+            text += modules
+        rules = re.findall(r"`(\w+)`", names)
+        assert rules == sorted(set(rules), key=str.lower)
+        assert [rule for rule in rules if f'("{rule}",' not in text] == []
 
 
 @pytest.mark.parametrize(("key", "original", "changed"), [

@@ -265,13 +265,6 @@ impl TomlSource {
     pub fn path(&self) -> &PathBuf {
         &self.path
     }
-    pub(crate) fn find_unknown<'a, I>(&self, known: I) -> BTreeSet<ParameterId>
-    where
-        I: IntoIterator<Item = &'a ParameterId>,
-    {
-        let known_tree: ParamTree<'a> = known.into();
-        find_unknown_parameters(&self.table, &known_tree)
-    }
 }
 impl std::ops::Index<ParameterId> for TomlSource {
     type Output = toml::Value;
@@ -280,8 +273,9 @@ impl std::ops::Index<ParameterId> for TomlSource {
             .unwrap_or_else(|| panic!("unknown parameter `{index}`"))
     }
 }
+/// Known parameter paths shared by all TOML sources in a configuration.
 #[derive(Default)]
-struct ParamTree<'a>(BTreeMap<&'a str, ParamTree<'a>>);
+pub(crate) struct ParamTree<'a>(BTreeMap<&'a str, ParamTree<'a>>);
 impl std::fmt::Debug for ParamTree<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -292,7 +286,7 @@ where
     I: IntoIterator<Item = &'a ParameterId>,
 {
     fn from(iter: I) -> Self {
-        let mut tree = Self(<_>::default());
+        let mut tree = Self::default();
         for path in iter {
             let mut current = &mut tree;
             for segment in &path.segments {
@@ -302,50 +296,36 @@ where
         tree
     }
 }
-fn find_unknown_parameters(table: &toml::Table, known: &ParamTree) -> BTreeSet<ParameterId> {
-    #[derive(Default)]
-    struct Traverse<'a> {
-        current_path: Vec<&'a str>,
-        unknown: BTreeSet<ParameterId>,
+impl ParamTree<'_> {
+    /// Find unknown keys and malformed namespaces in a single source.
+    pub(crate) fn find_unknown(&self, table: &Table) -> BTreeSet<ParameterId> {
+        let mut unknown = BTreeSet::new();
+        self.collect_unknown(table, &mut Vec::new(), &mut unknown);
+        unknown
     }
-    impl<'a> Traverse<'a> {
-        fn run(mut self, table: &'a toml::Table, known: &ParamTree) -> Self {
-            for (key, value) in table {
-                if let Some(known) = known.0.get(key.as_str()) {
-                    // we are in the "known"
-                    if known.0.is_empty() {
-                        // we reached the boundary of explicit "known".
-                        // everything below is implied to be known
-                    } else if let toml::Value::Table(nested) = value {
-                        self.current_path.push(key.as_str());
-                        self = self.run(nested, known);
-                        self.current_path.pop();
-                    } else {
-                        // A known namespace with known descendants must be a
-                        // table. Treat a scalar/array at that boundary as a
-                        // structural configuration error instead of silently
-                        // materializing every descendant from defaults.
-                        let malformed_path = self
-                            .current_path
-                            .iter()
-                            .chain(std::iter::once(&key.as_str()))
-                            .into();
-                        self.unknown.insert(malformed_path);
-                    }
-                } else {
-                    // we are in the "unknown"
-                    let unknown_path = self
-                        .current_path
-                        .iter()
-                        .chain(std::iter::once(&key.as_str()))
-                        .into();
-                    self.unknown.insert(unknown_path);
+
+    fn collect_unknown<'a>(
+        &self,
+        table: &'a Table,
+        path: &mut Vec<&'a str>,
+        unknown: &mut BTreeSet<ParameterId>,
+    ) {
+        for (key, value) in table {
+            match (self.0.get(key.as_str()), value) {
+                // A leaf parameter owns the entire value, including any nested keys.
+                (Some(child), _) if child.0.is_empty() => {}
+                (Some(child), toml::Value::Table(nested)) => {
+                    path.push(key);
+                    child.collect_unknown(nested, path, unknown);
+                    path.pop();
+                }
+                // A scalar or array in place of a namespace must also be reported.
+                _ => {
+                    unknown.insert(path.iter().copied().chain([key.as_str()]).into());
                 }
             }
-            self
         }
     }
-    Traverse::default().run(table, known).unknown
 }
 /// A utility, primarily for testing, to conveniently write content into a [`Table`].
 ///
@@ -708,7 +688,7 @@ mod tests {
         ];
         let known: ParamTree = known.iter().into();
         let table = toml::Table::new();
-        let unknown = find_unknown_parameters(&table, &known);
+        let unknown = known.find_unknown(&table);
         assert_eq!(unknown, <_>::default());
     }
     #[test]
@@ -719,7 +699,7 @@ mod tests {
             [baz]
             foo = 412
         };
-        let unknown = find_unknown_parameters(&table, &<_>::default());
+        let unknown = ParamTree::default().find_unknown(&table);
         let expected = [ParameterId::from(["foo"]), ParameterId::from(["baz"])]
             .into_iter()
             .collect();
@@ -738,7 +718,7 @@ mod tests {
             baz = "known"
             foo.bar = { unknown = true }
         };
-        let unknown = find_unknown_parameters(&table, &known);
+        let unknown = known.find_unknown(&table);
         let expected = vec![ParameterId::from(["foo", "foo"])]
             .into_iter()
             .collect();
@@ -753,8 +733,35 @@ mod tests {
             b = 4
             c = 12
         };
-        let unknown = find_unknown_parameters(&table, &known);
+        let unknown = known.find_unknown(&table);
         assert_eq!(unknown, <_>::default());
+    }
+    #[test]
+    fn shared_parameter_tree_keeps_namespace_errors_local_to_each_source() {
+        let paths = [
+            ParameterId::from(["root", "network", "port"]),
+            ParameterId::from(["root", "labels"]),
+        ];
+        let known = ParamTree::from(&paths);
+        let first = toml! {
+            root.network = false
+            root.labels.custom = "accepted"
+            root.extra.child = true
+        };
+        assert_eq!(
+            known.find_unknown(&first),
+            BTreeSet::from([
+                ParameterId::from(["root", "network"]),
+                ParameterId::from(["root", "extra"]),
+            ])
+        );
+        let second = toml! { root.network = [1, 2] };
+        assert_eq!(
+            known.find_unknown(&second),
+            BTreeSet::from([ParameterId::from(["root", "network"])])
+        );
+        let valid = toml! { root.network.port = 8080 };
+        assert!(known.find_unknown(&valid).is_empty());
     }
     #[test]
     fn writer_supports_sequential_standalone_writes() {

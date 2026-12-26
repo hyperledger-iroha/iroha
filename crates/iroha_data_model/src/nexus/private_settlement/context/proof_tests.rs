@@ -317,7 +317,10 @@ fn private_pool_cut_authenticates_whole_receipt_across_policy_rotation() {
 
     // A shape-valid signature substitution on a different leg cannot authenticate.
     let mut substituted = receipt.clone();
-    substituted.legs[1].commit.aggregate_signature[0] ^= 1;
+    substituted.legs[1]
+        .commit
+        .quorum_signature
+        .flip_bit_for_tests(0);
     substituted.validate_shape().unwrap();
     assert!(cut.verify_receipt(&substituted).is_err());
     let mut future = receipt.clone();

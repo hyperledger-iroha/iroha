@@ -1,17 +1,19 @@
 //! Loopback-only ordered QUIC streams for the three-hop private read contract.
 
 use super::{
-    DirectoryChain, Hop, PublicReadSource, ReadRelay, ReadRequest, ReplayLedgerLimits, install,
-    now, plan, publication_with_endpoints,
+    PublicReadSource, ReadRelay, ReadRequest, ReadRoute, fetch_private, install, limits, now, plan,
+    publication_with_endpoints,
 };
 use crate::{
     OrchestratorConfig, TransportPolicy,
-    soranet::circuit::quic::loopback::{Leaf, Listener, outbound},
+    soranet::circuit::{
+        PRIVATE_READ_ALPN,
+        quic::loopback::{Leaf, Listener, outbound},
+    },
 };
 use futures::future::{BoxFuture, join_all};
-use iroha_crypto::soranet::handshake::SORANET_QUIC_ALPN;
 use quinn::{Connection, Endpoint, RecvStream, SendStream, crypto::rustls::HandshakeData};
-use std::{cell::RefCell, io, num::NonZeroUsize, time::Duration};
+use std::{cell::RefCell, io, time::Duration};
 
 impl Listener {
     async fn accept(&self, drains: &Drains) -> Stream {
@@ -28,7 +30,7 @@ fn check_handshake(connection: &Connection, name: Option<&str>) {
         .unwrap()
         .downcast::<HandshakeData>()
         .unwrap();
-    assert_eq!(handshake.protocol.as_deref(), Some(SORANET_QUIC_ALPN));
+    assert_eq!(handshake.protocol.as_deref(), Some(PRIVATE_READ_ALPN));
     assert_eq!(handshake.server_name.as_deref(), name);
     assert!(connection.remote_address().ip().is_loopback());
     assert!(connection.max_datagram_size().is_none());
@@ -73,18 +75,11 @@ const CHUNK_RESET: u32 = 0x4348;
 // has authenticated the entire request. Copy the handshake and SCR1 out of
 // the pipe without propagating FIN. The callback never produces a response,
 // so the reset cannot race a successful write.
-async fn reset_chunk_reply(
-    chain: &DirectoryChain,
-    exit: &ReadRelay<'_>,
-    stream: Stream,
-    expected: ReadRequest,
-) {
+async fn reset_chunk_reply(exit: &ReadRelay, stream: Stream, expected: ReadRequest) {
     let (recv, mut send) = stream.into_inner();
     let (writer, mut pipe) = tokio::io::duplex(16 * 1024);
     let mut requested = false;
-    let serve = chain.serve_hop(
-        Hop::Exit,
-        exit,
+    let serve = exit.serve(
         tokio::io::join(recv, writer),
         |_| std::future::ready(Err::<Stream, _>(io::Error::other("exit dial"))),
         |request| {
@@ -125,12 +120,12 @@ async fn exercise_private_fetch(fault: Fault) {
             endpoint.tls_server_name.clone_from(&listener.name);
             endpoint.tls_spki_sha256 = listener.leaf.pin;
             if i == 3 {
-                // The higher priority untagged address must not replace the
-                // streaming endpoint selected for this exit.
+                // An address of another service must never be dialed for reads,
+                // whatever its priority.
                 endpoint.priority = 1;
                 let mut primary = endpoint.clone();
                 primary.priority = 0;
-                primary.tags.clear();
+                primary.tags = vec!["vpn".into()];
                 primary.quic_multiaddr = "/dns/other.example/udp/443/quic".into();
                 primary.tls_server_name = "other.example".into();
                 primary.tls_spki_sha256 = [21; 32];
@@ -144,22 +139,20 @@ async fn exercise_private_fetch(fault: Fault) {
         // A leaked permit on any hop would deny the subsequent fresh fetch.
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap();
+        let chain = install(head, &bytes);
         let nodes: Vec<_> = keys
             .iter()
             .enumerate()
             .map(|(index, key)| {
-                ReadRelay::create(
-                    key,
-                    &path.join(format!("quic-{index}.nrt")),
-                    ReplayLedgerLimits::new(64, 300_000).unwrap(),
-                    NonZeroUsize::MIN,
-                )
-                .unwrap()
+                let path = path.join(format!("quic-{index}.nrt"));
+                let relay = key.open(&path, limits(1, 64, 300_000)).unwrap();
+                assert!(relay.install(chain.clone()).unwrap());
+                relay
             })
             .collect();
-        let chain = install(head, &bytes);
         let manager = plan(&chain).unwrap();
         let route = &manager.planned_routes()[0];
+        let path = || ReadRoute::new(&chain, &manager, route.id);
         let (car, payload) = sorafs_car::CarBuildPlan::from_files(
             (1..=2)
                 .map(|byte| sorafs_car::FileEntry {
@@ -184,9 +177,7 @@ async fn exercise_private_fetch(fault: Fault) {
                 .socket
                 .set_server_config(Some(entry.leaf.server.clone()));
             let substituted = entry.leaf.connector(&client);
-            let rejected = chain.fetch_private(&manager, route.id, &config, &car, id, |d| {
-                entry.dial(&substituted, d)
-            });
+            let rejected = fetch_private(path, &config, &car, id, |d| entry.dial(&substituted, d));
             let reject_peer = async {
                 let error = match entry.socket.accept().await.unwrap().await {
                     Ok(connection) => connection.accept_bi().await.unwrap_err(),
@@ -214,9 +205,10 @@ async fn exercise_private_fetch(fault: Fault) {
             // Retain this sender's connection until the middle observes RESET_STREAM.
             // The only stream exempted from the normal FIN/ACK check is the reset one.
             let reset_stream = Drains::default();
-            let circuits = if interrupt { 2 } else { 1 + car.chunks.len() };
+            // Both small chunks share the second circuit.
+            let circuits = 2;
             let mut dials = 0;
-            let exchange = chain.fetch_private(&manager, route.id, &config, &car, id, |d| {
+            let exchange = fetch_private(path, &config, &car, id, |d| {
                 dials += 1;
                 assert!(dials <= circuits, "unexpected retry after chunk failure");
                 assert_eq!(d.relay_id, route.entry.relay_id);
@@ -228,10 +220,8 @@ async fn exercise_private_fetch(fault: Fault) {
                     let reset = interrupt && index == 1;
                     let transit = |_| async { panic!("content request reached a transit hop") };
                     let first = async {
-                        chain
-                            .serve_hop(
-                                Hop::Entry,
-                                &nodes[0],
+                        nodes[0]
+                            .serve(
                                 entry.accept(&drains).await,
                                 |d| {
                                     assert_eq!(d.relay_id, route.middle.relay_id);
@@ -243,10 +233,8 @@ async fn exercise_private_fetch(fault: Fault) {
                             .unwrap();
                     };
                     let second = async {
-                        chain
-                            .serve_hop(
-                                Hop::Middle,
-                                &nodes[1],
+                        nodes[1]
+                            .serve(
                                 middle.accept(&drains).await,
                                 |d| {
                                     assert_eq!(d.relay_id, route.exit.relay_id);
@@ -258,12 +246,12 @@ async fn exercise_private_fetch(fault: Fault) {
                     };
                     let last = async {
                         if reset {
-                            let expected = ReadRequest::Chunk {
+                            let expected = ReadRequest::Range {
                                 manifest: id,
-                                digest: car.chunks[0].digest,
+                                first_byte: 0,
+                                length: payload.len() as u32,
                             };
                             reset_chunk_reply(
-                                &chain,
                                 &nodes[2],
                                 exit.accept(&reset_stream).await,
                                 expected,
@@ -271,10 +259,8 @@ async fn exercise_private_fetch(fault: Fault) {
                             .await;
                             return;
                         }
-                        chain
-                            .serve_hop(
-                                Hop::Exit,
-                                &nodes[2],
+                        nodes[2]
+                            .serve(
                                 exit.accept(&drains).await,
                                 |_| {
                                     std::future::ready(Err::<Stream, _>(io::Error::other(

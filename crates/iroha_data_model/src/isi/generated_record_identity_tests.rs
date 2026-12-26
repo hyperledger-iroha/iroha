@@ -124,7 +124,7 @@ fn baseline_fixture_rows() -> &'static [Value] {
             );
             assert_eq!(
                 hex(&Sha256::digest(source.as_bytes())),
-                "4de9b0f3cac20c446b13d9e0841cd76e14ffffbf088a0abb4c214944ecdae045",
+                "9542a3ca00f5d7587e7c00a16273d008c9425a33ad365d1cc1e4f302a7e46afd",
                 "instruction record capture digest drift"
             );
             let capture: Value =
@@ -213,7 +213,7 @@ fn private_swap_fixture_rows() -> &'static [Value] {
             use sha2::{Digest as _, Sha256};
             assert_eq!(
                 hex(&Sha256::digest(PRIVATE_SWAP_RECORD_SOURCE.as_bytes())),
-                "c064dd7dceed8e40da8183aeccdea791598e3ebd06154a23b33eef3b067a59e6",
+                "092c0ac4f0b1902de7784c63a9b5e371f16cb300f6bb2a32c020d47de5e34633",
                 "private-swap instruction record capture digest drift"
             );
             let capture: Value = json::from_str(PRIVATE_SWAP_RECORD_SOURCE)

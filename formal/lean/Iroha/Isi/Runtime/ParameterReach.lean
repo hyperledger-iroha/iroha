@@ -106,6 +106,20 @@ theorem step_sound {e dflt} {w w' : World State} (sd : Sound e dflt w.fam) (st :
 theorem reach_sound {e dflt} {w w' : World State} (h : Reach (Step e dflt) w w') (sd : Sound e dflt w.fam) :
     Sound e dflt w'.fam := h.invariant (P := fun w => Sound e dflt w.fam) step_sound sd
 
+/-- The gates that read a strict policy never meet a malformed one in a reachable state. -/
+theorem reach_policies_readable {e dflt} {w w' : World State} (h : Reach (Step e dflt) w w')
+    (readable : PoliciesReadable e w.fam) : PoliciesReadable e w'.fam := by
+  refine h.invariant (P := fun w => PoliciesReadable e w.fam) ?_ readable
+  intro v v' before step
+  cases step with
+  | sumeragi h => obtain ⟨_, _, rfl⟩ := (setSumeragi_ok ..).1 h; exact before
+  | block h => rename_i p; obtain ⟨_, _, rfl⟩ := (setBlock_ok ..).1 h; cases p <;> exact before
+  | transaction h => obtain ⟨_, _, rfl⟩ := (setTransaction_ok ..).1 h; exact before
+  | contract h => obtain ⟨_, _, _, rfl⟩ := (setContract_ok ..).1 h; exact before
+  | executor h => obtain ⟨_, _, _, rfl⟩ := (setExecutor_ok ..).1 h; exact before
+  | custom h => exact setCustom_policies_readable before h
+  | next _ => exact before
+
 isi "iroha.set_parameter" / "Sumeragi" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/sumeragi/schedule.rs::pub fn validate_parameter_change(",
@@ -167,6 +181,9 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_data_model/src/parameter/sccp_operator.rs::pub fn account_id(",
     "crates/iroha_data_model/src/account/address.rs::pub(crate) fn parse_precharged_i105(",
     "crates/iroha_core/src/smartcontracts/isi/world/parameter_validation.rs::pub(super) fn prepare_private_settlement_parameter(",
+    "crates/iroha_core/src/smartcontracts/isi/world/parameter_validation.rs::pub(super) fn validate_protected_contract_namespaces_parameter(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn decode_protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn admit_parameter(",
     "crates/iroha_core/src/runtime/committed_policy.rs::pub(crate) fn admit_parameter(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_pending_contract_uploads_against_cap(",
@@ -179,12 +196,14 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn from_custom_parameter(",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::fn validate(&self)",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn validate_publication(",
-    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events("]
+    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events(",
+    "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn require_active_beneficial_with_owner("]
   model := setCustom
   characterization := [setCustom_ok]
   effects := [setCustom_within]
   authority := [setCustom_authority]
   invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once,
-    setCustom_fees_preserve_identity, setCustom_pq_genesis, setCustom_voting_order, setCustom_service]
+    setCustom_fees_preserve_identity, setCustom_pq_genesis, setCustom_voting_order, setCustom_service,
+    setCustom_policy, setCustom_policies_readable, setCustom_staking_custody]
 
 end Iroha.Isi.Runtime.Parameters

@@ -1,24 +1,37 @@
-//! Authenticate a complete native fee accounting window against independent checkpoints.
-//! Inputs are canonical Norito artifacts with exact SHA-256 pins. The returned
-//! projection contains finality-authenticated native records. Signed staking payments,
+//! Authenticate native fee accounting between two independently pinned checkpoints.
+//! Inputs are canonical Norito artifacts with exact SHA-256 pins. Signed staking payments,
 //! claims and replay can be checked using the same certified blocks. Provider independence
 //! and capacity assumptions remain external.
+//!
+//! One window proof is bounded in blocks and bytes. A longer period is supplied as an ordered
+//! chain of windows: repeat `--proof` and `--proof-sha256` in ascending order. Each window
+//! after the first must open on the exact block and certified state that the previous one
+//! closed with. Only the first opening and the last closing are pinned by the operator, in
+//! the single trust anchor. The windows are read, verified and released one at a time, and
+//! every requested check is drawn from the joined chain. The complete record projection is
+//! returned only for a chain of one window; a longer chain returns its pinned windows.
+//!
+//! The output names a check only when it was made. A check on one kind of record is absent
+//! when no block after the opening holds such a record.
 #[path = "validation_fee_rewards_evidence_verify/funding.rs"]
 mod funding;
+#[path = "validation_fee_rewards_evidence_verify/staking_claims.rs"]
+mod staking_claims;
 #[path = "validation_fee_rewards_evidence_verify/staking_fees.rs"]
 mod staking_fees;
 
 use iroha_core::validation_fee_rewards::claim_evidence::SignedClaims;
 use iroha_data_model::{
-    account::AccountId,
     fee_evidence::{
-        FeeEvidencePayloadV1, FeeEvidenceRecordV1, FeeEvidenceTrustAnchorV1,
-        FeeEvidenceWindowProofV1,
+        FeeEvidenceChainVerifierV1, FeeEvidenceFinalizedBlockV1, FeeEvidencePayloadV1,
+        FeeEvidenceRecordV1, FeeEvidenceTrustAnchorV1, FeeEvidenceWindowProofV1,
     },
-    validation_fee::{ValidationFeePolicyRegistryV1, ValidationFeeTreasuryPayoutBindingV1},
+    sumeragi_finality::VerifiedSumeragiBlock,
+    validation_fee::ValidationFeePolicyRegistryV1,
 };
 use norito::JsonSerialize;
 use sha2::{Digest, Sha256};
+use staking_claims::{ConversionCode, StakingClaims};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -51,14 +64,44 @@ struct Projection {
     network_id: String,
     blocks: Vec<BlockProjection>,
 }
+impl Projection {
+    /// Retain the records of the chain's only window, including its opening block.
+    fn new(network_id: String, proof: FeeEvidenceWindowProofV1) -> Self {
+        Self {
+            version: 1,
+            network_id,
+            blocks: proof
+                .blocks
+                .into_iter()
+                .map(|b| BlockProjection {
+                    height: b.finality.height().to_string(),
+                    block_hash: hex::encode(b.finality.block_header.hash().as_ref()),
+                    timestamp_ms: b.header().creation_time().as_millis().to_string(),
+                    registry: b.registry,
+                    records: b.evidence.records,
+                })
+                .collect(),
+        }
+    }
+}
+/// One verified window of the chain, in ascending order.
+#[derive(JsonSerialize)]
+struct VerifiedWindow {
+    proof_sha256: String,
+    opening_height: String,
+    opening_block_hash: String,
+    closing_height: String,
+    closing_block_hash: String,
+}
 #[derive(JsonSerialize)]
 struct Verified {
     schema: String,
-    proof_sha256: String,
+    windows: Vec<VerifiedWindow>,
     trust_anchor_sha256: String,
     network_id: String,
     checks: BTreeMap<String, bool>,
-    authenticated_projection: Projection,
+    /// Absent for more than one window, which cannot be held or printed as a whole.
+    authenticated_projection: Option<Projection>,
 }
 #[derive(JsonSerialize)]
 struct VerifiedContractArtifact {
@@ -70,11 +113,11 @@ struct VerifiedWithContracts {
     schema: String,
     closing_context_id_hex: String,
     registry_snapshot_hash_hex: String,
-    proof_sha256: String,
+    windows: Vec<VerifiedWindow>,
     trust_anchor_sha256: String,
     network_id: String,
     checks: BTreeMap<String, bool>,
-    authenticated_projection: Projection,
+    authenticated_projection: Option<Projection>,
     verified_contract_artifacts: BTreeMap<String, VerifiedContractArtifact>,
 }
 fn verify_contract_bytes(bytes: &[u8], expected_code_hash: &[u8; 32]) -> Result<(), String> {
@@ -167,151 +210,86 @@ fn read_pinned(path: &str, expected: &str, max: u64) -> Result<Vec<u8>, String> 
     }
     Ok(bytes)
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ConversionCode {
-    pool: [u8; 32],
-    wrapper: [u8; 32],
+/// Requested conclusions, drawn from the joined chain one authenticated block at a time.
+#[derive(Default)]
+struct ChainEvidence {
+    /// Whether a qualifying signed bond was seen, when that check is requested.
+    paid_bond: Option<bool>,
+    funding: Option<funding::Funding>,
+    signed: Option<SignedClaims>,
+    claims: Option<StakingClaims>,
+    /// Checks made on records that the chain actually holds.
+    recorded: BTreeSet<&'static str>,
+    closing_context_id_hex: String,
 }
 
-impl From<&ValidationFeeTreasuryPayoutBindingV1> for ConversionCode {
-    fn from(binding: &ValidationFeeTreasuryPayoutBindingV1) -> Self {
-        Self {
-            pool: binding.pool_code_hash,
-            wrapper: binding.code_hash,
+/// The checks that verifying one record of this kind completes.
+fn record_checks(payload: &FeeEvidencePayloadV1) -> &'static [&'static str] {
+    match payload {
+        FeeEvidencePayloadV1::RetailReceipt(_) => &["receipt_inclusion"],
+        FeeEvidencePayloadV1::RewardService(_) => &["historical_validator_membership"],
+        FeeEvidencePayloadV1::RewardAttempt(_) => &["original_signed_reference_reports"],
+        FeeEvidencePayloadV1::RewardAllocation(_) => {
+            &["conversion_inclusion", "allocation_inclusion"]
         }
+        FeeEvidencePayloadV1::RewardClaim(_) => &["claim_inclusion"],
+        FeeEvidencePayloadV1::RewardCustody(_) => &["reserved_funding"],
+        FeeEvidencePayloadV1::PolicyRegistry(_) => &["parliament_enactments"],
+        FeeEvidencePayloadV1::RetailReceiptHead(_)
+        | FeeEvidencePayloadV1::RewardAllocationSource(_)
+        | FeeEvidencePayloadV1::RewardExposure(_)
+        | FeeEvidencePayloadV1::RewardEntitlement(_)
+        | FeeEvidencePayloadV1::RewardBeneficiaryAlias(_)
+        | FeeEvidencePayloadV1::RewardBeneficiaryRevision(_) => &[],
     }
 }
 
-/// Require a witnessed conversion followed by full claims for one validator and
-/// two of its nominators. Call only on the native verifier's authenticated window.
-/// The opening checkpoint establishes balances. It cannot witness new funding.
-fn require_staking_claims(
-    blocks: &[BlockProjection],
-    release: Option<ConversionCode>,
-    signed: Option<&SignedClaims>,
-    funded: Option<&BTreeSet<u64>>,
-) -> Result<(), String> {
-    type Group<'a> = (u64, &'a AccountId);
-    #[derive(Default)]
-    struct Credit<'a> {
-        amount: u128,
-        roles: BTreeSet<(Group<'a>, bool)>,
-    }
-    #[derive(Default)]
-    struct Paid<'a> {
-        validator: Option<&'a AccountId>,
-        nominators: BTreeSet<&'a AccountId>,
-        replayed: bool,
-    }
-    // Each entry is backed by a record or share in the bounded proof.
-    let mut converted = BTreeSet::new();
-    let mut pending = BTreeMap::<&AccountId, Credit>::new();
-    let mut paid = BTreeMap::<Group, Paid>::new();
-    for block in blocks.iter().skip(1) {
-        // Core accrues an older allocation's exposure page before transactions.
-        // The current block's scheduled conversion follows them. Record key
-        // order alone cannot recover either of these execution boundaries.
-        for record in &block.records {
-            let FeeEvidencePayloadV1::RewardEntitlement(page) = &record.payload else {
-                continue;
-            };
-            for (historical, amount) in &page.shares {
-                if *amount == 0 {
-                    continue;
-                }
-                let beneficiary = page
-                    .beneficiaries
-                    .get(historical)
-                    .ok_or("missing historical reward beneficiary")?;
-                let credit = pending.entry(beneficiary).or_default();
-                credit.amount = credit
-                    .amount
-                    .checked_add(*amount)
-                    .ok_or("staking claim credit overflow")?;
-                if converted.contains(&page.allocation_sequence) {
-                    let group = (page.allocation_sequence, &page.validator);
-                    credit.roles.insert((group, historical == &page.validator));
-                }
-            }
+impl ChainEvidence {
+    /// Follow the next block after the chain's opening checkpoint.
+    fn observe(
+        &mut self,
+        block: &FeeEvidenceFinalizedBlockV1,
+        verified: &VerifiedSumeragiBlock,
+        anchor: &FeeEvidenceTrustAnchorV1,
+    ) -> Result<(), String> {
+        if self.paid_bond == Some(false) {
+            self.paid_bond = Some(staking_fees::qualifies(
+                block,
+                verified,
+                &anchor.network_id,
+            )?);
         }
-        for record in &block.records {
-            let FeeEvidencePayloadV1::RewardClaim(claim) = &record.payload else {
-                continue;
-            };
-            // Recovery changes the payee, never the original beneficiary. A
-            // native claim drains all credits, including unrelated allocations.
-            // Window verification charges any excess to the opening reserve.
-            let Some(credit) = pending.remove(&claim.beneficiary_id) else {
-                continue;
-            };
-            if claim.xor_minor < credit.amount {
-                return Err("claim does not cover the beneficiary's full accrued credit".into());
-            }
-            if signed.is_some_and(|claims| !claims.paid(claim.sequence)) {
-                continue;
-            }
-            for (group, is_validator) in credit.roles {
-                let recipients = paid.entry(group).or_default();
-                recipients.replayed |= signed.is_some_and(|claims| claims.replayed(claim.sequence));
-                if is_validator {
-                    recipients.validator = Some(&claim.beneficiary_id);
-                } else {
-                    recipients.nominators.insert(&claim.beneficiary_id);
-                }
-            }
+        if let Some(funding) = &mut self.funding {
+            funding.observe(block, verified, anchor)?;
         }
-        for record in &block.records {
-            // Policy revisions may change code without changing custody. A
-            // closing artifact pin must also cover the funding conversion.
-            if let FeeEvidencePayloadV1::RewardAllocation(allocation) = &record.payload
-                && funded.is_none_or(|sequences| sequences.contains(&allocation.sequence))
-                && release.is_none_or(|code| {
-                    block
-                        .registry
-                        .as_ref()
-                        .and_then(|registry| {
-                            registry
-                                .payout_policies
-                                .effective_entry_at_height(allocation.converted_at_height)
-                        })
-                        .is_some_and(|entry| ConversionCode::from(&entry.payout_binding) == code)
-                })
-            {
-                converted.insert(allocation.sequence);
-            }
+        if let Some(signed) = &mut self.signed {
+            signed.observe(verified, &block.evidence.records, &anchor.network_id)?;
         }
-    }
-    if paid.into_values().any(|mut group| {
-        group.validator.is_some_and(|validator| {
-            group.nominators.remove(validator);
-            group.nominators.len() >= 2 && (signed.is_none() || group.replayed)
-        })
-    }) {
-        Ok(())
-    } else {
-        let mut message = String::from(
-            "missing funded claims by one validator and two distinct nominators from the same conversion",
+        // Claims depend on the signed payments and funded conversions up to this block.
+        if let Some(claims) = &mut self.claims {
+            claims.observe(
+                block.registry.as_ref(),
+                &block.evidence.records,
+                self.signed.as_ref(),
+                self.funding.as_ref().map(|funding| &funding.conversions),
+            )?;
+        }
+        self.recorded.extend(
+            block
+                .evidence
+                .records
+                .iter()
+                .flat_map(|record| record_checks(&record.payload)),
         );
-        if release.is_some() {
-            message.push_str(" using the pinned pool and wrapper");
-        }
-        if signed.is_some() {
-            message.push_str(
-                " with direct signed payments and a rejected replay of one of those plans",
-            );
-        }
-        if funded.is_some() {
-            message.push_str(
-                " funded by observed post-enactment collections with authority-paid XOR burns",
-            );
-        }
-        Err(message)
+        self.closing_context_id_hex = hex::encode(verified.context_id().as_ref());
+        Ok(())
     }
 }
 
 fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     let mut arguments = arguments.into_iter();
     let mut options = BTreeMap::new();
+    let (mut proofs, mut proof_pins) = (Vec::new(), Vec::new());
     let mut staking_claims = false;
     let mut staking_replay = false;
     let mut staking_funding = false;
@@ -319,7 +297,7 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     while let Some(key) = arguments.next() {
         if key == "--help" {
             return Ok(
-                "validation_fee_rewards_evidence_verify --proof ABS.nrt --proof-sha256 HEX --trust-anchor ABS.nrt --trust-anchor-sha256 HEX --network-id GENESIS_HASH\nOptional --require-staking-fees independently requires a successful signed bond and direct payments in the same transaction with a capped authority-paid XOR burn and a positive validation fee in the active policy's distinct asset. The price may already be active at opening.\nOptional --require-staking-claims requires one new conversion with paid claims by a validator and two distinct nominators of that validator.\nOptional --require-staking-replay also requires those direct signed claims and a later rejected resubmission of one still-valid paid plan. It implies --require-staking-claims.\nOptional --require-staking-funding implies --require-staking-replay and requires actual authority-paid XOR burns on the qualifying claims and retry. Include pricing enactment after opening, the notice interval, fee collection for the earning month and its funded conversion.\nOptional release binding requires all four --pool-artifact ABS.to --pool-sha256 HEX --wrapper-artifact ABS.to --wrapper-sha256 HEX flags. These artifacts must match the finalized closing policy and, when requiring claims, the qualifying funding conversion.\nBoth proof artifacts use canonical native Norito. Obtain the opening and closing checkpoints independently. Never derive trust inputs from the unverified proof.".into()
+                "validation_fee_rewards_evidence_verify --proof ABS.nrt --proof-sha256 HEX [--proof ABS.nrt --proof-sha256 HEX ...] --trust-anchor ABS.nrt --trust-anchor-sha256 HEX --network-id GENESIS_HASH\nRepeat --proof and --proof-sha256 in ascending order for a period that needs more than one window. Each window must open on the exact block and certified state that the previous one closed with. The trust anchor pins the first opening and the last closing. The checks apply to the joined chain. A check on one kind of record is reported only when a block after the opening holds such a record. The complete record projection is returned only for one window.\nOptional --require-staking-fees independently requires a successful signed bond and direct payments in the same transaction with a capped authority-paid XOR burn and a positive validation fee in the active policy's distinct asset. The price may already be active at opening.\nOptional --require-staking-claims requires one new conversion with paid claims by a validator and two distinct nominators of that validator.\nOptional --require-staking-replay also requires those direct signed claims and a later rejected resubmission of one still-valid paid plan. It implies --require-staking-claims.\nOptional --require-staking-funding implies --require-staking-replay and requires actual authority-paid XOR burns on the qualifying claims and retry. Include pricing enactment after opening, the notice interval, fee collection for the earning month and its funded conversion.\nOptional release binding requires all four --pool-artifact ABS.to --pool-sha256 HEX --wrapper-artifact ABS.to --wrapper-sha256 HEX flags. These artifacts must match the finalized closing policy and, when requiring claims, the qualifying funding conversion.\nBoth proof artifacts use canonical native Norito. Obtain the opening and closing checkpoints independently. Never derive trust inputs from the unverified proof.".into()
             );
         }
         let flag = match key.as_str() {
@@ -335,9 +313,15 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
             }
             continue;
         }
+        if let Some(windows) = match key.as_str() {
+            "--proof" => Some(&mut proofs),
+            "--proof-sha256" => Some(&mut proof_pins),
+            _ => None,
+        } {
+            windows.push(arguments.next().ok_or("missing argument value")?);
+            continue;
+        }
         if ![
-            "--proof",
-            "--proof-sha256",
             "--trust-anchor",
             "--trust-anchor-sha256",
             "--network-id",
@@ -360,9 +344,15 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
             .map(String::as_str)
             .ok_or_else(|| format!("missing {name}"))
     };
-    let proof_pin = value("--proof-sha256")?;
+    for (name, windows) in [("--proof-sha256", &proof_pins), ("--proof", &proofs)] {
+        if windows.is_empty() {
+            return Err(format!("missing {name}"));
+        }
+    }
+    if proofs.len() != proof_pins.len() {
+        return Err("every --proof window needs its own --proof-sha256".into());
+    }
     let anchor_pin = value("--trust-anchor-sha256")?;
-    let proof_bytes = read_pinned(value("--proof")?, proof_pin, MAX_PROOF_BYTES)?;
     let anchor_bytes = read_pinned(value("--trust-anchor")?, anchor_pin, MAX_ANCHOR_BYTES)?;
     let anchor: FeeEvidenceTrustAnchorV1 = norito::decode_canonical(&anchor_bytes)
         .map_err(|e| format!("noncanonical independent trust anchor: {e}"))?;
@@ -370,9 +360,6 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     if value("--network-id")? != network {
         return Err("independent checkpoint network differs from expected network".into());
     }
-    let proof: FeeEvidenceWindowProofV1 = norito::decode_canonical(&proof_bytes)
-        .map_err(|e| format!("noncanonical native fee proof: {e}"))?;
-    proof.verify(&anchor)?;
     let contract_options = [
         "--pool-artifact",
         "--pool-sha256",
@@ -382,75 +369,63 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     let verify_contracts = contract_options
         .iter()
         .any(|key| options.contains_key(*key));
-    let mut closing_context_id_hex = String::new();
-    let mut registry_snapshot_hash_hex = String::new();
     staking_replay |= staking_funding;
-    let mut funding = staking_funding.then(funding::Funding::default);
-    let mut signed = if staking_funding {
-        Some(SignedClaims::with_authority_fees())
-    } else {
-        staking_replay.then(SignedClaims::default)
+    staking_claims |= staking_replay;
+    let mut evidence = ChainEvidence {
+        paid_bond: staking_fees.then_some(false),
+        funding: staking_funding.then(funding::Funding::default),
+        signed: if staking_funding {
+            Some(SignedClaims::with_authority_fees())
+        } else {
+            staking_replay.then(SignedClaims::default)
+        },
+        claims: staking_claims.then(StakingClaims::default),
+        ..ChainEvidence::default()
     };
-    let mut paid_bond = false;
-    if verify_contracts || staking_replay || staking_fees {
-        let checkpoint = &anchor.opening_checkpoint;
-        let mut verifier =
-            iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier::from_trusted_checkpoint(
-                checkpoint,
-                &anchor.network_id,
-                checkpoint.chain_id(),
-            )
-            .map_err(|error| error.to_string())?;
-        for (index, block) in proof.blocks.iter().enumerate() {
-            let authenticated_evidence = if index == 0 {
-                verifier.verify_same_decision(checkpoint.tip(), &block.finality)
-            } else {
-                verifier.verify(&block.finality)
-            }
-            .map_err(|error| error.to_string())?;
-            if index > 0 && staking_fees && !paid_bond {
-                paid_bond =
-                    staking_fees::qualifies(block, &authenticated_evidence, &anchor.network_id)?;
-            }
-            if index > 0
-                && let Some(funding) = &mut funding
-            {
-                funding.observe(block, &authenticated_evidence, &anchor)?;
-            }
-            if index > 0
-                && let Some(claims) = &mut signed
-            {
-                claims.observe(
-                    &authenticated_evidence,
-                    &block.evidence.records,
-                    &anchor.network_id,
-                )?;
-            }
-            closing_context_id_hex = hex::encode(authenticated_evidence.context_id().as_ref());
+    // Hold one decoded window at a time. Nothing is concluded before the chain finishes.
+    let mut chain = FeeEvidenceChainVerifierV1::new(&anchor)?;
+    let mut windows = Vec::with_capacity(proofs.len());
+    let mut closing_registry = None;
+    let mut projection = None;
+    for (path, pin) in proofs.iter().zip(&proof_pins) {
+        let proof_bytes = read_pinned(path, pin, MAX_PROOF_BYTES)?;
+        let proof: FeeEvidenceWindowProofV1 = norito::decode_canonical(&proof_bytes)
+            .map_err(|e| format!("noncanonical native fee proof: {e}"))?;
+        drop(proof_bytes);
+        chain.verify_window(&proof, |block, verified| {
+            evidence.observe(block, verified, &anchor)
+        })?;
+        if let Some(claims) = &mut evidence.claims {
+            claims.settle(evidence.signed.as_ref());
+        }
+        let (Some(opening), Some(closing)) = (proof.blocks.first(), proof.blocks.last()) else {
+            return Err("verified window has no blocks".into());
+        };
+        windows.push(VerifiedWindow {
+            proof_sha256: pin.clone(),
+            opening_height: opening.finality.height().to_string(),
+            opening_block_hash: hex::encode(opening.header().hash().as_ref()),
+            closing_height: closing.finality.height().to_string(),
+            closing_block_hash: hex::encode(closing.header().hash().as_ref()),
+        });
+        closing_registry.clone_from(&closing.registry);
+        if proofs.len() == 1 {
+            projection = Some(Projection::new(network.clone(), proof));
         }
     }
+    chain.finish()?;
+    let paid_bond = evidence.paid_bond == Some(true);
     if staking_fees && !paid_bond {
         return Err("missing a successful signed staking bond with an authority-paid XOR burn and a distinct paid validation fee in the same transaction".into());
     }
+    let mut registry_snapshot_hash_hex = String::new();
     let (verified_contract_artifacts, release) = if verify_contracts {
-        let closing = proof
-            .blocks
-            .last()
-            .ok_or("verified window has no closing block")?;
-        registry_snapshot_hash_hex = hex::encode(
-            closing
-                .registry
-                .as_ref()
-                .ok_or("closing conversion registry is absent")?
-                .snapshot_hash()
-                .map_err(|e| e.to_string())?,
-        );
-        let binding = &closing
-            .registry
-            .as_ref()
-            .ok_or("closing conversion registry is absent")?
+        let registry = closing_registry.ok_or("closing conversion registry is absent")?;
+        registry_snapshot_hash_hex =
+            hex::encode(registry.snapshot_hash().map_err(|e| e.to_string())?);
+        let binding = &registry
             .payout_policies
-            .effective_entry_at_height(closing.finality.height())
+            .effective_entry_at_height(anchor.closing_height)
             .ok_or("closing conversion policy is not finalized")?
             .payout_binding;
         let mut artifacts = BTreeMap::new();
@@ -483,51 +458,27 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     } else {
         (None, None)
     };
-    let funded = funding.map(|evidence| evidence.conversions);
-    if funded.as_ref().is_some_and(BTreeSet::is_empty) {
+    if evidence
+        .funding
+        .as_ref()
+        .is_some_and(|funding| funding.conversions.is_empty())
+    {
         return Err("no conversion funded by verified collections after observed pricing enactment and notice".into());
     }
-    let projection = Projection {
-        version: 1,
-        network_id: network.clone(),
-        blocks: proof
-            .blocks
-            .into_iter()
-            .map(|b| BlockProjection {
-                height: b.finality.height().to_string(),
-                block_hash: hex::encode(b.finality.block_header.hash().as_ref()),
-                timestamp_ms: b.header().creation_time().as_millis().to_string(),
-                registry: b.registry,
-                records: b.evidence.records,
-            })
-            .collect(),
-    };
     let mut checks: BTreeMap<String, bool> = [
         "native_canonical_decoding",
         "network_and_checkpoint",
-        "parliament_enactments",
-        "receipt_inclusion",
-        "conversion_inclusion",
-        "original_signed_reference_reports",
-        "historical_validator_membership",
-        "allocation_inclusion",
-        "claim_inclusion",
-        "reserved_funding",
         "complete_accounting_window",
     ]
     .into_iter()
+    .chain(evidence.recorded)
     .map(|name| (name.to_owned(), true))
     .collect();
     if paid_bond {
         checks.insert(STAKING_FEES_CHECK.into(), true);
     }
-    if staking_claims || staking_replay {
-        require_staking_claims(
-            &projection.blocks,
-            release,
-            signed.as_ref(),
-            funded.as_ref(),
-        )?;
+    if let Some(claims) = evidence.claims {
+        claims.require(release, evidence.signed.as_ref(), staking_funding)?;
         checks.insert(STAKING_CLAIMS_CHECK.into(), true);
         if staking_replay {
             checks.insert(STAKING_REPLAY_CHECK.into(), true);
@@ -539,7 +490,7 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     }
     let result = Verified {
         schema: "iroha.validation_fee_rewards.verified.v1".into(),
-        proof_sha256: proof_pin.into(),
+        windows,
         trust_anchor_sha256: anchor_pin.into(),
         network_id: network,
         checks,
@@ -548,9 +499,9 @@ fn run(arguments: impl IntoIterator<Item = String>) -> Result<String, String> {
     let output = if let Some(verified_contract_artifacts) = verified_contract_artifacts {
         norito::json::to_json(&VerifiedWithContracts {
             schema: "iroha.validation_fee_rewards.release_verified.v1".into(),
-            closing_context_id_hex,
+            closing_context_id_hex: evidence.closing_context_id_hex,
             registry_snapshot_hash_hex,
-            proof_sha256: result.proof_sha256,
+            windows: result.windows,
             trust_anchor_sha256: result.trust_anchor_sha256,
             network_id: result.network_id,
             checks: result.checks,
@@ -604,15 +555,25 @@ mod tests {
         proof: &FeeEvidenceWindowProofV1,
         anchor: &FeeEvidenceTrustAnchorV1,
     ) -> Vec<String> {
+        pinned_chain(root, std::slice::from_ref(proof), anchor)
+    }
+
+    /// Write every window to its own file and pin them in the given order.
+    pub(super) fn pinned_chain(
+        root: &Path,
+        windows: &[FeeEvidenceWindowProofV1],
+        anchor: &FeeEvidenceTrustAnchorV1,
+    ) -> Vec<String> {
         let mut args = vec![
             "--network-id".into(),
             hex::encode(anchor.network_id.as_bytes()),
         ];
-        for (name, bytes) in [
-            ("proof", norito::encode_canonical(proof).unwrap()),
-            ("trust-anchor", norito::encode_canonical(anchor).unwrap()),
-        ] {
-            let file = root.join(name);
+        let anchor = ("trust-anchor", norito::encode_canonical(anchor).unwrap());
+        let windows = windows
+            .iter()
+            .map(|window| ("proof", norito::encode_canonical(window).unwrap()));
+        for (index, (name, bytes)) in std::iter::once(anchor).chain(windows).enumerate() {
+            let file = root.join(format!("{name}-{index}"));
             fs::write(&file, &bytes).unwrap();
             args.extend([
                 format!("--{name}"),
@@ -640,6 +601,11 @@ mod tests {
         let verified = verify(proof, anchor, true).unwrap();
         let value: norito::json::Value = norito::json::from_str(&verified).unwrap();
         assert_eq!(value["checks"][STAKING_CLAIMS_CHECK].as_bool(), Some(true));
+        let projected = value["authenticated_projection"]["blocks"]
+            .as_array()
+            .unwrap();
+        assert_eq!(projected.len(), proof.blocks.len());
+        assert_eq!(value["windows"].as_array().unwrap().len(), 1);
         let mut unsigned = pinned_inputs(&root, proof, anchor);
         unsigned.push("--require-staking-replay".into());
         assert!(
@@ -655,6 +621,32 @@ mod tests {
         // recovered claim but omits the actual conversion.
         let (suffix, later) = fixture::advance_opening(proof, anchor);
         let ordinary = verify(&suffix, &later, false).unwrap();
+        // Each report names exactly the kinds of record that its own chain holds.
+        for (output, window) in [(&verified, proof), (&ordinary, &suffix)] {
+            let value: norito::json::Value = norito::json::from_str(output).unwrap();
+            let mut expected = window.blocks[1..]
+                .iter()
+                .flat_map(|block| &block.evidence.records)
+                .flat_map(|record| record_checks(&record.payload).iter().copied())
+                .chain([
+                    "native_canonical_decoding",
+                    "network_and_checkpoint",
+                    "complete_accounting_window",
+                ])
+                .collect::<BTreeSet<_>>();
+            if output == &verified {
+                expected.insert(STAKING_CLAIMS_CHECK);
+            }
+            let checks = value["checks"].as_object().unwrap();
+            assert_eq!(
+                checks.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                expected
+            );
+            assert!(checks.values().all(|check| check.as_bool() == Some(true)));
+        }
+        assert!(verified.contains("\"conversion_inclusion\""));
+        assert!(ordinary.contains("\"claim_inclusion\""));
+        assert!(!ordinary.contains("\"conversion_inclusion\""));
         assert!(!ordinary.contains(STAKING_CLAIMS_CHECK));
         assert!(
             verify(&suffix, &later, true)
@@ -667,6 +659,20 @@ mod tests {
             verify(&tampered, anchor, true).is_err(),
             "repinning bytes cannot replace native finality"
         );
+    }
+
+    /// Follow every block after the opening, in the order the chain verifier observes them.
+    fn require_staking_claims(
+        blocks: &[BlockProjection],
+        release: Option<ConversionCode>,
+        signed: Option<&SignedClaims>,
+        funded: Option<&BTreeSet<u64>>,
+    ) -> Result<(), String> {
+        let mut claims = StakingClaims::default();
+        for block in blocks.iter().skip(1) {
+            claims.observe(block.registry.as_ref(), &block.records, signed, funded)?;
+        }
+        claims.require(release, signed, funded.is_some())
     }
 
     // Isolate the post-verification predicate for independent counterexamples.
@@ -842,6 +848,77 @@ mod tests {
                 "changed share {change}"
             );
         }
+    }
+
+    #[test]
+    fn every_window_needs_its_own_pin_in_chain_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (proof, anchor) = certified_window();
+        let windows = fixture::split(proof, &[1]);
+        let args = pinned_chain(&root, &windows, anchor);
+        run(args.clone()).unwrap();
+        let pins = args
+            .iter()
+            .enumerate()
+            .filter_map(|(index, arg)| (arg == "--proof-sha256").then_some(index))
+            .collect::<Vec<_>>();
+        let mut unpaired = args.clone();
+        unpaired.drain(pins[1]..pins[1] + 2);
+        assert_eq!(
+            run(unpaired).unwrap_err(),
+            "every --proof window needs its own --proof-sha256"
+        );
+        let mut swapped = args.clone();
+        swapped.swap(pins[0] + 1, pins[1] + 1);
+        assert_eq!(run(swapped).unwrap_err(), "input artifact SHA-256 mismatch");
+        let mut twice = args;
+        twice.extend(["--network-id".into(), "00".into()]);
+        assert_eq!(
+            run(twice).unwrap_err(),
+            "unknown or duplicate verifier argument"
+        );
+        let only_pins = ["--proof-sha256".to_owned(), "00".to_owned()];
+        assert_eq!(run(only_pins).unwrap_err(), "missing --proof");
+    }
+
+    #[test]
+    fn settling_between_windows_keeps_the_conclusion_and_the_release_pin() {
+        let window = staking_window();
+        let code = ConversionCode::from(
+            &window[1].registry.as_ref().unwrap().payout_policies.entries[0].payout_binding,
+        );
+        // Settling after every block, as between windows, keeps the same conclusion.
+        for settle_from in 1..=window.len() {
+            let mut claims = StakingClaims::default();
+            for (index, block) in window.iter().enumerate().skip(1) {
+                claims
+                    .observe(block.registry.as_ref(), &block.records, None, None)
+                    .unwrap();
+                if index >= settle_from {
+                    claims.settle(None);
+                }
+            }
+            claims.require(Some(code), None, false).unwrap();
+        }
+        // An unpinned conversion that qualified first must not stand in for the release.
+        let mut other = staking_window();
+        other[1].registry.as_mut().unwrap().payout_policies.entries[0]
+            .payout_binding
+            .code_hash[0] ^= 1;
+        let mut claims = StakingClaims::default();
+        for block in &other[1..] {
+            claims
+                .observe(block.registry.as_ref(), &block.records, None, None)
+                .unwrap();
+            claims.settle(None);
+        }
+        assert!(
+            claims
+                .require(Some(code), None, false)
+                .unwrap_err()
+                .contains("using the pinned pool and wrapper")
+        );
     }
 
     #[test]

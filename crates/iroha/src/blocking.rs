@@ -42,8 +42,8 @@ use crate::{
     client::{
         AccountClient as AsyncAccountClient, Client as AsyncClient, ContractCallDraftIntent,
         FeeQuoteRequest, OperatorClient as AsyncOperatorClient, PreparedTransactionPayload,
-        SorafsPinRegisterArgs, TransactionFinalityFailure, TransactionWaitOptions,
-        TransactionWaitOutcome, validate_validation_fee_draft_response,
+        ProtectedNamespacesDraftV1, SorafsPinRegisterArgs, TransactionFinalityFailure,
+        TransactionWaitOptions, TransactionWaitOutcome, validate_validation_fee_draft_response,
     },
     config::Config,
     http::HttpTransport,
@@ -373,6 +373,23 @@ impl Client {
             .block_on(self.account.post_sorafs_pin_register(params))?
     }
 
+    /// Select the observed active revision of an explicit program for a new draft.
+    ///
+    /// The caller still quotes and signs the exact transaction separately.
+    ///
+    /// # Errors
+    /// Returns lookup, signing capability, inactive program or [`BlockingCallError`] failures.
+    pub fn active_fee_sponsor_intent(
+        &self,
+        program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
+        gas_limit: Option<std::num::NonZeroU64>,
+    ) -> Result<FeePaymentIntent> {
+        self.runtime.block_on(
+            self.account
+                .active_fee_sponsor_intent(program_id, gas_limit),
+        )?
+    }
+
     /// Quote the exact fee intent for one unsigned transaction payload.
     ///
     /// # Errors
@@ -698,6 +715,22 @@ impl OperatorClient {
     pub fn get_proof_retention_status(&self) -> Result<iroha_torii_shared::ProofRetentionStatus> {
         self.runtime
             .block_on(self.inner.get_proof_retention_status())?
+    }
+
+    /// Draft the transaction that replaces the protected contract namespaces.
+    ///
+    /// This never changes chain state; see [`AsyncOperatorClient::draft_protected_namespaces`].
+    ///
+    /// # Errors
+    /// Returns signing, transport, response-validation, or
+    /// [`BlockingCallError`] failures.
+    pub fn draft_protected_namespaces(
+        &self,
+        namespaces: &[String],
+        authority: Option<&AccountId>,
+    ) -> Result<ProtectedNamespacesDraftV1> {
+        self.runtime
+            .block_on(self.inner.draft_protected_namespaces(namespaces, authority))?
     }
 }
 

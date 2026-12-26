@@ -11,8 +11,8 @@ use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
         authorize_payer_inputs,
     },
 };
-use iroha_core_privacy::privacy_engines::ivm_private_note::ivm_private_recipient_public_key_v1;
-use iroha_crypto::{Algorithm, KeyPair, Signature};
+use iroha_core_privacy::privacy_engines::ivm_private_note::ivm_private_hybrid_recipient_public_key_v1;
+use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     block::{
         BlockSignatures,
@@ -38,20 +38,9 @@ pub struct Fixture {
     pub receipt: VerifiedPrivateSettlementReceipt,
 }
 
-fn aggregate(keys: &[KeyPair], bytes: &[u8]) -> Vec<u8> {
-    let signatures = keys[..3]
-        .iter()
-        .map(|key| {
-            Signature::try_new(key.private_key(), bytes)
-                .unwrap()
-                .payload()
-                .to_vec()
-        })
-        .collect::<Vec<_>>();
-    iroha_crypto::bls_normal_aggregate_signatures(
-        &signatures.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-    )
-    .unwrap()
+fn aggregate(keys: &[KeyPair], bytes: &[u8]) -> PrivateSettlementQuorumSignatureV1 {
+    PrivateSettlementQuorumSignatureV1::sign_by_members([&keys[0], &keys[1], &keys[2]], bytes)
+        .unwrap()
 }
 fn phase(
     manifest: &AtomicPrivateSettlementV1,
@@ -78,7 +67,7 @@ fn phase(
     PrivateSettlementPhaseCertificateV1 {
         authority_catalog_index: ordinal,
         signers_bitmap: 0b0111,
-        aggregate_signature: aggregate(keys, &body.signature_preimage().unwrap()),
+        quorum_signature: aggregate(keys, &body.signature_preimage().unwrap()),
         body,
     }
 }
@@ -168,8 +157,9 @@ pub(super) fn original_materials_with_accounts(
         // Every output has its own one-time view key across the whole bundle,
         // including the inactive cover output. Re-sign these exact keys below.
         for (slot, output) in (0_u8..).zip(plaintext.outputs.iter_mut()) {
-            let view_secret = Zeroizing::new([0xA1 + (index * 3 + slot); 32]);
-            output.recipient_view_key = ivm_private_recipient_public_key_v1(&view_secret).unwrap();
+            let view_secret = Zeroizing::new([0xA1 + (index * 3 + slot); 64]);
+            output.recipient_view_key =
+                ivm_private_hybrid_recipient_public_key_v1(&view_secret).unwrap();
         }
         if index == 1 {
             plaintext.sponsor_reimbursement_amount = 0;
@@ -373,7 +363,7 @@ pub(super) fn complete_materials(
             .unwrap()
             .try_into()
             .unwrap();
-        payload.availability.aggregate_signature = aggregate(
+        payload.availability.quorum_signature = aggregate(
             &original.validator_keys,
             &payload.availability.signature_preimage().unwrap(),
         );

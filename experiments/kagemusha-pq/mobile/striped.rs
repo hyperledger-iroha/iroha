@@ -4,9 +4,9 @@
 //! n-point FFT with shift g * omega^r. Bit reversal puts these n rows
 //! together at block reverse(r). Accumulate group roots in that same order
 //! before building the upper tree, so a cap subtree can span many stripes.
-//! When a cap subtree has at least eight leaves and a stripe has at least
-//! four, group each four leaves into a single root. Recover missing siblings
-//! from coefficients and replayable leaf salts after sampling. No witness files.
+//! Retain the public cache's groups of four. Large private commitments use
+//! groups of 64. Recover missing siblings from coefficients and replayable
+//! leaf salts after sampling. No witness files.
 
 use crate::{
     field::{
@@ -30,6 +30,38 @@ use rand::{
     rngs::{ChaCha20Rng, SysRng},
 };
 use std::sync::Arc;
+
+// The whole group must fit in a stripe and in one replayable salt run.
+// Keep at least two group roots per cap entry for the upper Merkle proof.
+const PRIVATE_GROUP: usize = 64;
+
+fn group_size(blinded: bool, degree: usize, span: usize) -> usize {
+    if blinded && degree >= PRIVATE_GROUP && span >= 2 * PRIVATE_GROUP {
+        PRIVATE_GROUP
+    } else if degree >= 4 && span >= 8 {
+        4
+    } else {
+        1
+    }
+}
+
+// Compress in leaf order. The opener visits the same level before each
+// reduction to retain its sibling. No internal node survives commitment.
+#[inline]
+fn private_root<F: RichField, H: Hasher<F>>(
+    mut hashes: [H::Hash; PRIVATE_GROUP],
+    mut visit: impl FnMut(&[H::Hash]),
+) -> H::Hash {
+    let mut len = PRIVATE_GROUP;
+    while len > 1 {
+        visit(&hashes[..len]);
+        len >>= 1;
+        for i in 0..len {
+            hashes[i] = H::two_to_one(hashes[2 * i], hashes[2 * i + 1]);
+        }
+    }
+    hashes[0]
+}
 
 // A private batch at 2^21 leaves would otherwise keep 64 MiB of salts.
 // Only the three private oracles of one proof share a replay source. It is
@@ -192,6 +224,39 @@ fn coset_fft_in_leaf_order<F: RichField>(values: &mut [F], roots: &[F]) {
     }
 }
 
+// Low leaf bits become high exponent bits under bit reversal. The group
+// is therefore a complete coset x * <omega_64> in bit-reversed order.
+// Evaluate p_j(x^64) for p(X) = sum_j X^j p_j(X^64) in one pass, then
+// transform those 64 coefficients with the same shifted FFT as the prover.
+fn private_rows<F: RichField>(polynomials: &[PolynomialCoeffs<F>], x: F, salts: &[F]) -> Vec<F> {
+    let width = polynomials.len() + SALT_SIZE;
+    let mut rows = vec![F::ZERO; PRIVATE_GROUP * width];
+    let roots = coset_twiddles(log2_strict(PRIVATE_GROUP), x);
+    let step = x.exp_u64(PRIVATE_GROUP as u64);
+    for (column, p) in polynomials.iter().enumerate() {
+        let (chunks, tail) = p.coeffs.as_chunks::<PRIVATE_GROUP>();
+        assert!(tail.is_empty());
+        let mut lanes = [F::ZERO; PRIVATE_GROUP];
+        for chunk in chunks.iter().rev() {
+            for (lane, &c) in lanes.iter_mut().zip(chunk) {
+                *lane = c.multiply_accumulate(*lane, step);
+            }
+        }
+        coset_fft_in_leaf_order(&mut lanes, &roots);
+        for (row, value) in rows.chunks_exact_mut(width).zip(lanes) {
+            row[column] = value;
+        }
+    }
+    assert_eq!(salts.len(), PRIVATE_GROUP * SALT_SIZE);
+    for (row, salt) in rows
+        .chunks_exact_mut(width)
+        .zip(salts.chunks_exact(SALT_SIZE))
+    {
+        row[polynomials.len()..].copy_from_slice(salt);
+    }
+    rows
+}
+
 impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
     PolynomialBatch<F, C, D>
 {
@@ -338,10 +403,8 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
             compact_salts: Some(salts),
             merkle_tree: MerkleTree::default(),
         };
-        // Each group fits inside a single stripe. Retain at least two
-        // groups per cap entry or use full paths on the tiny domains.
-        let grouped = degree >= 4 && count / cap_len >= 8;
-        let groups = if grouped { count / 4 } else { count };
+        let group_len = group_size(blinding, degree, count / cap_len);
+        let groups = count / group_len;
         let mut roots = Vec::with_capacity(groups);
         for block in 0..(1usize << rate_bits) {
             let columns = batch.stripe_columns::<false>(reverse_bits(block, rate_bits));
@@ -354,9 +417,9 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
                         source.fill(block * degree + i * stream_rows, stream_rows, salts)
                     })?;
             }
-            // Both columns and salts are in leaf order. Hash each quartet
+            // Both columns and salts are in leaf order. Hash each group
             // directly into its parent without retaining a stripe of hashes.
-            let stripe_groups = if grouped { degree / 4 } else { degree };
+            let stripe_groups = degree / group_len;
             roots.par_extend((0..stripe_groups).into_par_iter().map_init(
                 || Vec::with_capacity(columns.len() + salt_width),
                 |leaf, group| {
@@ -367,10 +430,16 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
                         leaf.extend_from_slice(&stripe_salts[start..start + salt_width]);
                         C::Hasher::hash_leaf(leaf)
                     };
-                    if !grouped {
+                    let row = group * group_len;
+                    if group_len == PRIVATE_GROUP {
+                        return private_root::<F, C::Hasher>(
+                            core::array::from_fn(|i| hash(row + i)),
+                            |_| {},
+                        );
+                    }
+                    if group_len == 1 {
                         return hash(group);
                     }
-                    let row = group * 4;
                     let left = C::Hasher::two_to_one(hash(row), hash(row + 1));
                     let right = C::Hasher::two_to_one(hash(row + 2), hash(row + 3));
                     C::Hasher::two_to_one(left, right)
@@ -427,11 +496,11 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         let count = 1usize << bits;
         assert!(leaf < count);
         let cap_height = log2_strict(tree.cap.len());
-        let grouped = self.degree_log >= 2 && count / tree.cap.len() >= 8;
-        let start = if grouped { leaf & !3 } else { leaf };
+        let group_len = group_size(self.blinding, 1 << self.degree_log, count / tree.cap.len());
+        let start = leaf & !(group_len - 1);
         let x = F::coset_shift()
             * F::primitive_root_of_unity(bits).exp_u64(reverse_bits(start, bits) as u64);
-        // The whole quartet belongs to one stream, even for a tiny stripe.
+        // The whole group belongs to one stream, even for a tiny stripe.
         let width = if self.blinding { SALT_SIZE } else { 0 };
         let stream_rows = (1usize << self.degree_log).min(256);
         let first = start & !(stream_rows - 1);
@@ -446,7 +515,33 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
             let j = i - first;
             &salts[j * width..(j + 1) * width]
         };
-        if !grouped {
+        if group_len == PRIVATE_GROUP {
+            let offset = (start - first) * SALT_SIZE;
+            let rows = private_rows(
+                &self.polynomials,
+                x,
+                &salts[offset..offset + PRIVATE_GROUP * SALT_SIZE],
+            );
+            let stride = self.polynomials.len() + SALT_SIZE;
+            let row = |i: usize| &rows[i * stride..(i + 1) * stride];
+            let mut siblings = Vec::with_capacity(bits - cap_height);
+            let mut slot = leaf - start;
+            private_root::<F, C::Hasher>(
+                core::array::from_fn(|i| C::Hasher::hash_leaf(row(i))),
+                |level| {
+                    siblings.push(level[slot ^ 1]);
+                    slot >>= 1;
+                },
+            );
+            siblings.extend(merkle_tree_prove::<F, C::Hasher>(
+                leaf / PRIVATE_GROUP,
+                count / PRIVATE_GROUP,
+                cap_height,
+                &tree.digests,
+            ));
+            return (row(leaf - start).to_vec(), MerkleProof { siblings });
+        }
+        if group_len == 1 {
             let mut row = Vec::with_capacity(self.polynomials.len() + SALT_SIZE);
             row.extend(
                 self.polynomials

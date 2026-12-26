@@ -88,7 +88,7 @@ Maintaining disciplined artefact capture and staged rollouts ensures the multi-s
 
 ## 6. Telemetry burn-in checklist
 
-1. **Capture the raw log stream.** Mirror the `telemetry::sorafs.fetch.*` span for every fetch during the burn-in window (NDJSON or the plain-text format shown in `fixtures/documentation/soranet_pq_ratchet_fire_drill.log`). Store the rotated files under `artifacts/sorafs_orchestrator/<stamp>/telemetry/` so reviewers can replay them later.
+1. **Capture the raw log stream.** Mirror the `telemetry::sorafs.fetch.*` span for every fetch during the burn-in window (NDJSON). Store the rotated files under `artifacts/sorafs_orchestrator/<stamp>/telemetry/` so reviewers can replay them later.
 2. **Run the validator.** Either point
    `ci/check_sorafs_orchestrator_adoption.sh` at the log bundle with
    `SORAFS_BURN_IN_LOGS="<log0> <log1> ..."` (the helper will invoke

@@ -270,6 +270,13 @@ impl Receiver {
 pub(super) struct Ledger {
     /// Global-scope balances, keyed by account and definition, in units.
     pub(super) balance: MapId,
+    /// Restricted balances, keyed by account, definition and data space, in units.
+    pub(super) partition: MapId,
+    /// Projected definition policy. An unmodelled effect may replace a definition.
+    policy: MapId,
+    /// CoreHost's synchronous definition lookup, including earlier queued registrations.
+    /// Nonpositive denotes absence, one global, and larger values restricted.
+    pub(super) transfer_scope: MapId,
     /// Definition totals, keyed by definition, in units.
     pub(super) supply: MapId,
     /// NFT owners, keyed by NFT.
@@ -284,6 +291,13 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
+    /// Whether committed movements of this definition use data space partitions.
+    pub(super) fn restricted(&self, arena: &mut Arena, definition: &Poly) -> FormulaId {
+        let policy = arena.select(self.policy, vec![definition.clone()]);
+        let global = arena.eq_zero(&policy);
+        arena.not(global)
+    }
+
     /// Record one effect, retaining the entire prefix even for rolled-back views.
     fn append(&mut self, arena: &mut Arena, label: &str, args: &[Poly]) {
         let symbol = arena.function(&format!("queued:{label}/{}", args.len()), SCALAR_SORT);
@@ -329,6 +343,9 @@ impl Ledger {
     fn fresh(arena: &mut Arena, fresh: &mut Fresh, nonnegative: bool) -> Self {
         Self {
             balance: arena.map_var(&fresh.name("ledger.balance"), SCALAR_SORT, nonnegative),
+            partition: arena.map_var(&fresh.name("ledger.partition"), SCALAR_SORT, nonnegative),
+            policy: arena.map_var(&fresh.name("ledger.policy"), SCALAR_SORT, false),
+            transfer_scope: arena.map_var(&fresh.name("ledger.transfer_scope"), SCALAR_SORT, false),
             supply: arena.map_var(&fresh.name("ledger.supply"), SCALAR_SORT, nonnegative),
             nft_owner: arena.map_var(&fresh.name("ledger.nft_owner"), SCALAR_SORT, false),
             dispatchable: true,
@@ -340,6 +357,9 @@ impl Ledger {
     fn ite(arena: &mut Arena, cond: FormulaId, then: &Self, els: &Self) -> Self {
         Self {
             balance: arena.map_ite(cond, then.balance, els.balance),
+            partition: arena.map_ite(cond, then.partition, els.partition),
+            policy: arena.map_ite(cond, then.policy, els.policy),
+            transfer_scope: arena.map_ite(cond, then.transfer_scope, els.transfer_scope),
             supply: arena.map_ite(cond, then.supply, els.supply),
             nft_owner: arena.map_ite(cond, then.nft_owner, els.nft_owner),
             dispatchable: then.dispatchable && els.dispatchable,

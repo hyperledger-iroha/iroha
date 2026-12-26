@@ -232,10 +232,12 @@ fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry(
     let contract = crate::prepare_contract(Arc::<[u8]>::from(compiled)).unwrap();
     let mut raw = ProgramMetadata::default().encode();
     raw.extend_from_slice(&crate::encoding::encode_halt().to_le_bytes());
-    for prepared in [false, true] {
+    for (prepared, raw_code) in [(false, false), (true, false), (false, true)] {
         let load = |vm: &mut IVM| {
             if prepared {
                 vm.load_prepared(&contract)
+            } else if raw_code {
+                vm.load_code(&raw[crate::HEADER_SIZE..])
             } else {
                 vm.load_program(&raw)
             }
@@ -252,6 +254,10 @@ fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry(
         assert_read_capacity_refusal(load(&mut vm), 4, &budget);
         assert_eq!(budget.reserved_bytes(), loaded_without_reads);
         assert_eq!(vm.input_bump_next, 17);
+        assert!(matches!(
+            vm.run(),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
         assert_eq!(
             vm.memory.template_generation(),
             generation,

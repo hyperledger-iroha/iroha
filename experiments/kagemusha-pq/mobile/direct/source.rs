@@ -87,10 +87,10 @@ mod tests {
         Ok(())
     }
 
-    // Check every position in a quartet and straddle streams, stripes and
+    // Check every position in a 64-leaf group and straddle streams, stripes and
     // the final leaf. An independent Horner evaluation fixes the leaf value.
     #[test]
-    fn quartets_recover_exact_masked_rows_and_merkle_paths() -> Result<()> {
+    fn private_groups_recover_exact_masked_rows_and_merkle_paths() -> Result<()> {
         use plonky2::util::reverse_bits;
         {
             let log = LOG_N + 1;
@@ -99,7 +99,7 @@ mod tests {
             let tree =
                 Batch::from_stripes(vec![PolynomialCoeffs::new(coeffs)], DEPTH - log, true, 0);
             let omega = F::primitive_root_of_unity(DEPTH);
-            for i in (0..8).chain([255, 256, (1 << log) - 1, 1 << log, (1 << DEPTH) - 1]) {
+            for i in (0..64).chain([64, 255, 256, (1 << log) - 1, 1 << log, (1 << DEPTH) - 1]) {
                 let x = F::coset_shift() * omega.exp_u64(reverse_bits(i, DEPTH) as u64);
                 let (row, path) = tree.open_row(i);
                 assert_eq!(row[0], tree.polynomials[0].eval(x));

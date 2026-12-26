@@ -23,7 +23,7 @@ pub(super) fn pin(name: &str) -> [u8; 32] {
 pub(super) fn read(path: &Path, cap: usize, expected: [u8; 32]) -> Vec<u8> {
     let before = fs::symlink_metadata(path).unwrap();
     assert!(before.file_type().is_file() && before.len() > 0 && before.len() <= cap as u64);
-    let file = File::open(path).unwrap();
+    let file = fs::File::open(path).unwrap();
     assert_eq!(file.metadata().unwrap().len(), before.len());
     let mut bytes = Vec::new();
     file.take(cap as u64 + 1).read_to_end(&mut bytes).unwrap();
@@ -302,13 +302,7 @@ fn block_capture(block: &VerifiedSumeragiBlock) -> norito::json::Value {
 
 fn capture(setup: &ExecutedKagemushaSetup, input: &Inputs, output: &Path) {
     assert!(!output.exists(), "fresh exclusive capture directory");
-    let mut directory = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        directory.mode(0o700);
-    }
-    directory.create(output).unwrap();
+    let directory = create_export_directory(output);
     let mut originals = Vec::new();
     let mut blocks = Vec::new();
     let mut verifier = native(setup);
@@ -415,11 +409,7 @@ fn capture(setup: &ExecutedKagemushaSetup, input: &Inputs, output: &Path) {
         "capture.json",
         norito::json::to_json(&capture).unwrap().as_bytes(),
     );
-    File::open(output).unwrap().sync_all().unwrap();
-    File::open(output.parent().unwrap())
-        .unwrap()
-        .sync_all()
-        .unwrap();
+    sync_export_directory(directory);
 }
 
 #[test]

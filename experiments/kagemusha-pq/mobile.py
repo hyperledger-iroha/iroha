@@ -17,33 +17,41 @@ PACKAGE = "qp-plonky2-1.6.0"
 SHA256 = "deab078ff1652d1197e95795445eb4a95f418bd36af90a7faa66f950321130d4"
 
 
+GOLDILOCKS = "p3-goldilocks-0.8.0"
+GOLDILOCKS_SHA256 = "325a854e1232dd1ce270245d9c978b71897c286f072d2fa31740956a800e70c5"
+
+
 def registry():
     home = os.environ.get("CARGO_HOME") or "~/.cargo"
     return (Path(home).expanduser() / "registry").resolve()
 
 
-def archive_bytes(archive):
+def archive_bytes(archive, *, package=None, checksum=None):
+    package = PACKAGE if package is None else package
+    checksum = SHA256 if checksum is None else checksum
     if archive is None:
-        candidates = sorted((registry() / "cache").glob(f"*/{PACKAGE}.crate"))
+        candidates = sorted((registry() / "cache").glob(f"*/{package}.crate"))
         if len(candidates) != 1:
-            raise ValueError("Expected one cached crate. Select it explicitly with --archive")
+            hint = " Select it explicitly with --archive" if package == PACKAGE else ""
+            raise ValueError(f"Expected one cached crate for {package}.{hint}")
         archive = candidates[0]
     if not archive.is_file():
         raise ValueError("Expected a local .crate file")
     # Hash the exact buffer that will be unpacked, without reopening the archive.
     data = archive.read_bytes()
-    if hashlib.sha256(data).hexdigest() != SHA256:
-        raise ValueError(f"Wrong SHA-256 for {PACKAGE}")
+    if hashlib.sha256(data).hexdigest() != checksum:
+        raise ValueError(f"Wrong SHA-256 for {package}")
     return data
 
 
-def unpack(data, backend):
+def unpack(data, backend, package=None):
     """The pinned crate contains only ordinary files, all below its package root."""
+    package = PACKAGE if package is None else package
     backend.mkdir(mode=0o700)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         for member in archive:
             parts = member.name.split("/")
-            if (len(parts) < 2 or parts[0] != PACKAGE
+            if (len(parts) < 2 or parts[0] != package
                     or any(p in ("", ".", "..") or p.lower() == ".git"
                            or "\\" in p or ":" in p for p in parts)
                     or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
@@ -138,11 +146,112 @@ def install_opening_study(wallet, backend):
         write_new(target / relative, body.replace(b"use plonky2::", b"use crate::"))
 
 
+def apply_study_patch(target, patch, env):
+    """Apply a regular, local patch inside the new private stage."""
+    subprocess.run(
+        ["git", "apply", "--no-index", "--whitespace=error", "-"],
+        cwd=target, env=env, check=True, input=source(patch),
+    )
+    if any(path.is_symlink() for path in target.rglob("*")):
+        raise ValueError("The study overlay introduced a symbolic link")
+
+
+def install_fold_study(wallet, backend, env):
+    """Check the joint evaluation through the original two FRI denominators."""
+    src = EXPERIMENT / "mobile/fold"
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError("Expected a regular fold overlay directory")
+    apply_study_patch(backend, src / "backend.patch", env)
+    apply_study_patch(wallet, src / "wallet.patch", env)
+    plonk = backend / "src/plonk"
+    write_new(plonk / "paired.rs", source(src / "paired.rs"))
+    write_new(plonk / "tensor/rotated.rs", source(src / "rotated.rs"))
+    write_new(plonk / "tensor/circuit/joint.rs", source(src / "circuit.rs"))
+    write_new(wallet / "src/paired_gate_cases.rs", source(src / "gate_tests.rs"))
+
+
+def install_packed_study(wallet, backend, env):
+    """Add two packed Send arguments and the separate return Receive verifier."""
+    src = EXPERIMENT / "mobile/packed"
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError("Expected a regular packed overlay directory")
+    apply_study_patch(backend, src / "backend.patch", env)
+    apply_study_patch(wallet, src / "wallet.patch", env)
+    dest = wallet / "src/recursive/packed"
+    dest.mkdir(mode=0o700)
+    for name in ("mod", "table", "tree", "fri", "wire", "circuit", "mask_test"):
+        write_new(dest / f"{name}.rs", source(src / f"{name}.rs"))
+    (dest / "circuit").mkdir(mode=0o700)
+    write_new(dest / "circuit/top.rs", source(src / "top.rs"))
+
+
+def install_mask_study(wallet, backend, env):
+    """Add a host-only, post-verification calculation to the rotated fold."""
+    src = EXPERIMENT / "mobile/mask"
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError("Expected a regular mask overlay directory")
+    apply_study_patch(backend, src / "backend.patch", env)
+    apply_study_patch(wallet, src / "wallet.patch", env)
+    write_new(wallet / "src/recursive/coverage.rs", source(src / "coverage.rs"))
+
+
+def install_hiding_study(wallet, backend, env, *, joint=False):
+    """Build one of the isolated WHIR studies on the private tensor stage."""
+    src = EXPERIMENT / "mobile/hiding"
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError("Expected a regular hiding overlay directory")
+    study = EXPERIMENT / "mobile/joint" if joint else src
+    if study.is_symlink() or not study.is_dir():
+        raise ValueError("Expected a regular joint overlay directory")
+    gold = wallet.parent / GOLDILOCKS
+    unpack(archive_bytes(None, package=GOLDILOCKS, checksum=GOLDILOCKS_SHA256), gold, GOLDILOCKS)
+    overlays = [(backend, study / "backend.patch"), (wallet, study / "wallet.patch"),
+                (gold, src / "goldilocks.patch")]
+    for target, patch in overlays:
+        apply_study_patch(target, patch, env)
+    write_new(backend / "src/plonk/hiding.rs", source(study / "hiding.rs"))
+    adapter = wallet / "hiding"
+    adapter.mkdir(mode=0o700)
+    copy_sources(src / "src", adapter / "src")
+    if joint:
+        circuit = backend / "src/plonk/tensor/circuit"
+        write_new(circuit / "joint.rs", source(study / "circuit.rs"))
+        write_new(wallet / "src/recursive/compact/joint.rs", source(study / "joint.rs"))
+        apply_study_patch(adapter, study / "adapter.patch", env)
+    norito = (EXPERIMENT / "../../crates/norito").resolve(strict=True)
+    template = source(src / "Cargo.toml.in").decode()
+    if template.count("@NORITO@") != 1:
+        raise ValueError("Unexpected hiding manifest")
+    write_new(adapter / "Cargo.toml", template.replace("@NORITO@", json.dumps(str(norito))).encode())
+    with (backend / "Cargo.toml").open("a") as out:
+        out.write('\n[dependencies.whir-adapter]\npath = "../wallet/hiding"\n')
+
+
 def stage(output, archive=None, *, opening_study=False, path_study=False,
-          direct_study=False):
-    if sum((path_study, opening_study, direct_study)) > 1:
+          direct_study=False, tensor_study=False, hiding_study=False, joint_study=False,
+          fold_study=False, mask_study=False, packed_study=False, cycle_study=False,
+          padded_study=False, functional_study=False, sealed_study=False, affine_study=False,
+          setup_study=False, rank_two_study=False, line_study=False):
+    if sum((path_study, opening_study, direct_study, tensor_study,
+            hiding_study, joint_study, fold_study, mask_study, packed_study, cycle_study,
+            padded_study, functional_study, sealed_study, affine_study, setup_study,
+            rank_two_study, line_study)) > 1:
         raise ValueError("Select only one isolated study")
     manifest, lock = wallet_cargo()
+    rank_two_study = rank_two_study or line_study
+    setup_study = setup_study or rank_two_study
+    affine_study = affine_study or setup_study
+    sealed_study = sealed_study or affine_study
+    padded_study = padded_study or functional_study or sealed_study
+    cycle_study = cycle_study or padded_study
+    packed_study = packed_study or cycle_study
+    fold_study = fold_study or mask_study or packed_study
+    tensor_study = tensor_study or hiding_study or joint_study or fold_study
+    if hiding_study or joint_study:
+        if manifest.count(b"[workspace]\n") != 1:
+            raise ValueError("Unexpected standalone workspace")
+        manifest = manifest.replace(b"[workspace]\n", b'[workspace]\nmembers = ["hiding"]\n')
+        manifest += f'p3-goldilocks = {{ path = "../{GOLDILOCKS}" }}\n'.encode()
     data = archive_bytes(archive)
     overlay = EXPERIMENT / "mobile"
     patch = overlay / "backend.patch"
@@ -193,17 +302,25 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
             ["git", "apply", "--no-index", "--whitespace=error", str(prover)],
             cwd=wallet, env=env, check=True, stdin=subprocess.DEVNULL,
         )
-        if direct_study:
+        if direct_study or tensor_study:
             # These patches target the already staged compact prover and wallet.
-            for target, name in ((backend, "direct-backend"), (wallet, "direct-wallet")):
-                body = source(overlay / (name + ".patch"))
-                subprocess.run(
-                    ["git", "apply", "--no-index", "--whitespace=error", "-"],
-                    cwd=target, env=env, check=True, input=body,
-                )
-                if any(path.is_symlink() for path in target.rglob("*")):
-                    raise ValueError("The study overlay introduced a symbolic link")
-            copy_sources(overlay / "direct", wallet / "src/recursive/direct")
+            study = "tensor" if tensor_study else "direct"
+            for target, name in ((backend, study + "-backend"), (wallet, study + "-wallet")):
+                apply_study_patch(target, overlay / (name + ".patch"), env)
+            if direct_study:
+                copy_sources(overlay / "direct", wallet / "src/recursive/direct")
+            else:
+                tensor = overlay / "tensor"
+                if tensor.is_symlink() or not tensor.is_dir():
+                    raise ValueError("Expected a regular tensor overlay directory")
+                plonk = backend / "src/plonk"
+                (plonk / "tensor").mkdir()
+                for name in ("mod.rs", "circuit.rs"):
+                    write_new(plonk / "tensor" / name, source(tensor / name))
+                write_new(plonk / "dot.rs", source(tensor / "dot.rs"))
+                (wallet / "src/multiproof/initial").mkdir()
+                write_new(wallet / "src/multiproof/initial/check.rs", source(tensor / "check.rs"))
+                write_new(wallet / "tests/tensor_dot.rs", source(tensor / "dot_test.rs"))
         if any(path.is_symlink() for path in wallet.rglob("*")):
             raise ValueError("The prover overlay introduced a symbolic link")
         write_new(wallet / "tests/stripes.rs", stripes_test)
@@ -214,6 +331,78 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
             write_new(wallet / "tests/paths.rs", source(overlay / "paths_test.rs"))
         write_new(wallet / "Cargo.toml", manifest)
         write_new(wallet / "Cargo.lock", lock)
+        if joint_study or fold_study:
+            apply_study_patch(backend, overlay / "root-pairs.patch", env)
+            (backend / "src/plonk/tensor/circuit").mkdir(mode=0o700)
+        if fold_study:
+            install_fold_study(wallet, backend, env)
+        if packed_study:
+            install_packed_study(wallet, backend, env)
+        if cycle_study:
+            cycle = overlay / "cycle"
+            if cycle.is_symlink() or not cycle.is_dir():
+                raise ValueError("Expected a regular cycle overlay directory")
+            apply_study_patch(wallet, cycle / "wallet.patch", env)
+        if padded_study:
+            padded = overlay / "padded"
+            if padded.is_symlink() or not padded.is_dir():
+                raise ValueError("Expected a regular padded overlay directory")
+            apply_study_patch(backend, padded / "backend.patch", env)
+            apply_study_patch(wallet, padded / "wallet.patch", env)
+            if not affine_study:
+                for name in ("padding.rs", "pad_circuit.rs"):
+                    write_new(wallet / "src/recursive/packed" / name, source(padded / name))
+        if sealed_study:
+            sealed = overlay / "sealed"
+            if sealed.is_symlink() or not sealed.is_dir():
+                raise ValueError("Expected a regular sealed overlay directory")
+            apply_study_patch(wallet, sealed / "wallet.patch", env)
+            write_new(wallet / "src/recursive/packed/pair.rs", source(sealed / "pair.rs"))
+        if affine_study:
+            affine = overlay / "affine"
+            if affine.is_symlink() or not affine.is_dir():
+                raise ValueError("Expected a regular affine overlay directory")
+            apply_study_patch(wallet, affine / "wallet.patch", env)
+            for name in ("linear.rs", "opening.rs"):
+                write_new(wallet / "src/recursive/packed" / name, source(affine / name))
+            (wallet / "src/bin").mkdir()
+            write_new(wallet / "src/bin/control-wallet.rs", source(affine / "control-wallet.rs"))
+        if setup_study:
+            setup = overlay / "setup"
+            if setup.is_symlink() or not setup.is_dir():
+                raise ValueError("Expected a regular setup overlay directory")
+            apply_study_patch(wallet, setup / "wallet.patch", env)
+            folder = wallet / "src/recursive/packed"
+            write_new(folder / "setup.rs", source(setup / "setup.rs"))
+            if rank_two_study:
+                rank = overlay / "rank-two"
+                if rank.is_symlink() or not rank.is_dir():
+                    raise ValueError("Expected a regular rank-two overlay directory")
+                apply_study_patch(wallet, rank / "wallet.patch", env)
+                write_new(folder / "endpoint.rs", source(rank / "endpoint.rs"))
+                if line_study:
+                    line = overlay / "line"
+                    if line.is_symlink() or not line.is_dir():
+                        raise ValueError("Expected a regular line overlay directory")
+                    apply_study_patch(wallet, line / "wallet.patch", env)
+                    write_new(folder / "line.rs", source(line / "line.rs"))
+                    (folder / "line").mkdir()
+                    write_new(folder / "line/anchor.rs", source(line / "anchor.rs"))
+                    write_new(folder / "line/tests.rs", source(line / "tests.rs"))
+            else:
+                write_new(folder / "endpoint.rs", source(setup / "endpoint.rs"))
+                (folder / "endpoint").mkdir()
+                write_new(folder / "endpoint/symbolic.rs", source(setup / "symbolic.rs"))
+        if functional_study:
+            functional = overlay / "functional"
+            if functional.is_symlink() or not functional.is_dir():
+                raise ValueError("Expected a regular functional overlay directory")
+            apply_study_patch(wallet, functional / "wallet.patch", env)
+            write_new(wallet / "src/recursive/packed/terminal.rs", source(functional / "terminal.rs"))
+        if mask_study:
+            install_mask_study(wallet, backend, env)
+        if hiding_study or joint_study:
+            install_hiding_study(wallet, backend, env, joint=joint_study)
         return wallet
     except BaseException:
         # Only this invocation's successfully created directory can reach here.
@@ -232,13 +421,50 @@ def main(argv=None):
                         help="Measure an extra in-memory FRI proof, unsuitable for baseline timings")
     study.add_argument("--direct-study", action="store_true",
                        help="Test a separate in-memory, non-FRI terminal opening on transfers")
+    study.add_argument("--tensor-study", action="store_true",
+                       help="Build a separately pinned two-parent tensor opening experiment")
+    study.add_argument("--hiding-study", action="store_true",
+                       help="Check separate public hiding WHIR records on the first tensor Send")
+    study.add_argument("--joint-study", action="store_true",
+                       help="Bind the WHIR statement in both parents and verify one opening in each Payment")
+    study.add_argument("--fold-study", action="store_true",
+                       help="Check the joint evaluation in both parents using the existing FRI commitments")
+    study.add_argument("--packed-study", action="store_true",
+                       help="Prove a return Receive over two additional four-lane Send proofs")
+    study.add_argument("--cycle-study", action="store_true",
+                       help="Use the packed verifier for both parents of every monetary proof")
+    study.add_argument("--padded-study", action="store_true",
+                       help="Check a masked eight-round reduction in both cyclic parents")
+    study.add_argument("--functional-study", action="store_true",
+                       help="Measure an extra scalar residue opening on the first padded Send")
+    study.add_argument("--sealed-study", action="store_true",
+                       help="Commit privately to both parents' ten checked targets in each child")
+    study.add_argument("--affine-study", action="store_true",
+                       help="Verify transposed PLONK and tensor openings in both parent slots")
+    study.add_argument("--line-study", action="store_true",
+                       help="Check a masked multilinear evaluation privately against all three roots")
+    study.add_argument("--rank-two-study", action="store_true",
+                       help="Verify one masked two-point equation in both parent slots with a FRI control")
+    study.add_argument("--setup-study", action="store_true",
+                       help="Accumulate public column checks in both parents and audit one masked evaluation")
+    study.add_argument("--mask-study", action="store_true",
+                       help="Audit the fixed-challenge wire mask model on verified rotated fold records")
     args = parser.parse_args(argv)
     try:
         wallet = stage(args.new_dir, args.archive, opening_study=args.opening_study,
-                       path_study=args.path_study, direct_study=args.direct_study)
+                       path_study=args.path_study, direct_study=args.direct_study,
+                       tensor_study=args.tensor_study, hiding_study=args.hiding_study,
+                       joint_study=args.joint_study, fold_study=args.fold_study,
+                       mask_study=args.mask_study, packed_study=args.packed_study,
+                       cycle_study=args.cycle_study, padded_study=args.padded_study,
+                       functional_study=args.functional_study, sealed_study=args.sealed_study,
+                       affine_study=args.affine_study, setup_study=args.setup_study,
+                       rank_two_study=args.rank_two_study, line_study=args.line_study)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")
+    if args.hiding_study or args.joint_study:
+        print(f"Verified {GOLDILOCKS} sha256={GOLDILOCKS_SHA256}")
     print(f"Staged wallet at {wallet}")
 
 

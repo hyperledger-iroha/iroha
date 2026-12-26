@@ -14,9 +14,14 @@ use iroha_data_model::{
 };
 
 use super::{
-    FastpqSourceInventoryV1,
+    FastpqSourceInventoryV1, RecorderTranscripts,
     public_seal::{SourceTranscriptSeal, seal_public_transcript_bundles, seal_public_transcripts},
 };
+
+#[cfg(test)]
+thread_local! {
+    static MAP_SEAL_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// One checked drain. Synthetic writes can only edit the ordinary part.
 /// The original bundles move directly from the recorder to the final witness.
@@ -30,8 +35,19 @@ impl<'a> DrainedWitness<'a> {
     pub(in crate::state) fn drain(inventory: &'a FastpqSourceInventoryV1) -> Result<Self, String> {
         // The recorder holds its lock through validation and moves each
         // (key, Vec) in BTreeMap order, preserving even the private paths.
-        let mut ordinary = crate::exec_witness::drain_exec_witness_checked(|transcripts| {
-            inventory.verify_finalized_transcript_map(transcripts)
+        let mut ordinary = crate::exec_witness::drain_exec_witness_checked(|recorded| {
+            // Keep the complete ordered preflight under the recorder lock. Only
+            // the original, unchanged copy already has the exact public hash.
+            if let Some((original, limit)) = &recorded.original
+                && std::ptr::eq(original.as_ref(), inventory)
+                && RecorderTranscripts::unmetered_limit() == Some(*limit)
+            {
+                inventory.preflight_final_transcript_map(recorded)?;
+                if RecorderTranscripts::unmetered_limit() == Some(*limit) {
+                    return Ok(());
+                }
+            }
+            inventory.verify_finalized_transcript_map(recorded)
         })?;
         Ok(Self {
             inventory: Some(inventory),
@@ -87,12 +103,21 @@ impl FastpqSourceInventoryV1 {
         &self,
         transcripts: &BTreeMap<Hash, Vec<TransferTranscript>>,
     ) -> Result<(), String> {
+        self.preflight_final_transcript_map(transcripts)?;
+        #[cfg(test)]
+        MAP_SEAL_PASSES.set(MAP_SEAL_PASSES.get() + 1);
+        self.verify_final_public_seal(seal_public_transcripts(transcripts)?)
+    }
+
+    fn preflight_final_transcript_map(
+        &self,
+        transcripts: &BTreeMap<Hash, Vec<TransferTranscript>>,
+    ) -> Result<(), String> {
         self.preflight_final_transcript_entries(
             transcripts
                 .iter()
                 .map(|(key, bundle)| (key, bundle.as_slice())),
-        )?;
-        self.verify_final_public_seal(seal_public_transcripts(transcripts)?)
+        )
     }
 
     /// Verify retained ordinary witness bundles without sorting or copying their contents.

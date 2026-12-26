@@ -12,7 +12,7 @@ This checklist pins required golden tests/vectors and their locations to keep im
   - Files: `crates/ivm/tests/op_semantics.rs`
 
 - Pointer‑ABI TLVs
-  - TLV structure and big‑endian length; hash field = Iroha Hash (blake2b‑32, LSB set). VM validates version=1, known type_id, bounds within INPUT, and hash.
+  - Check big-endian type and payload length, version 1, type policy and Iroha Hash of the payload. `IVM::validate_tlv` accepts public envelopes in INPUT, allocated HEAP and exact indexed literals. `Memory::validate_tlv` is INPUT-only.
   - Files: `crates/ivm/tests/tlv_examples.rs`, `crates/ivm/tests/pointer_tlv.rs`
   - Docs: `crates/ivm/docs/tlv_examples.md`
 
@@ -21,8 +21,8 @@ This checklist pins required golden tests/vectors and their locations to keep im
   - Docs: `crates/ivm/docs/syscalls.md`
 
 - Gas Schedule
-  - Golden vectors tied to header version; bump requires changelog and regenerated vectors.
-  - Files: `crates/ivm/tests/gas_golden.rs`
+  - Check fixed opcode charges, host work and the independent gas schedule hash against the golden values.
+  - Files: `crates/ivm/tests/gas_golden.rs`, `crates/ivm/tests/gas_schedule_hash.rs`
 
 - Predecoder Vectors
   - Canonical wide streams decode identically across allowed header/metadata variants.

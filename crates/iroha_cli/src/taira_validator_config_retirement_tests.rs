@@ -1,6 +1,46 @@
 //! Focused semantic and public receipt tests for exact validator config retirement.
 use super::*;
 
+const SHIPPED_EGRESS: &str = r"
+[soracloud_runtime.egress]
+allowed_hosts = []
+default_allow = false
+max_bytes_per_minute = 104857600
+rate_per_minute = 600
+";
+
+#[test]
+fn retirement_removes_shipped_egress_with_or_without_halo2() {
+    let keep = "[soracloud_runtime]\nproduction_mode = true\n[soracloud_runtime.inrou]\nenabled = true\n[zk]\nenable_verifiers = true\n";
+    let expected: toml::Table = toml::from_str(keep).unwrap();
+    for extra in ["", "[zk.halo2]\nk = 16\n"] {
+        let input = format!("{keep}{extra}{SHIPPED_EGRESS}");
+        let (output, changed) = project(input.as_bytes()).unwrap();
+        assert!(changed);
+        let actual: toml::Table = toml::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
+        assert_eq!(actual, expected);
+        let (again, changed) = project(&output).unwrap();
+        assert!(!changed);
+        assert_eq!(again.as_slice(), output.as_slice());
+    }
+}
+
+#[test]
+fn retirement_refuses_changed_or_ambiguous_egress_policy() {
+    for input in [
+        SHIPPED_EGRESS.replace("false", "true"),
+        SHIPPED_EGRESS.replace("[]", "['example.org']"),
+        SHIPPED_EGRESS.replace("104857600", "1048576"),
+        SHIPPED_EGRESS.replace("= 600", "= 60"),
+        SHIPPED_EGRESS.replace("rate_per_minute = 600", ""),
+        format!("{SHIPPED_EGRESS}extra = false\n"),
+        "[soracloud_runtime]\negress = false".into(),
+        "soracloud_runtime = 0".into(),
+    ] {
+        assert!(project(input.as_bytes()).is_err());
+    }
+}
+
 #[test]
 fn retirement_preserves_every_other_toml_value() {
     let original = b"private_key = 'untouched'\n[genesis]\nfile = '/private/genesis.signed'\n[sumeragi]\nrecords_dir = '/state/records'\n[zk]\nenable_verifiers = true\n[zk.halo2]\nk = 16\n[zk.stark]\nlimit = 7\n";

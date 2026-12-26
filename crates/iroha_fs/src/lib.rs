@@ -8,6 +8,7 @@
 //! belongs in this crate. Filesystem/media honesty remains an operating-system assumption.
 //! A separate read-only build-input owner retains Cargo's legitimate initial hardlink count;
 //! it supplies no private-file or installed-program authority and refuses later source changes.
+//! Windows snapshot readers likewise retain an initial link count for caller-verified aliases.
 
 use std::{
     ffi::OsStr,
@@ -25,6 +26,10 @@ mod private_durability;
 #[cfg(windows)]
 pub use private_durability::PrivateDurabilityFile;
 mod build_output;
+#[cfg(windows)]
+mod snapshot_input;
+#[cfg(windows)]
+pub use snapshot_input::RetainedSnapshotInput;
 mod snapshot_removal;
 use snapshot_removal::Removal;
 
@@ -1645,6 +1650,35 @@ impl OwnerDirectory {
         });
         self.revalidate()?;
         result
+    }
+
+    /// Bytes that this process can still write to the filesystem holding this directory.
+    /// Other writers can take them at any time.
+    ///
+    /// # Errors
+    /// Returns an error if custody changed or the native query fails.
+    pub fn available_bytes(&self) -> io::Result<u64> {
+        self.inner.available_bytes()
+    }
+
+    /// Remove the staging files that interrupted atomic writes left in this directory.
+    ///
+    /// The caller must exclude every other writer of this directory, normally by holding
+    /// its exclusive operation lock before opening it for new work. Only this crate's exact
+    /// staging names are removed. Returns how many there were.
+    ///
+    /// # Errors
+    /// Refuses unsafe custody or a staging name that is not a single-link regular file, and
+    /// returns native removal and durability errors. Earlier removals stay in effect.
+    pub fn reclaim_atomic_staging(&self) -> io::Result<usize> {
+        let mut removed = 0;
+        self.visit_entries(|name| {
+            if is_atomic_staging_name(name) && self.remove_regular(name)?.is_some() {
+                removed += 1;
+            }
+            Ok(())
+        })?;
+        Ok(removed)
     }
 
     /// Read this directory's retained kernel identity.

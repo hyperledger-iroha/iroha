@@ -10,7 +10,7 @@ use crate::privacy_engines::{
         },
         verify_atomic_private_settlement_v1,
     },
-    ivm_private_note::ivm_private_recipient_public_key_v1,
+    ivm_private_note::ivm_private_hybrid_recipient_public_key_v1,
     proof_managed_accumulator::{
         ProofManagedFrontierPartsV1, append_proof_managed_commitments_v1,
         build_proof_managed_frontier_v1, private_settlement_funding_path_v1,
@@ -155,7 +155,7 @@ fn received_payment_proves_against_the_advanced_frontier_after_reopen() {
                 network,
                 pool,
                 output,
-                &[0xa1; 32],
+                &[0xa1; 64],
                 &[0x91; 32],
                 &path,
             )
@@ -197,7 +197,7 @@ fn received_payment_proves_against_the_advanced_frontier_after_reopen() {
                 for (i, output) in plain.outputs.iter_mut().enumerate() {
                     let slot = u8::try_from(i).unwrap();
                     output.recipient_view_key =
-                        ivm_private_recipient_public_key_v1(&[0xc1 + slot; 32]).unwrap();
+                        ivm_private_hybrid_recipient_public_key_v1(&[0xc1 + slot; 64]).unwrap();
                     output.encryption_opening = encryption_opening(0x60 + slot);
                     output.note.spending_authority =
                         derive_note_authority_v1(&[0xd1 + slot; 32]).unwrap();

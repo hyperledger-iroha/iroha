@@ -82,17 +82,16 @@ impl ReleaseCatalog {
                     .copied()
                     .collect(),
             ));
-            successor
-                .invokes
-                .extend(addition.interfaces.values().copied());
-            successor.invokes = sorted(core::mem::take(&mut successor.invokes));
+            declare(
+                &mut successor.invokes,
+                addition.interfaces.values().copied(),
+            );
             for access in [
                 &mut successor.reads,
                 &mut successor.writes,
                 &mut successor.scans,
             ] {
-                access.extend(addition.storage.values().copied());
-                *access = sorted(core::mem::take(access));
+                declare(access, addition.storage.values().copied());
             }
             addition.implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(successor))?;
@@ -259,7 +258,7 @@ mod tests {
             assert_eq!(after.commitment_profile, before.commitment_profile);
             assert_eq!(
                 after.installed_storage,
-                sorted(
+                sorted::<Vec<DefinitionId>>(
                     before
                         .installed_storage
                         .iter()

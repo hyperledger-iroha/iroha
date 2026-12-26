@@ -9,10 +9,10 @@ fn render_incentive_prometheus(
     if summaries.len() > INCENTIVE_MAX_ACTIVE_EPOCHS_V1 {
         return Err(fmt::Error);
     }
-    // Five fixed-format series per epoch fit in 1 KiB even with maximal
+    // Seven fixed-format series per epoch fit in 1.5 KiB even with maximal
     // integer fields, a 64-byte relay ID, and the longest mode label.
-    let max_bytes = 2_048_usize
-        .checked_add(summaries.len().checked_mul(1_024).ok_or(fmt::Error)?)
+    let max_bytes = 3_072_usize
+        .checked_add(summaries.len().checked_mul(1_536).ok_or(fmt::Error)?)
         .ok_or(fmt::Error)?;
     let mut output = IncentiveMetricsWriter::new(max_bytes)?;
     let mode_label = mode.as_label();
@@ -99,6 +99,42 @@ fn render_incentive_prometheus(
             relay = relay_hex,
             epoch = summary.epoch,
             confidence = u64::from(summary.confidence_floor_per_mille)
+        )?;
+    }
+    writeln!(
+        output,
+        "# HELP soranet_relay_incentive_snapshots_unwritten Snapshots of the epoch that no file holds yet."
+    )?;
+    writeln!(
+        output,
+        "# TYPE soranet_relay_incentive_snapshots_unwritten gauge"
+    )?;
+    for summary in summaries {
+        writeln!(
+            output,
+            "soranet_relay_incentive_snapshots_unwritten{{mode=\"{mode}\",relay=\"{relay}\",epoch=\"{epoch}\"}} {unwritten}",
+            mode = mode_label,
+            relay = relay_hex,
+            epoch = summary.epoch,
+            unwritten = summary.unwritten_snapshots
+        )?;
+    }
+    writeln!(
+        output,
+        "# HELP soranet_relay_incentive_snapshot_failures_total Failed attempts to write a snapshot of the epoch."
+    )?;
+    writeln!(
+        output,
+        "# TYPE soranet_relay_incentive_snapshot_failures_total counter"
+    )?;
+    for summary in summaries {
+        writeln!(
+            output,
+            "soranet_relay_incentive_snapshot_failures_total{{mode=\"{mode}\",relay=\"{relay}\",epoch=\"{epoch}\"}} {failures}",
+            mode = mode_label,
+            relay = relay_hex,
+            epoch = summary.epoch,
+            failures = summary.snapshot_failures
         )?;
     }
     Ok(output.output)

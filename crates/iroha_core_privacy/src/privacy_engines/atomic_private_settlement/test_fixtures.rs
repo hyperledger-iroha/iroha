@@ -8,11 +8,11 @@ use crate::privacy_engines::{
     ivm_private_note::{
         PrivateNotePlaintextV1, PrivateNoteRelationProfileV1, derive_note_authority_v1,
         derive_profiled_input_commitment_v1, derive_profiled_output_commitment_v1,
-        encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1,
-        ivm_private_recipient_public_key_v1,
+        encrypt_ivm_private_hybrid_note_with_opening_v1,
+        ivm_private_hybrid_recipient_public_key_v1,
     },
 };
-use iroha_crypto::{Algorithm, Hash, HashOf, HybridKeyPair, KeyPair, Signature, SignatureOf};
+use iroha_crypto::{Algorithm, Hash, HashOf, HybridKeyPair, KeyPair, SignatureOf};
 use iroha_data_model::transaction::FeePaymentIntent;
 use iroha_data_model::{
     NetworkId, account::AccountId, asset::AssetDefinitionId, block::BlockHeader, nexus::*,
@@ -77,8 +77,9 @@ pub fn encrypted_outputs() -> Vec<PrivacyEncryptedOutputV1> {
     (0_u8..3)
         .map(|index| {
             let commitment = PrivacyCommitmentV1::new([0x40 + index; 32]);
-            let mut ciphertext = vec![0x80 + index; PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1];
-            ciphertext[..4].copy_from_slice(b"IPNE");
+            let mut ciphertext =
+                vec![0x80 + index; PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+            ciphertext[..4].copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
             PrivacyEncryptedOutputV1 {
                 recipient: PrivacyRecipientIdV1::new([0x50 + index; 32]),
                 ephemeral_public_key: PrivacyEncryptionKeyV1::new([0x60 + index; 32]),
@@ -143,6 +144,10 @@ pub fn encryption_opening(seed: u8) -> PrivateSettlementAuditEncryptionOpeningV1
         ephemeral_secret: core::array::from_fn(|index| {
             seed.wrapping_add(u8::try_from(index).expect("opening index fits u8"))
         }),
+        ml_kem_seed: core::array::from_fn(|index| {
+            seed.wrapping_add(0x80)
+                .wrapping_add(u8::try_from(index).expect("opening index fits u8"))
+        }),
     }
 }
 
@@ -160,7 +165,10 @@ pub fn placeholder_view_key_authorization(
         output_ordinal: 0,
         role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
         authorized_account: AccountId::new(signing.public_key().clone()),
-        recipient_view_key: [1; 32],
+        recipient_view_key: PrivateSettlementRecipientViewKeyV1::new(
+            [1; 32],
+            &[1; PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1],
+        ),
         output_active: true,
         note_spending_authority: [2; 32],
         expiry_height: 1,
@@ -488,9 +496,10 @@ fn sidecar_material(
     .expect("restricted pool governance");
     let input_spending_secrets = [[0x81; 32], [0x82; 32]];
     let output_spending_secrets = [[0x91; 32], [0x92; 32], [0x93; 32]];
-    let output_view_secrets = [0xA1, 0xA2, 0xA3].map(|seed| [seed ^ payment_seed; 32]);
-    let output_view_keys = output_view_secrets
-        .map(|secret| ivm_private_recipient_public_key_v1(&secret).expect("recipient view key"));
+    let output_view_secrets = [0xA1, 0xA2, 0xA3].map(|seed| [seed ^ payment_seed; 64]);
+    let output_view_keys = output_view_secrets.map(|secret| {
+        ivm_private_hybrid_recipient_public_key_v1(&secret).expect("recipient view key")
+    });
     let mut plaintext = PrivateSettlementAuditPlaintextV1 {
         account_batch: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
@@ -519,21 +528,21 @@ fn sidecar_material(
         outputs: vec![
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
-                recipient_view_key: output_view_keys[0],
+                recipient_view_key: output_view_keys[0].clone(),
                 view_key_authorization: placeholder_view_key_authorization(&recipient),
                 encryption_opening: encryption_opening(0xB1),
                 note: active_opening(0x40, 42),
             },
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::PayerChange,
-                recipient_view_key: output_view_keys[1],
+                recipient_view_key: output_view_keys[1].clone(),
                 view_key_authorization: placeholder_view_key_authorization(&payer),
                 encryption_opening: encryption_opening(0xC1),
                 note: dummy_opening(0x41),
             },
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::SponsorReimbursement,
-                recipient_view_key: output_view_keys[2],
+                recipient_view_key: output_view_keys[2].clone(),
                 view_key_authorization: placeholder_view_key_authorization(&sponsor_key),
                 encryption_opening: encryption_opening(0xD1),
                 note: active_opening(0x42, 5),
@@ -647,14 +656,15 @@ fn sidecar_material(
             derive_profiled_output_commitment_v1(&note, index, settlement_relation)
                 .expect("output commitment");
         encrypted_outputs.push(
-            encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1(
+            encrypt_ivm_private_hybrid_note_with_opening_v1(
                 &mut output_rng,
                 statement.pool_id,
                 program_id,
                 &note,
                 output.note.commitment,
-                output.recipient_view_key,
+                &output.recipient_view_key,
                 &output.encryption_opening.ephemeral_secret,
+                &output.encryption_opening.ml_kem_seed,
             )
             .expect("encrypted output"),
         );
@@ -738,7 +748,7 @@ fn sidecar_material(
                 retention_until_height: 120,
             },
             signers_bitmap: 0b0111,
-            aggregate_signature: vec![1; 96],
+            quorum_signature: PrivateSettlementQuorumSignatureV1::BlsNormal([1; 96].into()),
         },
     };
     payload.delta.proof_digest = payload.proof_digest();
@@ -758,22 +768,11 @@ fn sidecar_material(
         .availability
         .signature_preimage()
         .expect("availability preimage");
-    let availability_signatures = validator_keys[..3]
-        .iter()
-        .map(|key| {
-            Signature::try_new(key.private_key(), &availability_preimage)
-                .expect("availability signature")
-                .payload()
-                .to_vec()
-        })
-        .collect::<Vec<_>>();
-    let signature_refs = availability_signatures
-        .iter()
-        .map(Vec::as_slice)
-        .collect::<Vec<_>>();
-    payload.availability.aggregate_signature =
-        iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-            .expect("availability aggregate");
+    payload.availability.quorum_signature = PrivateSettlementQuorumSignatureV1::sign_by_members(
+        [&validator_keys[0], &validator_keys[1], &validator_keys[2]],
+        &availability_preimage,
+    )
+    .expect("availability quorum");
     manifest.legs[local].availability_certificate_digest = payload
         .availability
         .digest()

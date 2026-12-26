@@ -1,9 +1,8 @@
 //! Orthogonal semantics published with MCP tool descriptors.
 //!
-//! These types intentionally keep operation, authority, mutation risk, retry behavior, world
-//! boundary, sensitivity, and signing requirements independent. The existing `ToolEffect` remains
-//! a construction-time compatibility adapter while registry entries migrate to explicit
-//! semantics.
+//! Route-backed tools combine the catalog's `ToolEffect` with the route descriptor.
+//! In-process tools declare their own semantics. Both expose operation, authority,
+//! mutation risk, retry behavior, world boundary, sensitivity and signing requirements.
 
 use iroha_torii_shared::route_catalog::{
     AdmissionPolicy, ApiSurface, AuthenticationPolicy, RouteDescriptor,
@@ -41,7 +40,7 @@ pub(in crate::mcp) enum AuthorityClass {
     Public,
     /// The configured Torii listener credential is required.
     ListenerCredential,
-    /// Anonymous public-dataspace access, optionally expanded by account authentication.
+    /// Anonymous access to a public data space, optionally expanded by account authentication.
     DataspaceVisible,
     /// A canonical ledger-account request signature is required.
     Account,
@@ -93,7 +92,7 @@ impl MutationNature {
     }
 }
 
-/// Classify mutation nature while legacy descriptors migrate to explicit registry entries.
+/// Only a mutation with an explicit audit can be classified as additive.
 pub(in crate::mcp) const fn mutation_nature_for_operation(
     operation: OperationKind,
     audited_additive_only: bool,

@@ -1,6 +1,7 @@
 //! Replay checks of genuine certified copies: a clean copy, a certified result this build does not
 //! reproduce, an absent body, a snapshot start on a whole-store copy and the upgrade checkpoint.
 
+pub(super) use super::super::tests::inventory;
 use super::super::{
     NativeReplaySeed,
     tests::{fixture, keyed_fixture},
@@ -13,6 +14,7 @@ use crate::{
 };
 use iroha_data_model::prelude::*;
 use iroha_test_samples::{ALICE_KEYPAIR, BOB_ID};
+#[cfg(windows)]
 use std::collections::BTreeMap;
 
 pub(super) fn run<T: Send + 'static>(test: impl FnOnce() -> T + Send + 'static) -> T {
@@ -75,32 +77,6 @@ fn replay_copy_preserves_portable_prefix_and_sparse_body_unavailability() {
     });
 }
 
-/// Every file under `root` with its bytes.
-pub(super) fn inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_dir() {
-                visit(root, &entry.path(), files);
-            } else if entry.file_type().unwrap().is_file() {
-                let relative = entry.path().strip_prefix(root).unwrap().to_path_buf();
-                // The root lock is empty in these fixtures. Windows enforces its byte-range
-                // lock on a second reader, even when reading at end of file.
-                #[cfg(windows)]
-                if relative == Path::new(crate::kura::STORE_ROOT_LOCK_FILE_NAME) {
-                    assert_eq!(entry.metadata().unwrap().len(), 0);
-                    files.insert(relative, Vec::new());
-                    continue;
-                }
-                files.insert(relative, std::fs::read(entry.path()).unwrap());
-            }
-        }
-    }
-    let mut files = BTreeMap::new();
-    visit(root, root, &mut files);
-    files
-}
-
 #[cfg(windows)]
 #[test]
 fn inventory_checks_the_locked_root_and_reads_nested_namesakes() {
@@ -120,7 +96,7 @@ fn inventory_checks_the_locked_root_and_reads_nested_namesakes() {
     );
     let destination = tempfile::tempdir().unwrap();
     let mut copied = 0;
-    copy_tree(root, destination.path(), true, &mut copied, &mut |_| {}).unwrap();
+    copy_tree(root, destination.path(), &mut copied, &mut |_| {}).unwrap();
     assert_eq!(copied, 12);
     assert!(!destination.path().join(name).exists());
     let child = destination.path().join("nested");
@@ -129,6 +105,160 @@ fn inventory_checks_the_locked_root_and_reads_nested_namesakes() {
     iroha_fs::FileSnapshot::of(&file, true).unwrap();
     assert_eq!(std::fs::read(child.join(name)).unwrap(), b"nested bytes");
     drop(lock);
+}
+
+#[cfg(windows)]
+#[test]
+fn replay_copy_preserves_empty_locked_files_and_refuses_locked_data() {
+    use iroha_fs::{FileIdentity, OwnerDirectory, PublishMode};
+    use std::ffi::OsStr;
+
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let input = OwnerDirectory::open(source.path()).unwrap();
+    let output = OwnerDirectory::open(destination.path()).unwrap();
+    let name = OsStr::new(".custody.lock");
+    let lock = input.open_lock(name).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(copy_private_file(&input, &output, name).unwrap(), 0);
+    let copy = output.open_existing_lock(name).unwrap();
+    assert_eq!(copy.metadata().unwrap().len(), 0);
+    assert_ne!(
+        FileIdentity::of(&copy).unwrap(),
+        FileIdentity::of(&lock).unwrap()
+    );
+    copy.try_lock().unwrap();
+    output.require_same_lock(name, &copy).unwrap();
+    input.require_same_lock(name, &lock).unwrap();
+    assert!(input.open_existing_lock(name).unwrap().try_lock().is_err());
+
+    let data = OsStr::new("locked.data");
+    input
+        .write_private_atomic(data, b"data", PublishMode::CreateNew)
+        .unwrap();
+    let held = input.open_existing_lock(data).unwrap();
+    held.try_lock().unwrap();
+    let error = copy_private_file(&input, &output, data).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(33));
+    input.require_same_lock(data, &held).unwrap();
+}
+
+#[cfg(windows)]
+fn linked_replay_files(first: &Path, second: &Path, bytes: &[u8]) {
+    for path in [first, second] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    std::fs::write(first, bytes).unwrap();
+    std::fs::hard_link(first, second).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn replay_copy_materializes_private_independent_tiered_and_offloaded_leaves() {
+    use iroha_fs::{FileMetadata, PrivateDirectory};
+
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let previous = Path::new("da_wsv_snapshots/00000000000000000011");
+    let latest = Path::new("tiered_state/00000000000000000012");
+    let leaves = [
+        (PathBuf::from("manifest/0.json"), b"chunk".as_slice()),
+        (
+            PathBuf::from(format!("accounts/7-{}.bin", "ab".repeat(32))),
+            b"cold".as_slice(),
+        ),
+    ];
+    let originals = leaves.map(|(leaf, bytes)| {
+        let first = from.path().join(previous).join(&leaf);
+        linked_replay_files(&first, &from.path().join(latest).join(&leaf), bytes);
+        let original = FileMetadata::symlink_metadata(&first).unwrap();
+        (leaf, bytes, original)
+    });
+    let mut copied = 0;
+    let mut reported = 0;
+    copy_tree(from.path(), to.path(), &mut copied, &mut |n| reported = n).unwrap();
+    let expected = originals
+        .iter()
+        .map(|(_, _, file)| 2 * file.len())
+        .sum::<u64>();
+    assert_eq!(copied, expected);
+    assert_eq!(reported, expected);
+    for (leaf, bytes, original) in originals {
+        let mut copies = Vec::new();
+        for height in [previous, latest] {
+            let path = height.join(&leaf);
+            let source = from.path().join(&path);
+            let retained = FileMetadata::symlink_metadata(&source).unwrap();
+            assert_eq!(retained.identity(), original.identity());
+            assert_eq!(retained.links(), 2);
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+            let target = to.path().join(&path);
+            let private = PrivateDirectory::open(target.parent().unwrap()).unwrap();
+            let name = target.file_name().unwrap();
+            let copy = private.open_retained_private(name).unwrap();
+            assert_eq!(private.read(name, bytes.len()).unwrap().as_slice(), bytes);
+            let id = copy.identity().unwrap();
+            assert_ne!(id, original.identity());
+            assert!(!copies.contains(&id));
+            copies.push(id);
+            copy.revalidate().unwrap();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn replay_copy_refuses_journal_links_wrong_names_and_duplicate_heights() {
+    let first = "tiered_state/00000000000000000001/manifest/0.json";
+    for (a, b) in [
+        ("blocks.data", "blocks.index"),
+        (first, "tiered_state/00000000000000000002/manifest/1.json"),
+        (
+            first,
+            "da_wsv_snapshots/00000000000000000001/manifest/0.json",
+        ),
+        (first, "other/00000000000000000002/manifest/0.json"),
+    ] {
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        linked_replay_files(&from.path().join(a), &from.path().join(b), b"data");
+        let mut copied = 0;
+        let result = copy_tree(from.path(), to.path(), &mut copied, &mut |_| {});
+        assert!(
+            matches!(result, Err(ReplayCheckError::Copy { .. })),
+            "{a} -> {b}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn replay_copy_refuses_external_snapshot_links_before_and_during_copy() {
+    for during_copy in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let from = directory.path().join("store");
+        let to = tempfile::tempdir().unwrap();
+        let first = from.join("tiered_state/00000000000000000001/manifest/0.json");
+        let second = from.join("tiered_state/00000000000000000002/manifest/0.json");
+        let outside = directory.path().join("outside");
+        linked_replay_files(&first, &second, b"chunk");
+        if !during_copy {
+            std::fs::hard_link(&first, &outside).unwrap();
+        }
+        let mut copied = 0;
+        let mut injected = false;
+        let result = copy_tree(&from, to.path(), &mut copied, &mut |_| {
+            if during_copy && !injected {
+                std::fs::hard_link(&first, &outside).unwrap();
+                injected = true;
+            }
+        });
+        assert_eq!(injected, during_copy);
+        assert!(matches!(result, Err(ReplayCheckError::Copy { .. })));
+        for path in [first, second, outside] {
+            assert_eq!(std::fs::read(path).unwrap(), b"chunk");
+        }
+    }
 }
 
 pub(super) fn index(height: u64) -> NonZeroUsize {
@@ -731,7 +861,6 @@ fn authenticated_restart_replays_the_original_suffix_after_reclaiming_merged_lan
         copy_tree(
             &chain.kura().store_root(),
             directory.path(),
-            true,
             &mut copied,
             &mut |_| {},
         )

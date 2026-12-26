@@ -77,7 +77,7 @@ fn publish(files: Files, g: &mut Generation, path: &Path) -> Result<PrivateDirec
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     let dir = PrivateDirectory::open(parent)?;
     let name = path
         .file_name()
@@ -134,7 +134,8 @@ fn binding_matches(
     projected: (u64, [u8; 32], [u8; 32]),
     binding: (u64, [u8; 32], [u8; 32]),
 ) -> bool {
-    binding == projected && binding.0 == g.height && binding.2 == g.result
+    let (height, _, result) = binding;
+    binding == projected && height == g.height && result == g.result
 }
 
 impl Inputs {

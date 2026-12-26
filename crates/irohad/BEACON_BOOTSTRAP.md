@@ -56,7 +56,7 @@ and writes only the lifecycle instruction for ordinary fee-paying admission.
 The certificate's effective height must follow finalization and precede the
 first signed NPoS mandatory pulse.
 
-For a rotation, `provision-rotation-seat` instead pins signed frozen-selection
+For a threshold-beacon rotation, `provision-rotation-seat` pins signed frozen-selection
 [evidence](#export-rotation-evidence), the signed genesis network ID, chain ID, target epoch, transition ID,
 exact target seat and authority generation. The same one-owner DKG process
 emits pending custody. `assemble-rotation-dkg`, `sign-rotation` and
@@ -67,6 +67,12 @@ independently verified provisioning evidence. Only certified boundary finality
 can activate the prepared committee; a missing target seat causes certified
 retention or a safety halt, never an implicit roster change.
 
+The supervisor must supply a disposable copy for each ceremony invocation.
+`--key-fd 198` consumes a single-link, mode-`0600` regular file containing
+one canonical private key followed by one newline. The reader overwrites
+and truncates that file. Never pass the persistent validator key or node
+configuration on a consumed descriptor.
+
 The public-reset Taira controller currently holds four validator configuration
 copies on one administrative host while spawning separate per-seat DKG
 processes. That tests signed all-edge protocol behavior but is not
@@ -76,10 +82,10 @@ transcript alone is not evidence of activation.
 
 A validator generation is the exact ordered voting roster under a
 monotonic generation number. The authenticated voting suite may be BLS
-or ML-DSA-65. Both still use threshold BLS for the election beacon. Generation zero is the signed genesis topology,
-and an activated preparation's frozen committee is the next generation; no
-separate per-validator key provisioning exists beyond the consensus key and
-the threshold-beacon share.
+or ML-DSA-65. This ceremony applies to an installed threshold beacon.
+A signed `PqV1` beacon uses `AdmitPqSeat` and a separate readiness policy.
+Generation zero is the signed genesis topology. The frozen committee of
+an activated preparation becomes the next generation.
 
 ## Export rotation evidence
 
@@ -100,10 +106,23 @@ iroha app staking committee export-selection-evidence \
   --verification-bytes 536870912 --output "$DIR/selection.norito"
 ```
 
-Use this result for `--selection-evidence` in the rotation ceremony. Once
-the pending transcript and credentials are present, obtain a fresh status
-and a matching complete history for the same attempt. Retain the exact
-one-instruction JSON produced by `assemble-rotation`.
+Use this result for `--selection-evidence` in the rotation ceremony. Pass
+`--output "$DIR/install-instruction.json"` and
+`--credentials-output "$DIR/prepare-credentials.json"` to `assemble-rotation`.
+Retain the original one-instruction JSON from `--output` for custody export.
+First submit that lifecycle instruction and verify its certified inclusion.
+Check that the pending on-chain session ID and transcript hash match the
+quorum-certified transcript. Then **one** selected validator owner submits
+the separate `PrepareCredentials` operation for the frozen target. For target
+first height H it must be included by H−3.
+
+```sh
+iroha --config "$OWNER_CONFIG" --fee-payer authority app nexus public-lane \
+  committee-submit --file "$DIR/prepare-credentials.json"
+```
+
+After the pending credentials commit, obtain a fresh status and a matching
+complete history for the same attempt.
 
 ```sh
 iroha app staking committee export-custody-evidence \
@@ -119,6 +138,44 @@ The custody export additionally checks the incumbent quorum, transcript
 and pending progress. Neither command signs, submits or activates a key.
 Each evidence frame must fit 64 MiB, including its status and final journal.
 Use a shorter final page if necessary. Keep every preceding block.
+
+### Prove each target seat
+
+Each seat's supervisor runs [`beacon-prepare-custody`](README.md#pending-beacon-custody)
+with a disposable copy of its own `pending-share.bin` on FD 198. For a
+joining seat, use the selected peer ID and the local provider's handle,
+positive revision and credential budget. Choose a new absolute generation
+directory under an owner-private parent.
+
+```sh
+iroha3d beacon-prepare-custody --evidence "$DIR/custody.norito" \
+  --network-id "$NETWORK_ID" --chain-id "$CHAIN_ID" \
+  --target-epoch "$EPOCH" --transition-id "$ATTEMPT" --local-validator "$PEER_ID" \
+  --handle "$HANDLE" --revision "$REVISION" --output "$GENERATION" \
+  --credential-max-memory-bytes "$CREDENTIAL_BYTES" --finality-allocated-bytes 536870912
+```
+
+Incumbents also supply `--current-catalog` and the retained credential
+on FD 200. The command publishes the private restart
+credential, public catalog, receipt and `admit-seat.json` together. The
+receipt's `admission_hash` binds the exact public operation bytes. Only
+the public operation goes to `committee-submit`.
+
+For a [joined Taira node](../iroha_cli/README.md#join-public-taira), stop
+the candidate and install its own `iroha-global-beacon-partial-signer-v1.norito`
+as `$NODE/secrets/beacon.cred` with mode `0600`. Restart with `candidate.toml`
+and confirm the node is synchronized. Each target validator owner reviews
+the attempt, epoch and zero-based validator index and submits its seat's
+operation for inclusion by H−2.
+
+```sh
+iroha --config "$OWNER_CONFIG" --fee-payer authority app nexus public-lane \
+  committee-submit --file "$GENERATION/admit-seat.json"
+```
+
+Verify each recorded seat in the authenticated transition before the
+boundary at H−1. Confirm the certified decision and the first successor
+block at H before treating the new committee as active.
 
 ### Collect and verify paged rotation history
 

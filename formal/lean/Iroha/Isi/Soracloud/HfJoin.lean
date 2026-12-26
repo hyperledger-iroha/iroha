@@ -92,8 +92,9 @@ theorem conservation {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
 
 /-- The refunds of a join plan sum exactly to the joiner's fee, and the fee never exceeds the base
 fee while the remaining time is within the term. -/
-theorem plan_exact {s : State} {x : Args} {p : Pool} {fee : Nat} {l : List (Member × Nat)}
-    (h : joinPlan s x p = some (fee, l)) (hc : 0 < count s.hf.members x.pool) :
+theorem plan_exact {s : State} {x : Args} {p : Pool} {sp : NumericSpec} {fee : Nat}
+    {l : List (Member × Nat)}
+    (h : joinPlan s x p sp = some (fee, l)) (hc : 0 < count s.hf.members x.pool) :
     (l.map (·.2)).sum = fee ∧ (fee = 0 ∨ l.map (·.1) = ordered s.hf.members x.pool) ∧
       (p.expires - s.env.nowMs ≤ x.term → fee ≤ x.fee) := by
   unfold joinPlan at h
@@ -113,7 +114,7 @@ theorem plan_exact {s : State} {x : Args} {p : Pool} {fee : Nat} {l : List (Memb
       rcases hz with hz | hz
       · omega
       · exact hz.symm
-    · obtain ⟨h1, h2⟩ := refunds_exact hrs
+    · obtain ⟨h1, h2, _⟩ := refunds_exact hrs
       rw [List.map_snd_zip]
       · exact h1
       · exact Nat.le_of_eq h2
@@ -122,7 +123,23 @@ theorem plan_exact {s : State} {x : Args} {p : Pool} {fee : Nat} {l : List (Memb
       rcases hz with hz | hz
       · omega
       · exact Or.inl hz
-    · obtain ⟨_, h2⟩ := refunds_exact hrs
+    · obtain ⟨_, h2, _⟩ := refunds_exact hrs
       exact Or.inr (List.map_fst_zip (Nat.le_of_eq h2.symm))
+
+/-- The settlement asset admits the fee and every refund of a join plan, whatever its precision. -/
+theorem plan_admitted {s : State} {x : Args} {p : Pool} {sp : NumericSpec} {fee : Nat}
+    {l : List (Member × Nat)} (h : joinPlan s x p sp = some (fee, l)) :
+    sp.admits fee = true ∧ ∀ y ∈ l, sp.admits y.2 = true := by
+  unfold joinPlan at h
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq,
+    Prod.mk.injEq] at h
+  obtain ⟨rem, _, fee', hf, rs, hrs, rfl, rfl⟩ := h
+  refine ⟨admits_share (fee := x.fee) ?_, fun y hy => admits_share (fee := x.fee) ?_⟩
+  · rw [(rounded_spec hf).2.1]; exact roundDown_dvd _ _ _
+  · have hy := (List.of_mem_zip (b := y.2) hy).2
+    unfold plannedRefunds at hrs
+    split at hrs
+    · cases hrs; cases hy
+    · exact (refunds_exact hrs).2.2 _ hy
 
 end Iroha.Isi.Soracloud.Hf.Join

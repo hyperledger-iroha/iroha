@@ -18,7 +18,18 @@ fn budget(deadline: Option<u128>) -> activation::Budget {
 
 fn wait_record(directory: &PrivateDirectory, name: &str) {
     let end = Instant::now() + Duration::from_secs(20);
-    while directory.read_optional(name, 1).unwrap().is_none() {
+    loop {
+        match directory.read_optional(name, 1) {
+            Ok(Some(bytes)) => {
+                assert_eq!(bytes.as_slice(), b"1");
+                return;
+            }
+            Ok(None) => {}
+            // The atomic rename is visible just before the publisher closes its write handle.
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(32) => {}
+            Err(error) => panic!("cannot read child handshake {name}: {error}"),
+        }
         assert!(Instant::now() < end, "child handshake did not arrive");
         thread::sleep(Duration::from_millis(2));
     }

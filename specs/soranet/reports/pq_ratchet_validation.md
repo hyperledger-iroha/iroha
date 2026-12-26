@@ -38,7 +38,8 @@ in this release.
   sum(rate(sorafs_orchestrator_pq_ratio_sum{region="$region"}[5m]))
     / sum(rate(sorafs_orchestrator_pq_ratio_count{region="$region"}[5m]))
   ```
-- **Incident log**: `fixtures/documentation/soranet_pq_ratchet_fire_drill.log`
+- **Drill log**: not kept in this repository. Attach it to the signed capture
+  (`specs/soranet/pq_ratchet_runbook.md`, "Telemetry & Artefacts").
 
 ## Automation
 

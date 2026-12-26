@@ -101,9 +101,11 @@ pub fn set_activation(
     Ok(())
 }
 
-/// Apply a proven frozen void: set `destination_frozen` and move a live revision to
-/// `InboundOnly` (§4.14.2, §4.16). Return whether the revision changed, so a replayed frozen
-/// void of an already frozen and drained revision is reported as changing nothing.
+/// Apply a proven frozen void: set `destination_frozen` and move a `Bidirectional` revision to
+/// `InboundOnly` (§4.14.2, §4.16). A `Paused` revision stays paused, because anyone can prove a
+/// frozen void and only Parliament may lift its own pause; the resume then moves the revision
+/// to `InboundOnly`. Return whether the revision changed, so a replayed frozen void is reported
+/// as changing nothing.
 ///
 /// # Errors
 ///
@@ -121,7 +123,7 @@ pub fn apply_frozen_void(
         .get_mut(&revision)
         .ok_or_else(|| refuse(format_args!("revision {revision} does not exist")))?;
     let from = record.activation;
-    let moved = from.is_live();
+    let moved = from == SccpRouteActivationV1::Bidirectional;
     if record.destination_frozen && !moved {
         return Ok(false);
     }
@@ -223,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn a_frozen_void_drains_a_live_revision_only() {
+    fn a_frozen_void_drains_a_bidirectional_revision_and_keeps_a_pause() {
         let state = blank_state();
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
@@ -241,24 +243,38 @@ mod tests {
             Ok(false),
             "a replay changes nothing"
         );
-        set_activation(&mut stx, network, 1, SccpRouteActivationV1::Bidirectional)
-            .expect("activate");
-        set_activation(&mut stx, network, 1, SccpRouteActivationV1::Paused).expect("pause");
-        assert_eq!(apply_frozen_void(&mut stx, network, 1), Ok(true), "frozen");
-        assert_eq!(
-            activation(&stx, network, 1),
-            SccpRouteActivationV1::InboundOnly
-        );
-        assert_eq!(
-            apply_frozen_void(&mut stx, network, 1),
-            Ok(false),
-            "a drained replay changes nothing"
-        );
-        assert!(
-            store::routes::get(&*stx.world, &network)
-                .and_then(|route| route.revisions.get(&1))
-                .expect("revision")
-                .destination_frozen
-        );
+        for paused in [false, true] {
+            let mut route = sample_route(network);
+            let record = route.revisions.get_mut(&1).expect("revision");
+            record.activation = if paused {
+                SccpRouteActivationV1::Paused
+            } else {
+                SccpRouteActivationV1::Bidirectional
+            };
+            record.ever_activated = true;
+            let kept = record.activation;
+            store::routes::insert(&mut stx, network, route).expect("route");
+            assert_eq!(apply_frozen_void(&mut stx, network, 1), Ok(true), "frozen");
+            assert_eq!(
+                activation(&stx, network, 1),
+                if paused {
+                    kept
+                } else {
+                    SccpRouteActivationV1::InboundOnly
+                },
+                "only Parliament lifts its pause"
+            );
+            assert_eq!(
+                apply_frozen_void(&mut stx, network, 1),
+                Ok(false),
+                "a replay changes nothing"
+            );
+            assert!(
+                store::routes::get(&*stx.world, &network)
+                    .and_then(|route| route.revisions.get(&1))
+                    .expect("revision")
+                    .destination_frozen
+            );
+        }
     }
 }

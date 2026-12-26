@@ -812,7 +812,10 @@ name = "n3"
     #[test]
     fn local_definition_facts() {
         let definition = parse(DEV).unwrap();
-        assert_eq!(definition.file, PathBuf::from("/defs/networks/test.toml"));
+        assert_eq!(
+            definition.file,
+            std::path::absolute("/defs/networks/test.toml").unwrap()
+        );
         assert!(definition.is_local());
         assert_eq!(definition.f(), 1);
         assert_eq!(definition.validators().count(), 4);

@@ -22,7 +22,7 @@ use iroha_config::parameters::{
 use iroha_data_model::bridge::SccpNetworkV1;
 
 use super::adnl::{key_id, server_x25519_key};
-use crate::endpoints::start_index;
+use crate::endpoints::{SourceSelection, start_index};
 
 /// Why a liteserver list or entry was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,7 +230,7 @@ impl LiteServerSet {
 
     /// The compiled default public liteservers.
     pub fn compiled_defaults(network: SccpNetworkV1) -> Result<Self, PeerError> {
-        let entries = match network {
+        let entries = match network.source_chain() {
             SccpNetworkV1::TonMainnet => defaults::sccp::endpoints::TON_LITESERVERS,
             SccpNetworkV1::TonTestnet => defaults::sccp::endpoints::TON_TESTNET_LITESERVERS,
             _ => return Err(PeerError::new("expected TON network")),
@@ -247,7 +247,7 @@ impl LiteServerSet {
         network: SccpNetworkV1,
         keeper: &SccpLightClientKeeper,
     ) -> Result<Self, PeerError> {
-        let entries = match network {
+        let entries = match network.source_chain() {
             SccpNetworkV1::TonMainnet => &keeper.endpoints.ton_liteservers,
             SccpNetworkV1::TonTestnet => &keeper.endpoints.ton_testnet_liteservers,
             _ => return Err(PeerError::new("expected TON network")),
@@ -277,7 +277,7 @@ impl LiteServerSet {
 
     /// Index of the liteserver the next query starts at.
     pub fn preferred(&self) -> usize {
-        self.preferred.load(Ordering::Relaxed) % self.servers.len().max(1)
+        self.selection()
     }
 
     /// The same list with queries starting at [`start_index`]`(seed, len)`
@@ -292,11 +292,24 @@ impl LiteServerSet {
     /// Moves the preferred liteserver to the next one, for callers whose
     /// verification rejected the data of the current one.
     pub fn rotate_preferred(&self) {
-        let next = (self.preferred() + 1) % self.servers.len().max(1);
-        self.preferred.store(next, Ordering::Relaxed);
+        self.set_preferred(self.preferred() + 1);
     }
 
     pub(crate) fn set_preferred(&self, index: usize) {
+        self.select(index);
+    }
+}
+
+impl SourceSelection for LiteServerSet {
+    fn selections(&self) -> usize {
+        self.servers.len()
+    }
+
+    fn selection(&self) -> usize {
+        self.preferred.load(Ordering::Relaxed) % self.selections().max(1)
+    }
+
+    fn select(&self, index: usize) {
         self.preferred.store(index, Ordering::Relaxed);
     }
 }

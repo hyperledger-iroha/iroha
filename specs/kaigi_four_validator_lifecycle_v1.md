@@ -1,15 +1,21 @@
 # Final Kaigi four-validator lifecycle gate
 
-The opt-in `network_functional` gate exercises the production Kaigi authorization and
-usage circuits against four real permissioned validators. A run against a local debug
-daemon provides diagnostic evidence only. The gate covers both room policies,
-concurrent joins, SDK group media, eviction, expiry, signed relay leases and
-two cold restarts. It exercises the registry and route policy. Relay traffic
-and delivery of keyed State proofs to a media client require separate tests.
+Two ignored tests run Kaigi on four real validators. A run against a local debug daemon
+provides diagnostic evidence only.
 
-`iroha_core::privacy_release_evidence::kaigi` owns pure fixture construction under the
+| Test | Calls | Covers |
+| --- | --- | --- |
+| [Baseline lifecycle](#state-and-authority-assertions) | Baseline record, from genesis | Production authorization and usage circuits, both room policies, concurrent joins, eviction, expiry, signed relay leases, two cold restarts |
+| [Typed calls](#typed-calls-after-parliaments-vote) | [Typed calls](kaigi_sessions.md) | Activation by Parliament, certified membership, encrypted media, payment, cold restarts, strict replay |
+
+Neither sends media through a relay. `cargo test -p iroha_kaigi_route` runs a call through real
+relay and hub code in one process ([Kaigi over SoraNet](soranet/kaigi_over_soranet.md#tests)).
+
+`iroha_core::privacy_release_evidence::kaigi` builds the fixtures of both tests.
+
+The helper owns pure fixture construction under the
 nonshipping `privacy-release-evidence` feature. It uses the migrated native PIPA-R
-`kaigi_zk` owner and entropy dependencies. The helper returns
+`kaigi_zk` owner and entropy dependencies. It returns
 ordinary configuration references, `RegisterVerifyingKey` instructions and real canonical
 proof carriers. It never reads or mutates `StateTransaction`, installs a key or grants
 permission. Fixed fixture openings are unsuitable for production; proof generation uses
@@ -24,7 +30,7 @@ must remain enforced: a stale daemon failure cannot be repaired by altering gene
 
 ## State and authority assertions
 
-The single ignored network leaf is
+The baseline leaf is
 `kaigi_privacy_network::four_validator_kaigi_private_lifecycle_replay_and_restart`.
 
 - Seed the universal host and two participant identities through ordinary genesis.
@@ -62,13 +68,7 @@ The single ignored network leaf is
   check the complete record against that order, including the matching
   nullifier order and consumption of both grants. The transactions may land
   in different blocks.
-- Build an SDK group from the agreed record and the committed header clock.
-  Deliver one host-signed encrypted frame to both participants. Reject replay.
-  This exercises the SDK in the harness process. The validators never receive
-  the content keys or transport media frames.
 - Evict one authenticated participant with an artifact-free host signature.
-  Require both receivers and the sender to invalidate the old group keys
-  and refuse a new handshake with the evicted account.
   Only that participant's sequence advances. The other commitment and all
   nullifiers survive. After restart, reject a valid sequence-two join until
   the host issues a fresh invitation. Reject the original proof on its spent
@@ -107,6 +107,36 @@ Each validator receives one GiB of ordinary local storage. Fee checks, proof byt
 verification timeout, RS16 admission and exact quorum rules keep their production values.
 Do not set `RUST_MIN_STACK` globally, since daemon children would inherit it.
 
+## Typed calls after Parliament's vote
+
+The leaf is
+`four_validators_enact_typed_calls_and_certify_membership_media_and_payment` in
+[`parliament/kaigi.rs`](../integration_tests/tests/taira_keyed_state_campaign/parliament/kaigi.rs).
+It uses the governed keyed State activation: the network takes its certified steps, installs the
+Parliament family, and a real vote with notice and all four support signatures selects
+`iroha.kaigi.sessions.v1`. Neither the ledger nor a client gets a test switch for it.
+
+Every member uses the SDK against its own validator. Its trust is the signed genesis: it verifies
+each decision up to the validator's tip with the native Sumeragi verifier, takes the State schema that
+the harness computes from the enacted selection, and accepts rows only with a proof against that
+block.
+
+| Step | Required result |
+| --- | --- |
+| Admission | A guest without an invitation, and a guest who admits another, get the exact native refusal. An invitation opens the roster to its reader and adds no member. |
+| Two joins at once through two validators | All four validators prove the same call and the same three seats to the host. Three rooms exchange keys and hear one frame each. |
+| Incomplete, reordered, hidden and changed rows, an earlier block, an earlier schema | Each fails verification of a batch that verified before. The reader takes no earlier block. |
+| An auditor's grants | The header alone is not enough. Header and page give a view without a seat. After a revocation Torii answers 403 and the reader has no view. A restored grant works again. |
+| Eviction while the guest's validator is down | The other two get new keys and go on. The guest, with its old view and all payloads, opens nothing. After the restart its validator refuses the roster. It needs a new invitation to return. |
+| Cold restart of all four validators | The same roster is proven everywhere, and media goes on with a room that existed before. |
+| Payment | A host's usage report and an idle session move no money. The claim of a third account pays the host the price of the acknowledged time once. A forged voucher and an early refund get the exact native refusal. |
+| End, refund and removal in one transaction | Payer and host together hold what the payer had at first. |
+| A private call | Joins, a leave, a return at sequence 2, two usage segments and the end with real proofs. The end was proven before anyone joined and is still valid. |
+| Strict replay | A fresh State replays all blocks and reaches the same certified roots. |
+
+The daemon differs from a release build in the genesis identity that the Taira certificates name, so
+this leaf is no evidence for a signed release.
+
 ## Focused compile and execution inventory
 
 Only the coordinated build owner should execute these commands:
@@ -122,8 +152,15 @@ First run these exact non-network leaves from the captured binaries with `--exac
 - Network harness: `kaigi_privacy_network::kaigi_rejection_control_requires_exact_native_reason`
 - Network harness: `kaigi_privacy_network::kaigi_proof_corruption_preserves_framing_and_public_instances`
 - Network harness: `kaigi_privacy_network::kaigi_standing_requires_exact_admission_and_usage`
+- Core: `privacy_release_evidence::kaigi::tests::typed_call_proofs_bind_the_constant_authorization_root`
+- Campaign harness: `signed_genesis_with_kaigi_keys_fits_the_input_limit` in the module of the typed leaf
 
-The real leaf needs `--ignored --exact --nocapture --test-threads=1` and explicitly
+The typed leaf belongs to the test target `taira_keyed_state_campaign` with the feature
+`privacy-release-evidence`. It builds two daemons for its own genesis with
+`scripts/tests/taira_parliament_campaign_daemons.py`, so it takes hours and needs the variables that
+script names.
+
+Each network leaf needs `--ignored --exact --nocapture --test-threads=1` and explicitly
 `IROHA_TEST_REQUIRE_NETWORK=1`; a skipped network fails the gate. For a local diagnostic,
 use an absolute newly built `TEST_NETWORK_BIN_IROHAD` and `IROHA_TEST_SKIP_BUILD=1`,
 preserving source, binary and invocation hashes. The daemon needs no feature for this:
@@ -135,5 +172,5 @@ bundle consumed by `iroha_test_network`'s release runner.
 Retain the source seal, exact Cargo artifact/features, raw test log, four process logs,
 signed genesis, effective configuration, Kura/state stores, restart observations and
 pre/post binary hashes. Keep raw disposable signing configuration private. Successful
-execution covers this lifecycle only: relay transport, independent audits, physical
+execution covers these lifecycles only: relay transport, independent audits, physical
 hardware and complete product qualification remain separate gates.

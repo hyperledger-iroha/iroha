@@ -19,8 +19,6 @@ use iroha_config::parameters::{
     defaults::{
         soracloud_runtime as soracloud_runtime_defaults,
         taira::{
-            INROU_EGRESS_MAX_BYTES_PER_MINUTE as TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE_V1,
-            INROU_EGRESS_RATE_PER_MINUTE as TAIRA_INROU_EGRESS_RATE_PER_MINUTE_V1,
             NEXUS_KURA_BLOCKS_BPS as TAIRA_NEXUS_KURA_BLOCKS_BPS_V1,
             NEXUS_SORAFS_BPS as TAIRA_NEXUS_SORAFS_BPS_V1,
             NEXUS_STORAGE_BUDGET_BYTES as TAIRA_NEXUS_STORAGE_BUDGET_BYTES_V1,
@@ -38,7 +36,6 @@ use std::{
     fmt,
     fs::{File, OpenOptions},
     io::{Read as _, Seek as _, Write as _},
-    num::{NonZeroU32, NonZeroU64},
     os::{
         fd::{FromRawFd as _, RawFd},
         unix::fs::MetadataExt as _,
@@ -199,18 +196,6 @@ fn validate_taira_launcher_profile_v1(
         return Err(
             "disabled Taira Inrou hosting cannot retain a PortableVM identity or trusted guest artifact"
                 .to_owned(),
-        );
-    }
-    let egress = &runtime.egress;
-    if egress.default_allow
-        || !egress.allowed_hosts.is_empty()
-        || egress.rate_per_minute.map(NonZeroU32::get)
-            != Some(TAIRA_INROU_EGRESS_RATE_PER_MINUTE_V1)
-        || egress.max_bytes_per_minute.map(NonZeroU64::get)
-            != Some(TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE_V1)
-    {
-        return Err(
-            "Taira launcher requires the exact deny-by-default V1 Inrou egress profile".to_owned(),
         );
     }
     Ok(())
@@ -787,7 +772,7 @@ mod tests {
     };
     use std::{
         fs,
-        num::{NonZeroU32, NonZeroUsize},
+        num::{NonZeroU32, NonZeroU64, NonZeroUsize},
         os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     };
 
@@ -817,11 +802,6 @@ mod tests {
             NonZeroU64::new(TAIRA_INROU_MAX_STORAGE_BYTES_V1).expect("nonzero storage budget");
         runtime.inrou.start_grace = Duration::from_millis(TAIRA_INROU_START_GRACE_MS_V1);
         runtime.inrou.stop_grace = Duration::from_millis(TAIRA_INROU_STOP_GRACE_MS_V1);
-        runtime.egress.default_allow = false;
-        runtime.egress.allowed_hosts.clear();
-        runtime.egress.rate_per_minute = NonZeroU32::new(TAIRA_INROU_EGRESS_RATE_PER_MINUTE_V1);
-        runtime.egress.max_bytes_per_minute =
-            NonZeroU64::new(TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE_V1);
         runtime
     }
 
@@ -964,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_profile_rejects_noncanonical_inrou_resources_and_egress() {
+    fn launcher_profile_rejects_noncanonical_inrou_resources() {
         let runtime = canonical_runtime_profile();
         let assert_rejected = |runtime: &SoracloudRuntime| {
             assert!(
@@ -1028,28 +1008,8 @@ mod tests {
         changed.inrou.start_grace = Duration::from_millis(TAIRA_INROU_START_GRACE_MS_V1 + 1);
         assert_rejected(&changed);
 
-        let mut changed = runtime.clone();
-        changed.inrou.stop_grace = Duration::from_millis(TAIRA_INROU_STOP_GRACE_MS_V1 + 1);
-        assert_rejected(&changed);
-
-        let mut changed = runtime.clone();
-        changed.egress.default_allow = true;
-        assert_rejected(&changed);
-
-        let mut changed = runtime.clone();
-        changed
-            .egress
-            .allowed_hosts
-            .push("example.invalid".to_owned());
-        assert_rejected(&changed);
-
-        let mut changed = runtime.clone();
-        changed.egress.rate_per_minute = NonZeroU32::new(TAIRA_INROU_EGRESS_RATE_PER_MINUTE_V1 + 1);
-        assert_rejected(&changed);
-
         let mut changed = runtime;
-        changed.egress.max_bytes_per_minute =
-            NonZeroU64::new(TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE_V1 + 1);
+        changed.inrou.stop_grace = Duration::from_millis(TAIRA_INROU_STOP_GRACE_MS_V1 + 1);
         assert_rejected(&changed);
     }
 

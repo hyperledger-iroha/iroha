@@ -71,7 +71,7 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
         entrypoints.sort_unstable();
         let mut successor = owner.clone();
         successor.code = code.clone();
-        successor.entrypoint = EntrypointV1::Instructions(entrypoints);
+        successor.entrypoint = EntrypointV1::Instructions(entrypoints.into());
         compiled.push((*id, addition, successor));
     }
     for (id, mut addition, successor) in compiled {

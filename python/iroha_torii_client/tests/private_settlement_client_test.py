@@ -199,6 +199,99 @@ def _capsule_request(fixture: dict[str, Any]) -> AtomicPrivateSettlementPrepared
     )
 
 
+def _leb128_hex(value: int) -> str:
+    out = bytearray()
+    while True:
+        low = value & 0x7F
+        value >>= 7
+        out.append(low | 0x80 if value else low)
+        if not value:
+            return out.hex()
+
+
+def _ml_dsa65_responder(*, prefix: str = "ml-dsa:", fill: int = 0x5A) -> str:
+    """Canonical ML-DSA-65 PeerId: multicodec 0xee and the payload length as
+    lowercase LEB128 hex, then the 1952-byte key in uppercase hex."""
+    payload = bytes([fill]) * 1952
+    return f"{prefix}{_leb128_hex(0xEE)}{_leb128_hex(1952)}{payload.hex().upper()}"
+
+
+def _member_signature(suite: str, length: int) -> dict[str, Any]:
+    return {
+        "suite": suite,
+        "signature": {"bytes": base64.b64encode(b"\x01" * length).decode("ascii")},
+    }
+
+
+def _with_responder(valid: dict[str, Any], responder: Any, signature: Any) -> dict[str, Any]:
+    candidate = copy.deepcopy(valid)
+    candidate["responder_attestation"]["body"]["responder"] = responder
+    candidate["responder_attestation"]["signature"] = signature
+    return candidate
+
+
+def _malformed_member_signature_candidates(valid: dict[str, Any]) -> list[dict[str, Any]]:
+    """Suite-tagged signatures the syntax preflight refuses before native verification."""
+    bls_responder = valid["responder_attestation"]["body"]["responder"]
+    bls_bytes = valid["responder_attestation"]["signature"]["signature"]["bytes"]
+    ml_dsa = _member_signature("ml_dsa65", 3309)
+    ml_dsa_bytes = ml_dsa["signature"]["bytes"]
+    candidates = [
+        _with_responder(valid, bls_responder, signature)
+        for signature in (
+            # The bare base64 string used before suite tags.
+            bls_bytes,
+            "AQ==",
+            None,
+            [],
+            {"suite": "ml_dsa87", "signature": {"bytes": bls_bytes}},
+            {"suite": "BLS_NORMAL", "signature": {"bytes": bls_bytes}},
+            {"suite": 1, "signature": {"bytes": bls_bytes}},
+            {"suite": "bls_normal", "signature": {"bytes": bls_bytes}, "extra": 1},
+            {"suite": "bls_normal"},
+            {"signature": {"bytes": bls_bytes}},
+            {"suite": "bls_normal", "signature": {"bytes": bls_bytes, "extra": 1}},
+            {"suite": "bls_normal", "signature": {}},
+            {"suite": "bls_normal", "signature": bls_bytes},
+            _member_signature("bls_normal", 95),
+            _member_signature("bls_normal", 97),
+            _member_signature("bls_normal", 3309),
+            # Non-canonical alphabets and spellings of 96 bytes.
+            {"suite": "bls_normal", "signature": {"bytes": bls_bytes[:-1] + "-"}},
+            {"suite": "bls_normal", "signature": {"bytes": bls_bytes[:-1] + "_"}},
+            {"suite": "bls_normal", "signature": {"bytes": " " + bls_bytes[1:]}},
+            {"suite": "bls_normal", "signature": {"bytes": bls_bytes[:-4] + "AQE="}},
+        )
+    ]
+    candidates.extend(
+        _with_responder(valid, _ml_dsa65_responder(), signature)
+        for signature in (
+            _member_signature("ml_dsa65", 3308),
+            _member_signature("ml_dsa65", 3310),
+            _member_signature("ml_dsa65", 96),
+            {"suite": "ml_dsa65", "signature": {"bytes": ml_dsa_bytes[:-1] + "_"}},
+            {"suite": "ml_dsa65", "signature": {"bytes": ml_dsa_bytes[:-4] + "AQE="}},
+        )
+    )
+    # The responder key must be in the signature's suite.
+    candidates.append(_with_responder(valid, bls_responder, ml_dsa))
+    candidates.append(
+        _with_responder(valid, _ml_dsa65_responder(), _member_signature("bls_normal", 96))
+    )
+    candidates.extend(
+        _with_responder(valid, responder, ml_dsa)
+        for responder in (
+            _ml_dsa65_responder(prefix="ml-dsa-87:"),
+            _ml_dsa65_responder(prefix="bls_normal:"),
+            _ml_dsa65_responder(fill=0),
+            _ml_dsa65_responder().lower(),
+            _ml_dsa65_responder()[:-2],
+            " " + _ml_dsa65_responder(),
+        )
+    )
+    return candidates
+
+
 def test_shared_route_fixture_matches_python_operation_catalog() -> None:
     fixture = _fixture()
     rows = fixture["request_routes"] + fixture["retained_read_routes"]
@@ -557,9 +650,7 @@ def test_auditor_capsule_attestation_rejects_substitution_and_type_confusion() -
         candidate["lifecycle"] = {"status": status, "value": None}
         candidates.append(candidate)
 
-    wrong_signature = copy.deepcopy(valid)
-    wrong_signature["responder_attestation"]["signature"] = "AQ=="
-    candidates.append(wrong_signature)
+    candidates.extend(_malformed_member_signature_candidates(valid))
 
     boolean_height = copy.deepcopy(valid)
     boolean_height["authoritative_height"] = 1
@@ -643,9 +734,7 @@ def test_approval_acknowledgement_binds_request_and_rejects_attestation_substitu
         candidate["lifecycle"] = {"status": status, "value": None}
         candidates.append(candidate)
 
-    wrong_signature = copy.deepcopy(valid)
-    wrong_signature["responder_attestation"]["signature"] = "AQ=="
-    candidates.append(wrong_signature)
+    candidates.extend(_malformed_member_signature_candidates(valid))
 
     boolean_height = copy.deepcopy(valid)
     boolean_height["authoritative_height"] = 1
@@ -741,6 +830,42 @@ def test_approval_acknowledgement_binds_request_and_rejects_attestation_substitu
             mismatched_request,
             auditor_signing_context=role,
         )
+
+
+@pytest.mark.parametrize("prefix", ["ml-dsa:", ""], ids=["prefixed", "bare"])
+def test_responder_attestations_admit_ml_dsa65_member_signatures(prefix: str) -> None:
+    fixture = _fixture()
+    signature = _member_signature("ml_dsa65", 3309)
+    assert len(signature["signature"]["bytes"]) == 4412
+    responder = _ml_dsa65_responder(prefix=prefix)
+    capsule = _with_responder(
+        fixture["responses"]["auditor_capsule"], responder, signature
+    )
+    approval = _with_responder(
+        fixture["responses"]["audit_approval"], responder, signature
+    )
+    role = _role_context(capsule["responder_attestation"]["body"]["network_id"])
+
+    verifier = _AcceptingNativeVerifier()
+    received = _restricted_client(
+        _ExactResponse(capsule), verifier=verifier
+    ).private_settlement_auditor_capsule_v1(
+        fixture["identifiers"]["payload_hex"],
+        _capsule_request(fixture),
+        auditor_signing_context=role,
+    )
+    assert json.loads(received.bytes()) == capsule
+    assert len(verifier.capsule_calls) == 1
+
+    received = _restricted_client(
+        _ExactResponse(approval), verifier=verifier
+    ).submit_private_settlement_audit_approval_v1(
+        fixture["identifiers"]["payload_hex"],
+        _approval_request(fixture),
+        auditor_signing_context=role,
+    )
+    assert json.loads(received.bytes()) == approval
+    assert len(verifier.approval_calls) == 1
 
 
 def test_approval_body_names_the_anchor_and_refuses_retired_root_fields() -> None:

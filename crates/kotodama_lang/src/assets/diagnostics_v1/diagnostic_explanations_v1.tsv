@@ -1,4 +1,4 @@
-kotodama-diagnostic-explanations-v1	321
+kotodama-diagnostic-explanations-v1	322
 code	phase	summary	help	bad_example	fixed_example
 E_ACCESS_INCOMPLETE	Semantic	production access metadata could not be derived	For a literal trigger specification, supply an object with a valid `id` or a base64 JSON string containing a canonical Norito Trigger frame. Supported dynamic access uses conservative metadata; an undecodable literal is rejected in production.	-	-
 E_AMBIGUOUS_EXPORT	Resolve	multiple modules define the same declared package export	Keep exactly one module definition for each exported function.	-	-
@@ -55,6 +55,7 @@ E_FORBIDDEN_SOURCE_IDENTIFIER	Parse	source uses an identifier spelling forbidden
 E_FOR_INITIALIZER	Semantic	a bounded for-loop initializer lowered to more than one operation	Use one simple let binding or expression as the for-loop initializer.	-	-
 E_FOR_STEP	Semantic	a bounded for-loop step lowered to more than one operation	Use one simple let binding or expression as the for-loop step.	-	-
 E_FULLWIDTH_ASCII	Lex	a full-width form of an ASCII character appears outside a string or comment	Replace it with the ASCII character; switch the input method to half-width (direct input) for code. The ideographic space U+3000 is accepted between tokens.	始まり（） {\n}	始まり() {\n}
+E_GAS_BOUND	Artifact	the requested IVM execution gas bound could not be established	Check the reported entry and limit. The prepared-call checker requires forward control flow, inline scalar tables and no host or child calls.	-	-
 E_IF_EXPRESSION_ELSE	Semantic	an expression-valued if omits its else branch	Add an else block whose tail has exactly the same type as the then block tail.	-	-
 E_IF_LET_EXPRESSION_ELSE	Semantic	an expression-valued if let omits its else branch	Add an else block, or use if let as a statement when no value is needed.	-	-
 E_IMMUTABLE_ASSIGNMENT	Semantic	an immutable binding was assigned after declaration	Declare a mutable local with `var`, or compute the final immutable value before binding it.	-	-
@@ -202,7 +203,7 @@ E_SECRET_UNKNOWN_CALL	Semantic	secret data was passed through a call whose flow 
 E_SOURCE_NOT_FOUND	Resolve	a declared source dependency is absent	Supply the referenced file inside the explicit source bundle and use its canonical relative path.	-	-
 E_SOURCE_OWNERSHIP	Resolve	one fragment is assigned to multiple source units	Give each fragment a single owning contract or module; use exported module declarations for shared dependencies.	-	-
 E_SOURCE_UNIT_KIND	Resolve	a source dependency has the wrong unit kind	Use a bare declaration fragment for include, a module for import, and a seiyaku as the contract entry file.	-	-
-E_SPEC_IMPURE	Semantic	a specification contains an operation with an effect	Use pure expressions only: no assignments, state writes, ledger instructions, events, calls to effectful functions, `Secret<T>` values, `expect` or postfix `?`. A block inside a specification may bind immutable `let` locals.	-	-
+E_SPEC_IMPURE	Semantic	a specification contains an operation with an effect	Both the condition and the error of a public `requires` must be pure. Avoid assignments, state writes, ledger instructions, events, effectful helpers, external calls, `Secret<T>`, `expect` and postfix `?`. A block inside a specification may bind immutable `let` locals.	-	-
 E_SPEC_POSITION	Semantic	a specification or one of its forms is not available here	A public `requires` must be executable, an `invariant` declaration mentions durable state and constants only, modules declare no invariants, and test code carries no specification. Clauses follow the complete signature.	-	-
 E_SPEC_TYPE	Semantic	a specification expression is ill-typed	Conditions are `bool`; `sum` takes a numeric `StateMap`, `old` one value, ledger forms their declared identifiers, and quantified variables have a value type with equality. Division is not available: state the property by multiplication.	-	-
 E_STATE_HAJIMARI_INCOMPLETE	Semantic	scalar durable state is not initialized on every normal `hajimari`/`始まり` path	Assign every reported scalar state on all branches and before every early return; loop-only and short-circuited writes are not definite.	-	-
@@ -266,7 +267,7 @@ E_UNKNOWN_STRUCT_FIELD	Semantic	a struct literal names an undeclared field	Use o
 E_UNSUPPORTED_LOOP	Parse	a `while`, `loop` or three-clause `for (init; condition; step)` loop is used	Every loop is a `for` loop whose bound the compiler proves: iterate `range(N)` with a compile-time `N` or a bounded collection, and exit early with `break`.	while i < 10 {\n    i += 1;\n}	for i in range(10) {\n}
 E_UNSUPPORTED_OPERATOR	Lex	`&`, `|`, `++` or a closure is used; Kotodama has no such operator	Boolean AND and OR are `&&` and `||`; increment with `+= 1`. Kotodama has no references, bitwise operators or closures; call a named `fn` instead of a closure.	count++;	count += 1;
 E_UPGRADE_BASE_INVALID	Artifact	the prior upgrade artifact failed canonical admission	Use the previously deployed complete .to artifact as the upgrade base.	-	-
-E_UPGRADE_INCOMPATIBLE	Artifact	the replacement does not preserve the deployed durable state schema	Preserve every existing state name and complete type; new scalar state requires kaizen and initialized runtime values.	-	-
+E_UPGRADE_INCOMPATIBLE	Artifact	the replacement cannot stage a compatible upgrade	Use distinct code and preserve every existing state name and complete type. New scalar state requires kaizen and initialized runtime values.	-	-
 E_VERIFY_REFUTED	Semantic	a specification does not hold	The reported assignment satisfies every assumption and violates the stated property. Correct the code or the specification.	-	-
 E_VERIFY_UNKNOWN	Semantic	a specification could not be proved	Strengthen the assumptions with `requires`, `invariant` or a preceding `prove`, or state a simpler property. An unproved specification never reaches an artifact.	-	-
 E_VERIFY_UNSUPPORTED	Semantic	a specified unit uses a construct the verifier does not model	Rewrite the reported construct with operations the verifier models, or move it out of the specified unit; it is never skipped.	-	-
@@ -284,7 +285,7 @@ K1004	Parse	a source package or test graph exceeds a fixed V1 frontend budget	Re
 K2001	Semantic	a declaration duplicates or shadows another symbol	Give every declaration and binding a unique, non-reserved name.	-	-
 K2002	Resolve	a name, type, function, or import could not be resolved	Correct the spelling or add an explicit typed-module import/export.	-	-
 K2003	Semantic	an expression violates the strict type rules	Use the exact declared type and an explicit conversion operation where one exists.	-	-
-K2004	Semantic	authorization or view-effect policy was violated	Give every kotoage (言挙げ) an `authorize(Admin)` clause, and keep every function a `view fn` calls free of state writes, ledger instructions, and host effects.	view fn bump() authorize(anyone) -> int {\n    count += 1;\n    return count;\n}	permission CanBump; kotoage fn bump() authorize(CanBump) -> int {\n    count += 1;\n    return count;\n}
+K2004	Semantic	authorization or effect policy was violated	Declare authorization for every public function. Keep views and their helpers free of state writes, ledger instructions and host side effects. Check direct and transitive effects against any `#[effects(...)]` declaration.	view fn bump() authorize(anyone) -> int {\n    count += 1;\n    return count;\n}	permission CanBump; kotoage fn bump() authorize(CanBump) -> int {\n    count += 1;\n    return count;\n}
 K2005	Semantic	durable-state rules were violated	Initialize scalar state in hajimari and access StateMap values through its typed API.	-	-
 K2006	Semantic	a recursive call graph or recursive value type was found	Refactor the cycle into an iterative, compiler-proven bounded design.	-	-
 K2007	Semantic	a function exceeds a V1 argument or result table bound	Reduce the recursively flattened argument or result representation to at most 8192 words per table.	-	-

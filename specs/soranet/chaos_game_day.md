@@ -22,7 +22,7 @@ cargo xtask soranet-chaos-kit \
 Outputs:
 
 - `plan.json` and `plan.md` — scenario metadata, targets, and detection/success criteria.
-- `chaos_events.ndjson` — shared log for inject/detect/recover events.
+- `chaos_events.ndjson` — shared log for inject/restore/detect/recover events.
 - `scripts/` — per-scenario inject/rollback helpers plus `log_event.sh` for manual event
   logging.
 
@@ -31,11 +31,16 @@ Set `--quarter` to pin the report label (default: derived from `--now`/current t
 ## Run a drill
 
 1. `cd` into the kit directory with SSH access to the target hosts.
-2. Run a scenario script with `APPLY=1` to perform the fault; omit `APPLY` for a dry-run:
+2. Run a scenario script with `APPLY=1` to perform the fault. Without it, the script only
+   shows its commands and records nothing:
    - `APPLY=1 CHAOS_HOLD_SECONDS=120 ./scripts/prefix_withdrawal.sh`
    - `APPLY=1 ./scripts/trustless_verifier_failure.sh`
    - `APPLY=1 CHAOS_HOLD_SECONDS=90 ./scripts/resolver_brownout.sh`
-3. Record detection and recovery timestamps:
+   The script records `inject`, ends the fault after the hold time and records `restore`. It
+   also ends the fault when it is interrupted or loses its terminal. If the host refuses three
+   times, it names the command to run by hand. Only `kill -9` leaves the fault in place.
+3. Record the detection when the alert fires, and the recovery when the service is healthy
+   again. Nothing else records them, and the report leaves a missing one empty:
    - `./scripts/log_event.sh prefix-withdrawal detect "alerts fired"`
    - `./scripts/log_event.sh prefix-withdrawal recover "routes restored"`
 4. Summarise the NDJSON log:
@@ -46,8 +51,8 @@ Set `--quarter` to pin the report label (default: derived from `--now`/current t
      --out chaos_summary.json
    ```
 
-The summary reports detection/recovery deltas per scenario plus maxima across the run; attach
-it to the GameDay evidence bundle.
+The summary reports the time from the last `inject` of each scenario to its detection and
+recovery, and the maxima across the run. Attach it to the GameDay evidence bundle.
 
 ## Scenario expectations
 

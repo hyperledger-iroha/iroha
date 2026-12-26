@@ -59,6 +59,9 @@ def test_native_selection_preserves_old_suites_and_adds_canonical_consumers(nati
         "org.hyperledger.iroha.sdk.core.model.instructions.CanonicalMultisigWireParityTest",
         "org.hyperledger.iroha.sdk.core.model.instructions.KaigiWirePayloadV1Test",
         "org.hyperledger.iroha.sdk.core.model.instructions.KaigiInstructionValidationTest",
+        "org.hyperledger.iroha.sdk.kaigi.KaigiPrivateCallsV1Test",
+        "org.hyperledger.iroha.sdk.kaigi.KaigiPrivateCallsJavaConsumerTest",
+        "org.hyperledger.iroha.sdk.kaigi.KaigiSessionCallsV1Test",
         "org.hyperledger.iroha.sdk.privacy.PrivacyNativeBridgeJavaConsumerTest",
         "org.hyperledger.iroha.sdk.privacy.ConfidentialNoteJavaConsumerTest",
         "org.hyperledger.iroha.sdk.privacy.ZkAssetMerklePathJavaConsumerTest",
@@ -74,7 +77,7 @@ def test_native_selection_preserves_old_suites_and_adds_canonical_consumers(nati
     assert errors == []
 
 
-@pytest.mark.parametrize("index", range(33))
+@pytest.mark.parametrize("index", range(36))
 def test_native_selection_rejects_each_omitted_old_or_new_suite(native_selection_guard, index: int) -> None:
     name = native_selection_guard.JVM_NATIVE_TEST_SELECTIONS[index]
     gate = read("ci/check_privacy_jvm_sdk.sh")
@@ -632,6 +635,47 @@ def test_javascript_post_lock_boundary_refuses_synthetic_unsupported_runtime_bef
         assert observed == [["--version"]]
         assert f"require Node 22; got v{selected_version}" in result.stderr
         assert "native-build sentinel" not in result.stderr
+
+
+def test_javascript_gate_fails_when_one_of_its_test_files_is_missing(tmp_path) -> None:
+    """Node exits 0 when only some of several listed test files exist."""
+    import os
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    assert node is not None, "a real Node executable is required for this negative fixture"
+    gate = read("ci/check_privacy_js_sdk.sh").replace("\\\n", "")
+    calls = [line for line in gate.splitlines() if line.startswith('"${NODE_BIN}" --test ')]
+    listed = [name for call in calls for name in call.split()[2:]]
+    assert {"test/privacyNative.test.js", "test/privacyExact12CapabilityManifest.test.js"} <= set(listed)
+    (tmp_path / "test").mkdir()
+    for name in listed:
+        (tmp_path / name).write_text('require("node:test")("present", () => {});\n')
+
+    def status(call: str) -> int:
+        return subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", call], cwd=tmp_path, env={
+            **os.environ, "NODE_BIN": node, "NODE_OPTIONS": "",
+        }, capture_output=True, timeout=60).returncode
+
+    for call in calls:
+        assert status(call) == 0
+        for name in call.split()[2:]:
+            (tmp_path / name).rename(tmp_path / "renamed.js")
+            assert status(call) != 0, name
+            (tmp_path / "renamed.js").rename(tmp_path / name)
+
+
+def test_every_file_the_javascript_gate_runs_triggers_the_privacy_workflow(native_selection_guard) -> None:
+    gate = read("ci/check_privacy_js_sdk.sh")
+    paths = tuple(sorted({"javascript/iroha_js/" + name for name in
+                          re.findall(r"\b(?:scripts|test)/[\w.-]+\.m?js\b", gate)}))
+    assert "javascript/iroha_js/scripts/run-named-tests.mjs" in paths
+    assert all((ROOT / path).is_file() for path in paths)
+    workflow = native_selection_guard.parse_workflow(read(".github/workflows/pr_privacy_sdk_guard.yml"))
+    errors = []
+    native_selection_guard._check_workflow_trigger_paths(workflow, paths, errors)
+    assert errors == []
 
 
 def test_jvm_native_prerequisites_are_checked_before_selected_runtime(native_selection_guard) -> None:

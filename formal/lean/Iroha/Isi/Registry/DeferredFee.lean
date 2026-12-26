@@ -40,7 +40,7 @@ def assetChecks (t : Tables) (l : Ledger) (p : Pricing) : Guards :=
   let xor := prm.bind (fun (name,bytes) => g.codec.networkXor name bytes)
   let d := p.custody.xor
   [(prm.isSome,.notFound),(xor.isSome,.malformed),(xor == some d,.policy),
-   ((l.spec d).isSome,.notFound),((l.spec d).bind NumericSpec.scale == some 9 && !g.restricted d,.policy)]
+   ((l.spec d).isSome,.notFound),((l.spec d).bind NumericSpec.scale == some 9 && !g.amx.restricted d,.policy)]
 
 def contractChecks (t : Tables) (l : Ledger) (p : Pricing) : Guards :=
   let s := t.contracts

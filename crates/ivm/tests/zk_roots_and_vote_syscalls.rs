@@ -11,10 +11,6 @@ fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
 }
 #[test]
 fn zk_roots_get_roundtrip() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!("Skipping: zk roots get roundtrip gated. Set IROHA_RUN_IGNORED=1 to run.");
-        return;
-    }
     let mut vm = IVM::new(1_000_000);
     let mut host = ivm::host::DefaultHost::new();
     // Build request
@@ -42,14 +38,11 @@ fn zk_roots_get_roundtrip() {
 }
 #[test]
 fn zk_vote_get_tally_roundtrip() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!("Skipping: zk vote tally roundtrip gated. Set IROHA_RUN_IGNORED=1 to run.");
-        return;
-    }
     let mut vm = IVM::new(1_000_000);
     let mut host = ivm::host::DefaultHost::new();
     let req = zk_verify::VoteGetTallyRequest {
-        election_id: "election#domain".to_string(),
+        // A canonical governance selector V1: ASCII unreserved characters only.
+        election_id: "election".to_string(),
     };
     let payload = norito::to_bytes(&req).expect("encode");
     let tlv = make_tlv(PointerType::NoritoBytes as u16, &payload);

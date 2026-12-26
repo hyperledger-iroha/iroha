@@ -866,6 +866,83 @@ async fn the_anonymous_ballot_route_decides_a_body_without_any_caller_credential
     );
 }
 
+/// Both ballot bounds are global: they hold before any body byte is read, whatever the caller
+/// says about itself, and a throttled submission spends no ordinary transaction permit.
+#[cfg(all(feature = "connect", feature = "app_api"))]
+#[tokio::test]
+async fn the_anonymous_ballot_route_throttles_before_it_reads_a_body_or_a_caller() {
+    use tower::ServiceExt as _;
+    let (mut app, _, _, _) = lifecycle_ordinary_fixture(true);
+    let burst = std::num::NonZeroU32::new(3).unwrap();
+    Arc::get_mut(&mut app)
+        .expect("unique app state")
+        .anonymous_ballot_rate_limiter =
+        super::limits::RateLimiter::new_without_refill_for_tests(burst);
+    let submit = route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT;
+    let router = axum::Router::new()
+        .route(
+            submit.path(),
+            axum::routing::post(super::handler_gov_anonymous_ballot_submit),
+        )
+        .with_state(app.clone());
+    let post = |caller: u8, body: Body| {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(submit.path())
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                crate::utils::NORITO_MIME_TYPE,
+            )
+            .header("x-forwarded-for", format!("192.0.2.{caller}"))
+            .header("x-api-token", format!("caller-{caller}"));
+        router.clone().oneshot(request.body(body).unwrap())
+    };
+    let unread = || {
+        Body::from_stream(futures::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+                panic!("a throttled ballot body was read")
+            },
+        ))
+    };
+    let assert_throttled = |response: &Response| {
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+    };
+
+    // Every compute permit is taken: the first token is spent, the body is not read.
+    let permits = app
+        .anonymous_ballot_ingress_inflight
+        .clone()
+        .try_acquire_many_owned(
+            u32::try_from(app.anonymous_ballot_ingress_inflight.available_permits()).unwrap(),
+        )
+        .expect("every ballot permit");
+    assert_throttled(&post(1, unread()).await.unwrap());
+    drop(permits);
+
+    // Two more tokens decide two bodies. The next caller has a different address and token
+    // and is still throttled, because no caller attribute keys the rate.
+    for caller in [2, 3] {
+        let response = post(caller, Body::from(vec![0x5a; 512])).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_throttled(&post(4, unread()).await.unwrap());
+
+    assert_eq!(app.queue.active_len(), 0);
+    assert_eq!(
+        app.anonymous_ballot_ingress_inflight.available_permits(),
+        iroha_config::parameters::actual::AnonymousBallotIngress::default()
+            .max_concurrent_compute_jobs
+            .get()
+    );
+    assert_eq!(
+        app.transaction_ingress_compute_inflight.available_permits(),
+        iroha_config::parameters::actual::TransactionIngress::default()
+            .max_concurrent_compute_jobs
+            .get()
+    );
+}
+
 #[cfg(all(feature = "connect", feature = "app_api"))]
 #[tokio::test]
 async fn anonymous_family_reads_take_one_canonical_key_and_report_absent_records() {

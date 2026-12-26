@@ -72,7 +72,7 @@ def test_javascript_test_event_workflow_requires_actual_triggers(relative, trigg
 @pytest.mark.parametrize("mutation", (
     "remove", "comment_decoy", "duplicate", "conditional", "conditional_job", "filter",
     "ignore_failure", "wrong_directory", "echo", "comment_block", "late", "wrong_node", "extra_command",
-    "omit_events", "omit_files", "omit_input", "omit_loads", "omit_session",
+    "omit_events", "omit_files", "omit_input", "omit_loads", "omit_session", "one_call",
 ))
 def test_javascript_test_event_workflow_requires_unconditional_node24_step(mutation):
     relative = ".github/workflows/sorafs-orchestrator-sdk.yml"
@@ -82,21 +82,23 @@ def test_javascript_test_event_workflow_requires_unconditional_node24_step(mutat
     assert source.count(step) == 1
     replacement = {
         "remove": "", "comment_decoy": "", "duplicate": step * 2,
-        "omit_events": step.replace(" scripts/tests/sorafs_javascript_test_events_test.mjs", ""),
-        "omit_files": step.replace(" scripts/tests/sorafs_javascript_child_files_test.mjs", ""),
-        "omit_input": step.replace(" scripts/tests/sorafs_javascript_child_input_test.mjs", ""),
-        "omit_loads": step.replace(" scripts/tests/sorafs_javascript_child_loads_test.mjs", ""),
-        "omit_session": step.replace(" scripts/tests/sorafs_javascript_child_session_test.mjs", ""),
+        "omit_events": step.replace("          node --test scripts/tests/sorafs_javascript_test_events_test.mjs\n", ""),
+        "omit_files": step.replace("          node --test scripts/tests/sorafs_javascript_child_files_test.mjs\n", ""),
+        "omit_input": step.replace("          node --test scripts/tests/sorafs_javascript_child_input_test.mjs\n", ""),
+        "omit_loads": step.replace("          node --test scripts/tests/sorafs_javascript_child_loads_test.mjs\n", ""),
+        "omit_session": step.replace("          node --test scripts/tests/sorafs_javascript_child_session_test.mjs\n", ""),
+        "one_call": step.replace("\n          node --test ", " ").replace("run: | ", "run: node --test "),
         "conditional": step.replace("        run:", "        if: false\n        run:"),
         "conditional_job": step, "wrong_node": step,
         "filter": step.replace(command, command + " --test-name-pattern nonexistent"),
         "ignore_failure": step.replace(command, command + " || true"),
         "wrong_directory": step.replace("        run:", "        working-directory: elsewhere\n        run:"),
-        "echo": step.replace("run: node", "run: echo node"),
-        "comment_block": step.replace("run: " + command, "run: |\n          # " + command + "\n          true"),
+        "echo": step.replace("node --test", "echo node --test", 1),
+        "comment_block": step.replace(command, command.replace("node --test", "# node --test") + "\n          true"),
         "late": "      - name: Interposed step\n        run: true\n" + step,
         "extra_command": step + step.replace("Verify fixed JavaScript child-custody ownership", "Repeat event command"),
     }[mutation]
+    assert replacement != step or mutation in {"conditional_job", "wrong_node"}
     changed = source.replace(step, replacement, 1)
     if mutation == "comment_decoy":
         changed += "\n# " + command + "\n"
@@ -288,7 +290,8 @@ def test_cosign_installer_release_version_must_remain_pinned(tmp_path, replaceme
         ":core-jvm:test :tools:test",
         ":client-android:testDebugUnitTest",
         ":client-android:testDebugHostNative",
-        ":kagemusha-wallet-android:testDebugUnitTest --console=plain",
+        ":kagemusha-wallet-android:testDebugUnitTest",
+        ":kagemusha-wallet-android:testDebugHostNative --console=plain",
         "python3 -I scripts/check_sorafs_mobile_parity_reports.py",
         '--report-root "$MOBILE_SDK_ANDROID_ARTIFACT_DIR/gradle-build/iroha_kotlin_sdk"',
         '> "$MOBILE_SDK_ANDROID_ARTIFACT_DIR/test-execution.json"',
@@ -1497,6 +1500,11 @@ def test_native_governance_sdk_contract_rejects_unconditional_skip(
             ".github/workflows/sorafs-cli-release.yml",
             '- "specs/release_automation_plan*.md"',
         ),
+        (
+            ".github/workflows/sorafs-cli-release.yml",
+            "        id: version\n        shell: bash\n",
+        ),
+        (".github/workflows/sorafs-fixtures-nightly.yml", "        shell: bash\n"),
         (
             ".github/workflows/sorafs-fixtures-nightly.yml",
             "bash ci/check_sorafs_fixtures.sh",

@@ -87,7 +87,7 @@ pub const TON_AMOUNT_BOUND: u128 = 1 << 96;
 /// Scale of Taira XOR and decimals of every destination token.
 pub const XOR_DECIMALS: u32 = 9;
 /// `asset_id` text of Taira XOR.
-pub const ASSET_ID_XOR: &str = "xor";
+pub const ASSET_ID_XOR: &str = iroha_data_model::sccp::escrow::SCCP_XOR_ASSET_ID_TEXT;
 
 // ---------------------------------------------------------------------------------------------
 // Profiles: tags, domains, identities and routes (§2)
@@ -103,6 +103,8 @@ pub const TAG_BSC: u8 = 0x42;
 pub const TAG_TON: u8 = 0x44;
 /// `ton-testnet` profile tag.
 pub const TAG_TON_TESTNET: u8 = 0x45;
+/// `ton-testnet-kusd` profile tag.
+pub const TAG_TON_TESTNET_KUSD: u8 = 0x46;
 /// SCCP domain of Taira.
 pub const DOMAIN_SORA_TAIRA: u32 = 0;
 /// SCCP domain of Ethereum.
@@ -113,6 +115,8 @@ pub const DOMAIN_BSC: u32 = 2;
 pub const DOMAIN_TON: u32 = 4;
 /// SCCP domain of TON testnet.
 pub const DOMAIN_TON_TESTNET: u32 = 6;
+/// SCCP domain of Taira KUSD on TON testnet.
+pub const DOMAIN_TON_TESTNET_KUSD: u32 = 7;
 /// Ethereum mainnet chain id.
 pub const ETHEREUM_CHAIN_ID: u64 = 1;
 /// BSC mainnet chain id.
@@ -127,6 +131,9 @@ pub const ROUTE_ID_TON: &str = iroha_data_model::sccp::registry::SCCP_ROUTE_ID_T
 /// Route id of the TON testnet route.
 pub const ROUTE_ID_TON_TESTNET: &str =
     iroha_data_model::sccp::registry::SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1;
+/// Route id of the Taira KUSD route on TON testnet.
+pub const ROUTE_ID_TON_TESTNET_KUSD: &str =
+    iroha_data_model::sccp::registry::SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1;
 
 // ---------------------------------------------------------------------------------------------
 // secp256k1 (§0, §3.8)

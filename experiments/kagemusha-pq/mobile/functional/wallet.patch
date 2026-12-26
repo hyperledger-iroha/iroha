@@ -1,0 +1,121 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,6 +23,16 @@
+
+ pub use recursive::{Engine, Verifier};
+
++/// Export the auxiliary opening on the first Send of this isolated run.
++pub fn functional_bytes() -> anyhow::Result<&'static [u8]> {
++    recursive::packed::terminal::export()
++}
++
++/// Compare against the ordinary payment already verified by this process.
++pub fn check_functional(bytes: &[u8]) -> anyhow::Result<()> {
++    recursive::packed::terminal::check(bytes)
++}
++
+ fn digest_bytes(value: relation::Digest) -> [u8; 32] {
+     use plonky2::field::types::PrimeField64;
+     let mut out = [0; 32];
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -150,6 +150,7 @@
+     {
+         fs::create_dir(dir)?;
+         for (name, data) in [
++            ("functional", kagemusha_pq_recursive::functional_bytes()?),
+             ("pins", public.as_flattened()),
+             ("grant", &bytes),
+             ("request1", &first.request),
+@@ -220,6 +221,12 @@
+             credit.len()
+         );
+     }
++    let functional = read(dir, "functional")?;
++    kagemusha_pq_recursive::check_functional(&functional)?;
++    println!(
++        "functional_verified=true targets=10 shifted=true bytes={}",
++        functional.len()
++    );
+     Ok(())
+ }
+
+--- a/src/recursive/packed/mod.rs
++++ b/src/recursive/packed/mod.rs
+@@ -39,6 +39,7 @@
+ mod pad_circuit;
+ mod padding;
+ mod table;
++pub(crate) mod terminal;
+ mod tree;
+ mod wire;
+
+@@ -257,6 +258,10 @@
+     let z = c.get_extension_challenge::<2>();
+     let panels = [fixed, &wire, &product, &quotient];
+     let (claims, qs) = composition(panels, z);
++    if terminal::selected(&expected) {
++        let stmt = terminal::statement(c.clone(), common, z, panels.map(Panel::root), &claims)?;
++        terminal::prove(stmt, panels, &claims)?;
++    }
+     let weights = bind(&mut c, common, z, &claims)?;
+     let coeffs = reduce(&qs, &weights);
+     drop(qs);
+@@ -297,6 +302,7 @@
+     let alphas = c.get_n_challenges(2);
+     c.observe_hash::<H>(quotient);
+     let z = c.get_extension_challenge::<2>();
++    let prefix = c.clone();
+     let y = &p.claims;
+     let weights = bind(&mut c, common, z, y)?;
+     let vars = EvaluationVars {
+@@ -366,6 +372,15 @@
+             "packed quotient opening"
+         );
+     }
++    if terminal::selected(public) {
++        terminal::register(terminal::statement(
++            prefix,
++            common,
++            z,
++            [fixed, wire, products, quotient],
++            y,
++        )?)?;
++    }
+     Ok(indices)
+ }
+
+--- a/src/recursive/packed/padding.rs
++++ b/src/recursive/packed/padding.rs
+@@ -15,7 +15,7 @@
+     (45 * j + 17) % SIZE
+ }
+
+-fn seed(c: &mut Fs, plan: &tensor::Plan<E>) -> Result<(Vector, E)> {
++pub(super) fn seed(c: &mut Fs, plan: &tensor::Plan<E>) -> Result<(Vector, E)> {
+     for &b in TAG {
+         c.observe_element(F::from_canonical_u8(b));
+     }
+@@ -57,7 +57,7 @@
+ /// This inner reduction has 15 quadratic messages. Its terminal is derived,
+ /// never read as an independent value. The closure either samples a live
+ /// challenge or replays a fixed one for the conditional linear map.
+-fn messages(
++pub(super) fn messages(
+     mut w: Vector,
+     mut y: Vector,
+     m: &[E],
+@@ -87,7 +87,12 @@
+
+ /// Read only the aggregated functional, its claimed value and the 15
+ /// messages. Return exactly one required evaluation at the eight challenges.
+-fn terminal(c: &mut Fs, mut w: Vector, sum: E, g: &[E; MSG]) -> Result<([E; LOG + 1], E)> {
++pub(super) fn terminal(
++    c: &mut Fs,
++    mut w: Vector,
++    sum: E,
++    g: &[E; MSG],
++) -> Result<([E; LOG + 1], E)> {
+     c.observe_extension_elements::<2>(&g[..1]);
+     let mut r = [E::ZERO; LOG + 1];
+     r[0] = c.get_extension_challenge::<2>();

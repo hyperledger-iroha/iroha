@@ -16,7 +16,6 @@ use crate::fastpq::{
 };
 use iroha_data_model::{
     fastpq::{TransferDeltaTranscript, TransferSmtWitness, TransferTranscript},
-    isi::governance::{CastPlainBallot, CastZkBallot},
     parameter::FastpqSourceLimitsV1,
 };
 use iroha_primitives::{
@@ -162,11 +161,7 @@ fn check(
     // Penalties settle first. The owner is always the authenticated authority,
     // never a caller-controlled plain owner or a ZK public-input hint.
     if let Some(ballot) = ballot {
-        let referendum = if let Some(plain) = ballot.as_any().downcast_ref::<CastPlainBallot>() {
-            &plain.referendum_id
-        } else if let Some(zk) = ballot.as_any().downcast_ref::<CastZkBallot>() {
-            &zk.election_id
-        } else {
+        let Some(referendum) = crate::state::governance_ballot_selector(ballot) else {
             return Err(TailError::Fault(
                 "signed ballot binding has a non-ballot instruction".into(),
             ));

@@ -15,9 +15,7 @@ def test_complete_unique_case_inventory_and_finite_grammars():
     values = cases.build_cases()
     assert len(values) == len({case["name"] for case in values}) == 66
     for case in values:
-        for accelerated in (False, True):
-            events = cases.grammar(case, accelerated)
-            assert bool(events) == (case["expected_charge"] == 1)
+        assert bool(cases.grammar(case)) == (case["expected_charge"] == 1)
     valid = [case for case in values if case["case"] == "valid"]
     assert len(valid) == 8
     assert {case["seats"] for case in valid} == {0, 3, 500, 1000}
@@ -45,7 +43,7 @@ def test_length_variants_and_charged_read_failures_are_explicit():
                 cases.resource.fixture_record(cases.ROOT, case["row"], 0)[4]["P16"], fields[1]])).digest()
         if case["case"].startswith("charged_read_"):
             assert case["expected_charge"] == 1 and case["expected_exit"] == 3
-            assert [event["op"] for event in cases.grammar(case, False)] == ["alloc", "free"]
+            assert [event["op"] for event in cases.grammar(case)] == ["alloc", "free"]
     with patch.object(sys, "argv", ["cases"]):
         with patch("builtins.print") as output:
             assert cases.main() == 0

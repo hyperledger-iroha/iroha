@@ -132,7 +132,7 @@ impl ReleaseCatalog {
             ));
         }
         let mut successor = current.clone();
-        let active = sorted(
+        let active: Vec<DefinitionId> = sorted(
             addition
                 .interfaces
                 .values()

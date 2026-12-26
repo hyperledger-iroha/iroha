@@ -1,4 +1,4 @@
-//! Only committed owners of direct account references may be rewritten.
+//! Ordinary conversion rewrites only committed owners of direct account references.
 //! Rates, balances, identities of roles, routing priority, consensus handshake,
 //! nonce, activation and owner-generation records remain source-owned.
 
@@ -257,6 +257,107 @@ fn map_custom(raw: &str, parameters: &Parameters, addresses: &Addresses) -> Chec
         }
     }
     replace(raw, edits)
+}
+
+fn check_context(params: &Parameters, original: &super::staking::Original) -> Checked<()> {
+    validate_npos(params)?;
+    let signed = params
+        .custom()
+        .get_by_name("consensus_handshake_meta")
+        .ok_or(1079u32)?;
+    let metadata: ConsensusHandshakeMetadata =
+        json::from_str(signed.payload().get()).map_err(|_| 1080u32)?;
+    if metadata.sumeragi_context.nexus_amx_context_hash != original.context {
+        return Err(1301);
+    }
+    Ok(())
+}
+
+// A coherent, but different, staking policy in a target snapshot must
+// not be mistaken for the one authenticated by the original handshake.
+pub(super) fn verify_staking_image(
+    raw: &str,
+    original: &super::staking::Original,
+    native: bool,
+) -> Checked<()> {
+    let params: Parameters = json::from_str(raw).map_err(|_| 1303u32)?;
+    if write(&params)? != raw {
+        return Err(1304);
+    }
+    check_context(&params, original)?;
+    let retained = params
+        .custom()
+        .get(&PublicLaneStakingPolicy::parameter_id());
+    if native {
+        let exact = original
+            .policy
+            .clone()
+            .into_custom_parameter()
+            .map_err(|_| 1307u32)?;
+        if retained != Some(&exact)
+            || PublicLaneStakingPolicy::from_parameters(&params).map_err(|_| 1308u32)?
+                != original.policy
+        {
+            return Err(1319);
+        }
+    } else if retained.is_some() {
+        return Err(1304);
+    }
+    Ok(())
+}
+
+/// Custody rehearsal only. Bind the original pre-policy context to the
+/// signed handshake, converted fee owners and independent escrow holding.
+/// The original NPoS schedule, rates and all other parameters stay intact.
+pub(super) fn review_staking(
+    raw: &str,
+    escrow: &iroha_data_model::asset::AssetId,
+    original: &super::staking::Original,
+) -> Checked<String> {
+    use iroha_data_model::parameter::Parameter;
+    let mut params: Parameters = json::from_str(raw).map_err(|_| 1303u32)?;
+    if write(&params)? != raw
+        || params
+            .custom()
+            .contains_key(&PublicLaneStakingPolicy::parameter_id())
+    {
+        return Err(1304);
+    }
+    check_context(&params, original)?;
+    let custom = params.custom();
+    let fee = RootFeePolicy::from_custom_parameter(
+        custom.get(&RootFeePolicy::parameter_id()).ok_or(1305u32)?,
+    )
+    .map_err(|_| 1305u32)?;
+    fee.validate_for_scope(&SumeragiRootScope::Global)
+        .map_err(|_| 1305u32)?;
+    if escrow.account() != &fee.fee_sink_account_id
+        || escrow.account() != &fee.sponsor_vault_custody_account_id
+        || escrow.definition() != &fee.fee_asset_id
+        || escrow.account() != &original.policy.stake_escrow_account_id
+        || escrow.account() != &original.policy.slash_sink_account_id
+        || escrow.definition() != &original.policy.stake_asset_id
+    {
+        return Err(1306);
+    }
+    let proposed = original.policy.clone();
+    let count = custom.len();
+    params.set_parameter(Parameter::Custom(
+        proposed
+            .clone()
+            .into_custom_parameter()
+            .map_err(|_| 1307u32)?,
+    ));
+    let text = write(&params)?;
+    let decoded: Parameters = json::from_str(&text).map_err(|_| 1308u32)?;
+    if decoded != params
+        || decoded.custom().len() != count + 1
+        || PublicLaneStakingPolicy::from_parameters(&decoded).map_err(|_| 1308u32)? != proposed
+    {
+        return Err(1308);
+    }
+    validate_npos(&decoded)?;
+    Ok(text)
 }
 
 pub(super) fn project(raw: &str, addresses: &Addresses) -> Checked<String> {

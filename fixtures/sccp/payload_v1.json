@@ -197,12 +197,53 @@
       "source": "ton-testnet",
       "source_domain": 6,
       "target": "sora-taira"
+    },
+    {
+      "amount": "79228162514264337593543950335",
+      "deadline_ms": 1800086400000,
+      "dest_domain": 7,
+      "label": "sora-taira->ton-testnet-kusd",
+      "lane_bytes": "0x40111111111111111111111111111111111111111111111111111111111111111146fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
+      "message_id": "0x25858ac91b87d93eeb27e9a80b16ac250ffbab795f80724b1551805c5c3a5725",
+      "nonce": 11,
+      "payload": "0x02010000000000000007000000000000000b00000001000001a31d82ac00000000000100046b75736400000000ffffffffffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b4607002400000000358d800b5bbd68025fa04519afd9118e44b201be55e0e0029b7b0cbe3b8f017001001674616972615f746f6e5f746573746e65745f6b757364",
+      "payload_hash": "0xcb02aadb61ff1ca999cc3e6449f125854e5f6609223b39a5791b4be65bc84b7d",
+      "recipient": "0x00000000358d800b5bbd68025fa04519afd9118e44b201be55e0e0029b7b0cbe3b8f0170",
+      "recipient_codec": 7,
+      "route_id": "taira_ton_testnet_kusd",
+      "route_revision": 1,
+      "sender": "0x040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46",
+      "sender_codec": 3,
+      "source": "sora-taira",
+      "source_domain": 0,
+      "target": "ton-testnet-kusd"
+    },
+    {
+      "amount": "79228162514264337593543950335",
+      "deadline_ms": 0,
+      "dest_domain": 0,
+      "label": "ton-testnet-kusd->sora-taira",
+      "lane_bytes": "0x46fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd401111111111111111111111111111111111111111111111111111111111111111",
+      "message_id": "0xd1fa0d7ce37bf67573c6f6959fa75959e3ece053cabfae576e7856fe9c0e60f5",
+      "nonce": 7,
+      "payload": "0x020100000007000000000000000000000007000000020000000000000000000000000100046b75736400000000ffffffffffffffffffffffff07002400000000358d800b5bbd68025fa04519afd9118e44b201be55e0e0029b7b0cbe3b8f01700300320401deb96d58fcbf0967aff63f60a00298bea737b2a183ad9bdfd0b5528bc6f21748cc5bb6fda455acdb305d936ef9fee57101001674616972615f746f6e5f746573746e65745f6b757364",
+      "payload_hash": "0x8132481a1563e98eba046ce4786887fd6bdec100836f61960aeae77736f32373",
+      "recipient": "0x0401deb96d58fcbf0967aff63f60a00298bea737b2a183ad9bdfd0b5528bc6f21748cc5bb6fda455acdb305d936ef9fee571",
+      "recipient_codec": 3,
+      "route_id": "taira_ton_testnet_kusd",
+      "route_revision": 2,
+      "sender": "0x00000000358d800b5bbd68025fa04519afd9118e44b201be55e0e0029b7b0cbe3b8f0170",
+      "sender_codec": 7,
+      "source": "ton-testnet-kusd",
+      "source_domain": 7,
+      "target": "sora-taira"
     }
   ],
   "generator": "crates/iroha_sccp/tests/v1_vectors.rs",
   "networks": [
     {
       "account_codec": 3,
+      "asset_id": null,
       "domain": 0,
       "identity_word": "0x1111111111111111111111111111111111111111111111111111111111111111",
       "network_bytes": "0x401111111111111111111111111111111111111111111111111111111111111111",
@@ -212,6 +253,7 @@
     },
     {
       "account_codec": 2,
+      "asset_id": "xor",
       "domain": 1,
       "identity_word": "0x0000000000000000000000000000000000000000000000000000000000000001",
       "network_bytes": "0x410000000000000000000000000000000000000000000000000000000000000001",
@@ -221,6 +263,7 @@
     },
     {
       "account_codec": 2,
+      "asset_id": "xor",
       "domain": 2,
       "identity_word": "0x0000000000000000000000000000000000000000000000000000000000000038",
       "network_bytes": "0x420000000000000000000000000000000000000000000000000000000000000038",
@@ -230,6 +273,7 @@
     },
     {
       "account_codec": 7,
+      "asset_id": "xor",
       "domain": 4,
       "identity_word": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff11",
       "network_bytes": "0x44ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff11",
@@ -239,12 +283,23 @@
     },
     {
       "account_codec": 7,
+      "asset_id": "xor",
       "domain": 6,
       "identity_word": "0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
       "network_bytes": "0x45fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
       "profile": "ton-testnet",
       "route_id": "taira_ton_testnet_xor",
       "tag": 69
+    },
+    {
+      "account_codec": 7,
+      "asset_id": "kusd",
+      "domain": 7,
+      "identity_word": "0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
+      "network_bytes": "0x46fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
+      "profile": "ton-testnet-kusd",
+      "route_id": "taira_ton_testnet_kusd",
+      "tag": 70
     }
   ],
   "rejected_amounts": [
@@ -444,6 +499,16 @@
       "error": "BadRecipient",
       "label": "ton_zero_account",
       "payload": "0x02010000000000000004000000000000000700000001000001a31d82ac0000000000010003786f7200000000ffffffffffffffffffffffff0300320401a6c0f64757857a8a7f5069ff66552dab6da28a5a5ad352eeb2d8b45bb302d7ffbb393b2ddc5f96bb267bb759dceb435e07002400000000000000000000000000000000000000000000000000000000000000000000000001000d74616972615f746f6e5f786f72"
+    },
+    {
+      "error": "BadAsset",
+      "label": "xor_on_the_kusd_route",
+      "payload": "0x02010000000000000007000000000000000700000001000001a31d82ac0000000000010003786f7200000000ffffffffffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b460700240000000064b8b8391d1701a1708b2e39024450030e979200516ea974cd1cbef36a5a019b01001674616972615f746f6e5f746573746e65745f6b757364"
+    },
+    {
+      "error": "BadAsset",
+      "label": "kusd_on_the_xor_route",
+      "payload": "0x02010000000000000006000000000000000700000001000001a31d82ac00000000000100046b75736400000000ffffffffffffffffffffffff030032040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b460700240000000064b8b8391d1701a1708b2e39024450030e979200516ea974cd1cbef36a5a019b01001574616972615f746f6e5f746573746e65745f786f72"
     }
   ],
   "schema": "iroha.sccp.payload.v1",

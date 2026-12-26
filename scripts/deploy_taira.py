@@ -4,7 +4,8 @@
 The first invocation remembers the approved build signer, tools and SSH paths
 in a private directory outside Git. Later invocations need no options. Taira
 can initialize vacant seats. Incompatible occupied seats require a separately
-certified full-State transition and retain their original signed history.
+certified full-State transition and retain their original signed history. One
+named network can be replaced under the owner's recorded exception.
 """
 from __future__ import annotations
 
@@ -156,12 +157,15 @@ def routes(profile):
 
 def remote(transport, attempt, name, function, *args):
     """Execute the checked host controller over the existing fixed OVH SSH route."""
-    need(function in ("inspect_host", "initialize", "verify_running"), "unsupported Taira host operation")
+    need(function in ("inspect_host", "initialize", "replacement_outcome", "verify_running"),
+         "unsupported Taira host operation")
     # Commissioning evidence is data only. Use the signed controller's
     # verifier even when the installed release is an older revision.
     names = ["taira_update_guest"]
     if function == "inspect_host" and args[0] is None:
         names.extend(("taira_constants", "taira_retry"))
+    elif function == "replacement_outcome":
+        names.extend(("taira_constants", "taira_retry", "taira_deploy_history"))
     modules = {name: retry.public_record(HERE / (name + ".py")) for name in names}
     worker = retry.public_record(HERE / "taira_deploy_host.py")
     code = f"""import os,sys,types,json
@@ -216,7 +220,7 @@ def installation_record(observation, transport, attempt, network_id):
         network_id = constants.canonical_network_id(proof["network_id"])
     need(record["network_id"] == network_id and record["runtime_root"] == str(host.RUNTIME)
          and record["config_root"] == str(host.CONFIG) and record["state_root"] == str(host.STATE)
-         and record["public_origin"] == host.ORIGIN, "Taira network or installation root changed")
+         and record["public_origin"] == host.guest.public_origin(network_id), "Taira network or installation root changed")
     retry.write_public(attempt / "deployment.json", record)
     return record
 
@@ -271,9 +275,9 @@ def update_existing(record, candidate, attempt, *, signer):
     return None
 
 
-def record_archive(attempt, operation, decision, network, archive):
+def record_archive(attempt, operation, decision, network, archive, source=None):
     """Require a retained state for each seat covering at least its replayed tip."""
-    prior = read(attempt / "deployment.json")
+    prior = read((source or attempt) / "deployment.json")
     need(isinstance(archive, dict) and archive.get("status") == "archived"
          and archive.get("previous_network_id") == prior["network_id"] == decision["network_id"] != network
          and archive.get("previous_commit") == prior["current"]["commit"]
@@ -301,7 +305,74 @@ def record_archive(attempt, operation, decision, network, archive):
         progress("Some block bodies were already absent at a checkpoint. See the receipt for counts by validator.")
 
 
-def initialize(candidate, profile, transport, attempt):
+def approved_replacement(args, commit):
+    """Accept only the owner's recorded exception, named in full together with its bridge operator."""
+    if args.replace_network is None:
+        need(args.sccp_operator_public_key is None, "--sccp-operator-public-key requires --replace-network")
+        return None
+    need(not args.preserve_ledger, "--preserve-ledger cannot replace a Taira network")
+    need(constants.canonical_network_id(args.replace_network) == host.guest.REPLACEABLE_TAIRA,
+         "the owner approved an empty genesis for one other Taira network only")
+    need(re.fullmatch("ed0120[0-9A-F]{64}", args.sccp_operator_public_key or ""),
+         "--replace-network requires the Ed25519 --sccp-operator-public-key of an account the owner controls")
+    return dict(network_id=args.replace_network, sccp_operator=args.sccp_operator_public_key, commit=commit)
+
+
+def completed_network(result, commit, *evidence):
+    """Name the installed network only after the exact native completion."""
+    need(isinstance(result, dict)
+         and set(result) == {"completed", "commit", "qualification_scope", "network_id", *evidence}
+         and result["completed"] is True and result["commit"] == commit
+         and result["qualification_scope"] == "full_inrou", "native deployment did not complete")
+    return constants.canonical_network_id(result["network_id"])
+
+
+def accept_replacement(attempt, operation, replacement, result, source=None):
+    """Check the owner decision and archive that the host retained for one operation."""
+    network = completed_network(result, replacement["commit"], "decision", "bpng_archive", "catalog8_undisturbed")
+    decision = result["decision"]
+    need(isinstance(decision, dict) and all(decision.get(k) == v for k, v in replacement.items()),
+         "the host replaced Taira under a different owner decision")
+    record_archive(attempt, operation, decision, network, result["bpng_archive"], source)
+    if result["catalog8_undisturbed"] is not True:
+        progress("The original BPNG network changed during the replacement. Check its four validators now.")
+    return network
+
+
+def pin_replacement(state, previous, network):
+    """Move the anchor from the replaced network to its proven successor in one step."""
+    anchor = state / "network.json"
+    need(read(anchor)["network_id"] == previous, "pinned network changed during deployment")
+    following = state / ("network-" + secrets.token_hex(8))
+    retry.write_public(following, {"network_id": network})
+    os.replace(following, anchor)
+    retry.sync_directory(state)
+
+
+def recover_replacement(state, network, transport, attempt, inputs):
+    """Finish a replacement that completed after this controller lost its connection.
+
+    Only an operation that this controller itself started and recorded can move the anchor, and only
+    from the one network that the owner agreed to replace. The host must prove the operation again.
+    Any other change of the live network still stops at the inspection.
+    """
+    if network != host.guest.REPLACEABLE_TAIRA:
+        return network, None
+    for index, path in enumerate(sorted(state.glob("attempt-*/replacement.json"))):
+        started = read(path)
+        operation, replacement = started["operation"], started["replacement"]
+        need(replacement["network_id"] == network, "recorded replacement names another network")
+        progress(f"Checking the earlier replacement {operation}")
+        result = remote(transport, attempt, f"recovery-{index}", "replacement_outcome", operation, replacement, *inputs)
+        if result != {"completed": False}:
+            network = accept_replacement(attempt, operation, replacement, result, path.parent)
+            pin_replacement(state, replacement["network_id"], network)
+            progress(f"The earlier replacement had completed. This controller now follows {network}")
+            return network, replacement
+    return network, None
+
+
+def initialize(candidate, profile, transport, attempt, replacement=None):
     """Transfer signed source and executables, then delegate fresh genesis to the native owner."""
     digest = update.sha(retry.public_record(candidate.result))
     plan = dict(schema="taira.release-transfer.v1", provider="ovh", runtime_root=str(host.RUNTIME),
@@ -318,11 +389,20 @@ def initialize(candidate, profile, transport, attempt):
     operation = "cutover-" + secrets.token_hex(16)
     progress(f"Generating signed genesis and installing full_inrou under {host.RUNTIME / operation}")
     request = [candidate.commit, digest, operation, candidate.digests, None, profile["base_port"]]
-    result = remote(transport, attempt, "first-install", "initialize", *request)
-    need(isinstance(result, dict) and set(result) == {"completed", "commit", "qualification_scope", "network_id"}
-         and result["completed"] is True and result["commit"] == candidate.commit
-         and result["qualification_scope"] == "full_inrou", "native deployment did not complete")
-    return constants.canonical_network_id(result["network_id"])
+    if replacement is None:
+        return completed_network(remote(transport, attempt, "first-install", "initialize", *request), candidate.commit)
+    # The host can complete after this connection ends. The next run asks for this operation.
+    retry.write_public(attempt / "replacement.json", dict(operation=operation, replacement=replacement))
+    result = remote(transport, attempt, "replacement", "initialize", *request, replacement)
+    return accept_replacement(attempt, operation, replacement, result)
+
+
+def verify_installed(transport, attempt, network, inputs, candidate):
+    """Prove all four running validators, their programs and AppArmor labels against this release."""
+    verified = remote(transport, attempt, "verify", "verify_running", network, *inputs,
+                      candidate.commit, candidate.digests)
+    need(verified == {"commit": candidate.commit, "network_id": network, "verified": True},
+         "the running Taira release does not match this deployment")
 
 
 def deploy(args):
@@ -331,6 +411,7 @@ def deploy(args):
     progress("Checking signed release and controller sources")
     commit, signer = build.signed_head(ROOT)
     signed_sources(commit)
+    replacement = approved_replacement(args, commit)
     profile = approve_settings(args, signer)
     transport = routes(profile)
     anchor = state / "network.json"
@@ -339,6 +420,9 @@ def deploy(args):
     attempt.mkdir(mode=0o700)
     progress(f"Checking four Taira seats. Private records in {attempt}")
     inputs = (host.api_ports(profile["base_port"]), update.sha(retry.public_record(HERE / "taira_validator_unit.py")))
+    network, recovered = recover_replacement(state, network, transport, attempt, inputs)
+    if recovered is not None and replacement == recovered:
+        replacement = None
     observed = remote(transport, attempt, "inspection", "inspect_host", network, *inputs, commit)
     need(observed["action"] != "catalog8-occupied",
          "The BPNG catalog8 validators occupy Taira. An owner-authorized transition to "
@@ -353,15 +437,23 @@ def deploy(args):
             network = record["network_id"]
             retry.write_public(anchor, {"network_id": network})
             progress("Recovered the Taira network identity from its completed commissioning")
+    need(replacement is None or not fresh and network == replacement["network_id"]
+         and record["current"]["commit"] != commit,
+         "the approved replacement needs its named network installed and a different release")
     progress(f"Building all {len(release.BINARIES)} Linux programs for {commit[:12]}")
     candidate = build.build_release(ROOT, state / ("build-" + commit), commit=commit, signer=signer,
                                     zig_sha256=profile["zig_sha256"],
                                     cargo_zigbuild_sha256=profile["cargo_zigbuild_sha256"])
     signed_sources(commit)
-    if not fresh and record["current"]["commit"] == commit:
-        verified = remote(transport, attempt, "verify", "verify_running", network, *inputs, commit, candidate.digests)
-        need(verified == {"commit": commit, "network_id": network, "verified": True},
-             "the running Taira release does not match this deployment")
+    if replacement is not None:
+        network = initialize(candidate, profile, transport, attempt, replacement)
+        pin_replacement(state, replacement["network_id"], network)
+        # Only after the anchor names the new network: a validator outside its AppArmor
+        # profile then fails this command and every repeat, but hides nothing.
+        verify_installed(transport, attempt, network, inputs, candidate)
+        fresh = True
+    elif not fresh and record["current"]["commit"] == commit:
+        verify_installed(transport, attempt, network, inputs, candidate)
         progress("This exact Taira release is already installed")
     elif not fresh:
         decision = update_existing(record, candidate, attempt, signer=profile["signer"])
@@ -387,6 +479,10 @@ def parser():
                         help=f"first of four consecutive Torii loopback ports (OVH default {host.OVH_BASE_PORT})")
     result.add_argument("--preserve-ledger", action="store_true",
                         help="update an existing compatible ledger only and never generate genesis")
+    result.add_argument("--replace-network", metavar="NETWORK_ID",
+                        help="replace the one network covered by the owner's recorded exception with an empty genesis")
+    result.add_argument("--sccp-operator-public-key", metavar="PUBLIC_KEY",
+                        help="with --replace-network, the owner-held key that administers test bridge routes")
     result.add_argument("--plan-only", action="store_true", help="print the local release scope without SSH or builds")
     return result
 
@@ -394,12 +490,19 @@ def parser():
 def main():
     args = parser().parse_args()
     if args.plan_only:
-        scope = "same ledger only" if args.preserve_ledger else "full_inrou on fresh genesis"
+        replacement = approved_replacement(args, None)
+        scope = ("same ledger only" if args.preserve_ledger
+                 else "full_inrou on fresh genesis" if replacement is not None
+                 else "compatible update or full_inrou on vacant seats")
         print(f"Taira OVH Linux x86_64  •  4 validators  •  {scope}")
         print("Build and install", ", ".join(name for name, _ in release.BINARIES))
         print("Enable package defaults plus", ", ".join(release.TAIRA_RELEASE_FEATURES))
         if args.preserve_ledger:
             print("Stop on vacant seats or incompatible history. Never generate genesis.")
+        elif replacement is not None:
+            print(f"Replace {args.replace_network} with an empty genesis and archive its four ledgers.")
+            print(f"Bridge operator {args.sccp_operator_public_key}. Keep the original BPNG network running.")
+            return
         else:
             print("Keep compatible history. Initialize vacant seats only. Stop on incompatible history.")
         print("Preserve the full State and original BPNG history. Never resubmit payments.")

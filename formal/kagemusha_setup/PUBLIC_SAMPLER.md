@@ -1,5 +1,7 @@
 # Fixed-transcript public sampler and the remaining fold barrier
 
+References to Appendix C here refer to the earlier *Compact Send support and zero-preserving products* appendix. The [current local memo](../../specs/kagemusha_local_zk_v1.md) no longer includes that appendix.
+
 This extends the [same-Direct-frame translation](../../specs/kagemusha_local_zk_v1.md)
 into a concrete public-input sampler comparison. It does not derive salted-fold
 hiding from recursive Fiat–Shamir soundness. The comparison below is an ideal
@@ -163,7 +165,7 @@ honest-to-sampler construction; comparing two different witnesses through the
 sampler conservatively sums their respective bounds.
 
 Use the beta/gamma/line cut quantities defined in
-[Appendix C](../../specs/kagemusha_local_zk_v1.md#appendix-c-compact-send-support-and-zero-preserving-products).
+Appendix C.
 For kappa_3, fix the prefix and q-prime polynomial immediately before its fresh
 commitment blind, and take the largest defined x3 atom over that blind, retaining
 native identity errors as bottom. For kappa_xi0, fix the prefix and IPA s
@@ -203,7 +205,7 @@ and accumulation security; this local proof uses none of it as a privacy axiom.
 ## Maintained source map
 
 The concrete support, product and quotient premises are derived in
-[Appendix C](../../specs/kagemusha_local_zk_v1.md#appendix-c-compact-send-support-and-zero-preserving-products).
+Appendix C.
 The native [prover](../../crates/iroha_plonk/src/prover/mod.rs),
 [lookup](../../crates/iroha_plonk/src/prover/lookup.rs),
 [permutation](../../crates/iroha_plonk/src/prover/permutation.rs),

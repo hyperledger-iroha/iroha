@@ -2461,11 +2461,31 @@ the candidate on its own signed schedule. Binding production use stays disabled
   in the `core_api` integration target checks the original signed proposal on
   all four validators and requires two exact committed registration refusals
   with unchanged attempt State. It accepts three credentials and six public
-  findings. Two freshly stamped votes reach the corpus. A third submission
-  with the first nullifier after restart leaves it unchanged. The public tally
+  findings. The fixture shuffles the voters after checking the seal. Two freshly
+  stamped votes reach the corpus. A third submission relays the first saved
+  envelope after restart and leaves the corpus unchanged. The public tally
   is one Aye and one Nay, below the absolute turnout floor of three. The
   verifier checks the certified interval before and after a second restart.
   A refusal before inclusion contributes no rejected ballot to that interval.
+  `scripts/check_parliament_ballot_activation.py` compares both libtest
+  listings with the current Unix `core_api` module tree, including nested
+  tests and their ignored flags. It runs every case serially and checks
+  the source and executable hashes again at the end. A matching test list
+  alone cannot establish the origin of a prebuilt executable.
+  The independent reader's offline `--governed CHANGE_SET_HEX DAEMON_SHA256 OPEN_BOARD.nrt`
+  option verifies both original grants, the signed schedule, separate support
+  and the signed proposal through the same certified seal. The archived
+  `sealed-board.nrt` must equal the canonical open board with the successor
+  clock, before any casts. The reader derives that record by removing only
+  the closure and entries from the board it verifies. The runner checks
+  the `--json` receipt against the original network, seal, replayed interval
+  and committed duplicate count. It requires one public proof per certified
+  height, the sealed and closed boards and the receipt. It rejects unexpected
+  files, links and repeated fields. Negative controls cover missing heights,
+  substituting the closed board for the open one, and incorrect chain, network,
+  change, daemon and seal position. Flipping the last byte of a copy of the
+  seal proof must produce a canonical Norito checksum failure at that height.
+  An unrelated read or resource failure fails this control.
   The test requires the matching native executables and a private disposable
   directory. Run it explicitly with `--ignored --exact` and require real sockets.
 - **Retained generation capacity.** Core reserves the complete 16 MiB attempt
@@ -2532,11 +2552,13 @@ drafts are separate. A candidate certificate cannot authorize enactment.
   bodies and the committed schedule. Both are ordinary public reads of whole
   records; neither takes a credential, an assignment or a nullifier as a
   selector.
-- **Clients.** The Rust SDK omits all configured client headers when it
-  submits a ballot (`Client::submit_anonymous_ballot`) or reads either
+- **Clients.** The Rust SDK uses a fresh HTTP transport and omits all configured
+  client headers when it submits a ballot (`Client::submit_anonymous_ballot`) or reads either
   record (`Client::anonymous_ballot_board`,
-  `Client::anonymous_parliament_attempt`); the CLI exposes them as `iroha
-  gov anonymous-ballot submit|board|attempt`. `submit` transports an
+  `Client::anonymous_parliament_attempt`). An injected backend must provide
+  `HttpTransport::isolated_ballot_transport` with the same trust and routing
+  policy. The CLI exposes the routes as `iroha gov anonymous-ballot
+  submit|board|attempt`. `submit` transports an
   envelope a wallet produced. Kotlin's `AnonymousBallotToriiClientV1` and
   the dedicated `AnonymousBallotClientV1` in Swift, JavaScript
   (`@iroha/iroha-js/anonymous-ballot`) and Python
@@ -2548,11 +2570,14 @@ drafts are separate. A candidate certificate cannot authorize enactment.
   credential owner's independently authenticated seal and displays the
   disclosure and proposal digest. It atomically records the choice in the
   credential directory and confirms the bytes read back before starting the
-  native proof and stamp job. Cancellation discards the job result. A retry
+  native proof and stamp job. Cancellation discards the job result. The wallet
+  rechecks a known closing time before saving and sending the envelope. A retry
   recovers the same choice. A `202` reports peer handling. The operator driver
   uses `--resume` to persist a confirmed envelope before sending it. Until the
   nullifier and choice appear in the whole board, it can relay exactly those
   bytes after checking the seal, durable intent, proof and stamp again. The
+  driver casts the outstanding seats of a round in a random order, because the
+  corpus keeps the cast order and the seat order is public. The
   driver records each send opportunity under the seat lock and rotates from
   the original peer through repeated `--ballot-peer` arguments. Attempts are
   spaced by a quarter of the casting window, clamped to one through sixty
@@ -2629,8 +2654,11 @@ drafts are separate. A candidate certificate cannot authorize enactment.
   authenticated seal, including any previously observed opening, successor
   clock, corpus prefix or closure. It confirms the durable choice before
   proving and retains the exact envelope before returning it to the separate
-  signerless client. A saved submission must still match the choice, proof
-  and stamp. A missing intent alongside a saved envelope is a refusal.
+  signerless client. A known deadline is checked before storage and again
+  after durable readback. If the window closes during storage, the wallet
+  keeps the confirmed envelope and returns no bytes. A saved submission must
+  still match the choice, proof and stamp. A missing intent alongside a
+  saved envelope is a refusal.
   Cancellation can win while finish waits. It suppresses publication and
   preserves any prior enrollment and choice. In-flight proving can finish
   before cleanup. Dropping the last unfinished owner cancels and joins the

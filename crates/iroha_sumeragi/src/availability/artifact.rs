@@ -15,8 +15,10 @@ use crate::{
     message::BlockHeader,
     types::{Hash32, HeightConfig, ML_DSA_SIGNATURE_LEN, SIGNATURE_LEN, Signature},
 };
+use custody::ManifestConfig;
 pub use custody::{
-    AvailabilitySource, AvailableBody, BodyRestoration, RestorationError, VerifiedMaterial,
+    AvailabilitySource, AvailableBody, BodyRestoration, RestorationError, SourceConfig,
+    VerifiedMaterial,
 };
 use iroha_allocation::AllocationBudget;
 use iroha_primitives::erasure::rs16::compact::CompactShape;
@@ -101,7 +103,7 @@ pub enum AvailabilityError {
 pub struct VerifiedManifest<'a> {
     table: VerifiedAvailability<'a>,
     frame: &'a AvailabilityFrame,
-    config: &'a HeightConfig,
+    config: ManifestConfig<'a>,
 }
 /// Borrowed cryptographic evidence for a portable proof reader. This carries no native pool,
 /// received-row count, durable-body claim or method that can construct `AvailableBody`.
@@ -240,7 +242,7 @@ pub fn verify_manifest<'a>(
     Ok(VerifiedManifest {
         table: verify_availability(instance, config, header, frame.as_slice(), crypto)?,
         frame,
-        config,
+        config: ManifestConfig::Borrowed(config),
     })
 }
 
@@ -1451,6 +1453,81 @@ mod tests {
             f.config.clone(),
         )
         .unwrap()
+    }
+    /// One configuration charged to a pool that holds exactly its shared owner.
+    fn funded_config(f: &Fixture) -> (AllocationBudget, SourceConfig) {
+        use iroha_allocation::ChargedShared;
+        let bytes = ChargedShared::<HeightConfig>::allocation_layout().size();
+        let pool = AllocationBudget::new(bytes);
+        let mut reservation = pool.try_reserve_bytes(bytes).unwrap();
+        let owner = ChargedShared::from_reservation(f.config.clone(), &mut reservation).unwrap();
+        drop(reservation);
+        let config = SourceConfig::from(owner.project(|config| config));
+        (pool, config)
+    }
+    #[test]
+    fn rebuilt_body_shares_the_funded_configuration_of_its_request() {
+        use crate::message::{PayloadChunk, PayloadManifest};
+        let f = Fixture::new();
+        let (pool, config) = funded_config(&f);
+        let block_hash = f.header.hash(&f.keys.crypto);
+        let expected =
+            AvailabilitySource::new(INSTANCE, f.header.height, block_hash, config).unwrap();
+        let mut acquisition = PayloadAcquisition::new(
+            expected.clone(),
+            PayloadManifest {
+                header: f.header.clone(),
+                availability: f.frame.clone(),
+            },
+        );
+        let shape = f.encoded.shape();
+        for index in 0..shape.chunk_count() {
+            let row = &f.encoded.codeword()[shape.chunk_range(index).unwrap()];
+            let chunk = PayloadChunk {
+                instance: INSTANCE,
+                height: f.header.height,
+                block_hash,
+                index: u32::try_from(index).unwrap(),
+                bytes: RowBytes::from_untrusted(row.to_vec()).unwrap(),
+            };
+            let accepted = acquisition.push(chunk, &f.budget, &f.keys.crypto);
+            assert!(accepted.unwrap_or_else(|_| panic!("actual signed row")));
+        }
+        let body = acquisition
+            .complete(&f.budget, &f.keys.crypto)
+            .unwrap_or_else(|_| panic!("every actual row is present"));
+        assert_eq!(body.payload().as_slice(), f.payload);
+        assert_eq!(body.source(), &expected);
+        assert!(
+            std::ptr::eq(body.source().config(), expected.config()),
+            "MS20f a rebuilt body must share its request's funded configuration"
+        );
+        drop(expected);
+        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+        drop(body);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+    #[test]
+    fn shared_source_configuration_keeps_its_one_funded_owner_until_the_last_clone() {
+        let f = Fixture::new();
+        let (pool, config) = funded_config(&f);
+        let shared = AvailabilitySource::new(
+            INSTANCE,
+            f.header.height,
+            f.header.hash(&f.keys.crypto),
+            config.clone(),
+        )
+        .unwrap();
+        let last = shared.clone();
+        // Sharing changes neither the authority nor its identity in comparisons.
+        assert_eq!(shared, source(&f));
+        assert_eq!(format!("{shared:?}"), format!("{:?}", source(&f)));
+        assert!(std::ptr::eq(shared.config(), &*config));
+        assert!(std::ptr::eq(last.config(), &*config));
+        drop((config, shared));
+        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+        drop(last);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
     #[test]
     fn source_bound_storage_job_never_confuses_refusal_with_absence_or_rebinds_source() {

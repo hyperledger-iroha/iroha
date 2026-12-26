@@ -51,12 +51,28 @@ def test_cli_rejects_scrape_without_requested_mode(tmp_path: Path) -> None:
 
 
 def test_recommendation_does_not_reduce_cooldown_below_one() -> None:
-    metrics = REPORT.Metrics(success=10, throttled=1)
+    metrics = REPORT.Metrics(success=10, cooldown=1)
 
     assert REPORT.recommendation(metrics, 8, 1) == (
         "handshake_cooldown_millis is already at the minimum 1; "
         "investigate other throttling causes"
     )
+
+
+@pytest.mark.parametrize("penalty", ["remote_quota", "emergency"])
+def test_an_attack_never_loosens_a_limit(penalty: str) -> None:
+    attacked = REPORT.Metrics(success=10, cooldown=50, capacity=50, **{penalty: 7})
+    hint = REPORT.recommendation(attacked, 8, 200)
+    assert hint.startswith("7 handshakes") and "do not loosen" in hint
+    assert "increase" not in hint and "reduce" not in hint
+
+
+def test_each_hint_names_the_setting_that_caused_the_refusals() -> None:
+    crowded = REPORT.recommendation(REPORT.Metrics(success=100, capacity=1), 8, 200)
+    assert "max_circuits_per_client by ~2" in crowded and "cooldown" not in crowded
+    hasty = REPORT.recommendation(REPORT.Metrics(success=100, cooldown=6), 8, 200)
+    assert hasty == "reduce handshake_cooldown_millis by ~40 (current 200)"
+    assert "healthy" in REPORT.recommendation(REPORT.Metrics(success=100), 8, 200)
 
 
 @pytest.mark.parametrize(

@@ -4577,12 +4577,8 @@ fn apply_mutation(
             let bytes = leg_record_bytes(&copy.root, &index, 0, 0, RecordKind::Acknowledgement)?;
             let mut acknowledgement =
                 decode_exact::<PrivateSettlementAuditApprovalResponseV1>(&bytes)?;
-            let last = acknowledgement
-                .responder_attestation
-                .signature
-                .last_mut()
-                .ok_or_else(|| eyre!("acknowledgement has no signature"))?;
-            *last ^= 0x01;
+            let signature = &mut acknowledgement.responder_attestation.signature;
+            *signature = with_changed_last_byte(signature)?;
             let changed = norito::encode_canonical(&acknowledgement)?;
             restate_leg_record(
                 copy,
@@ -5966,7 +5962,10 @@ fn continuation_wallet_leg(
             amount,
             derive_note_authority_v1(&material(index, b"output-spending-secret"))?,
         );
-        let view = ivm_private_recipient_public_key_v1(&material(index, b"output-view-secret"))?;
+        let view = ivm_private_hybrid_recipient_public_key_v1(&hybrid_view_secret(
+            material(index, b"output-view-secret"),
+            material(index, b"output-view-kem-seed"),
+        ))?;
         let body = PrivateSettlementAuditViewKeyAuthorizationBodyV1::from_output(
             intent.network_id,
             intent.bundle_id,
@@ -5977,7 +5976,7 @@ fn continuation_wallet_leg(
             &payer,
             intent.sponsor(),
             index,
-            view,
+            view.clone(),
             &opening,
         )?;
         outputs.push(PrivateSettlementAuditOutputV1 {
@@ -5993,6 +5992,7 @@ fn continuation_wallet_leg(
             ),
             encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                 ephemeral_secret: material(index, b"output-ephemeral-secret"),
+                ml_kem_seed: material(index, b"output-ml-kem-seed"),
             },
             note: opening,
         });
@@ -6519,26 +6519,28 @@ fn fixture_bytes(label: &[u8], parts: &[u8]) -> [u8; 32] {
     digest.finalize().into()
 }
 
-fn fixture_bls_signature(key: &KeyPair, preimage: &[u8]) -> Result<Vec<u8>> {
-    Ok(
-        iroha_crypto::Signature::try_new(key.private_key(), preimage)
-            .map_err(|error| eyre!("fixture BLS signature: {error:?}"))?
-            .payload()
-            .to_vec(),
-    )
+fn fixture_member_signature(
+    key: &KeyPair,
+    preimage: &[u8],
+) -> Result<iroha::data_model::nexus::PrivateSettlementMemberSignatureV1> {
+    iroha::data_model::nexus::PrivateSettlementMemberSignatureV1::sign(key, preimage)
+        .map_err(|error| eyre!("fixture member signature: {error:?}"))
 }
 
-/// Exact three-of-four aggregate by validators 0, 1 and 2.
-fn fixture_quorum_signature(keys: &[KeyPair], preimage: &[u8]) -> Result<(u8, Vec<u8>)> {
-    let signatures = keys
-        .iter()
-        .take(3)
-        .map(|key| fixture_bls_signature(key, preimage))
-        .collect::<Result<Vec<_>>>()?;
-    let references = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let aggregate = iroha_crypto::bls_normal_aggregate_signatures(&references)
-        .map_err(|error| eyre!("fixture BLS aggregate: {error:?}"))?;
-    Ok((0b0111, aggregate))
+/// Exact three-of-four quorum signature by validators 0, 1 and 2.
+fn fixture_quorum_signature(
+    keys: &[KeyPair],
+    preimage: &[u8],
+) -> Result<(
+    u8,
+    iroha::data_model::nexus::PrivateSettlementQuorumSignatureV1,
+)> {
+    let quorum = iroha::data_model::nexus::PrivateSettlementQuorumSignatureV1::sign_by_members(
+        [&keys[0], &keys[1], &keys[2]],
+        preimage,
+    )
+    .map_err(|error| eyre!("fixture quorum signature: {error:?}"))?;
+    Ok((0b0111, quorum))
 }
 
 fn fixture_policy(
@@ -6725,12 +6727,12 @@ fn fixture_sidecar(
         )?)?,
         retention_until_height: manifest.expiry_height + 4096,
     };
-    let (signers_bitmap, aggregate_signature) =
+    let (signers_bitmap, quorum_signature) =
         fixture_quorum_signature(&committee.keys, &body.signature_preimage()?)?;
     let availability = PrivateSettlementSidecarAvailabilityV1 {
         body,
         signers_bitmap,
-        aggregate_signature,
+        quorum_signature,
     };
     manifest.legs[position].availability_certificate_digest = availability.digest()?;
     Ok(FixtureSidecar {
@@ -6755,13 +6757,47 @@ fn fixture_phase_certificate(
         phase,
         prepared_bundle_digest,
     )?;
-    let (signers_bitmap, aggregate_signature) =
+    let (signers_bitmap, quorum_signature) =
         fixture_quorum_signature(&committee.keys, &body.signature_preimage()?)?;
     Ok(PrivateSettlementPhaseCertificateV1 {
         body,
         authority_catalog_index: u8::try_from(position)?,
         signers_bitmap,
-        aggregate_signature,
+        quorum_signature,
+    })
+}
+
+/// The all-zero signature an attestation holds until its complete body is signed.
+fn unsigned_attestation() -> iroha::data_model::nexus::PrivateSettlementMemberSignatureV1 {
+    iroha::data_model::nexus::PrivateSettlementMemberSignatureV1::BlsNormal(
+        [0; iroha::data_model::nexus::PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+    )
+}
+
+/// `signature` with one bit of its last byte flipped, in the same suite and of the same width.
+fn with_changed_last_byte(
+    signature: &iroha::data_model::nexus::PrivateSettlementMemberSignatureV1,
+) -> Result<iroha::data_model::nexus::PrivateSettlementMemberSignatureV1> {
+    use iroha::data_model::nexus::{
+        PrivateSettlementBlsSignatureV1, PrivateSettlementMemberSignatureV1,
+        PrivateSettlementMlDsa65SignatureV1,
+    };
+
+    let mut bytes = signature.as_bytes().to_vec();
+    *bytes
+        .last_mut()
+        .ok_or_else(|| eyre!("attestation has no signature"))? ^= 0x01;
+    Ok(match signature {
+        PrivateSettlementMemberSignatureV1::BlsNormal(_) => {
+            PrivateSettlementMemberSignatureV1::BlsNormal(
+                PrivateSettlementBlsSignatureV1::try_from_slice(&bytes)?,
+            )
+        }
+        PrivateSettlementMemberSignatureV1::MlDsa65(_) => {
+            PrivateSettlementMemberSignatureV1::MlDsa65(
+                PrivateSettlementMlDsa65SignatureV1::try_from_slice(&bytes)?,
+            )
+        }
     })
 }
 
@@ -6782,11 +6818,11 @@ fn sign_fixture_view(
             authoritative_height: view.authoritative_height,
             responder: PeerId::from(key.public_key().clone()),
         },
-        signature: Vec::new(),
+        signature: unsigned_attestation(),
     };
     view.responder_attestation.body.view_digest = view.view_digest()?;
     view.responder_attestation.signature =
-        fixture_bls_signature(key, &view.responder_attestation.body.signature_preimage()?)?;
+        fixture_member_signature(key, &view.responder_attestation.body.signature_preimage()?)?;
     Ok(())
 }
 
@@ -6810,7 +6846,7 @@ fn fixture_view(
             authoritative_height: height,
             responder: PeerId::from(committee.keys[0].public_key().clone()),
         },
-        signature: Vec::new(),
+        signature: unsigned_attestation(),
     };
     let mut view = PrivateSettlementAuditorCapsuleResponseV1 {
         authoritative_height: height,
@@ -6860,12 +6896,12 @@ fn fixture_acknowledgement(
                 authoritative_height: height,
                 responder: PeerId::from(committee.keys[0].public_key().clone()),
             },
-            signature: Vec::new(),
+            signature: unsigned_attestation(),
         },
     };
     response.responder_attestation.body.acknowledgement_digest =
         response.acknowledgement_digest()?;
-    response.responder_attestation.signature = fixture_bls_signature(
+    response.responder_attestation.signature = fixture_member_signature(
         &committee.keys[0],
         &response.responder_attestation.body.signature_preimage()?,
     )?;
@@ -9061,6 +9097,47 @@ fn endpoint_height_timeout_names_the_endpoint_and_both_heights() {
     );
     let error = eyre::Report::from(unread.clone());
     assert_eq!(error.downcast_ref::<EndpointHeightTimeout>(), Some(&unread));
+}
+
+#[test]
+fn changed_attestation_signatures_keep_their_suite_and_width_and_fail_verification() {
+    // The settlement ML-DSA signer refuses anything but a framed settlement preimage.
+    let body = [0x42; 40];
+    let framed = [
+        b"iroha:nexus:private-settlement:auditor-view-attestation:v1\0".as_slice(),
+        &(body.len() as u64).to_le_bytes(),
+        &body,
+    ]
+    .concat();
+    let preimage = framed.as_slice();
+    let ml_dsa = KeyPair::random_with_algorithm(iroha_crypto::Algorithm::MlDsa);
+    assert!(fixture_member_signature(&ml_dsa, &body).is_err());
+    for algorithm in [
+        iroha_crypto::Algorithm::BlsNormal,
+        iroha_crypto::Algorithm::MlDsa,
+    ] {
+        let key = KeyPair::random_with_algorithm(algorithm);
+        let signature = fixture_member_signature(&key, preimage).expect("signature");
+        signature
+            .verify(key.public_key(), preimage)
+            .expect("signed by key");
+
+        let changed = with_changed_last_byte(&signature).expect("changed signature");
+        assert_eq!(changed.suite(), signature.suite());
+        assert_eq!(changed.as_bytes().len(), signature.as_bytes().len());
+        assert_ne!(changed, signature);
+        assert!(changed.verify(key.public_key(), preimage).is_err());
+        assert_eq!(
+            with_changed_last_byte(&changed).expect("restored signature"),
+            signature
+        );
+    }
+    let key = KeyPair::random_with_algorithm(iroha_crypto::Algorithm::BlsNormal);
+    assert!(
+        unsigned_attestation()
+            .verify(key.public_key(), preimage)
+            .is_err()
+    );
 }
 
 #[test]

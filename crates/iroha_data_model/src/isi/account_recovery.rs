@@ -153,50 +153,29 @@ impl FinalizeAccountRecovery {
     }
 }
 impl crate::seal::Instruction for FinalizeAccountRecovery {}
-fn account_recovery_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_decode_fields {
-    ($ty:ident { $($field:ident: $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = account_recovery_decode_flags();
-                let mut offset = 0usize;
-                $(let $field = super::decode_aos_canonical_field::<$field_ty>(
-                    super::read_aos_field(bytes, &mut offset, flags)?, flags,
-                )?;)+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_decode_fields!(ReplaceAccountController {
+super::impl_aos_decode_from_slice!(ReplaceAccountController {
     account: AccountId,
     new_controller: crate::account::AccountController
 });
-impl_decode_fields!(SetAccountRecoveryPolicy {
+super::impl_aos_decode_from_slice!(SetAccountRecoveryPolicy {
     account: AccountId,
     policy: crate::account::AccountRecoveryPolicy
 });
-impl_decode_fields!(ClearAccountRecoveryPolicy { account: AccountId });
-impl_decode_fields!(ProposeAccountRecovery {
+super::impl_aos_decode_from_slice!(ClearAccountRecoveryPolicy { account: AccountId });
+super::impl_aos_decode_from_slice!(ProposeAccountRecovery {
     alias: crate::account::AccountAlias,
     new_controller: crate::account::AccountController,
     request_generation: NonZeroU64
 });
-impl_decode_fields!(ApproveAccountRecovery {
+super::impl_aos_decode_from_slice!(ApproveAccountRecovery {
     alias: crate::account::AccountAlias,
     request_generation: NonZeroU64
 });
-impl_decode_fields!(CancelAccountRecovery {
+super::impl_aos_decode_from_slice!(CancelAccountRecovery {
     alias: crate::account::AccountAlias,
     request_generation: NonZeroU64
 });
-impl_decode_fields!(FinalizeAccountRecovery {
+super::impl_aos_decode_from_slice!(FinalizeAccountRecovery {
     alias: crate::account::AccountAlias,
     request_generation: NonZeroU64
 });

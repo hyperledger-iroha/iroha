@@ -1118,6 +1118,38 @@ fn absences_can_make_the_quorum_unreachable_before_reflection() {
     driver.assert_restores();
 }
 
+/// A juror who will not vote stays in the fixed seat count that sets the quorum: nothing
+/// records an absence of a binding jury, and no public finding decides one.
+#[test]
+fn a_binding_jury_records_no_absence_and_no_public_finding() {
+    let mut driver = sealed();
+    let id = driver.id();
+    let body = ParliamentBody::PolicyJury;
+    let instance = driver
+        .state
+        .sealed_body(body)
+        .expect("sealed")
+        .body_instance_id;
+    let (assignment, member) = seats(&driver, body, 1).remove(0);
+    driver.block(1_000);
+    let now = driver.now_ms;
+    let before = driver.state.clone();
+    assert_eq!(
+        driver
+            .state
+            .record_absence(id, instance, assignment, &member, now),
+        Err(Error::DecisionMode { body })
+    );
+    assert_eq!(
+        driver
+            .state
+            .endorse_public_finding(id, instance, FINDING_ROOT, &member, now),
+        Err(Error::DecisionMode { body })
+    );
+    assert_eq!(driver.state, before);
+    driver.assert_restores();
+}
+
 #[test]
 fn a_public_body_without_a_finding_at_its_window_rejects_the_attempt() {
     let mut driver = sealed();

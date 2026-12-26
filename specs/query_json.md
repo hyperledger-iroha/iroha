@@ -152,7 +152,7 @@ The optional `params` object configures pagination and sorting:
   metadata key is provided.
 
 All numeric limits must be non-zero when provided. The sort key is validated
-using the canonical [`Name`](../crates/iroha_data_model/src/name.rs) rules.
+using the canonical [`Name`](../crates/iroha_model_base/src/name.rs) rules.
 Any other member, including `lane_id`, `dsid` and `ids_projection`, is rejected
 as an unknown field. Iterable queries always
 return whole items: the selector has a single data-free layout and never projects.

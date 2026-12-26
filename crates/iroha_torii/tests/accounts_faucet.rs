@@ -142,29 +142,7 @@ fn build_faucet_test_context_with_authority(
     faucet_enabled: bool,
     ingress: FaucetIngress,
 ) -> FaucetTestContext {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let data_dir = tempfile::tempdir().expect("isolated faucet Torii persistence");
-    cfg.torii.data_dir = data_dir
-        .path()
-        .canonicalize()
-        .expect("canonical fixture directory");
-    cfg.torii.sorafs_storage.data_dir = cfg.torii.data_dir.join("sorafs");
-    cfg.torii.sorafs_discovery.replay_checkpoint_path =
-        cfg.torii.data_dir.join("provider-replay.to");
-    cfg.torii.da_ingest.replay_cache_store_dir = cfg.torii.data_dir.join("da-replay");
-    cfg.torii.da_ingest.manifest_store_dir = cfg.torii.data_dir.join("da-manifests");
-    cfg.torii.sorafs_gc.state_dir = Some(cfg.torii.sorafs_storage.data_dir.join("gc"));
-    cfg.torii.sorafs_por.state_dir = cfg.torii.sorafs_storage.data_dir.join("por");
-    cfg.torii.sorafs_por.drand.state_path = cfg
-        .torii
-        .sorafs_por
-        .state_dir
-        .join(iroha_config::parameters::defaults::sorafs::por::DRAND_STATE_FILE);
-    cfg.torii.sorafs_por.vrf_state_path = cfg
-        .torii
-        .sorafs_por
-        .state_dir
-        .join(iroha_config::parameters::defaults::sorafs::por::VRF_STATE_FILE);
+    let (mut cfg, data_dir) = crate::account_router_config();
     let _kura = Kura::blank_kura_for_testing();
     let _query = LiveQueryStore::start_test();
     let validator_keys: Vec<_> = (0xD2..=0xD5)

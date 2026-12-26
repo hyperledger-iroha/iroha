@@ -22,6 +22,7 @@ class Profile:
     domain: int
     route_id: str | None
     account_codec: int
+    asset_id: str = "xor"
 
 
 TAIRA = Profile("sora-taira", 0x40, 0, None, 3)
@@ -29,10 +30,11 @@ ETHEREUM = Profile("ethereum-mainnet", 0x41, 1, "taira_eth_xor", 2)
 BSC = Profile("bsc-mainnet", 0x42, 2, "taira_bsc_xor", 2)
 TON = Profile("ton-mainnet", 0x44, 4, "taira_ton_xor", 7)
 TON_TESTNET = Profile("ton-testnet", 0x45, 6, "taira_ton_testnet_xor", 7)
-PROFILES = (TAIRA, ETHEREUM, BSC, TON, TON_TESTNET)
-EXTERNAL = (ETHEREUM, BSC, TON, TON_TESTNET)
-# The TON profiles with the `GLOBALID` each minter is bound to (§2.1, §5.3.1).
-TON_GLOBAL_IDS = {TON: -239, TON_TESTNET: -3}
+TON_TESTNET_KUSD = Profile("ton-testnet-kusd", 0x46, 7, "taira_ton_testnet_kusd", 7, "kusd")
+PROFILES = (TAIRA, ETHEREUM, BSC, TON, TON_TESTNET, TON_TESTNET_KUSD)
+EXTERNAL = (ETHEREUM, BSC, TON, TON_TESTNET, TON_TESTNET_KUSD)
+# The TON profiles with the `GLOBALID` each minter's profile tag fixes (§2.1, §5.3.1).
+TON_GLOBAL_IDS = {TON: -239, TON_TESTNET: -3, TON_TESTNET_KUSD: -3}
 BY_NAME = {p.name: p for p in PROFILES}
 BY_DOMAIN = {p.domain: p for p in PROFILES}
 
@@ -198,8 +200,6 @@ def decode_payload(data: bytes, *, check_recipient: bool = True) -> Payload:
         raise fail("deadline rule")
     if amount == 0 or ((source in TON_GLOBAL_IDS or dest in TON_GLOBAL_IDS) and amount >= 1 << 96):
         raise fail("amount")
-    if asset_id != b"xor":
-        raise fail("asset id")
     if (sender_codec, recipient_codec) != _codec_for(source, dest):
         raise fail("codecs")
     validate_account(sender_codec, sender)
@@ -210,6 +210,8 @@ def decode_payload(data: bytes, *, check_recipient: bool = True) -> Payload:
     ):
         raise fail("recipient length")
     external = dest if source is TAIRA else source
+    if asset_id.decode("ascii") != external.asset_id:
+        raise fail("asset id")
     if route_id.decode("ascii") != external.route_id:
         raise fail("route id")
     return Payload(
@@ -261,5 +263,6 @@ def outbound_payload(
             recipient_codec=target.account_codec,
             recipient=recipient,
             route_id=target.route_id,
+            asset_id=target.asset_id,
         )
     )

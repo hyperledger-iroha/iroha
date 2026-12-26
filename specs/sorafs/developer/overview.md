@@ -13,28 +13,28 @@ friendly to local experiments and CI smoke tests.
 
 ```bash
 cargo install --path crates/sorafs_orchestrator --bin sorafs_cli
-cargo install --path crates/iroha_cli --bin iroha
+cargo install --path crates/iroha_cli/bins --bin iroha
 ```
 
 Optional helpers:
 
-- `cargo run -p sorafs_car --bin sorafs_fetch -- --help` — deterministic
+- `cargo run -p sorafs_car --features cli --bin sorafs_fetch -- --help` — deterministic
   orchestrator simulator for multi-provider fetches.
-- `cargo run -p sorafs_car --bin sorafs_manifest_builder -- --help` — manifest
-  fixture generator used in examples and tests.
+- `cargo run -p sorafs_car --features cli --bin sorafs_manifest_builder -- --list-chunker-profiles` — profiles available to the [manifest builder](../manifest_pipeline.md).
 
 ## 2. Compile Kotodama and pack a CAR archive
 
 ```bash
 # Compile Kotodama bytecode and capture a reproducible summary
+mkdir -p artifacts
 iroha app sorafs toolkit compile \
-  --source contracts/register_domain.ko \
+  --source crates/ivm/docs/examples/16_register_domain.ko \
   --bytecode-out artifacts/register_domain.to \
   --json-out artifacts/register_domain.summary.json
 
 # Produce a CAR archive plus chunk plan for deterministic pinning
 sorafs_cli car pack \
-  --input=fixtures/site.tar.gz \
+  --input=artifacts/register_domain.to \
   --chunker-handle=sorafs.sf1@1.0.0 \
   --car-out=artifacts/site.car \
   --plan-out=artifacts/site.chunk_plan.json \
@@ -45,7 +45,7 @@ The CLI writes pretty JSON summaries by default and mirrors the same payload
 to `--summary-out` when supplied. Downstream CI can diff those summaries or feed
 them into the manifest builder without parsing CAR bytes directly.
 
-## 3. Build, sign, and submit a manifest
+## 3. Build and submit a manifest
 
 Set `RETENTION_EPOCH` to the reviewed positive retention deadline in Unix seconds.
 Reuse that exact value when reproducing an artifact. Native registration requires
@@ -53,11 +53,10 @@ it to be later than the finalized submission time plus 24 hours; allow additiona
 time for submission and finality.
 
 ```bash
-# Build a manifest from the CAR summary and chunk plan
+# Build a manifest from the CAR summary
 sorafs_cli manifest build \
   --pin-retention-epoch="${RETENTION_EPOCH:?set the reviewed Unix-seconds deadline}" \
   --summary=artifacts/site.car.json \
-  --chunk-plan=artifacts/site.chunk_plan.json \
   --pin-min-replicas=3 \
   --pin-storage-class=warm \
   --manifest-out=artifacts/site.manifest.to \

@@ -8,8 +8,8 @@ use iroha_data_model::{
     runtime::{
         carrier::{CarrierRecordV1, CarrierValueV1, carrier_schema_hash_v1, encode_carrier_v1},
         definition::{
-            BindingV1, CarrierNodeV1, CarrierSchemaV1, ResourceLimitsV1, RestrictionEntryV1,
-            RestrictionV1, StorageDescriptorV1,
+            BindingV1, CarrierNodeV1, CarrierSchemaV1, DefinitionIds, ResourceLimitsV1,
+            RestrictionEntryV1, RestrictionV1, StorageDescriptorV1,
         },
     },
 };
@@ -50,25 +50,25 @@ pub(super) fn fixture() -> Fixture {
         wire_id: WIRE.into(),
         payload: SchemaV1::Carrier(payload_schema()),
         rejection_codes: vec![],
-        events: vec![],
+        events: DefinitionIds::default(),
         metering_class: profile::METERING_CLASS.into(),
         contract_statement: iroha_crypto::Hash::new(b"fixture carrier no-op").into(),
     });
     let interface_id = interface.id().unwrap();
     published.insert(interface_id, interface);
     let implementation = DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {
-        entrypoint: EntrypointV1::Instructions(vec![interface_id]),
+        entrypoint: EntrypointV1::Instructions(vec![interface_id].into()),
         code: ImplementationCodeV1::Ivm {
             code_hash: iroha_crypto::Hash::new(b"fixture artifact not executed by decoding").into(),
             entrypoint: "main".into(),
         },
-        reads: vec![],
-        writes: vec![],
-        scans: vec![],
-        events: vec![],
-        permissions: vec![],
-        parameters: vec![],
-        invokes: vec![],
+        reads: DefinitionIds::default(),
+        writes: DefinitionIds::default(),
+        scans: DefinitionIds::default(),
+        events: DefinitionIds::default(),
+        permissions: DefinitionIds::default(),
+        parameters: DefinitionIds::default(),
+        invokes: DefinitionIds::default(),
         host_profile: Some(profile.host),
         services_profile: selection.services_profile,
         limits: ResourceLimitsV1 {
@@ -280,8 +280,8 @@ fn descriptor_accepts_profile_maxima_and_bounds_reads_and_writes_independently()
     fixture.selection.installed_storage.sort();
     owners.sort();
     replace_implementation(&mut fixture, |descriptor| {
-        descriptor.reads = owners[..16].to_vec();
-        descriptor.writes = owners[..16].to_vec();
+        descriptor.reads = owners[..16].to_vec().into();
+        descriptor.writes = owners[..16].to_vec().into();
         descriptor.limits.max_gas = 10_000_000;
         descriptor.limits.max_effects = 64;
     });
@@ -290,8 +290,8 @@ fn descriptor_accepts_profile_maxima_and_bounds_reads_and_writes_independently()
 
     for (read_count, write_count) in [(17, 16), (16, 17)] {
         replace_implementation(&mut fixture, |descriptor| {
-            descriptor.reads = owners[..read_count].to_vec();
-            descriptor.writes = owners[..write_count].to_vec();
+            descriptor.reads = owners[..read_count].to_vec().into();
+            descriptor.writes = owners[..write_count].to_vec().into();
         });
         assert!(matches!(
             decode(&fixture),
@@ -318,8 +318,8 @@ fn storage_dependencies_require_installed_carrier_tables_and_no_semantic_project
     let storage_id = storage.id().unwrap();
     fixture.published.insert(storage_id, storage.clone());
     replace_implementation(&mut fixture, |implementation| {
-        implementation.reads = vec![storage_id];
-        implementation.writes = vec![storage_id];
+        implementation.reads = vec![storage_id].into();
+        implementation.writes = vec![storage_id].into();
     });
     assert!(matches!(
         decode(&fixture),
@@ -351,8 +351,8 @@ fn storage_dependencies_require_installed_carrier_tables_and_no_semantic_project
     fixture.selection.installed_storage.push(changed_id);
     fixture.selection.installed_storage.sort();
     replace_implementation(&mut fixture, |implementation| {
-        implementation.reads = vec![changed_id];
-        implementation.writes = vec![changed_id];
+        implementation.reads = vec![changed_id].into();
+        implementation.writes = vec![changed_id].into();
     });
     assert!(matches!(decode(&fixture), Err(Error::Contract(_))));
 }

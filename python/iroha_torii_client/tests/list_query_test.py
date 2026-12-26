@@ -574,6 +574,32 @@ def test_filter_text_passes_raw_text_through() -> None:
         filter_text({"op": "eq", "args": ["a", 1]})  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(("symbol", "op"), [
+    ("=", "eq"), ("==", "eq"), ("!=", "ne"), ("<>", "ne"),
+    ("<", "lt"), ("<=", "lte"), (">", "gt"), (">=", "gte"),
+])
+def test_comparisons_take_the_longest_operator_without_whitespace(symbol: str, op: str) -> None:
+    assert parse_filter(f"quantity{symbol}-2") == Comparison(op, "quantity", -2)
+
+
+def test_boolean_precedence_preserves_explicit_groups() -> None:
+    expr = parse_filter("a=1 OR b=2 and (c=3 AND d=4) or e=5")
+    assert expr == Or([F.a == 1, And([F.b == 2, And([F.c == 3, F.d == 4])]), F.e == 5])
+    assert parse_filter(str(expr)) == expr
+
+
+@pytest.mark.parametrize(("opening", "closing"), [("[", "]"), ("(", ")")])
+def test_membership_accepts_a_trailing_comma_and_requires_matching_delimiters(
+    opening: str, closing: str
+) -> None:
+    assert parse_filter(f"x in {opening}1, 2,{closing}") == F.x.in_(1, 2)
+    with pytest.raises(FilterSyntaxError) as raised:
+        parse_filter(f"x in {opening}1, 2{opening}")
+    assert raised.value.message == (
+        f"expected `{closing}` to close the `{opening}` at column 6, found `{opening}`"
+    )
+
+
 def test_text_errors_point_at_the_problem_with_fix_hints() -> None:
     cases = {
         "a = 1 or": "expected a filter expression",

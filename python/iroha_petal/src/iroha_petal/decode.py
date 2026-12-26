@@ -39,8 +39,8 @@ from functools import lru_cache, reduce
 from operator import add
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from ._numeric import F64_MAX, NAN, f64_max, ieee_div, total_key
-from .image import Luma, Pose
+from ._numeric import F64_MAX, f64_max, ieee_div, total_key
+from .image import Luma, Pose, _sample_luma
 from .lanes import D_WORD, FIELD_LANES, FIELD_WORD, FrameCells, Lane, decode_lane_counted
 from .layout import (
     BAND_COUNT,
@@ -234,73 +234,11 @@ def _projector(image: Luma, pose: Pose) -> Projector:
     ox, oy = pose.center
     scale2 = pose.scale2
     data = image.data
-    w = image.width
-    wm1 = w - 1
-    hm1 = image.height - 1
-    fwm1 = float(wm1)
-    fhm1 = float(hm1)
+    width = image.width
+    last_x = float(width - 1)
+    last_y = float(image.height - 1)
 
-    def sample(px: float, py: float) -> float:
-        fx = px - 0.5
-        fy = py - 0.5
-        if fx != fx or fy != fy:
-            return NAN
-        if fx < 0.0:
-            fx = 0.0
-        elif fx > fwm1:
-            fx = fwm1
-        if fy < 0.0:
-            fy = 0.0
-        elif fy > fhm1:
-            fy = fhm1
-        x0 = int(fx)
-        y0 = int(fy)
-        x1 = x0 + 1 if x0 < wm1 else wm1
-        y1 = y0 + 1 if y0 < hm1 else hm1
-        tx = fx - x0
-        ty = fy - y0
-        r0 = y0 * w
-        r1 = y1 * w
-        top = data[r0 + x0] * (1.0 - tx) + data[r0 + x1] * tx
-        bottom = data[r1 + x0] * (1.0 - tx) + data[r1 + x1] * tx
-        return top * (1.0 - ty) + bottom * ty
-
-    if k == 0.0:
-
-        def project(x: float, y: float) -> float:
-            den = m6 * x + m7 * y + m8
-            if den == 0.0:
-                return sample(
-                    ieee_div(m0 * x + m1 * y + m2, den), ieee_div(m3 * x + m4 * y + m5, den)
-                )
-            # inlined `sample`
-            fx = (m0 * x + m1 * y + m2) / den - 0.5
-            fy = (m3 * x + m4 * y + m5) / den - 0.5
-            if fx != fx or fy != fy:
-                return NAN
-            if fx < 0.0:
-                fx = 0.0
-            elif fx > fwm1:
-                fx = fwm1
-            if fy < 0.0:
-                fy = 0.0
-            elif fy > fhm1:
-                fy = fhm1
-            x0 = int(fx)
-            y0 = int(fy)
-            x1 = x0 + 1 if x0 < wm1 else wm1
-            y1 = y0 + 1 if y0 < hm1 else hm1
-            tx = fx - x0
-            ty = fy - y0
-            r0 = y0 * w
-            r1 = y1 * w
-            top = data[r0 + x0] * (1.0 - tx) + data[r0 + x1] * tx
-            bottom = data[r1 + x0] * (1.0 - tx) + data[r1 + x1] * tx
-            return top * (1.0 - ty) + bottom * ty
-
-        return project
-
-    def project_distorted(x: float, y: float) -> float:
+    def project(x: float, y: float) -> float:
         den = m6 * x + m7 * y + m8
         if den == 0.0:
             ux = ieee_div(m0 * x + m1 * y + m2, den)
@@ -308,12 +246,15 @@ def _projector(image: Luma, pose: Pose) -> Projector:
         else:
             ux = (m0 * x + m1 * y + m2) / den
             uy = (m3 * x + m4 * y + m5) / den
-        dx = ux - ox
-        dy = uy - oy
-        factor = 1.0 + ieee_div(k * (dx * dx + dy * dy), scale2)
-        return sample(ox + dx * factor, oy + dy * factor)
+        if k != 0.0:
+            dx = ux - ox
+            dy = uy - oy
+            factor = 1.0 + ieee_div(k * (dx * dx + dy * dy), scale2)
+            ux = ox + dx * factor
+            uy = oy + dy * factor
+        return _sample_luma(data, width, last_x, last_y, ux, uy)
 
-    return project_distorted
+    return project
 
 
 class _Reference:

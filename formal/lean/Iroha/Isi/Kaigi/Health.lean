@@ -116,6 +116,8 @@ theorem reportHealth_authority {ctx : Ctx} {who : AccountId} {a : HealthArgs} {w
 
 isi "iroha.instruction.v1::kaigi::ReportKaigiRelayHealth" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for ReportKaigiRelayHealth",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn check_relay_health_notes",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_relay_health",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_relay_feedback",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn load_relay_feedback"]
   model := reportHealth

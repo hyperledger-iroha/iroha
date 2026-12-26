@@ -5,6 +5,7 @@ use crate::*;
 use iroha_allocation::AllocationBudget;
 use iroha_core::{
     runtime::{state_row_permission, state_scope_permission},
+    smartcontracts::isi::kaigi::{KaigiReader, KaigiRow},
     state::{StorageReadOnly as _, WorldReadOnly as _, WorldView},
 };
 use iroha_data_model::{
@@ -105,9 +106,17 @@ fn with_reader<T>(
     })
 }
 
+/// Why one selected row is open to the reader.
+enum RowAuthority {
+    /// A direct grant for this row or for its scope.
+    Grant(Permission),
+    /// The reader takes part in the Kaigi call that owns this row.
+    Kaigi(KaigiRow),
+}
+
 enum ReadAuthority {
     Ledger,
-    Rows(Vec<Permission>),
+    Rows(Vec<RowAuthority>),
 }
 
 impl ReadAuthority {
@@ -125,15 +134,24 @@ impl ReadAuthority {
             return Err(forbidden());
         }
         let exact_active = state_row_permission::active(world.runtime_selection());
+        // The ID history of the reader, followed at most once and only for a Kaigi row.
+        let mut participant = None;
         keys.iter()
             .zip(exact)
             .map(|((table, key), permission)| {
                 if exact_active && world.account_contains_inherent_permission(reader, &permission) {
-                    return Ok(permission);
+                    return Ok(RowAuthority::Grant(permission));
                 }
-                state_scope_permission::read_grant(world, reader, table, key)
-                    .cloned()
-                    .ok_or_else(forbidden)
+                if let Some(grant) = state_scope_permission::read_grant(world, reader, table, key) {
+                    return Ok(RowAuthority::Grant(grant.clone()));
+                }
+                let row = KaigiRow::parse(table, key).ok_or_else(forbidden)?;
+                participant
+                    .get_or_insert_with(|| KaigiReader::new(world, reader))
+                    .as_ref()
+                    .filter(|participant| participant.may_read(world, &row))
+                    .ok_or_else(forbidden)?;
+                Ok(RowAuthority::Kaigi(row))
             })
             .collect::<Result<_, _>>()
             .map(Self::Rows)
@@ -151,6 +169,9 @@ impl ReadAuthority {
             return Err(forbidden());
         }
         for (grant, row) in grants.iter().zip(&proof.rows) {
+            let RowAuthority::Grant(grant) = grant else {
+                continue;
+            };
             if grant.name() != state_scope_permission::NAME {
                 continue;
             }
@@ -198,12 +219,19 @@ impl ReadAuthority {
         let selection = world.runtime_selection();
         let exact = state_row_permission::active(selection);
         let scoped = state_scope_permission::active(selection);
-        if grants.iter().all(|grant| {
-            (if grant.name() == state_scope_permission::NAME {
-                scoped
-            } else {
-                exact
-            }) && world.account_contains_inherent_permission(reader, grant)
+        let mut participant = None;
+        if grants.iter().all(|authority| match authority {
+            RowAuthority::Grant(grant) => {
+                (if grant.name() == state_scope_permission::NAME {
+                    scoped
+                } else {
+                    exact
+                }) && world.account_contains_inherent_permission(reader, grant)
+            }
+            RowAuthority::Kaigi(row) => participant
+                .get_or_insert_with(|| KaigiReader::new(world, reader))
+                .as_ref()
+                .is_some_and(|participant| participant.may_read(world, row)),
         }) {
             Ok(())
         } else {
@@ -212,9 +240,11 @@ impl ReadAuthority {
     }
 }
 
+/// Memory owners of one signed proof read: its authorization and its proof.
+///
 /// Authorization stays live through egress. Queue both working sets atomically so
 /// two requests cannot each hold an authorization owner while waiting for a proof.
-async fn row_owners(
+pub(crate) async fn proof_read_owners(
     app: &SharedAppState,
 ) -> Result<(HistoryProducerOwner, QueryFanoutMemoryReservation), Error> {
     let pool = &app.query_fanout_inflight;
@@ -246,7 +276,7 @@ async fn row_owners(
 }
 
 /// Charge the exact request buffer independently before retaining it in the proof queue.
-async fn read_body(
+pub(crate) async fn read_body(
     app: &SharedAppState,
     headers: &HeaderMap,
     body: Body,
@@ -263,7 +293,7 @@ async fn read_body(
         torii_proxy_error_response(
             StatusCode::REQUEST_TIMEOUT,
             "request_body_timeout",
-            "State row proof request body timed out.",
+            "The proof request body timed out.",
         )
     })??;
     Ok(admitted.bytes)
@@ -310,7 +340,7 @@ pub async fn handler(
         Err(response) => return Ok(response),
     };
     let (auth, memory) = APP_ROUTED_READ_DEADLINE
-        .scope(deadline, row_owners(&app))
+        .scope(deadline, proof_read_owners(&app))
         .await?;
     let (verified, _) = crate::app_auth::authorize_after_publication_outcome(
         &app.auth_publication_waiters,
@@ -518,7 +548,7 @@ mod tests {
         let app = two_owner_app();
         let body_pool = &app.app_routed_read_body_inflight;
         let initial = body_pool.available_bytes();
-        let held = row_owners(&app).await.unwrap();
+        let held = proof_read_owners(&app).await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::CONTENT_LENGTH,
@@ -568,11 +598,11 @@ mod tests {
         let pool = &app.query_fanout_inflight;
         let bytes = u64::try_from(app.query_fanout_working_set_bytes).unwrap();
         let busy = pool.try_acquire_parts([bytes]).unwrap();
-        let mut first = Box::pin(row_owners(&app));
-        let mut second = Box::pin(row_owners(&app));
+        let mut first = Box::pin(proof_read_owners(&app));
+        let mut second = Box::pin(proof_read_owners(&app));
         assert!(first.as_mut().now_or_never().is_none());
         assert!(second.as_mut().now_or_never().is_none());
-        assert!(row_owners(&app).now_or_never().unwrap().is_err());
+        assert!(proof_read_owners(&app).now_or_never().unwrap().is_err());
         drop(busy);
         let (auth, proof) = first.await.unwrap();
         assert!(second.as_mut().now_or_never().is_none());
@@ -595,19 +625,19 @@ mod tests {
             .query_fanout_inflight
             .try_acquire_parts([bytes])
             .unwrap();
-        assert!(row_owners(&app).now_or_never().is_none());
+        assert!(proof_read_owners(&app).now_or_never().is_none());
         assert!(
             APP_ROUTED_READ_DEADLINE
-                .scope(tokio::time::Instant::now(), row_owners(&app))
+                .scope(tokio::time::Instant::now(), proof_read_owners(&app))
                 .await
                 .is_err()
         );
         assert_eq!(app.app_routed_read_waiters.available_permits(), 2);
         assert_eq!(app.query_fanout_inflight.available_bytes(), bytes);
         Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::ZERO;
-        assert!(row_owners(&app).now_or_never().unwrap().is_err());
+        assert!(proof_read_owners(&app).now_or_never().unwrap().is_err());
         drop(busy);
-        drop(row_owners(&app).now_or_never().unwrap().unwrap());
+        drop(proof_read_owners(&app).now_or_never().unwrap().unwrap());
         assert_eq!(app.query_fanout_inflight.available_bytes(), 2 * bytes);
     }
 
@@ -619,7 +649,7 @@ mod tests {
         Arc::get_mut(&mut app).unwrap().query_fanout_inflight =
             ByteWeightedMemoryPool::with_max_permits(3 * bytes, 4).unwrap();
         let pool = &app.query_fanout_inflight;
-        let (auth, proof) = row_owners(&app).await.unwrap();
+        let (auth, proof) = proof_read_owners(&app).await.unwrap();
         assert_eq!(pool.available_permits(), 0);
         drop(proof);
         assert_eq!(pool.available_permits(), 2);
@@ -631,12 +661,12 @@ mod tests {
     async fn inherited_row_auth_cannot_wait_for_itself_or_cross_pool_generations() {
         let app = two_owner_app();
         let owner = HistoryProducerOwner::authentication_read(&app).unwrap();
-        let pair = owner.scope(|| row_owners(&app).now_or_never().unwrap().unwrap());
+        let pair = owner.scope(|| proof_read_owners(&app).now_or_never().unwrap().unwrap());
         assert_eq!(app.query_fanout_inflight.available_bytes(), 0);
-        assert!(owner.scope(|| row_owners(&app).now_or_never().unwrap().is_err()));
+        assert!(owner.scope(|| proof_read_owners(&app).now_or_never().unwrap().is_err()));
         drop(pair);
         let other = two_owner_app();
-        assert!(owner.scope(|| row_owners(&other).now_or_never().unwrap().is_err()));
+        assert!(owner.scope(|| proof_read_owners(&other).now_or_never().unwrap().is_err()));
         let pool = &other.query_fanout_inflight;
         assert_eq!(pool.available_bytes(), pool.capacity_bytes());
     }
@@ -793,5 +823,91 @@ mod tests {
         change(grants[1].clone(), false);
         assert!(select(&owner, grants.len()).is_err());
         assert!(select(&issuer, grants.len()).is_ok());
+    }
+
+    #[test]
+    fn a_kaigi_seat_opens_its_own_rows_and_an_eviction_stops_the_reply() {
+        use iroha_data_model::kaigi::session::{KaigiRosterPageKeyV1, KaigiSeatKeyV1};
+        use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID};
+        use norito::codec::Encode as _;
+
+        let mut fixture = crate::kaigi_call_fixture::KaigiCallFixture::new(|_| {});
+        let call = fixture.call.clone();
+        let header = ("world.kaigi_calls".to_owned(), call.encode());
+        let page = (
+            "world.kaigi_roster_pages".to_owned(),
+            KaigiRosterPageKeyV1 {
+                call: call.clone(),
+                page: 0,
+            }
+            .encode(),
+        );
+        let seat = |owner: &AccountId| {
+            let key = KaigiSeatKeyV1 {
+                call: call.clone(),
+                owner: owner.clone(),
+            };
+            ("world.kaigi_seats".to_owned(), key.encode())
+        };
+        let own = seat(&BOB_ID);
+        let other = seat(&CARPENTER_ID);
+        // Nobody holds a grant here, so only the call can open a row.
+        let select = |state: &iroha_core::state::State, reader: &AccountId, keys: &[_]| {
+            let exact = keys
+                .iter()
+                .map(|(table, key): &(String, Vec<u8>)| {
+                    CanReadStateRow {
+                        table: table.clone(),
+                        key_hex: hex::encode(key),
+                    }
+                    .into()
+                })
+                .collect();
+            ReadAuthority::select(state.view().world(), reader, false, keys, exact)
+        };
+        let opens =
+            |fixture: &crate::kaigi_call_fixture::KaigiCallFixture,
+             reader: &AccountId,
+             keys: &[_]| { select(fixture.state(), reader, keys).is_ok() };
+        let everything = [header.clone(), page.clone(), own.clone(), other.clone()];
+        assert!(opens(&fixture, &ALICE_ID, &everything));
+        for row in &everything[..2] {
+            assert!(!opens(&fixture, &BOB_ID, core::slice::from_ref(row)));
+        }
+
+        // An invitation shows what the member is invited to, and not who is there.
+        fixture.join(&ALICE_KEYPAIR, &BOB_ID);
+        assert!(opens(&fixture, &BOB_ID, &[header.clone(), own.clone()]));
+        assert!(!opens(&fixture, &BOB_ID, core::slice::from_ref(&page)));
+
+        fixture.join(&BOB_KEYPAIR, &BOB_ID);
+        let live = [header.clone(), page.clone(), own.clone()];
+        assert!(opens(&fixture, &BOB_ID, &live));
+        assert!(!opens(
+            &fixture,
+            &CARPENTER_ID,
+            core::slice::from_ref(&header)
+        ));
+        // One row that is not open refuses the whole request.
+        assert!(!opens(&fixture, &BOB_ID, &everything));
+        let domain = ("world.domains".to_owned(), call.domain_id.encode());
+        assert!(!opens(&fixture, &BOB_ID, &[header.clone(), domain]));
+        // Another encoding of a key is another row, and none of the caller's.
+        let mut padded = header.clone();
+        padded.1.push(0);
+        assert!(!opens(&fixture, &BOB_ID, &[padded]));
+
+        let admitted = select(fixture.state(), &BOB_ID, &live).unwrap();
+        let recheck = |fixture: &crate::kaigi_call_fixture::KaigiCallFixture| {
+            admitted.recheck(fixture.state().view().world(), &BOB_ID, false)
+        };
+        assert!(recheck(&fixture).is_ok());
+        fixture.leave(&ALICE_KEYPAIR, &BOB_ID);
+        assert!(recheck(&fixture).is_err());
+        assert!(!opens(&fixture, &BOB_ID, core::slice::from_ref(&header)));
+        assert!(!opens(&fixture, &BOB_ID, core::slice::from_ref(&page)));
+        // What the ledger keeps about a former member stays open to that member.
+        assert!(opens(&fixture, &BOB_ID, core::slice::from_ref(&own)));
+        assert!(opens(&fixture, &ALICE_ID, &everything));
     }
 }

@@ -25,9 +25,6 @@ use std::{collections::BTreeMap, io, net::TcpListener, time::Duration};
 fn fixture(name: &str) -> (tempfile::TempDir, PreparedLocalnet, Vec<TcpListener>) {
     let (temporary, prepared, ports) = fixture_with_ports(name);
     let peers = ports.clone_api_listeners().unwrap();
-    for listener in &peers {
-        listener.set_nonblocking(true).unwrap();
-    }
     (temporary, prepared, peers)
 }
 fn fixture_with_ports(
@@ -69,8 +66,22 @@ fn select(prepared: &PreparedLocalnet) -> GeneratedServicePolicies {
 }
 fn no_http(peers: &[TcpListener]) {
     for peer in peers {
+        // Probe each exact handle, including fresh Windows clones that did not
+        // run the wallet HTTP server. Silence must return WouldBlock immediately.
+        peer.set_nonblocking(true).unwrap();
         assert_eq!(peer.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
+}
+
+#[test]
+fn no_http_checks_fresh_blocking_api_listeners() {
+    let ports = crate::managed::LocalnetPorts::reserve().unwrap();
+    let peers = ports.clone_api_listeners().unwrap();
+    assert_eq!(peers.len(), 4);
+    for peer in &peers {
+        peer.set_nonblocking(false).unwrap();
+    }
+    no_http(&peers);
 }
 #[cfg(unix)]
 thread_local! {

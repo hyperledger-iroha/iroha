@@ -269,6 +269,38 @@ pub fn validate_protected_contract_namespaces(
     }
     Ok(())
 }
+/// Whether a protected-contract namespace list covers `contract_address`.
+///
+/// Direct deployment and contract calls both decide membership here. An entry covers the address
+/// when it is `*`, the exact contract address, `dataspace:<id>` with the decimal ID of the
+/// address's data space, or an alias that `dataspace_catalog` resolves to that data space. Any
+/// other entry covers nothing.
+///
+/// Every [`ContractAddress`] has a readable data space: parsing is the only way to build one, and
+/// it runs the same payload checks as [`ContractAddress::dataspace_id`].
+#[must_use]
+pub(crate) fn protected_contract_namespaces_cover(
+    namespaces: &[String],
+    contract_address: &ContractAddress,
+    dataspace_catalog: &iroha_data_model::nexus::DataSpaceCatalog,
+) -> bool {
+    if namespaces
+        .iter()
+        .any(|namespace| namespace == "*" || namespace == contract_address.as_str())
+    {
+        return true;
+    }
+    let Ok(dataspace_id) = contract_address.dataspace_id() else {
+        return false;
+    };
+    let dataspace_token = format!("dataspace:{}", dataspace_id.as_u64());
+    namespaces.iter().any(|namespace| {
+        *namespace == dataspace_token
+            || dataspace_catalog
+                .by_alias(namespace)
+                .is_some_and(|entry| entry.id == dataspace_id)
+    })
+}
 /// Decode the persisted protected-contract namespace policy.
 ///
 /// `Ok(None)` means the parameter is absent. A present parameter is always decoded and validated;
@@ -276,24 +308,41 @@ pub fn validate_protected_contract_namespaces(
 ///
 /// # Errors
 ///
-/// Returns [`ProtectedContractNamespacesError`] when a present payload is not canonical.
+/// `Rejected` with [`ProtectedContractNamespacesError`] when a present payload is not canonical.
+/// `Deferred` when this node could not finish reading it. Another node may read the same policy, so
+/// a caller must never turn `Deferred` into a rejection.
 pub fn protected_contract_namespaces(
     parameters: &Parameters,
-) -> Result<Option<Vec<String>>, ProtectedContractNamespacesError> {
+) -> Result<Option<Vec<String>>, ExecutionAttemptError<ProtectedContractNamespacesError>> {
     let id = CustomParameterId::new(
         PROTECTED_CONTRACT_NAMESPACES_PARAMETER
             .parse::<Name>()
             .expect("protected-contract namespace parameter name must remain valid"),
     );
-    let Some(custom) = parameters.custom().get(&id) else {
-        return Ok(None);
-    };
-    let namespaces = custom
-        .payload()
-        .try_into_any_norito::<Vec<String>>()
-        .map_err(|_| ProtectedContractNamespacesError::InvalidPayload)?;
+    parameters
+        .custom()
+        .get(&id)
+        .map(decode_protected_contract_namespaces)
+        .transpose()
+}
+/// Decode and validate the payload of one protected-contract namespace parameter.
+///
+/// `SetParameter` and [`protected_contract_namespaces`] share this parser, so a list that can be
+/// committed is a list that can be read back.
+///
+/// # Errors
+///
+/// `Rejected` when the payload is not canonical. `Deferred` when this node could not finish
+/// reading it, which says nothing about the payload.
+pub(crate) fn decode_protected_contract_namespaces(
+    custom: &iroha_data_model::parameter::CustomParameter,
+) -> Result<Vec<String>, ExecutionAttemptError<ProtectedContractNamespacesError>> {
+    let namespaces: Vec<String> =
+        crate::execution_attempt::metadata_field(custom.payload(), |_| {
+            ProtectedContractNamespacesError::InvalidPayload
+        })?;
     validate_protected_contract_namespaces(&namespaces)?;
-    Ok(Some(namespaces))
+    Ok(namespaces)
 }
 /// Reserved physical durable-state namespace for consensus-managed contract lifecycle markers.
 ///
@@ -1333,9 +1382,32 @@ mod tests {
         parameters.set_parameter(Parameter::Custom(protected_namespaces_parameter(
             iroha_primitives::json::Json::new("apps"),
         )));
-        assert_eq!(
+        assert!(matches!(
             protected_contract_namespaces(&parameters),
-            Err(ProtectedContractNamespacesError::InvalidPayload)
+            Err(ExecutionAttemptError::Rejected(
+                ProtectedContractNamespacesError::InvalidPayload
+            ))
+        ));
+    }
+    #[test]
+    fn an_unfinished_protected_namespace_read_is_deferred_and_can_be_retried() {
+        let mut parameters = Parameters::default();
+        parameters.set_parameter(Parameter::Custom(protected_namespaces_parameter(
+            iroha_primitives::json::Json::new(vec!["apps".to_owned()]),
+        )));
+        let no_allocation =
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = norito::with_decode_limits_scope(no_allocation, || {
+            protected_contract_namespaces(&parameters)
+        });
+        assert!(
+            matches!(&refused, Err(ExecutionAttemptError::Deferred(original))
+                if original.decode_refusal().is_some()),
+            "{refused:?}"
+        );
+        assert_eq!(
+            protected_contract_namespaces(&parameters).expect("the same policy is readable"),
+            Some(vec!["apps".to_owned()])
         );
     }
     #[test]
@@ -1359,6 +1431,90 @@ mod tests {
             assert_eq!(
                 validate_protected_contract_namespaces(&namespaces),
                 Err(expected)
+            );
+        }
+    }
+    #[test]
+    fn protected_namespace_membership_has_exactly_four_forms() {
+        use iroha_data_model::nexus::{DataSpaceCatalog, DataSpaceMetadata};
+        use iroha_model_base::topology::DataSpaceId;
+        let network_id: iroha_data_model::NetworkId =
+            "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+                .parse()
+                .expect("canonical test network id");
+        let deployer = AccountId::new(checked_keypair().public_key().clone());
+        let derive = |nonce, dataspace| {
+            ContractAddress::derive(&network_id, &deployer, nonce, dataspace)
+                .expect("contract address")
+        };
+        let catalog = DataSpaceCatalog::new(vec![
+            DataSpaceMetadata::default(),
+            DataSpaceMetadata {
+                id: DataSpaceId::new(9),
+                alias: "bank".to_owned(),
+                ..DataSpaceMetadata::default()
+            },
+        ])
+        .expect("two distinct data spaces");
+        let universal = derive(0, DataSpaceId::UNIVERSAL);
+        let bank = derive(0, DataSpaceId::new(9));
+        let covers = |entries: &[&str], address| {
+            let entries: Vec<_> = entries.iter().map(|&entry| entry.to_owned()).collect();
+            protected_contract_namespaces_cover(&entries, address, &catalog)
+        };
+        for (entry, covers_universal, covers_bank) in [
+            ("*", true, true),
+            (universal.as_str(), true, false),
+            (bank.as_str(), false, true),
+            ("dataspace:0", true, false),
+            ("dataspace:9", false, true),
+            ("universal", true, false),
+            ("bank", false, true),
+            // Accepted by the validator, but none of the four forms.
+            ("apps", false, false),
+            ("Universal", false, false),
+            ("dataspace:09", false, false),
+            ("dataspace:*", false, false),
+            (derive(1, DataSpaceId::UNIVERSAL).as_str(), false, false),
+        ] {
+            assert_eq!(covers(&[entry], &universal), covers_universal, "{entry}");
+            assert_eq!(covers(&[entry], &bank), covers_bank, "{entry}");
+        }
+        assert!(!covers(&[], &universal), "an empty list protects nothing");
+        assert!(
+            covers(&["apps", "bank"], &bank),
+            "one matching entry is enough"
+        );
+    }
+    #[test]
+    fn every_contract_address_has_a_readable_data_space() {
+        use iroha_model_base::topology::DataSpaceId;
+        let network_id: iroha_data_model::NetworkId =
+            "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+                .parse()
+                .expect("canonical test network id");
+        let deployer = AccountId::new(checked_keypair().public_key().clone());
+        for dataspace_id in [0, 1, u64::MAX].map(DataSpaceId::new) {
+            let address = ContractAddress::derive(&network_id, &deployer, 0, dataspace_id)
+                .expect("contract address");
+            let bytes = norito::to_bytes(&address).expect("encode the address");
+            let decoded: ContractAddress =
+                norito::decode_from_bytes(&bytes).expect("decode the address");
+            for address in [address, decoded] {
+                assert_eq!(address.dataspace_id(), Ok(dataspace_id));
+            }
+        }
+        // Valid Bech32m, but `dataspace_id` could not read these payloads. Neither is an address.
+        for literal in [
+            // Payload version 2.
+            "irohac1qgqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7gkm7r",
+            // Version 1, cut one byte short of the end of the data space ID.
+            "irohac1qyqqqqqqqqqqqd244vf",
+        ] {
+            assert!(literal.parse::<ContractAddress>().is_err(), "{literal}");
+            assert!(
+                norito::json::from_str::<ContractAddress>(&format!("\"{literal}\"")).is_err(),
+                "{literal}"
             );
         }
     }

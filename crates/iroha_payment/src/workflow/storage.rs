@@ -310,9 +310,19 @@ impl FileWorkflowStorage {
     ///
     /// The returned handle holds the lock until it is dropped.
     fn lock_and_reconcile(workflow: &PrivateDirectory) -> Result<File, WorkflowStorageError> {
-        let lock = workflow
-            .open_lock(LOCK_FILE)
-            .map_err(|error| unavailable("open workflow journal lock", &error))?;
+        // On NTFS open_lock flushes the directory by changing its timestamp.
+        // A second writer must not do that while the lock holder is checking
+        // its staging inventory. Only the creator needs to publish the lock.
+        #[cfg(windows)]
+        let lock = match workflow.create_lock(LOCK_FILE) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                workflow.open_existing_lock(LOCK_FILE)
+            }
+            result => result,
+        };
+        #[cfg(not(windows))]
+        let lock = workflow.open_lock(LOCK_FILE);
+        let lock = lock.map_err(|error| unavailable("open workflow journal lock", &error))?;
         lock.lock()
             .map_err(|error| unavailable("lock workflow journal", &error))?;
         Self::reconcile_staging(workflow)?;
@@ -825,6 +835,46 @@ mod tests {
         );
         drop(lease);
         let _lease = second.acquire_runner(&id(3)).expect("released");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reopening_workflow_and_lock_preserves_the_directory_inventory_timestamp() {
+        use std::os::windows::fs::MetadataExt as _;
+
+        let _files = FILE_TESTS.blocking_acquire().unwrap();
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let path = temporary.path().join("journals");
+        let first = FileWorkflowStorage::open_or_create(&path).expect("first store");
+        first
+            .compare_and_store(&id(3), None, b"first")
+            .expect("create");
+        let second = FileWorkflowStorage::open_or_create(&path).expect("second store");
+        let modified = || {
+            std::fs::metadata(workflow_path(&path, 3))
+                .expect("workflow directory")
+                .last_write_time()
+        };
+        let original = modified();
+        assert_eq!(second.load(&id(3)).unwrap(), Some(b"first".to_vec()));
+        assert_eq!(
+            modified(),
+            original,
+            "opening the workflow changed its inventory"
+        );
+        assert_eq!(
+            second
+                .compare_and_store(&id(3), None, b"other")
+                .unwrap_err()
+                .kind,
+            WorkflowStorageErrorKind::Conflict
+        );
+        assert_eq!(
+            modified(),
+            original,
+            "opening the lock changed the inventory"
+        );
+        assert_eq!(first.load(&id(3)).unwrap(), Some(b"first".to_vec()));
     }
 
     fn journal_reader_fixture() -> (tempfile::TempDir, PrivateDirectory) {

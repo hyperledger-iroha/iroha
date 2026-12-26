@@ -181,10 +181,18 @@ fn open(data: Cell, code: SccpTonCodeRefV1) -> Result<TonMinterStateV1, TonNativ
     parse_minter_state(
         SccpNetworkV1::TonMainnet,
         &wire,
-        &root,
+        &entry(root),
         &[9; 32],
         &Memory::detached(),
     )
+}
+
+const fn entry(hash: H256) -> wallet_state::AccountEntry {
+    wallet_state::AccountEntry {
+        hash,
+        as_of_s: 1_900_000_000,
+        last_lt: 77,
+    }
 }
 
 fn root(
@@ -326,19 +334,92 @@ fn book(first: Cell, second: Cell, count: u16, next: u64) -> Cell {
 }
 
 #[test]
-fn minter_storage_binds_the_global_id_in_its_config() {
-    let mut init = init();
-    init.network = SccpNetworkV1::TonTestnet;
-    let data = minter_initial_data(&init).unwrap();
-    let account = account(data.root, locked_code_refs()[0]);
-    let hash = *account.hash();
-    let wire = proof_boc(account);
-    let open = |network| parse_minter_state(network, &wire, &hash, &[9; 32], &Memory::detached());
-    assert_eq!(
-        open(SccpNetworkV1::TonTestnet).unwrap().revision,
-        init.route_revision
-    );
-    assert!(open(SccpNetworkV1::TonMainnet).is_err());
+fn minter_storage_binds_the_profile_tag_in_its_config() {
+    let ton = [
+        SccpNetworkV1::TonMainnet,
+        SccpNetworkV1::TonTestnet,
+        SccpNetworkV1::TonTestnetKusd,
+    ];
+    for bound in ton {
+        let mut init = init();
+        init.network = bound;
+        let data = minter_initial_data(&init).unwrap();
+        let account = account(data.root, locked_code_refs()[0]);
+        let hash = *account.hash();
+        let wire = proof_boc(account);
+        let open = |network| {
+            parse_minter_state(network, &wire, &entry(hash), &[9; 32], &Memory::detached())
+        };
+        assert_eq!(open(bound).unwrap().revision, init.route_revision);
+        // The two testnet routes share a global id, so only the tag tells their minters apart.
+        for other in ton {
+            assert_eq!(
+                open(other).is_ok(),
+                other == bound,
+                "{other:?} on {bound:?}"
+            );
+        }
+        assert!(open(SccpNetworkV1::EthereumMainnet).is_err());
+    }
+}
+
+/// Two routes share TON testnet's light client, so its finality alone cannot tell which of them
+/// a finalized minter belongs to.
+#[test]
+fn a_finalized_minter_opens_on_its_own_route_only() {
+    use crate::{
+        light_client::{
+            SccpLcError, initialize_light_client_with_profiles, profile::SccpChainProfilesV1,
+            state::SccpLcMemoryStateV1, ton::wallet_state::verify_minter_state,
+        },
+        test_support::ton::SyntheticTonChainV1,
+    };
+    use iroha_data_model::sccp::light_client::{SccpLcInitExpectationV1, SccpLightClientParamsV1};
+
+    const T0: u32 = 1_790_000_000;
+    let network = SccpNetworkV1::TonTestnet;
+    let profiles = SccpChainProfilesV1::genesis();
+    let chain = SyntheticTonChainV1::testnet([72; 32]);
+    let now = u64::from(T0) * 1_000 + 60_000;
+    let mut view = SccpLcMemoryStateV1::new();
+    let initial = initialize_light_client_with_profiles(
+        profiles,
+        &view,
+        network,
+        SccpLcInitExpectationV1::Absent,
+        &SccpLightClientParamsV1::defaults_for(network).unwrap(),
+        &chain.bootstrap(100, 0, T0, T0 + 65_536),
+        now,
+    )
+    .unwrap();
+    view.install(network, &initial);
+    for bound in [SccpNetworkV1::TonTestnet, SccpNetworkV1::TonTestnetKusd] {
+        let mut init = init();
+        init.network = bound;
+        let data = minter_initial_data(&init).unwrap();
+        let state = account(data.root, locked_code_refs()[0]);
+        let proof = chain.account_state_proof([9; 32], state, 101, 2, T0);
+        let verify = |route| verify_minter_state(profiles, &view, route, &proof, [9; 32], now);
+        let verified = verify(bound).unwrap();
+        assert_eq!((verified.revision, verified.as_of_s), (3, T0));
+        for route in [SccpNetworkV1::TonTestnet, SccpNetworkV1::TonTestnetKusd] {
+            assert_eq!(
+                verify(route).is_ok(),
+                route == bound,
+                "{route:?} on the minter of {bound:?}"
+            );
+        }
+        assert!(matches!(
+            verify(SccpNetworkV1::TonMainnet),
+            Err(SccpLcError::NotInstalled(SccpNetworkV1::TonMainnet))
+        ));
+        assert!(matches!(
+            verify(SccpNetworkV1::EthereumMainnet),
+            Err(SccpLcError::UnsupportedNetwork(
+                SccpNetworkV1::EthereumMainnet
+            ))
+        ));
+    }
 }
 
 #[test]
@@ -386,7 +467,7 @@ fn minter_storage_opens_exact_original_account_and_locked_code_references() {
         parse_minter_state(
             SccpNetworkV1::TonMainnet,
             &wire,
-            &[0; 32],
+            &entry([0; 32]),
             &[9; 32],
             &Memory::detached()
         )
@@ -396,7 +477,7 @@ fn minter_storage_opens_exact_original_account_and_locked_code_references() {
         parse_minter_state(
             SccpNetworkV1::TonMainnet,
             &wire,
-            &hash,
+            &entry(hash),
             &[8; 32],
             &Memory::detached()
         )
@@ -488,6 +569,21 @@ fn complete_recovery_dictionary_preserves_original_rows_and_rejects_false_absenc
     assert_eq!(state.recovery[1].operation_id, 2);
     assert_eq!(state.recovery[0].row_boc, first.to_boc().unwrap());
     assert_eq!(state.recovery[1].row_boc, second.to_boc().unwrap());
+    for (row, nonce) in state.recovery.iter().zip([7, 8]) {
+        assert_eq!((row.nonce, row.count), (nonce, 1));
+        assert!(row.covers(nonce));
+        assert!(!row.covers(nonce - 1) && !row.covers(nonce + 1));
+    }
+    let range = TonRecoveryStateV1 {
+        nonce: 512,
+        count: 512,
+        ..state.recovery[0].clone()
+    };
+    assert!(range.covers(512) && range.covers(1_023));
+    assert!(!range.covers(511) && !range.covers(1_024));
+    // An activation names its bucket, not a nonce.
+    let activation = TonRecoveryStateV1 { count: 0, ..range };
+    assert!(!activation.covers(512));
     for (first, count, next) in [
         (first.clone(), 1, 3),
         (first.clone(), 513, 3),

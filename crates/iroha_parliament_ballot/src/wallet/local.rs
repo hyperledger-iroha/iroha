@@ -110,6 +110,10 @@ impl Pending {
     // Only the winner of WalletJobV1::finish may publish a proof. If two callers produced
     // different proofs at once, only the exact saved bytes can leave the wallet.
     fn publish(self) -> Result<Vec<u8>> {
+        self.publish_with_clock(now_ms)
+    }
+
+    fn publish_with_clock(self, mut clock: impl FnMut() -> Result<u64>) -> Result<Vec<u8>> {
         match self {
             Self::Registration(owner, instruction) => {
                 save_registration(&owner, &instruction)?;
@@ -118,11 +122,21 @@ impl Pending {
                     .map_err(|_| Error::Preparation)
             }
             Self::Ballot(owner, submission, closing) => {
-                if closing.is_some_and(|at| now_ms().map_or(true, |now| now >= at)) {
-                    return Err(Error::Window);
-                }
+                let mut check_window = || {
+                    if let Some(at) = closing
+                        && clock()? >= at
+                    {
+                        return Err(Error::Window);
+                    }
+                    Ok(())
+                };
+                check_window()?;
                 confirm_submission_v1(&owner, &submission)?;
-                Ok(submission.as_bytes().to_vec())
+                let bytes = submission.as_bytes().to_vec();
+                // Storage sync and readback can span the deadline. Keep the confirmed
+                // envelope and intent intact, but never give a late result to the host.
+                check_window()?;
+                Ok(bytes)
             }
         }
     }
@@ -156,6 +170,8 @@ impl LocalWalletJobV1 {
     ///
     /// # Errors
     /// Returns the operation error, cancellation, or a repeated finish error.
+    /// If a known casting deadline expires during durable confirmation, the
+    /// envelope stays on disk and no bytes are returned.
     pub fn finish(&self) -> Result<Vec<u8>> {
         let job = self
             .job

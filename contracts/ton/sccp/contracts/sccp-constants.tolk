@@ -8,8 +8,8 @@
 /// All SCCP TON contracts live in the basechain.
 const SCCP_WORKCHAIN = BASECHAIN
 
-/// `GLOBALID` of the two TON profiles, `ton-mainnet` and `ton-testnet` (§2.1,
-/// §5.1.5 step 1). A minter serves the one its `MinterConfig.globalId` binds
+/// `GLOBALID` of the two TON chains, mainnet and testnet (§2.1, §5.1.5
+/// step 1). A minter serves the one of its `MinterConfig.profileTag`
 /// (`sccp-profile.tolk`). `identity_word(profile)` is the two's-complement
 /// `int256` of the same id, so it has no constant of its own.
 const SCCP_TON_MAINNET_GLOBAL_ID = -239
@@ -19,11 +19,13 @@ const SCCP_TON_TESTNET_GLOBAL_ID = -3
 const SCCP_DOMAIN_TAIRA = 0
 const SCCP_DOMAIN_TON_MAINNET = 4
 const SCCP_DOMAIN_TON_TESTNET = 6
+const SCCP_DOMAIN_TON_TESTNET_KUSD = 7
 
 /// Network profile tags (§2.1).
 const SCCP_TAG_TAIRA = 0x40
 const SCCP_TAG_TON_MAINNET = 0x44
 const SCCP_TAG_TON_TESTNET = 0x45
+const SCCP_TAG_TON_TESTNET_KUSD = 0x46
 
 /// Transfer payload constants (§3.2).
 const SCCP_PAYLOAD_KIND_TRANSFER = 0x02
@@ -34,6 +36,9 @@ const SCCP_CODEC_TON_ACCOUNT36 = 7
 /// `asset_id = "xor"` as a 24-bit big-endian integer.
 const SCCP_ASSET_ID_XOR = 0x786f72
 const SCCP_ASSET_ID_XOR_LEN = 3
+/// `asset_id = "kusd"` as a 32-bit big-endian integer.
+const SCCP_ASSET_ID_KUSD = 0x6b757364
+const SCCP_ASSET_ID_KUSD_LEN = 4
 /// `route_id = "taira_ton_xor"` of `ton-mainnet` as a 104-bit big-endian
 /// integer.
 const SCCP_ROUTE_ID_TON_MAINNET = 0x74616972615f746f6e5f786f72
@@ -42,6 +47,10 @@ const SCCP_ROUTE_ID_TON_MAINNET_LEN = 13
 /// big-endian integer.
 const SCCP_ROUTE_ID_TON_TESTNET = 0x74616972615f746f6e5f746573746e65745f786f72
 const SCCP_ROUTE_ID_TON_TESTNET_LEN = 21
+/// `route_id = "taira_ton_testnet_kusd"` of `ton-testnet-kusd` as a 176-bit
+/// big-endian integer.
+const SCCP_ROUTE_ID_TON_TESTNET_KUSD = 0x74616972615f746f6e5f746573746e65745f6b757364
+const SCCP_ROUTE_ID_TON_TESTNET_KUSD_LEN = 22
 const SCCP_TON_ACCOUNT36_LEN = 36
 const SCCP_MAX_TAIRA_ACCOUNT_BYTES = 1024
 const SCCP_MAX_PAYLOAD_BYTES = 4096

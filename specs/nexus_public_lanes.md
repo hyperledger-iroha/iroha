@@ -52,7 +52,7 @@ escrow and scope until discharged. Node configuration cannot supply monetary ter
 | `stake_account: AccountId` | Canonical self-bond account; it must equal `validator`. |
 | `total_stake: Quantity` | Self stake + approved delegations. |
 | `self_stake: Quantity` | Stake provided by the validator. |
-| `metadata: Metadata` | Signed nomination terms and descriptive information. Omit both reserved keys for self-only staking. |
+| `metadata: Metadata` | Signed nomination terms and descriptive information. Omit the commission for self-only staking. |
 | `status: PublicLaneValidatorStatus` | Lifecycle (pending, active, awaiting readiness, exiting, exited or slashed). The `PendingActivation` payload encodes the exact activation height. |
 | `activation_height: u64` | Inclusive first height at which the validator may be elected; it is fixed when activation is scheduled. |
 | `deactivation_height: Option<u64>` | Exclusive first height no longer covered by the validator binding; `None` denotes an open tenure. |
@@ -310,8 +310,8 @@ Validation rules:
 - `initial_stake` ≥ `min_self_stake` (governance parameter).
 - `peer_id` MUST resolve to a registered world-state peer. Lane `0` requires
   an unbounded `Validator` consensus key and current global topology membership
-  for the current tenure. Direct admission of a fresh global peer requires a
-  prepared, certified committee transition first. A non-zero participant lane
+  for the current tenure. A fresh global peer enters as a candidate through
+  `RegisterPublicLaneCandidate` instead. A non-zero participant lane
   requires an unbounded `Committee` key live at the scheduled
   `activation_height`; participant admission never confers global committee
   membership.
@@ -345,23 +345,21 @@ An instruction rejected for insufficient funds cannot leave an unbonded peer,
 even before its transaction overlay is discarded. Pre-registered peers retain
 their existing lifecycle and must provide the exact PoP of a live, unbounded key.
 
-A fresh lane-0 peer outside the current global committee is rejected **before
-peer, key, or custody writes**, with `prepared epoch key transition` in the
-error. Global committee expansion still requires the exact mint-key and beacon
-transition protocol. Independent nonzero stake-elected lanes can admit fresh
-committee peers through this instruction; this grants no global voting rights.
+On lane 0 this admits a fresh peer to the election pool only. It votes after an
+election has selected it, its committee has completed beacon preparation and
+the incumbent quorum has certified the activation. An identity that is already
+registered but outside the current committee is rejected before any custody
+write, with `prepared epoch key transition` in the error, so an operator that
+left the committee applies again with a fresh peer identity. Fresh committee peers
+of an independent nonzero stake-elected lane gain no global voting rights.
 
-With a nonempty global topology, registration, rebind, exit, bond, and unbond
-scheduling must also preserve the global election candidate pool. Core shares
-the election's candidate extractor and conservatively preserves the future
-eligibility unions for affected global peers and topology lanes. Existing-peer
-consent therefore permits only a redundant global binding whose election
-contribution is already covered. A global exit or self-stake minimum crossing
-requires a prepared epoch-key transition, including when its record belongs to
-another lane. Above-minimum self-withdrawals, delegator withdrawals, and custody
-withdrawals after an ended tenure remain available. Authenticated evidence and
-slashing remain unconditional; automatic roster recovery after a penalty still
-requires the outstanding epoch-transition protocol.
+An exit records the election from which the validator leaves the pool. It does
+not end a seat. While the peer holds a current or frozen committee seat, its
+binding, tenure and slashing liability stay in force until a certified boundary
+releases that seat. Scheduled withdrawals keep the principal liable for the
+same period, and authenticated slashing stays available throughout. If the
+remaining pool or an unready target cannot supply the next committee, the
+incumbent quorum certifies retention of the current one.
 
 ### 2.2 `RebindPublicLaneValidatorPeer`
 
@@ -397,29 +395,35 @@ Validation rules:
 
 Bonds additional stake (validator self-bond or delegator contribution).
 
-Registration and every third-party bond must sign the same two metadata
-integers. `delegation_limit_xor_minor` is a positive u64 ceiling in 10⁻⁹ XOR
-on all nominated principal, including pending unbonds. `operator_commission_bps`
-ranges from 0 through 9,999. Omission of both at registration permits self-bonds
-only. Partial terms, quoted numbers and mismatched terms fail. The contract
-stays fixed for that registration. On `register`, `register-candidate` and
-`bond`, the CLI encodes `--delegation-limit-xor 250 --operator-commission-bps 500`
-as an integer cap of 250,000,000,000 minor units and a 5% commission.
-The CLI rejects supplying the same terms through both flags and metadata.
-Every nonzero nomination after a voluntary
-bond or withdrawal must meet `min_nomination_bond`. A full exit remains possible
-after a penalty or a floor increase.
+A validator accepts nominations without an aggregate amount limit by signing
+`operator_commission_bps` at registration. The value is an unsigned JSON integer
+from 0 through 10,000. Zero opens nominations without commission. At 10,000
+the validator receives all service rewards. Omission allows self-bonds only.
+The rate stays fixed for that registration. Every third-party bond must sign
+the same rate. Quoted numbers and mismatched rates fail.
+On `register`, `register-candidate` and `bond`, the CLI encodes
+`--operator-commission-bps 500` as a 5% commission. Supply the rate once,
+either via the flag or via metadata.
+
+A signature over a bounded amount cannot authorize unlimited nominations.
+Restoration rejects registrations and nominations carrying obsolete limits.
+A network with such registrations needs a governed transition with renewed
+consent or settlement before adopting this contract.
+
+Every nonzero nomination after a voluntary bond or withdrawal must meet
+`min_nomination_bond`. A full exit remains possible after a penalty or a floor
+increase.
 New stake is accepted only for `PendingActivation` and `Active` validators;
 terminal or exiting records cannot reacquire custody.
 Preparation checks the observed status and whether a new position fits the
 validator's share limit. A pending-only position keeps its slot. If the
 operator loses its entire self bond, one slot remains reserved for the operator.
 Existing positions can receive top-ups at the share limit. For third-party
-bonds, preparation also checks the registered terms, resulting active balance
-and monetary capacity including pending withdrawals. A top-up can be smaller
-than the floor when the resulting active balance meets it. Preparation reserves
-no capacity. Execution independently
-checks admission and requires the staker to sign the exact terms.
+bonds, preparation checks the registered commission and resulting active
+balance. Pending withdrawals do not count toward the minimum. A top-up can be
+smaller than the floor when the resulting active balance meets it. Preparation
+reserves no slots. Execution independently checks admission and requires the
+staker to sign the registered commission.
 
 ### 2.4 `SchedulePublicLaneUnbond`
 

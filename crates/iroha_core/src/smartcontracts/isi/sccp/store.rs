@@ -363,17 +363,19 @@ storage_map! {
     valid(_key, (inbound, refunds)) => *inbound != 0 || *refunds != 0
 }
 storage_map! {
-    /// Inbound light clients by source network (§4.13.1).
-    light_clients => sccp_light_clients: SccpNetworkV1 => SccpLightClientV1
+    /// Inbound light clients by source chain (§4.13.1).
+    light_clients => sccp_light_clients: SccpNetworkV1 => SccpLightClientV1,
+    valid(network, _client) => network.is_source_chain()
 }
 storage_map! {
     /// Authenticated source consensus sets by `(network, set_id)` (§4.13.1).
     light_client_sets => sccp_light_client_sets: (SccpNetworkV1, u64) => crate::smartcontracts::isi::sccp::light_client_set::RetainedSccpLcSet,
-    valid(key, record) => key.1 == record.set_id
+    valid(key, record) => key.0.is_source_chain() && key.1 == record.set_id
 }
 storage_map! {
     /// Finalized source checkpoints by `(network, source_height)` (§4.13.1).
-    light_client_checkpoints => sccp_light_client_checkpoints: (SccpNetworkV1, u64) => SccpLcCheckpointV1
+    light_client_checkpoints => sccp_light_client_checkpoints: (SccpNetworkV1, u64) => SccpLcCheckpointV1,
+    valid(key, _checkpoint) => key.0.is_source_chain()
 }
 /// The local domain has no source checkpoints. Its keys in the stride index track the
 /// exclusive upper bound of each source's descending set (even) or checkpoint (odd) scan.
@@ -395,19 +397,19 @@ pub(crate) fn recovery_key(network: SccpNetworkV1) -> (SccpNetworkV1, u64) {
 }
 
 storage_map! {
-    /// Lowest checkpoint per external `(network, stride bucket)`, local pruning cursors
+    /// Lowest checkpoint per source-chain `(network, stride bucket)`, local pruning cursors
     /// and frozen-replacement deadlines (§4.13.1).
     light_client_stride_index => sccp_light_client_stride_index: (SccpNetworkV1, u64) => u64,
-    valid(key, value) => key.0.is_external() ||
+    valid(key, value) => key.0.is_source_chain() ||
         iroha_sccp::light_client::profile::SCCP_LC_PROFILE_NETWORKS_V1.into_iter()
             .any(|network| *key == recovery_key(network)
                 || (*value != 0 && *key == prune_cursor_key(network, key.1 % 2 != 0)))
 }
 storage_map! {
     /// Parliament-activated light-client profile versions by `(network, version)` (§4.13.2):
-    /// an external network, a version above the genesis version 1 and a nonzero profile hash.
+    /// a source chain, a version above the genesis version 1 and a nonzero profile hash.
     light_client_profiles => sccp_light_client_profiles: (SccpNetworkV1, u32) => SccpLcProfileActivationV1,
-    valid((network, version), activation) => network.is_external()
+    valid((network, version), activation) => network.is_source_chain()
         && *version > SCCP_LC_GENESIS_PROFILE_VERSION_V1
         && activation.profile_hash != [0; 32]
 }

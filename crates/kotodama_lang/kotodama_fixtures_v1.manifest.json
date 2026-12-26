@@ -4474,6 +4474,7 @@
         "source_string_pointer_encoding_keeps_hex_prefix_literal",
         "state_codegen_rejects_legacy_name_literal_carrier",
         "entry_spills_use_stack_frame",
+        "specialist_query_keys_normalize_only_byte_arguments",
         "json_string_and_bool_getters_emit_their_registry_syscalls",
         "ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls",
         "every_builtin_codegen_matches_its_registry_operation_syscalls",
@@ -4493,6 +4494,7 @@
         "each_settlement_accepts_full_u64_and_refuses_overflowing_literals",
         "each_settlement_is_effectful_and_keeps_revision_types_nominal",
         "runtime_obligation_named_host_requires_explicit_policy_and_binds_artifact_manifest",
+        "generic_carrier_rejects_contract_and_test_compilation_before_emission",
         "target_profile_follows_the_host_policy",
         "default_compiler_writes_the_c10_header_and_zk_trace_bound",
         "production_mode_rejects_test_functions_instead_of_stripping_them",
@@ -4523,7 +4525,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "8fe957180b4d5bf4d685da8e993be7068c86c867d6f1c6c1c43334c93f258e1f"
+      "test_names_sha256": "55a84121444d0321ec43812f8ab26623f56a9ea7b39f9575a25328dea3095326"
     },
     {
       "external_fixtures": [],
@@ -4588,6 +4590,8 @@
         "exact_literals_inherit_decimal_and_quantity_expression_context",
         "ternary_literals_inherit_the_enclosing_numeric_context",
         "raw_semantic_analysis_does_not_leak_range_iterators",
+        "range_index_writes_are_reserved_for_the_compiler_step",
+        "raw_analysis_rejects_a_function_named_prove_even_without_a_call",
         "rounded_decimal_division_supports_every_v1_rounding_mode",
         "unknown_rounding_spellings_are_rejected",
         "rounded_numeric_methods_reject_noncanonical_signatures",
@@ -4728,6 +4732,7 @@
         "raw_namespaced_host_bridges_are_not_builtins",
         "noncanonical_crypto_aliases_are_rejected",
         "truncated_scalar_crypto_and_ephemeral_nullifier_calls_are_rejected_from_source",
+        "parameter_queries_require_a_name_while_instance_queries_also_accept_addresses",
         "branded_feature_diagnostics_never_leak_compiler_internal_english_names",
         "language_feature_diagnostics_use_only_branded_terms",
         "public_valcom_operands_are_rejected_in_favour_of_typed_secrets",
@@ -4812,7 +4817,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "621b834330c60fa9a26aa8bf2ca8eb90fbd4072c77de705b1ba1d7668999a0ef"
+      "test_names_sha256": "ab201b06c1341372362b6c89a82144b674748deb925e96ad003a5db51fd8e286"
     },
     {
       "external_fixtures": [],
@@ -4941,5 +4946,5 @@
       "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "6ebc4ddfec8284b2475111b1eabc3f6e744a7133bb946f65c9f512cb68c5e243"
+  "test_inventory_sha256": "a6331bdb398a795abe8b3a434d89e48097dab6a172b945d839069ab5fbdcee0f"
 }

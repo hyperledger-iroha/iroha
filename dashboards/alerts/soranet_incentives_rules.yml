@@ -2,7 +2,11 @@ groups:
   - name: soranet-incentives
     rules:
       - alert: SoranetRelayBondDeficit
-        expr: sum by (relay) (increase(soranet_reward_skips_total{reason="insufficient_bond"}[10m])) > 0
+        # The payout daemon creates a series for every approved relay and reason, starting at zero.
+        # The second branch catches a counter that is already positive when it first appears.
+        expr: |
+          sum by (relay) (increase(soranet_reward_skips_total{reason="insufficient_bond"}[10m])) > 0
+          or sum by (relay) (soranet_reward_skips_total{reason="insufficient_bond"} unless soranet_reward_skips_total{reason="insufficient_bond"} offset 10m) > 0
         for: 1m
         labels:
           severity: critical
@@ -23,3 +27,47 @@ groups:
           description: >
             Relay {{ $labels.relay }} minted less than 0.1 XOR over the last 15m despite reward events.
             Investigate measurement inputs and treasury reconciliation before enabling automated payouts.
+      - alert: SoranetRewardMetricsStale
+        # Without this alert a stopped daemon or an uncollected textfile looks healthy.
+        expr: absent(soranet_reward_textfile_timestamp_seconds) or time() - soranet_reward_textfile_timestamp_seconds > 900
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Relay reward metrics are missing or stale
+          description: >
+            The payout daemon has not refreshed its metrics textfile for 15m, or nothing collects it.
+            The other relay reward alerts cannot fire until this clears.
+      - alert: SoranetRewardInputsRefused
+        # A refused epoch stays in the inbox and is refused again by every poll, so this is a gauge.
+        expr: max by (reason) (soranet_reward_refused_inputs) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Closed relay epochs wait without a payout
+          description: >
+            The payout daemon refuses {{ $value }} input(s) with reason {{ $labels.reason }}. These relay
+            epochs stay unpaid until the daemon configuration, the bond entry or the report is corrected.
+            The daemon log names each file.
+      - alert: SoranetRewardPayoutsHalted
+        expr: max(soranet_reward_halted) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Relay payouts are halted
+          description: >
+            An operator stopped every payout command with `service halt`. No relay is paid until
+            `service resume`. The ledger holds the reason.
+      - alert: SoranetIncentiveSnapshotUnwritten
+        expr: sum by (relay) (soranet_relay_incentive_snapshots_unwritten) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: Relay cannot store its incentive evidence
+          description: >
+            Relay {{ $labels.relay }} holds {{ $value }} epoch snapshot(s) in memory only. Free or repair the
+            disk of incentives.spool_dir. A restart loses them, and so does the end of
+            incentives.max_active_epochs.

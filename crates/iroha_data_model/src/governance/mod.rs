@@ -12,6 +12,8 @@ pub mod anchor;
 /// Anonymous on-chain ballot of the binding Parliament juries: wire types, pinned encodings,
 /// public digests and the closed launch gate.
 pub mod anonymous_ballot;
+/// Standalone public referenda that citizens create.
+pub mod citizen_referendum;
 /// Exact frozen economics for the existing public standalone conviction ballot.
 pub mod conviction;
 pub use crate::governance_fingerprint::{PARLIAMENT_EXPECTED_HEAD_ROOT_V1, checked_fingerprint};

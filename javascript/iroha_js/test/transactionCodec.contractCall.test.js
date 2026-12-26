@@ -11,7 +11,8 @@ import {
 import { AccountIdBytes } from "../src/accountIdCommitment.js";
 import { _browserSignedTransferTransactionHashHex } from "../src/transactionCodec.js";
 
-// Exact signed bytes from Niue Core's native_contract_original_and_detached_signature_bind_complete_payload.
+// Exact signed bytes built by crates/iroha_data_model/tests/native_contract_call_fixture.rs, whose test
+// javascript_contract_call_fixture_is_the_native_signed_transaction fails if the native layout changes.
 // Pin the entire wire before using any offsets, including the signature and fourth field.
 const fixture = JSON.parse(readFileSync(new URL(
   "./fixtures/native_contract_call_commitments_v1.json", import.meta.url,

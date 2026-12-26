@@ -129,6 +129,7 @@ isi "iroha.account.alias.primary.compare_and_set" where
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_kaigi_relay_home_change_allowed(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_indexed_kaigi_dependency(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn resolve_active_kaigi_account_with_graph(",
     "crates/iroha_core/src/sns.rs::pub fn resolve_active_account_id_rekey_lineage("]
   model := exec

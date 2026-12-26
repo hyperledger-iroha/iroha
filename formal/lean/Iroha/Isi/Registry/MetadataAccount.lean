@@ -18,9 +18,10 @@ def permission (w : World State) (a d : AccountId) : Guards :=
   if w.fam.ctx.genesis || a == d then [] else
     [(w.ledger.account a, .notFound), (w.authz.holds a ⟨"CanModifyAccountMetadata", [d.id]⟩, .unauthorized)]
 
+/-- Setting the enrollment key is left to the native issuer checks. Every other key, and the
+removal of the enrollment key, needs ordinary metadata authority. -/
 def admission (w : World State) (a d : AccountId) (k : String) (setting : Bool) : Guards :=
-  [(!multisig k, .unauthorized)] ++
-    (if setting && k == enrollment then [] else permission w a d) ++ permission w a d
+  [(!multisig k, .unauthorized)] ++ (if setting && k == enrollment then [] else permission w a d)
 
 def ordinaryGuards (w : World State) (a d : AccountId) (k : String) (v : Option String) : Guards :=
   admission w a d k v.isSome ++
@@ -44,7 +45,7 @@ theorem remove_ok (a d k) (w w' : World State) :
 
 theorem remove_within (a d k) : (remove a d k).Within Effects.tables := update_within _ _
 
-theorem admission_authority (w : World State) (a d k set)
+theorem admission_authority (w : World State) (a d k set) (ordinary : (set && k == enrollment) = false)
     (h : ∀ g ∈ admission w a d k set, g.1 = true) :
     w.fam.ctx.genesis = true ∨ a = d ∨
       w.ledger.account a = true ∧ w.authz.holds a ⟨"CanModifyAccountMetadata", [d.id]⟩ = true := by
@@ -53,7 +54,7 @@ theorem admission_authority (w : World State) (a d k set)
   by_cases ha : a = d
   · exact Or.inr (Or.inl ha)
   have h' : ∀ g ∈ permission w a d, g.1 = true := fun g hmem =>
-    h g (List.mem_append_right _ hmem)
+    h g (List.mem_append_right _ (by simpa [ordinary] using hmem))
   exact Or.inr (Or.inr ⟨h' (w.ledger.account a, .notFound) (by simp [permission, hg, ha]),
     h' (w.authz.holds a ⟨"CanModifyAccountMetadata", [d.id]⟩, .unauthorized)
         (by simp [permission, hg, ha])⟩)
@@ -62,7 +63,7 @@ theorem remove_authority (a d k) {w w' : World State}
     (h : (remove a d k).run w = .ok ((), w')) :
     w.fam.ctx.genesis = true ∨ a = d ∨
       w.ledger.account a = true ∧ w.authz.holds a ⟨"CanModifyAccountMetadata", [d.id]⟩ = true := by
-  apply admission_authority w a d k false
+  apply admission_authority w a d k false rfl
   intro g hg
   exact ((remove_ok _ _ _ _ _).1 h).1 g (by simp only [ordinaryGuards, List.mem_append]; grind)
 
@@ -99,12 +100,16 @@ theorem ordinary_ok (a d k val) (w w' : World State) :
     (∀ g ∈ ordinaryGuards w a d k (some val), g.1 = true) ∧
     w' = {w with fam := after w.fam d k (some val)} := update_ok _ _ _ _
 
-/-- The metadata gates alone are sufficient to refuse an issuer-only enrollment before execution
-can consult fee policy, balances or even an existing enrollment. -/
-theorem issuer_enrollment_counterexample (w : World State) (a d : AccountId) (domain : Nat)
+/-- Ordinary metadata admission leaves every enrollment to the native issuer checks. -/
+theorem issuer_enrollment_admitted (w : World State) (a d : AccountId) :
+    ∀ g ∈ admission w a d enrollment true, g.1 = true := by
+  simp [admission, enrollment, multisig]
+
+/-- The issuer capability alone never authorizes removing the enrollment key. -/
+theorem issuer_removal_refused (w : World State) (a d : AccountId) (domain : Nat)
     (live : w.fam.ctx.genesis = false) (separate : a ≠ d) (existsA : w.ledger.account a = true)
     (onlyIssuer : w.authz.direct a = [⟨"CanRegisterAccount", [domain]⟩]) (noRoles : w.authz.roles a = []) :
-    (checks (admission w a d enrollment true)).run w = .error .unauthorized := by
+    (checks (admission w a d enrollment false)).run w = .error .unauthorized := by
   simp [admission, checks, permission, enrollment, multisig, live, separate, existsA,
     Authz.holds, onlyIssuer, noRoles]
 

@@ -66,7 +66,8 @@ interface AtomicPrivateSettlementResponseVerifierV1 {
  * Production JNI-backed restricted-response verifier.
  *
  * The native bridge performs typed Norito JSON decoding, digest recomputation, authority-roster
- * and proof-of-possession checks, BLS responder verification, auditor-key binding, and approval
+ * checks (with proofs of possession for BLS-Normal rosters), verification of the responder's
+ * signature in its committee's suite (BLS-Normal or ML-DSA-65), auditor-key binding, and approval
  * signature verification. Missing native code, an ABI mismatch, or any nonzero native status
  * fails closed.
  */

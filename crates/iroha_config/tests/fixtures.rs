@@ -2530,25 +2530,10 @@ fn taira_config_enables_untrusted_cid_hosting() {
             "Taira must not retain retired Inrou selector `{retired}`"
         );
     }
-    let egress = runtime
-        .get("egress")
-        .and_then(TomlValue::as_table)
-        .expect("Taira must configure Soracloud egress budgets");
-    assert_eq!(
-        egress.get("default_allow").and_then(TomlValue::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        egress
-            .get("rate_per_minute")
-            .and_then(TomlValue::as_integer),
-        Some(600)
-    );
-    assert_eq!(
-        egress
-            .get("max_bytes_per_minute")
-            .and_then(TomlValue::as_integer),
-        Some(100 * 1024 * 1024)
+    // Guests have no outbound network, so a budget here would promise a limit that no code applies.
+    assert!(
+        !runtime.contains_key("egress"),
+        "Taira must not configure an unenforced Soracloud egress budget"
     );
     assert_eq!(
         runtime
@@ -2576,20 +2561,10 @@ fn crypto_section_defaults_applied() {
     );
 }
 #[test]
-fn crypto_section_refuses_retired_admission_overrides_outside_a_complete_legacy_profile() {
-    for (field, value, refusal) in [
-        // Selects the legacy genesis profile, which also configures its staking terms.
-        (
-            "allowed_signing",
-            "['ed25519']",
-            "the legacy genesis profile configures nexus.staking.stake_asset_id",
-        ),
-        // Belongs to the legacy genesis profile, which only `crypto.allowed_signing` selects.
-        (
-            "curves.allowed_curve_ids",
-            "[1]",
-            "legacy genesis profile, which crypto.allowed_signing selects",
-        ),
+fn crypto_section_rejects_retired_admission_overrides() {
+    for (field, value, unknown) in [
+        ("allowed_signing", "['ed25519']", "allowed_signing"),
+        ("curves.allowed_curve_ids", "[1]", "curves"),
     ] {
         let table = format!("[crypto]\n{field} = {value}\n")
             .parse()
@@ -2599,11 +2574,12 @@ fn crypto_section_refuses_retired_admission_overrides_outside_a_complete_legacy_
             .expect("base config should load")
             .with_toml_source(TomlSource::inline(table))
             .read_and_complete::<UserConfig>()
-            .expect("the reader admits the legacy genesis profile's keys")
-            .parse()
-            .expect_err("node configuration must not select crypto admission policy on its own");
+            .expect_err("node configuration must not select crypto admission policy");
         let report = strip_ansi_codes(&format!("{error:?}"));
-        assert!(report.contains(refusal), "{field}: {report}");
+        assert!(
+            report.contains(&format!("unknown parameter: `crypto.{unknown}`")),
+            "{report}"
+        );
     }
 }
 #[test]

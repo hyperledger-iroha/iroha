@@ -6,6 +6,8 @@ import { LocalSigningContext, ToriiClient } from "../src/toriiClient.js";
 const network = NetworkId.parse(
   "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
 );
+const member = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1";
+const former = "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
 const callId = "kaigi.universal:meeting";
 const shared = {
   call_id: callId,
@@ -33,14 +35,14 @@ const standing = {
   is_host: false,
   admission_granted: false,
   sequence: 1,
-  original_account_id: "member@kaigi.universal",
+  original_account_id: member,
 };
 
-function client(summary, participation) {
+function client(summary, participation, accountId = member) {
   return new ToriiClient("https://localhost:8080", {
     localSigningContext: new LocalSigningContext(network, 753),
     canonicalRequestAuth: {
-      accountId: "member@kaigi.universal",
+      accountId,
       privateKey: Buffer.alloc(32, 5),
     },
     fetchImpl: async (url, init) => {
@@ -113,4 +115,56 @@ test("Kaigi admission belongs only to the signed caller before joining", async (
     client({ ...call, status: "active", admission_granted: true }, null).getKaigiCall(callId),
     /fields are not canonical/u,
   );
+});
+
+test("Kaigi standing of another account is refused and names that account", async () => {
+  const answer = { ...standing, status: "active", active: true, original_account_id: former };
+  await assert.rejects(client(null, answer).getKaigiCallParticipation(callId), (error) => {
+    assert.equal(error.code, "INVALID_STATEMENT");
+    assert.equal(error.namedAccountId, former);
+    assert.equal(
+      error.message,
+      `the call knows this member as ${former}; `
+        + "pass it as the original account if it is a former ID of yours",
+    );
+    return true;
+  });
+  const own = await client(null, answer).getKaigiCallParticipation(callId, {
+    originalAccountId: former,
+  });
+  assert.equal(own.original_account_id, former);
+  await assert.rejects(
+    client(null, { ...answer, call_id: "kaigi.universal:other" }).getKaigiCallParticipation(callId),
+    (error) => /must match the requested call/u.test(error.message) && !("namedAccountId" in error),
+  );
+  await assert.rejects(
+    client(null, { ...answer, original_account_id: "member@kaigi.universal" })
+      .getKaigiCallParticipation(callId),
+    (error) => error.code === "ERR_INVALID_ACCOUNT_ID" && !("namedAccountId" in error),
+  );
+});
+
+test("Kaigi standing under an alias needs the original account before the request", async () => {
+  const alias = "member@kaigi.universal";
+  const answer = { ...standing, status: "active", active: true };
+  const own = await client(null, answer, alias).getKaigiCallParticipation(callId, {
+    originalAccountId: member,
+  });
+  assert.equal(own.original_account_id, member);
+
+  let requests = 0;
+  const unsent = new ToriiClient("https://localhost:8080", {
+    localSigningContext: new LocalSigningContext(network, 753),
+    canonicalRequestAuth: { accountId: alias, privateKey: Buffer.alloc(32, 5) },
+    fetchImpl: async () => {
+      requests += 1;
+      throw new Error("must not send");
+    },
+  });
+  for (const options of [undefined, { originalAccountId: alias }, { originalAccountId: null }]) {
+    await assert.rejects(unsent.getKaigiCallParticipation(callId, options), {
+      code: "ERR_INVALID_ACCOUNT_ID",
+    });
+  }
+  assert.equal(requests, 0);
 });

@@ -587,7 +587,7 @@ fn block_element_syntax_kind(element: &ParsedBlockElement) -> SyntaxKind {
             Statement::Continue => SyntaxKind::ContinueStmt,
             Statement::If { .. } | Statement::IfLet { .. } => SyntaxKind::IfStmt,
             Statement::For { .. } | Statement::ForEachMap { .. } => SyntaxKind::ForStmt,
-            Statement::Prove(_) => SyntaxKind::ProveStmt,
+            Statement::Prove(_) | Statement::Ghost { .. } => SyntaxKind::ProveStmt,
             _ => SyntaxKind::ExprStmt,
         },
     }
@@ -691,26 +691,40 @@ fn lifecycle_hook_help(kind: &TokenKind) -> String {
     })
 }
 #[derive(Default)]
-struct FunctionAttributes {
+struct DeclarationAttributes {
+    is_lemma: bool,
     is_test: bool,
     test_fixture: Option<String>,
     verified: bool,
+    effects: Option<DeclaredEffects>,
+    asset: Option<String>,
 }
-impl FunctionAttributes {
+impl DeclarationAttributes {
     fn is_empty(&self) -> bool {
-        !self.is_test && self.test_fixture.is_none() && !self.verified
+        !self.is_lemma
+            && !self.is_test
+            && self.test_fixture.is_none()
+            && !self.verified
+            && self.effects.is_none()
+            && self.asset.is_none()
     }
     /// Spelling of an attribute that is present, for misplacement diagnostics.
     const fn spelling(&self) -> &'static str {
-        if self.verified && !self.is_test {
+        if self.is_lemma {
+            "#[lemma]"
+        } else if self.asset.is_some() {
+            "#[asset(...)]"
+        } else if self.effects.is_some() {
+            "#[effects(...)]"
+        } else if self.verified && !self.is_test {
             "#[verified]"
         } else {
             "#[test]"
         }
     }
 }
-/// Function attributes accepted by the V1 grammar, as stated in diagnostics.
-const FUNCTION_ATTRIBUTES_HELP: &str = "the function attributes are `#[test]` and `#[verified]`";
+/// Declaration attributes accepted by the V1 grammar, as stated in diagnostics.
+const DECLARATION_ATTRIBUTES_HELP: &str = "functions accept `#[test]`, `#[verified]`, `#[effects(...)]` or `#[lemma]`. Seiyaku structs accept `#[asset(...)]`";
 /// Specification grammar active while an expression is parsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpecificationGrammar {
@@ -1155,9 +1169,6 @@ struct CstAstLowerer<'a> {
     missing_close_reported: Option<u32>,
     /// Specification whose contextual names are active, when any.
     specification: Option<SpecificationGrammar>,
-    /// Whether this source declares a function named `prove`, so that a `prove(...)` statement
-    /// is a call to it.
-    declares_prove: bool,
 }
 impl<'a> CstAstLowerer<'a> {
     fn new(
@@ -1197,10 +1208,6 @@ impl<'a> CstAstLowerer<'a> {
             syntax,
             missing_close_reported: None,
             specification: None,
-            declares_prove: tokens.windows(2).any(|pair| {
-                pair[0].kind == TokenKind::Fn
-                    && matches!(&pair[1].kind, TokenKind::Ident(name) if name == "prove")
-            }),
         }
     }
     fn current_start(&self) -> u32 {
@@ -1264,8 +1271,11 @@ impl<'a> CstAstLowerer<'a> {
             Some(TokenKind::Hash)
         ) {
             let mut bracket_depth = 0_usize;
+            let mut paren_depth = 0_usize;
             while let Some(token) = self.tokens.get(cursor) {
+                // Effect lists may contain the declaration keywords `event` and `state`.
                 if bracket_depth != 0
+                    && paren_depth == 0
                     && matches!(
                         token.kind,
                         TokenKind::Fn
@@ -1286,6 +1296,8 @@ impl<'a> CstAstLowerer<'a> {
                 }
                 cursor = cursor.saturating_add(1);
                 match token.kind {
+                    TokenKind::LParen => paren_depth = paren_depth.saturating_add(1),
+                    TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
                     TokenKind::LBracket => bracket_depth = bracket_depth.saturating_add(1),
                     TokenKind::RBracket => {
                         bracket_depth = bracket_depth.saturating_sub(1);
@@ -1330,7 +1342,11 @@ impl<'a> CstAstLowerer<'a> {
             Some(TokenKind::Permission) => SyntaxKind::PermissionItem,
             Some(TokenKind::Import) => SyntaxKind::ImportItem,
             Some(TokenKind::Ident(name)) if name == "fixture" => SyntaxKind::FixtureItem,
-            Some(TokenKind::Ident(name)) if name == "invariant" => SyntaxKind::InvariantItem,
+            Some(TokenKind::Ident(name))
+                if matches!(name.as_str(), "invariant" | "transition" | "progress") =>
+            {
+                SyntaxKind::InvariantItem
+            }
             Some(TokenKind::Ident(name)) if name == "koto_test" => SyntaxKind::TestTargetItem,
             _ => SyntaxKind::ErrorNode,
         }
@@ -1970,7 +1986,7 @@ impl<'a> CstAstLowerer<'a> {
     fn parse_lifecycle_hook(
         &mut self,
         hook: &Token,
-        attrs: &FunctionAttributes,
+        attrs: &DeclarationAttributes,
         declaration_start: u32,
     ) -> ParseResult<Item> {
         let (name, kind) = if matches!(hook.kind, TokenKind::Kaizen) {
@@ -1983,6 +1999,8 @@ impl<'a> CstAstLowerer<'a> {
             FunctionModifiers {
                 kind,
                 authorization: None,
+                effects: attrs.effects,
+                is_lemma: attrs.is_lemma,
                 is_test: attrs.is_test,
                 test_fixture: attrs.test_fixture.clone(),
             },
@@ -2500,7 +2518,26 @@ impl<'a> CstAstLowerer<'a> {
             let item_kind = self.syntax_item_kind(item_start);
             let syntax_item = self.syntax_start(item_kind, declaration_start);
             let result = (|| -> ParseResult<()> {
-                let attrs = self.parse_function_attributes()?;
+                let mut attrs = self.parse_declaration_attributes()?;
+                if attrs.is_lemma
+                    && (kind != SourceUnitKind::Seiyaku
+                        || !self.peek(TokenKind::Fn)
+                        || attrs.is_test
+                        || attrs.verified
+                        || attrs.effects.is_some())
+                {
+                    return Err(self.coded_error(self.current_token(), "E_SPEC_POSITION",
+                        "`#[lemma]` belongs on a private `fn` declared directly in a seiyaku, without other attributes"));
+                }
+                if attrs.asset.is_some()
+                    && (!self.peek(TokenKind::Struct) || kind != SourceUnitKind::Seiyaku)
+                {
+                    return Err(self.coded_error(
+                        self.current_token(),
+                        "K1001",
+                        "`#[asset(...)]` requires a struct declared directly in a seiyaku",
+                    ));
+                }
                 if self.peek(TokenKind::Permission)
                     || (self.peek(TokenKind::Import) && self.peek_n(1, TokenKind::Permission))
                 {
@@ -2588,10 +2625,11 @@ impl<'a> CstAstLowerer<'a> {
                     .with_help(help.to_owned())
                 };
                 if self.peek(TokenKind::Struct) {
+                    let asset = attrs.asset.take();
                     if !attrs.is_empty() {
                         return Err(attributes_error(self));
                     }
-                    parts.push_item(self.parse_product_def(false)?);
+                    parts.push_item(self.parse_product_def(false, asset)?);
                 } else if self.peek(TokenKind::Event) {
                     if !attrs.is_empty() {
                         return Err(attributes_error(self));
@@ -2603,7 +2641,7 @@ impl<'a> CstAstLowerer<'a> {
                             "events belong to the seiyaku that emits them; declare the event and emitting helpers there",
                         ));
                     }
-                    parts.push_item(self.parse_product_def(true)?);
+                    parts.push_item(self.parse_product_def(true, None)?);
                 } else if self.peek(TokenKind::Error) || self.peek(TokenKind::Enum) {
                     if !attrs.is_empty() {
                         return Err(attributes_error(self));
@@ -2674,6 +2712,8 @@ impl<'a> CstAstLowerer<'a> {
                             FunctionModifiers {
                                 kind: FunctionKind::Private,
                                 authorization: None,
+                                effects: attrs.effects,
+                                is_lemma: attrs.is_lemma,
                                 is_test: attrs.is_test,
                                 test_fixture: attrs.test_fixture,
                             },
@@ -2735,6 +2775,8 @@ impl<'a> CstAstLowerer<'a> {
                                 FunctionKind::View
                             },
                             authorization: None,
+                            effects: attrs.effects,
+                            is_lemma: attrs.is_lemma,
                             is_test: attrs.is_test,
                             test_fixture: attrs.test_fixture,
                         },
@@ -2837,6 +2879,8 @@ impl<'a> CstAstLowerer<'a> {
                                 FunctionModifiers {
                                     kind: function_kind,
                                     authorization: None,
+                                    effects: attrs.effects,
+                                    is_lemma: attrs.is_lemma,
                                     is_test: attrs.is_test,
                                     test_fixture: attrs.test_fixture,
                                 },
@@ -3451,8 +3495,8 @@ impl<'a> CstAstLowerer<'a> {
             _ => Err(self.expected_error(tok, "an identifier or string literal")),
         }
     }
-    fn parse_function_attributes(&mut self) -> ParseResult<FunctionAttributes> {
-        let mut attrs = FunctionAttributes::default();
+    fn parse_declaration_attributes(&mut self) -> ParseResult<DeclarationAttributes> {
+        let mut attrs = DeclarationAttributes::default();
         while self.peek(TokenKind::Hash) {
             let attribute_start = self.current_start();
             let syntax_attribute = self.syntax_start(SyntaxKind::Attribute, attribute_start);
@@ -3465,7 +3509,7 @@ impl<'a> CstAstLowerer<'a> {
                 } else {
                     return Err(self
                         .expected_error(attr_tok, "an attribute name")
-                        .with_help(FUNCTION_ATTRIBUTES_HELP));
+                        .with_help(DECLARATION_ATTRIBUTES_HELP));
                 };
                 match attr_name.as_str() {
                     "access" => {
@@ -3478,6 +3522,71 @@ impl<'a> CstAstLowerer<'a> {
                             .with_help("access metadata is generated by the compiler from each function's operations; remove the attribute"));
                     }
                     "test" => self.parse_test_attribute_body(&mut attrs)?,
+                    "lemma" => {
+                        if std::mem::replace(&mut attrs.is_lemma, true) {
+                            return Err(self.coded_error(
+                                attr_tok,
+                                "K1001",
+                                "`#[lemma]` is written more than once",
+                            ));
+                        }
+                    }
+                    "effects" => {
+                        if attrs.effects.is_some() {
+                            return Err(self.coded_error(
+                                attr_tok,
+                                "K1001",
+                                "`#[effects(...)]` is written more than once",
+                            ));
+                        }
+                        self.expect(TokenKind::LParen)?;
+                        let mut effects = DeclaredEffects::default();
+                        while !self.peek(TokenKind::RParen) {
+                            let token = self.bump();
+                            let enabled = match &token.kind {
+                                TokenKind::State => &mut effects.state,
+                                TokenKind::Event => &mut effects.event,
+                                TokenKind::Ident(name) if name == "ledger" => &mut effects.ledger,
+                                TokenKind::Ident(name) if name == "call" => &mut effects.call,
+                                TokenKind::Ident(name) if name == "host" => &mut effects.host,
+                                _ => {
+                                    return Err(self.expected_error(
+                                        token,
+                                        "one of `state`, `ledger`, `event`, `call`, `host`",
+                                    ));
+                                }
+                            };
+                            if std::mem::replace(enabled, true) {
+                                return Err(self.coded_error(
+                                    token,
+                                    "K1001",
+                                    "duplicate effect in `#[effects(...)]`",
+                                ));
+                            }
+                            if !self.peek(TokenKind::Comma) {
+                                break;
+                            }
+                            self.bump();
+                        }
+                        self.expect(TokenKind::RParen)?;
+                        attrs.effects = Some(effects);
+                    }
+                    "asset" => {
+                        if attrs.asset.is_some() {
+                            return Err(self.coded_error(
+                                attr_tok,
+                                "K1001",
+                                "`#[asset(...)]` is written more than once",
+                            ));
+                        }
+                        self.expect(TokenKind::LParen)?;
+                        let token = self.bump();
+                        let TokenKind::String(id) = token.kind else {
+                            return Err(self.expected_error(token, "a literal asset definition ID"));
+                        };
+                        self.expect(TokenKind::RParen)?;
+                        attrs.asset = Some(id);
+                    }
                     "verified" => {
                         if std::mem::replace(&mut attrs.verified, true) {
                             return Err(self
@@ -3492,15 +3601,15 @@ impl<'a> CstAstLowerer<'a> {
                     _ => {
                         let text = self.spelling(&attr_tok).to_owned();
                         let help = if text == "message" {
-                            "`#[message(\"...\")]` belongs on a variant of an `error enum`; the function attributes are `#[test]` and `#[verified]`"
+                            "`#[message(\"...\")]` belongs on a variant of an `error enum`; functions accept `#[test]`, `#[verified]`, `#[effects(...)]` or `#[lemma]`. Seiyaku structs accept `#[asset(...)]`"
                         } else {
-                            FUNCTION_ATTRIBUTES_HELP
+                            DECLARATION_ATTRIBUTES_HELP
                         };
                         return Err(self
                             .coded_error(
                                 attr_tok,
                                 "K1001",
-                                format!("unknown function attribute `#[{text}]`"),
+                                format!("unknown declaration attribute `#[{text}]`"),
                             )
                             .with_help(help));
                     }
@@ -3517,7 +3626,7 @@ impl<'a> CstAstLowerer<'a> {
         }
         Ok(attrs)
     }
-    fn parse_test_attribute_body(&mut self, attrs: &mut FunctionAttributes) -> ParseResult<()> {
+    fn parse_test_attribute_body(&mut self, attrs: &mut DeclarationAttributes) -> ParseResult<()> {
         attrs.is_test = true;
         if !self.peek(TokenKind::LParen) {
             return Ok(());
@@ -3640,7 +3749,7 @@ impl<'a> CstAstLowerer<'a> {
             actions: actions.into_inner(),
         })
     }
-    fn parse_product_def(&mut self, event: bool) -> ParseResult<Item> {
+    fn parse_product_def(&mut self, event: bool, asset: Option<String>) -> ParseResult<Item> {
         // struct Name { Type field; ... }
         let node = self.begin_node(
             if event {
@@ -3701,6 +3810,7 @@ impl<'a> CstAstLowerer<'a> {
         self.finish_node(node);
         let definition = super::ast::StructDef {
             name,
+            asset,
             fields: fields.into_inner(),
         };
         Ok(if event {
@@ -4122,13 +4232,15 @@ impl<'a> CstAstLowerer<'a> {
     }
     /// Whether a seiyaku-level `invariant name(...)` declaration starts at the cursor.
     fn invariant_item_starts_here(&self) -> bool {
-        self.peek_ident_n(0, "invariant")
+        (self.peek_ident_n(0, "invariant")
+            || self.peek_ident_n(0, "transition")
+            || self.peek_ident_n(0, "progress"))
             && self.peek_n_ident(1)
             && self.peek_n(2, TokenKind::LParen)
     }
     /// Whether a `prove(...)` statement starts at the cursor.
     fn prove_statement_starts_here(&self) -> bool {
-        !self.declares_prove && self.peek_ident_n(0, "prove") && self.peek_n(1, TokenKind::LParen)
+        self.peek_ident_n(0, "prove") && self.peek_n(1, TokenKind::LParen)
     }
     /// Parse one specification expression with its contextual names active.
     fn parse_specification(&mut self, grammar: SpecificationGrammar) -> ParseResult<Expr> {
@@ -4182,7 +4294,9 @@ impl<'a> CstAstLowerer<'a> {
             if this.peek(TokenKind::Comma) {
                 this.bump();
                 if !this.peek(TokenKind::RParen) {
-                    error = Some(PendingExpr::new(this.parse_expr()?));
+                    error = Some(PendingExpr::new(
+                        this.parse_specification(SpecificationGrammar::Executable)?,
+                    ));
                     if this.peek(TokenKind::Comma) {
                         this.bump();
                     }
@@ -4197,10 +4311,12 @@ impl<'a> CstAstLowerer<'a> {
         spec.requires.push(clause);
         Ok(())
     }
-    /// Parse `invariant name(condition);`.
+    /// Parse an invariant, transition or `progress name(rank, driver);`.
     fn parse_invariant_decl(&mut self) -> ParseResult<Item> {
         let node = self.begin_node(AstNodeKind::Invariant, self.current_start());
-        self.bump(); // `invariant`
+        let transition = self.peek_ident_n(0, "transition");
+        let progress = self.peek_ident_n(0, "progress");
+        self.bump();
         let (name, name_token) = self.expect_ident_token()?;
         self.record_declaration(
             node,
@@ -4209,10 +4325,32 @@ impl<'a> CstAstLowerer<'a> {
             DeclarationKind::Invariant,
             None,
         );
-        let mut condition = PendingExpr::new(self.parse_parenthesized_specification("invariant")?);
+        let (mut condition, progress_driver) = if progress {
+            self.expect(TokenKind::LParen)?;
+            let rank = PendingExpr::new(self.parse_specification(SpecificationGrammar::Verifier)?);
+            self.expect(TokenKind::Comma)?;
+            let driver = self.expect_ident()?;
+            if self.peek(TokenKind::Comma) {
+                self.bump();
+            }
+            self.expect(TokenKind::RParen)?;
+            (rank, Some(driver))
+        } else {
+            let form = if transition {
+                "transition"
+            } else {
+                "invariant"
+            };
+            (
+                PendingExpr::new(self.parse_parenthesized_specification(form)?),
+                None,
+            )
+        };
         self.expect(TokenKind::Semicolon)?;
         self.finish_node(node);
         Ok(Item::Invariant(InvariantDecl {
+            transition,
+            progress_driver,
             name,
             condition: condition.take(),
         }))
@@ -4364,6 +4502,26 @@ impl<'a> CstAstLowerer<'a> {
                 owner,
                 TextRange::new(statement_start, self.previous_end(statement_start)),
                 Statement::Emit(payload.take()),
+            )));
+        }
+        if self.peek_ident_n(0, "ghost") && self.peek_n(1, TokenKind::Let) {
+            let start = self.current_start();
+            let owner = self.begin_node(AstNodeKind::Statement, start);
+            self.bump();
+            self.bump();
+            let (name, token) = self.expect_ident_token()?;
+            self.record_binding(owner, 0, name.clone(), token.range, BindingFactKind::Local);
+            self.expect(TokenKind::Equal)?;
+            let mut value =
+                PendingExpr::new(self.parse_specification(SpecificationGrammar::Verifier)?);
+            self.expect(TokenKind::Semicolon)?;
+            return Ok(ParsedBlockElement::Statement(self.finish_owned_statement(
+                owner,
+                TextRange::new(start, self.previous_end(start)),
+                Statement::Ghost {
+                    pat: Pattern::Name(name),
+                    value: value.take(),
+                },
             )));
         }
         if self.peek(TokenKind::Let) || self.peek(TokenKind::Var) {
@@ -5242,7 +5400,9 @@ impl<'a> CstAstLowerer<'a> {
                 init_owner,
                 range,
                 Statement::Let {
-                    mutable: true,
+                    // The induction variable is immutable in the source. Only
+                    // the synthesized step below is allowed to advance it.
+                    mutable: false,
                     pat: Pattern::Name(var.clone()),
                     ty: None,
                     value: zero,
@@ -6194,7 +6354,7 @@ impl<'a> CstAstLowerer<'a> {
         ) || matches!(
             &token.kind,
             TokenKind::Ident(name)
-                if matches!(name.as_str(), "fixture" | "koto_test" | "invariant")
+                if matches!(name.as_str(), "fixture" | "koto_test" | "invariant" | "transition" | "progress")
         )
     }
     fn bump(&mut self) -> Token {
@@ -6366,7 +6526,8 @@ fn block_expression_flow(expression: &Expr) -> BlockExpressionFlow {
                 | Statement::While { .. }
                 | Statement::For { .. }
                 | Statement::ForEachMap { .. }
-                | Statement::Prove(_) => results.push(BlockExpressionFlow::Unit),
+                | Statement::Prove(_)
+                | Statement::Ghost { .. } => results.push(BlockExpressionFlow::Unit),
             },
             Pending::FinishBranches(branches) => {
                 let start = results.len().saturating_sub(branches);

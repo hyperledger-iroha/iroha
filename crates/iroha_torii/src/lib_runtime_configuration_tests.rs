@@ -1195,7 +1195,7 @@ mod appeal_finance_runtime_signer_tests {
         let runtime = Arc::new(DurableTestCheckpointRuntime::new(0xC5));
         let authentication_policy = runtime.authentication_policy();
         let forwarder = AppealFinanceTransactionForwarder::open(
-            state_dir.path(),
+            &state_dir.path().join("state"),
             policy,
             authentication_policy,
             runtime,

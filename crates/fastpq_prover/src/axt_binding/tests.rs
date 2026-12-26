@@ -48,8 +48,8 @@ fn finalized_test_anchor(
         block_header_hash: iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"test block")),
         quorum_certificate_digest: Hash::new(b"test QC"),
         committee_digest: Hash::new(b"test committee"),
-        pre_state_root: Hash::prehashed(inputs.old_root),
-        post_state_root: Hash::prehashed(inputs.new_root),
+        pre_state_root: inputs.old_root.into(),
+        post_state_root: inputs.new_root.into(),
         transaction_set_digest: axt_ordered_transaction_set_digest_v1(transactions).unwrap(),
         da_manifest_digest: Hash::new(b"test DA manifest"),
     }
@@ -129,14 +129,14 @@ fn anchored_axt_verifier_rejects_root_dataspace_da_and_public_set_substitution()
         (
             "old_root",
             AxtFinalizedSpendAnchorV1 {
-                pre_state_root: Hash::new(b"foreign WSV pre-root"),
+                pre_state_root: Hash::new(b"foreign WSV pre-root").into(),
                 ..*anchor
             },
         ),
         (
             "new_root",
             AxtFinalizedSpendAnchorV1 {
-                post_state_root: Hash::new(b"foreign WSV post-root"),
+                post_state_root: Hash::new(b"foreign WSV post-root").into(),
                 ..*anchor
             },
         ),
@@ -280,8 +280,8 @@ fn anchored_axt_public_inputs_compare_every_dataspace_and_digest_byte() {
     let (_, anchor, _) = finalized_proof_fixture();
     let inputs = PublicInputs {
         dsid: dsid_bytes(anchor.dataspace_id.as_u64()),
-        old_root: anchor.pre_state_root.into(),
-        new_root: anchor.post_state_root.into(),
+        old_root: *anchor.pre_state_root.payload(),
+        new_root: *anchor.post_state_root.payload(),
         tx_set_hash: anchor.transaction_set_digest.into(),
         ..PublicInputs::default()
     };

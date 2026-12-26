@@ -47,6 +47,10 @@ use std::{num::NonZeroU64, time::Duration};
 
 #[path = "rotation/publication.rs"]
 mod publication;
+#[path = "rotation/refusals.rs"]
+mod refusals;
+#[path = "rotation/snapshot.rs"]
+mod snapshot;
 
 const EPOCH: u64 = 6;
 const FIRST: u64 = EPOCH * 2 + 1;
@@ -79,8 +83,9 @@ fn escrow() -> AssetId {
     AssetId::new(currency(), account(&key(0x63)))
 }
 
-fn funded() -> (CertifiedTestChain, CertifiedTestChain) {
-    let mut config = TestChainConfig::new(World::new(), 1_000);
+/// Two independent replicas of one funded genesis, each over its own copy of `world`.
+fn funded(world: fn() -> World) -> (CertifiedTestChain, CertifiedTestChain) {
+    let mut config = TestChainConfig::new(world(), 1_000);
     config.genesis_key = key(0x51);
     config.validator_keys = Some(fixture::validators());
     config.consensus_mode = SumeragiConsensusMode::Npos;
@@ -136,7 +141,7 @@ fn funded() -> (CertifiedTestChain, CertifiedTestChain) {
         ]);
     }
     let crypto = CryptoAdmissionPolicyV1::new(vec![Algorithm::MlDsa]).unwrap();
-    replicas(config, crypto, World::new())
+    replicas(config, crypto, world())
 }
 
 fn paid(
@@ -199,12 +204,11 @@ fn join(chain: &CertifiedTestChain, index: usize, validator: &KeyPair) -> Transa
     paid(chain, index, admission.into())
 }
 
-fn ready(
-    chain: &CertifiedTestChain,
+fn readiness_command(
     preparation: &ValidatorCommitteePreparationV1,
     index: usize,
     validator: &KeyPair,
-) -> TransactionEntrypoint {
+) -> ValidatorCommitteeOperationV1 {
     assert_eq!(
         preparation.committee[index].validator.public_key(),
         validator.public_key()
@@ -219,11 +223,20 @@ fn ready(
             .to_vec(),
     };
     readiness.verify(preparation).unwrap();
-    let command = ValidatorCommitteeOperationV1::AdmitPqSeat(AdmitPqSeatV1 {
+    ValidatorCommitteeOperationV1::AdmitPqSeat(AdmitPqSeatV1 {
         target_epoch: preparation.target_epoch,
         transition_id: preparation.transition_id().unwrap(),
         readiness,
-    });
+    })
+}
+
+fn ready(
+    chain: &CertifiedTestChain,
+    preparation: &ValidatorCommitteePreparationV1,
+    index: usize,
+    validator: &KeyPair,
+) -> TransactionEntrypoint {
+    let command = readiness_command(preparation, index, validator);
     paid(
         chain,
         index,
@@ -278,8 +291,7 @@ fn run_epoch_step(
     replacement: &[KeyPair],
 ) {
     let height = chain.height() + 1;
-    let mut freezing = None;
-    if height % EPOCH == EPOCH - 2 {
+    let freezing = if height % EPOCH == EPOCH - 2 {
         let round = {
             let view = chain.state().view();
             let current = &view
@@ -296,8 +308,10 @@ fn run_epoch_step(
             Committee::prepare(round, replacement)
         };
         publish_beacon(inbox, height, committee.proposal.evidence()).unwrap();
-        freezing = Some(committee);
-    }
+        Some(committee)
+    } else {
+        None
+    };
     let entries = match height {
         2 => replacement
             .iter()
@@ -401,25 +415,45 @@ fn assert_activated(chain: &CertifiedTestChain, selected: &ValidatorCommitteePre
     assert_eq!(&chain.committed(FIRST).commitment().schedule.current, next);
 }
 
-#[test]
-fn funded_pq_candidates_activate_and_recover_their_native_generation() {
+/// A node restarting from a World snapshot at this tip accepts the retained progress.
+fn assert_restorable(chain: &CertifiedTestChain) {
+    let view = chain.state().view();
+    let hashes = view.block_hashes().iter().copied().collect::<Vec<_>>();
+    crate::state::validator_committee::validate_committed_progress(
+        view.world(),
+        view.chain_id(),
+        *view.network_id(),
+        &hashes,
+        chain.kura(),
+        &chain.state().ivm_execution_budget(),
+    )
+    .unwrap_or_else(|error| panic!("restore at height {}: {error:?}", chain.height()));
+}
+
+/// Native ML-DSA execution needs a large stack and an entered runtime.
+fn run(body: fn()) {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(async { rotate() });
+                .block_on(async { body() });
         })
         .unwrap()
         .join()
         .unwrap();
 }
 
+#[test]
+fn funded_pq_candidates_activate_and_recover_their_native_generation() {
+    run(rotate);
+}
+
 fn rotate() {
-    let (mut chain, mut restart) = funded();
+    let (mut chain, mut restart) = funded(World::new);
     let scratch = tempfile::tempdir().unwrap();
     let directory =
         |name: &str| PrivateDirectory::open_or_create(scratch.path().join(name)).unwrap();
@@ -490,6 +524,9 @@ fn rotate() {
     }
     assert_activated(&chain, &selected);
     assert_bonds(&chain, &replacement);
+    // The activation replaced one ML-DSA beacon binding with another. A snapshot
+    // taken now or at any later height of this epoch must remain restorable.
+    assert_restorable(&chain);
 
     for _ in FIRST + 1..=LAST {
         run_epoch_step(&mut chain, &mut producer, &inbox, &replacement);
@@ -514,6 +551,7 @@ fn rotate() {
         let frame = archive.read(beacon_name(h), MAX_FREEZE_BYTES).unwrap();
         publish_beacon(&recovered, h, &frame).unwrap();
     }
+    assert_restorable(&chain);
     for h in 2..=LAST {
         restart
             .kura()

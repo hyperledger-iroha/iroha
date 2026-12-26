@@ -814,7 +814,7 @@ Rules:
    takes passes; otherwise passes widened by one column per 2.4 MB (one k16 vector with margin)
    above that relation's lean bound. Live generation (2026-10-22 reset): fused 0.885 GiB,
    lean 0.678 GiB (the A stage with 61 fixed columns); fresh intake stages one derivation, an
-   allowance of 0.480 GiB.
+   allowance of 0.498 GiB.
 
 ## 7. Soundness argument
 

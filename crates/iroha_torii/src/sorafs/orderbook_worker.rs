@@ -848,7 +848,7 @@ mod tests {
     fn forwarder() -> (OrderbookTransactionForwarder, TempDir) {
         let state_dir = tempfile::tempdir().expect("orderbook forwarder state directory");
         let forwarder = OrderbookTransactionForwarder::open(
-            state_dir.path(),
+            &state_dir.path().join("state"),
             OrderbookTransactionForwarderPolicyV1 {
                 max_pending: 16,
                 max_completed: 16,

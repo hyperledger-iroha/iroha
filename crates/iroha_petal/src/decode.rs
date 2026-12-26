@@ -25,9 +25,9 @@ use crate::geometry::Pose;
 use crate::image::Luma;
 use crate::lanes::{D_WORD, FIELD_WORD, FrameCells, Lane, decode_lane_counted};
 use crate::layout::{
-    BAND_COUNT, BAND_OFFSETS, D_BITS, DOT_RADIUS, FIELD_CELLS, FINDER_CENTERS, PETAL_RADIUS,
-    RING_COUNT, SECTORS, SlotRole, TOTAL_SLOTS, cell_band_slot, cell_center, cell_light,
-    data_slots, sector_cells, slot_center, slot_roles, split_slot,
+    BAND_COUNT, BAND_OFFSETS, DOT_RADIUS, FIELD_CELLS, FINDER_CENTERS, PETAL_RADIUS, RING_COUNT,
+    RINGS, SECTORS, TOTAL_SLOTS, cell_band_slot, cell_center, cell_light, sector_cells,
+    slot_center, split_slot,
 };
 use crate::locate::{Finder, FinderSet, candidates, follow};
 use crate::stream::{AtomPacket, Beacon, DLane, StreamAssembler, parse_atom_lane, parse_d_lane};
@@ -367,78 +367,66 @@ fn refine_inferred_corner(image: &Luma, corners: &[Finder; 4], inferred: usize) 
     refined
 }
 
-fn gate_and_guard_slots() -> &'static (Vec<usize>, Vec<usize>) {
-    static SLOTS: OnceLock<(Vec<usize>, Vec<usize>)> = OnceLock::new();
-    SLOTS.get_or_init(|| {
-        let roles = slot_roles();
-        let gates = (0..roles.len())
-            .filter(|&i| roles[i] == SlotRole::Gate)
-            .collect();
-        let guards = (0..roles.len())
-            .filter(|&i| roles[i] == SlotRole::Guard)
-            .collect();
-        (gates, guards)
-    })
-}
-
 fn normalised_dot(image: &Luma, pose: &Pose, reference: &Reference, flat: usize) -> f64 {
     let (x, y) = ring_points()[flat];
     let (lit, dark) = reference.at(x, y);
     (dot_samples(image, pose, x, y, dot_spread()) - dark) / (lit - dark)
 }
 
-fn gate_score(image: &Luma, pose: &Pose, reference: &Reference) -> f64 {
-    let (gates, guards) = gate_and_guard_slots();
-    let mean = |slots: &[usize]| {
-        slots
-            .iter()
-            .map(|&s| normalised_dot(image, pose, reference, s))
-            .sum::<f64>()
-            / slots.len() as f64
-    };
-    mean(gates) - mean(guards)
+fn dot_mean<'a>(
+    image: &Luma,
+    pose: &Pose,
+    reference: &Reference,
+    slots: impl Iterator<Item = &'a usize> + Clone,
+) -> f64 {
+    let count = slots.clone().count();
+    slots
+        .map(|&s| normalised_dot(image, pose, reference, s))
+        .sum::<f64>()
+        / count as f64
 }
 
-/// Reads lane `D`: returns the transmitted bytes and per-byte confidence.
-fn read_dots(image: &Luma, pose: &Pose, reference: &Reference) -> (Vec<u8>, Vec<f64>) {
-    let (gates, guards) = gate_and_guard_slots();
-    // per-ring thresholds from the gates (lit) and guards (dark)
-    let mut thresholds = [0.5f64; RING_COUNT];
-    for (ring, threshold) in thresholds.iter_mut().enumerate() {
-        let in_ring = |flat: &&usize| split_slot(**flat).0 == ring;
-        let lit: Vec<f64> = gates
-            .iter()
-            .filter(in_ring)
-            .map(|&s| normalised_dot(image, pose, reference, s))
-            .collect();
-        let dark: Vec<f64> = guards
-            .iter()
-            .filter(in_ring)
-            .map(|&s| normalised_dot(image, pose, reference, s))
-            .collect();
-        if !lit.is_empty() && !dark.is_empty() {
-            let (l, d) = (
-                lit.iter().sum::<f64>() / lit.len() as f64,
-                dark.iter().sum::<f64>() / dark.len() as f64,
-            );
-            if l - d > 0.2 {
-                *threshold = f64::midpoint(l, d);
-            }
+fn gate_score(image: &Luma, pose: &Pose, reference: &Reference) -> f64 {
+    dot_mean(image, pose, reference, RINGS.gates.iter().flatten())
+        - dot_mean(image, pose, reference, RINGS.guards.iter().flatten())
+}
+
+/// Reads lane `D` with a separate threshold for each ring's lit gates and dark guards.
+fn read_dots(image: &Luma, pose: &Pose, reference: &Reference) -> ([u8; D_WORD], [f64; D_WORD]) {
+    let thresholds: [_; RING_COUNT] = std::array::from_fn(|ring| {
+        let lit = dot_mean(image, pose, reference, RINGS.gates[ring].iter());
+        let dark = dot_mean(image, pose, reference, RINGS.guards[ring].iter());
+        if lit - dark > 0.2 {
+            f64::midpoint(lit, dark)
+        } else {
+            0.5
         }
-    }
-    let mut bytes = vec![0u8; D_WORD];
-    let mut confidence = vec![f64::MAX; D_WORD];
-    for (bit, slot) in data_slots().into_iter().enumerate() {
+    });
+    let samples = RINGS.data.iter().map(|&slot| {
         let value = normalised_dot(image, pose, reference, slot);
-        let threshold = thresholds[split_slot(slot).0];
+        (value, thresholds[split_slot(slot).0])
+    });
+    read_bits(samples, &mut 0.0)
+}
+
+/// Pack samples most significant bit first. Each byte keeps its weakest bit's confidence.
+/// Add margins in bit order so the pose ranking keeps the same rounding across sectors.
+fn read_bits<const N: usize>(
+    samples: impl ExactSizeIterator<Item = (f64, f64)>,
+    margins: &mut f64,
+) -> ([u8; N], [f64; N]) {
+    debug_assert_eq!(samples.len(), N * 8);
+    let mut word = [0; N];
+    let mut confidence = [f64::MAX; N];
+    for (bit, (value, threshold)) in samples.enumerate() {
         if value > threshold {
-            bytes[bit / 8] |= 1 << (7 - bit % 8);
+            word[bit / 8] |= 1 << (7 - bit % 8);
         }
-        let c = &mut confidence[bit / 8];
-        *c = c.min((value - threshold).abs());
+        let margin = (value - threshold).abs();
+        *margins += margin;
+        confidence[bit / 8] = confidence[bit / 8].min(margin);
     }
-    debug_assert_eq!(D_BITS / 8, D_WORD);
-    (bytes, confidence)
+    (word, confidence)
 }
 
 /// Lane `D` under one pose.
@@ -642,14 +630,22 @@ fn read_sectors(levels: &[f64], skip: [bool; SECTORS]) -> ([Option<LaneResult>; 
 
 /// The transmitted word of one sector read from cell levels, and each byte's confidence (the
 /// smallest margin of its bits). Every bit's margin from its threshold is added to `margins`.
-fn read_word(levels: &[f64], sector: usize, margins: &mut f64) -> (Vec<u8>, Vec<f64>) {
+fn read_word(
+    levels: &[f64],
+    sector: usize,
+    margins: &mut f64,
+) -> ([u8; FIELD_WORD], [f64; FIELD_WORD]) {
     let cells = &sector_cells(sector)[..FIELD_WORD * 8];
-    let values: Vec<f64> = cells.iter().map(|&c| levels[c]).collect();
+    let values: [_; FIELD_WORD * 8] = std::array::from_fn(|i| levels[cells[i]]);
     threshold_word(cells, &values, margins)
 }
 
 /// Read a sector in bit order, separating the two colours as on the first pass.
-fn threshold_word(cells: &[usize], values: &[f64], margins: &mut f64) -> (Vec<u8>, Vec<f64>) {
+fn threshold_word(
+    cells: &[usize],
+    values: &[f64],
+    margins: &mut f64,
+) -> ([u8; FIELD_WORD], [f64; FIELD_WORD]) {
     let all = two_means(values);
     // the light (`天`) and pink petals are thresholded apart: their lit levels differ
     let class = |light: bool| -> f64 {
@@ -666,23 +662,15 @@ fn threshold_word(cells: &[usize], values: &[f64], margins: &mut f64) -> (Vec<u8
         }
     };
     let (light_threshold, pink_threshold) = (class(true), class(false));
-    let mut bytes = vec![0u8; FIELD_WORD];
-    let mut confidence = vec![f64::MAX; FIELD_WORD];
-    for (bit, (&cell, &value)) in cells.iter().zip(values).enumerate() {
+    let samples = cells.iter().zip(values).map(|(&cell, &value)| {
         let threshold = if cell_light(cell) {
             light_threshold
         } else {
             pink_threshold
         };
-        if value > threshold {
-            bytes[bit / 8] |= 1 << (7 - bit % 8);
-        }
-        let margin = (value - threshold).abs();
-        *margins += margin;
-        let c = &mut confidence[bit / 8];
-        *c = c.min(margin);
-    }
-    (bytes, confidence)
+        (value, threshold)
+    });
+    read_bits(samples, margins)
 }
 
 /// A read of the field under one pose.
@@ -1060,12 +1048,11 @@ pub fn observed_cells(
     let inferred = frame.inferred_corner.map(usize::from);
     let reference = reference_levels(image, &frame.pose, inferred)?;
     let (d, _) = read_dots(image, &frame.pose, &reference);
-    let words: Vec<Vec<u8>> = (0..SECTORS)
-        .map(|sector| read_word(&evidence.levels, sector, &mut 0.0).0)
-        .collect();
+    let words: [_; SECTORS] =
+        std::array::from_fn(|sector| read_word(&evidence.levels, sector, &mut 0.0).0);
     Some(FrameCells::from_words(
         &d,
-        [&words[0], &words[1], &words[2], &words[3]],
+        words.each_ref().map(|word| word.as_slice()),
     ))
 }
 
@@ -1162,6 +1149,18 @@ mod tests {
                 "{name}: field lane {sector}"
             );
         }
+    }
+
+    #[test]
+    fn bit_order_ties_and_weakest_margins_are_shared_across_lanes() {
+        let values = [
+            2., 0., 0., 1., 0., 0., 0., 2., 0., 2., 2., 0., 0., 0., 0., 0.75,
+        ];
+        let mut margins = 0.5;
+        let (bytes, confidence) = read_bits(values.into_iter().map(|v| (v, 1.0)), &mut margins);
+        assert_eq!(bytes, [0x81, 0x60]);
+        assert_eq!(confidence, [0.0, 0.25]);
+        assert_eq!(margins, 14.75);
     }
 
     #[test]

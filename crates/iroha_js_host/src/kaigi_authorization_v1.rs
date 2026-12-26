@@ -1,13 +1,11 @@
 //! Native construction of the final context-bound Kaigi authorization proof.
 
 use iroha_core_zk::kaigi_client_v1::{
-    KaigiAuthorizationStateV1, kaigi_authorization_commitment_v1, kaigi_authorization_context_v1,
+    KaigiAuthorizationStateV1, KaigiClientErrorV1, kaigi_authorization_commitment_v1,
+    kaigi_authorization_context_v1, prove_kaigi_authorization_artifacts_v1,
 };
 use iroha_crypto::Hash;
-use iroha_data_model::{
-    kaigi::{KaigiId, KaigiRecord, scalar::KaigiAuthorizationScalarV1},
-    proof::VerifyingKeyBox,
-};
+use iroha_data_model::kaigi::{KaigiId, KaigiRecord, scalar::KaigiAuthorizationScalarV1};
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::name::Name;
 use kaigi_zk::authorization_v1::{
@@ -21,7 +19,9 @@ use napi::{
 use napi_derive::napi;
 use std::str::FromStr as _;
 
-use super::kaigi_proof_v1::{consume_blinding, encode_verified_envelope, failure, invalid};
+use super::kaigi_proof_v1::{
+    KaigiCodeV1, client_error, consume_blinding, invalid, invalid_argument,
+};
 
 /// Exact field outputs and canonical proof for one Kaigi authorization action.
 #[napi(object)]
@@ -49,8 +49,8 @@ pub fn parse_context(
     sequence: &BigInt,
     action: &str,
     pre_state: &[u8],
-) -> napi::Result<KaigiAuthorizationContextV1> {
-    let network = super::parse_transaction_network_id_bytes(network)?;
+) -> napi::Result<KaigiAuthorizationContextV1, KaigiCodeV1> {
+    let network = super::parse_transaction_network_id_bytes(network).map_err(invalid_argument)?;
     let domain_id = DomainId::parse_fully_qualified(domain).map_err(invalid)?;
     let name = Name::from_str(call_name).map_err(invalid)?;
     if domain_id.to_string() != domain || name.as_ref() != call_name {
@@ -63,9 +63,10 @@ pub fn parse_context(
             "account identities must not contain surrounding whitespace",
         ));
     }
-    let _chain_guard = super::scoped_chain_discriminant_for_literal(host)?;
-    let host = super::parse_account_id(host, "Kaigi host")?;
-    let subject = super::parse_account_id(subject, "Kaigi subject")?;
+    let _chain_guard =
+        super::scoped_chain_discriminant_for_literal(host).map_err(invalid_argument)?;
+    let host = super::parse_account_id(host, "Kaigi host").map_err(invalid_argument)?;
+    let subject = super::parse_account_id(subject, "Kaigi subject").map_err(invalid_argument)?;
     let (negative, sequence, lossless) = sequence.get_u64();
     if negative || !lossless {
         return Err(invalid(
@@ -111,35 +112,47 @@ pub fn parse_context(
         sequence,
         state,
     )
-    .map_err(invalid)
+    .map_err(client_error)
+}
+
+/// Refuse an opening that differs from the commitment the call already stores.
+fn require_stored_opening(
+    context: &KaigiAuthorizationContextV1,
+    witness: &KaigiAuthorizationWitnessV1,
+    name: &'static str,
+    stored: &[u8],
+) -> napi::Result<(), KaigiCodeV1> {
+    let opened = kaigi_authorization_commitment_v1(context, witness).map_err(client_error)?;
+    if opened.as_bytes().as_slice() != stored {
+        return Err(client_error(KaigiClientErrorV1::BlindingMismatch(name)));
+    }
+    Ok(())
 }
 
 fn produce(
     context: KaigiAuthorizationContextV1,
     witness: KaigiAuthorizationWitnessV1,
-) -> napi::Result<(JsKaigiAuthorizationProofV1, VerifyingKeyBox)> {
-    let outputs = compute_authorization_v1(&context, &witness).map_err(invalid)?;
-    let key = iroha_core_zk::native_pipa_r::kaigi_verifying_key(
-        kaigi_zk::native::NativeRelationV1::Authorization,
-    )
-    .map_err(failure)?;
-    let envelope = iroha_core_zk::native_pipa_r::prove_kaigi_authorization(context, witness)
-        .map_err(failure)?;
-    let proof = encode_verified_envelope(&envelope, &key)?;
-    let [commitment, nullifier, authorization] = outputs.canonical_bytes();
-    Ok((
-        JsKaigiAuthorizationProofV1 {
-            commitment: commitment.to_vec().into(),
-            nullifier: nullifier.to_vec().into(),
-            authorization: authorization.to_vec().into(),
-            pre_roster_root: context.pre_roster_root.to_vec().into(),
-            proof: proof.into(),
-        },
-        key,
-    ))
+) -> napi::Result<JsKaigiAuthorizationProofV1, KaigiCodeV1> {
+    let [_, _, authorization] = compute_authorization_v1(&context, &witness)
+        .map_err(invalid)?
+        .canonical_bytes();
+    let artifacts =
+        prove_kaigi_authorization_artifacts_v1(context, witness).map_err(client_error)?;
+    Ok(JsKaigiAuthorizationProofV1 {
+        commitment: artifacts.commitment.commitment.as_bytes().to_vec().into(),
+        nullifier: artifacts.nullifier.digest.as_bytes().to_vec().into(),
+        authorization: authorization.to_vec().into(),
+        pre_roster_root: artifacts.roster_root.as_ref().to_vec().into(),
+        proof: artifacts.proof.into(),
+    })
 }
 
 /// Consume a nonzero full-field blinding and prove one complete Kaigi V1 action.
+///
+/// `pre_state` is empty for join, the stored `activeCommitment` for leave, and the root for a
+/// host action. `host_commitment` is the commitment that the call stores for its host. Only
+/// `hostEnd` takes it; every other action passes it empty. A leave or `hostEnd` whose blinding
+/// does not open the stored commitment is refused before any proof work.
 ///
 /// Accepted blinding buffers are cleared before context parsing, including on
 /// failure. The native prover consumes the witness and releases its advice buffers.
@@ -155,20 +168,25 @@ pub fn build_kaigi_authorization_proof_v1(
     participation_sequence: BigInt,
     action: String,
     pre_state: Uint8Array,
+    host_commitment: Uint8Array,
     mut blinding: Uint8ArraySlice<'_>,
-) -> napi::Result<JsKaigiAuthorizationProofV1> {
+) -> napi::Result<JsKaigiAuthorizationProofV1, KaigiCodeV1> {
     // Public byte views may share JS backing storage with the consumed view.
     // Snapshot exact-size values without allocating from an untrusted length.
     let network: Result<[u8; 32], _> = network_id.as_ref().try_into();
-    let state = if pre_state.as_ref().is_empty() {
-        Ok(None)
-    } else {
-        <[u8; 32]>::try_from(pre_state.as_ref()).map(Some)
-    };
+    let state = snapshot(pre_state.as_ref());
+    let host_commitment = snapshot(host_commitment.as_ref());
     let witness = consume_blinding(env, &mut blinding)?;
     let network = network.map_err(|_| invalid("networkId must contain exactly 32 bytes"))?;
-    let state = state.map_err(|_| invalid("Kaigi pre-state must be empty or exactly 32 bytes"))?;
-    let pre_state = state.as_ref().map_or(&[][..], |value| value.as_slice());
+    let state =
+        state.ok_or_else(|| invalid("Kaigi pre-state must be empty or exactly 32 bytes"))?;
+    let host_commitment = host_commitment
+        .ok_or_else(|| invalid("hostCommitment must be empty or exactly 32 bytes"))?;
+    if host_commitment.is_empty() == (action == "hostEnd") {
+        return Err(invalid(
+            "only hostEnd takes a hostCommitment, and it needs one",
+        ));
+    }
     let context = parse_context(
         &network,
         &domain_id,
@@ -177,33 +195,35 @@ pub fn build_kaigi_authorization_proof_v1(
         &subject_id,
         &participation_sequence,
         &action,
-        pre_state,
+        &state,
     )?;
-    if context.action == KaigiAuthorizationActionV1::Leave
-        && kaigi_authorization_commitment_v1(&context, &witness)
-            .map_err(invalid)?
-            .as_bytes()
-            .as_slice()
-            != pre_state
-    {
-        return Err(invalid(
-            "blinding does not open the stored activeCommitment",
-        ));
+    match context.action {
+        KaigiAuthorizationActionV1::Leave => {
+            require_stored_opening(&context, &witness, "activeCommitment", &state)?;
+        }
+        KaigiAuthorizationActionV1::HostEnd => {
+            require_stored_opening(&context, &witness, "hostCommitment", &host_commitment)?;
+        }
+        KaigiAuthorizationActionV1::HostCreate | KaigiAuthorizationActionV1::Join => {}
     }
-    produce(context, witness).map(|(artifacts, _)| artifacts)
+    produce(context, witness)
+}
+
+/// Copy an optional 32-byte value without allocating from an untrusted length.
+fn snapshot(bytes: &[u8]) -> Option<Vec<u8>> {
+    (bytes.is_empty() || bytes.len() == 32).then(|| bytes.to_vec())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kaigi_proof_v1::{VK_BACKEND, take_witness};
-    use iroha_core_zk::hash_vk;
+    use crate::kaigi_proof_v1::take_witness;
+    use iroha_core_zk::{
+        ZK_BACKEND_NATIVE_PIPA_R as VK_BACKEND, hash_vk, native_pipa_r::kaigi_verifying_key,
+    };
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_data_model::{
-        NetworkId,
-        account::AccountId,
-        proof::ProofBox,
-        zk::{BackendTag, OpenVerifyEnvelope},
+        NetworkId, account::AccountId, proof::ProofBox, zk::OpenVerifyEnvelope,
     };
     use kaigi_zk::authorization_v1::{
         KAIGI_AUTHORIZATION_CIRCUIT_ID_V1, KAIGI_AUTHORIZATION_PUBLIC_INPUTS_SCHEMA_V1,
@@ -271,26 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_envelope_verification_fails_closed_without_returning_bytes() {
-        let key = VerifyingKeyBox::new(VK_BACKEND.to_owned(), Vec::new());
-        let envelope = OpenVerifyEnvelope {
-            backend: BackendTag::NativePipaRPasta,
-            circuit_id: KAIGI_AUTHORIZATION_CIRCUIT_ID_V1.to_owned(),
-            vk_hash: hash_vk(&key),
-            public_inputs: KAIGI_AUTHORIZATION_PUBLIC_INPUTS_SCHEMA_V1.to_vec(),
-            proof_bytes: Vec::new(),
-            aux: Vec::new(),
-        };
-        let error = encode_verified_envelope(&envelope, &key).unwrap_err();
-        assert_eq!(error.status, napi::Status::GenericFailure);
-        assert!(
-            error
-                .reason
-                .contains("failed canonical native verification")
-        );
-    }
-
-    #[test]
     fn witness_consumption_clears_valid_invalid_and_wrong_length_buffers() {
         let mut valid = [0; 32];
         valid[0] = 1;
@@ -300,6 +300,34 @@ mod tests {
         for mut invalid in [vec![0; 32], vec![0xff; 32], vec![1; 31], vec![1; 33]] {
             assert!(take_witness(&mut invalid).is_err());
             assert!(invalid.iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn a_wrong_opening_is_refused_with_the_shared_code_before_proving() {
+        let context = fixture_context();
+        let opened = |byte: u8| take_witness(&mut [byte; 32]).unwrap();
+        let stored = kaigi_authorization_commitment_v1(&context, &opened(0x11)).unwrap();
+        for name in ["activeCommitment", "hostCommitment"] {
+            require_stored_opening(&context, &opened(0x11), name, stored.as_bytes()).unwrap();
+            for (witness, stored) in [
+                (opened(0x12), stored.as_bytes().as_slice()),
+                (opened(0x11), &[0; 32][..]),
+                (opened(0x11), &[][..]),
+            ] {
+                let refused = require_stored_opening(&context, &witness, name, stored).unwrap_err();
+                assert_eq!(refused.status.as_ref(), "BLINDING_MISMATCH");
+                assert!(refused.reason.contains(name));
+            }
+        }
+    }
+
+    #[test]
+    fn an_optional_value_is_empty_or_32_bytes() {
+        assert_eq!(snapshot(&[]), Some(Vec::new()));
+        assert_eq!(snapshot(&[7; 32]), Some(vec![7; 32]));
+        for length in [1, 31, 33, 4096] {
+            assert_eq!(snapshot(&vec![7; length]), None);
         }
     }
 
@@ -447,7 +475,8 @@ mod tests {
                 .unwrap()
         ));
         let mut secret = [0x11; 32];
-        let (artifacts, key) = produce(context, take_witness(&mut secret).unwrap()).unwrap();
+        let artifacts = produce(context, take_witness(&mut secret).unwrap()).unwrap();
+        let key = kaigi_verifying_key(kaigi_zk::native::NativeRelationV1::Authorization).unwrap();
         assert_eq!(secret, [0; 32]);
         for output in [
             &artifacts.commitment,

@@ -1,14 +1,11 @@
 //! Derive schema registrations and stable type names for `iroha_schema`.
 
-mod attributes;
-mod rename;
 mod trait_bounds;
 
-use attributes::{NoritoContainerAttrs, field_rename, variant_rename};
 use darling::{FromAttributes, FromDeriveInput, FromField, FromMeta, FromVariant, ast::Style};
+use norito_derive_syntax::{ContainerAttr, FieldAttr, VariantAttr, enum_variant_indices};
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
-use rename::RenameRule;
 use syn::parse_quote;
 
 fn emit_schema_error(errors: &mut TokenStream, message: impl std::fmt::Display) {
@@ -81,28 +78,39 @@ struct CodecAttributes {
     skip: bool,
     #[darling(default)]
     compact: bool,
-    index: Option<u32>,
+    /// Accepted here and read by `enum_variant_indices`.
+    #[darling(rename = "index")]
+    _index: Option<u32>,
 }
 
 type IntoSchemaData = darling::ast::Data<IntoSchemaVariant, IntoSchemaField>;
 
-#[derive(Debug)]
 struct IntoSchemaInput {
     ident: syn::Ident,
     generics: syn::Generics,
     data: IntoSchemaData,
+    /// Wire index of each variant, unless the enum takes the schema of its payload.
+    indices: Vec<u32>,
     schema_attrs: SchemaAttributes,
-    norito_attrs: NoritoContainerAttrs,
+    norito_attrs: ContainerAttr,
 }
 
 impl FromDeriveInput for IntoSchemaInput {
     fn from_derive_input(input: &syn::DeriveInput) -> darling::Result<Self> {
+        let schema_attrs = SchemaAttributes::from_attributes(&input.attrs)?;
+        let indices = match &input.data {
+            syn::Data::Enum(data) if schema_attrs.transparent.is_none() => {
+                enum_variant_indices(data)?
+            }
+            _ => Vec::new(),
+        };
         Ok(Self {
             ident: input.ident.clone(),
             generics: input.generics.clone(),
             data: IntoSchemaData::try_from(&input.data)?,
-            schema_attrs: SchemaAttributes::from_attributes(&input.attrs)?,
-            norito_attrs: NoritoContainerAttrs::from_attributes(&input.attrs)?,
+            indices,
+            schema_attrs,
+            norito_attrs: ContainerAttr::parse(&input.attrs)?,
         })
     }
 }
@@ -110,7 +118,6 @@ impl FromDeriveInput for IntoSchemaInput {
 #[derive(Debug)]
 struct IntoSchemaVariant {
     ident: syn::Ident,
-    discriminant: Option<syn::Expr>,
     fields: IntoSchemaFields,
     codec_attrs: CodecAttributes,
     rename: Option<String>,
@@ -120,10 +127,9 @@ impl FromVariant for IntoSchemaVariant {
     fn from_variant(variant: &syn::Variant) -> darling::Result<Self> {
         Ok(Self {
             ident: variant.ident.clone(),
-            discriminant: variant.discriminant.as_ref().map(|(_, expr)| expr.clone()),
             fields: IntoSchemaFields::try_from(&variant.fields)?,
             codec_attrs: CodecAttributes::from_attributes(&variant.attrs)?,
-            rename: variant_rename(&variant.attrs)?,
+            rename: VariantAttr::parse(&variant.attrs)?.rename,
         })
     }
 }
@@ -140,8 +146,9 @@ struct IntoSchemaField {
 impl FromField for IntoSchemaField {
     fn from_field(field: &syn::Field) -> darling::Result<Self> {
         // An explicit JSON key can contain spaces, punctuation or even be empty.
-        let name =
-            field_rename(&field.attrs)?.or_else(|| field.ident.as_ref().map(ToString::to_string));
+        let name = FieldAttr::parse(&field.attrs)?
+            .rename
+            .or_else(|| field.ident.as_ref().map(ToString::to_string));
         Ok(Self {
             name,
             ty: field.ty.clone(),
@@ -203,12 +210,7 @@ fn impl_into_schema(errors: &mut TokenStream, input: &IntoSchemaInput) -> TokenS
         None => {
             let update_map = match &input.data {
                 IntoSchemaData::Struct(fields) => register_fields(&quote!(Self), fields),
-                IntoSchemaData::Enum(variants) => register_enum(
-                    errors,
-                    variants,
-                    input.norito_attrs.rename_all,
-                    &mut payloads,
-                ),
+                IntoSchemaData::Enum(variants) => register_enum(input, variants, &mut payloads),
             };
             (trait_body(name, &input.generics, false), update_map)
         }
@@ -324,15 +326,13 @@ fn register_fields(owner: &TokenStream, fields: &IntoSchemaFields) -> TokenStrea
 /// Resolve each tag, payload identity and optional payload implementation together.
 /// `Self` in field types and trait bounds always denotes the original enum.
 fn register_enum(
-    errors: &mut TokenStream,
+    input: &IntoSchemaInput,
     variants: &[IntoSchemaVariant],
-    rename_all: Option<RenameRule>,
     payloads: &mut Vec<(u32, TokenStream)>,
 ) -> TokenStream {
-    let indices = enum_variant_indices(errors, variants);
     let mut children = Vec::new();
     let mut entries = Vec::new();
-    for (variant, index) in variants.iter().zip(indices) {
+    for (variant, &index) in variants.iter().zip(&input.indices) {
         if variant.codec_attrs.skip {
             continue;
         }
@@ -363,85 +363,15 @@ fn register_enum(
         } else {
             quote!(None)
         };
-        let tag = match (&variant.rename, rename_all) {
-            (Some(rename), _) => rename.clone(),
-            (None, Some(rule)) => rule.apply(&variant_name),
-            (None, None) => variant_name,
-        };
+        let tag = input
+            .norito_attrs
+            .rename(&variant.ident, variant.rename.as_deref());
         entries.push(quote!((#tag, #index, #id)));
     }
     let metadata = quote! {
         iroha_schema::Metadata::enum_variants(const { &[#(#entries),*] })
     };
     register(&quote!(Self), metadata, &children)
-}
-
-fn explicit_variant_discriminant(
-    errors: &mut TokenStream,
-    variant: &IntoSchemaVariant,
-) -> Option<u32> {
-    let expression = variant.discriminant.as_ref()?;
-    let syn::Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Int(literal),
-        ..
-    }) = expression
-    else {
-        emit_schema_error(
-            errors,
-            "Norito enum discriminants must be integer literals in 0..=u32::MAX",
-        );
-        return None;
-    };
-    if let Ok(value) = literal.base10_parse::<u32>() {
-        Some(value)
-    } else {
-        emit_schema_error(
-            errors,
-            "Norito enum discriminants must be integer literals in 0..=u32::MAX",
-        );
-        None
-    }
-}
-
-/// Resolve the same canonical `u32` indices used by the Norito codec derives.
-fn enum_variant_indices(errors: &mut TokenStream, variants: &[IntoSchemaVariant]) -> Vec<u32> {
-    let mut next_rust_discriminant = Some(0_u32);
-    let mut assigned = std::collections::BTreeMap::<u32, &syn::Ident>::new();
-    let mut indices = Vec::with_capacity(variants.len());
-    for variant in variants {
-        let has_explicit = variant.discriminant.is_some();
-        let explicit = explicit_variant_discriminant(errors, variant);
-        let rust_discriminant = if has_explicit {
-            explicit.unwrap_or_default()
-        } else if let Some(discriminant) = next_rust_discriminant {
-            discriminant
-        } else {
-            emit_schema_error(errors, "implicit Norito enum discriminant exceeds u32::MAX");
-            0
-        };
-        next_rust_discriminant = rust_discriminant.checked_add(1);
-        if let (Some(explicit), Some(codec_index)) = (explicit, variant.codec_attrs.index)
-            && explicit != codec_index
-        {
-            emit_schema_error(
-                errors,
-                format_args!(
-                    "`#[codec(index = {codec_index})]` must match explicit Rust discriminant {explicit}"
-                ),
-            );
-        }
-        let index = variant.codec_attrs.index.unwrap_or(rust_discriminant);
-        if let Some(first) = assigned.insert(index, &variant.ident) {
-            emit_schema_error(
-                errors,
-                format_args!(
-                    "duplicate Norito enum index {index}; first assigned to variant `{first}`"
-                ),
-            );
-        }
-        indices.push(index);
-    }
-    indices
 }
 
 #[cfg(test)]
@@ -520,226 +450,62 @@ mod tests {
         assert!(text.contains("Metadata :: named_fields"), "{text}");
     }
     #[test]
-    fn shared_container_flags_are_accepted() {
-        let attrs = vec![parse_quote!(
-            #[norito(no_fast_from_json, reuse_archived, decode_from_slice, validate = "Self::checked")]
-        )];
-        NoritoContainerAttrs::from_attributes(&attrs).expect("known shared flags should parse");
-    }
-    #[test]
-    fn prepared_field_decode_flag_is_checked_without_changing_schema_attributes() {
-        let attrs =
-            NoritoContainerAttrs::from_attributes(&[parse_quote!(#[norito(decode_fields)])])
-                .unwrap();
-        assert!(attrs.rename_all.is_none());
-        assert!(attrs.tag.is_none());
-        assert!(attrs.content.is_none());
-        for (attr, expected) in [
-            (
-                parse_quote!(#[norito(decode_fields, decode_fields)]),
-                "duplicate decode_fields attribute",
-            ),
-            (
-                parse_quote!(#[norito(decode_fields = true)]),
-                "decode_fields does not take a value",
-            ),
-            (
-                parse_quote!(#[norito(decode_fields(true))]),
-                "decode_fields does not take a value",
-            ),
-        ] {
-            let error = NoritoContainerAttrs::from_attributes(&[attr]).unwrap_err();
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-    }
-    #[test]
-    fn field_decode_flag_preserves_schema_and_rejects_malformed_flags() {
-        let plain: syn::DeriveInput = parse_quote! { struct Record { value: u64 } };
-        let flagged: syn::DeriveInput = parse_quote! {
-            #[norito(decode_fields)]
-            struct Record { value: u64 }
+    fn codec_and_json_options_do_not_change_the_schema() {
+        let plain: syn::DeriveInput = parse_quote! { struct Record { value: Option<u64> } };
+        let configured: syn::DeriveInput = parse_quote! {
+            #[norito(decode_fields, no_fast_from_json, validate = "Self::checked")]
+            struct Record {
+                #[norito(required, json = "helpers::checked")]
+                value: Option<u64>,
+            }
         };
         let generated = |declaration: &syn::DeriveInput| {
             let input = IntoSchemaInput::from_derive_input(declaration).unwrap();
             let mut errors = TokenStream::new();
             impl_into_schema(&mut errors, &input).to_string()
         };
-        assert_eq!(generated(&plain), generated(&flagged));
-        for (attr, expected) in [
+        assert_eq!(generated(&plain), generated(&configured));
+    }
+
+    #[test]
+    fn invalid_norito_options_are_rejected_on_containers_variants_and_fields() {
+        let cases: [(syn::DeriveInput, &str); 5] = [
             (
-                parse_quote!(#[norito(decode_fields, decode_fields)]),
-                "duplicate decode_fields attribute",
+                parse_quote! { #[norito(schema_name = "unused")] struct Record; },
+                "schema_name is unsupported",
             ),
             (
-                parse_quote!(#[norito(decode_fields = true)]),
-                "decode_fields does not take a value",
+                parse_quote! { enum Choice { #[norito(other)] Only } },
+                "unknown `norito` variant attribute",
             ),
             (
-                parse_quote!(#[norito(decode_fields())]),
-                "decode_fields does not take a value",
+                parse_quote! { struct Record { #[norito(needs_size)] value: u32 } },
+                "unknown `norito` field attribute",
             ),
-        ] {
-            let error = NoritoContainerAttrs::from_attributes(&[attr]).unwrap_err();
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-    }
-    #[test]
-    fn binary_validation_paths_are_checked_without_changing_schema_attributes() {
-        let valid = vec![parse_quote!(#[norito(validate = "Self::checked")])];
-        let attrs = NoritoContainerAttrs::from_attributes(&valid).unwrap();
-        assert!(attrs.rename_all.is_none());
-        assert!(attrs.tag.is_none());
-        assert!(attrs.content.is_none());
-        for (attr, expected) in [
             (
-                parse_quote!(#[norito(validate = "Self::first", validate = "Self::second")]),
-                "duplicate `validate` attribute",
+                parse_quote! { enum Choice { Only(#[norito(with = "bad::")] u32) } },
+                "invalid path `bad::`",
             ),
-            (parse_quote!(#[norito(validate)]), "expected `=`"),
             (
-                parse_quote!(#[norito(validate = 1)]),
-                "expected string literal",
+                parse_quote! { enum Choice { #[codec(index = 1)] First, Second } },
+                "duplicate Norito enum index 1; first assigned to variant `First`",
             ),
-            (parse_quote!(#[norito(validate = "")]), "invalid path ``"),
-            (
-                parse_quote!(#[norito(validate = "Self::checked()")]),
-                "invalid path `Self::checked()`",
-            ),
-        ] {
-            let error = NoritoContainerAttrs::from_attributes(&[attr]).unwrap_err();
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-    }
-    #[test]
-    fn unknown_container_meta_is_rejected() {
-        let attrs = vec![parse_quote!(#[norito(transparent)])];
-        let error =
-            NoritoContainerAttrs::from_attributes(&attrs).expect_err("unknown meta must reject");
-        assert!(
-            error
-                .to_string()
-                .contains("unknown `norito` container attribute")
-        );
-    }
-    #[test]
-    fn unknown_variant_and_field_meta_are_rejected() {
-        let variant: syn::Variant = parse_quote! {
-            #[norito(other)]
-            Unknown
-        };
-        let variant_error =
-            variant_rename(&variant.attrs).expect_err("unknown variant key must reject");
-        assert!(
-            variant_error
-                .to_string()
-                .contains("unknown `norito` variant attribute")
-        );
-        let field: syn::Field = parse_quote! {
-            #[norito(transparant)]
-            value: u32
-        };
-        let field_error = field_rename(&field.attrs).expect_err("unknown field key must reject");
-        assert!(
-            field_error
-                .to_string()
-                .contains("unknown `norito` field attribute")
-        );
-    }
-    #[test]
-    fn retired_needs_size_field_meta_is_rejected() {
-        let field: syn::Field = parse_quote! {
-            #[norito(needs_size)]
-            value: u32
-        };
-        let error = field_rename(&field.attrs).expect_err("retired packed-layout hint must reject");
-        assert!(
-            error
-                .to_string()
-                .contains("unknown `norito` field attribute")
-        );
-    }
-    #[test]
-    fn bounded_field_helper_is_accepted_and_validated() {
-        let field: syn::Field = parse_quote! {
-            #[norito(
-                with = "helpers",
-                bounded_with = "helpers::serialize_bounded"
-            )]
-            value: u32
-        };
-        field_rename(&field.attrs)
-            .expect("schema parsing must accept Norito's bounded writer helper");
-        let duplicate: syn::Field = parse_quote! {
-            #[norito(bounded_with = "helpers::first", bounded_with = "helpers::second")]
-            value: u32
-        };
-        let error =
-            field_rename(&duplicate.attrs).expect_err("duplicate bounded helper must reject");
-        assert!(
-            error
-                .to_string()
-                .contains("duplicate `bounded_with` attribute")
-        );
-    }
-    #[test]
-    fn combined_json_field_helper_is_accepted_and_exclusive() {
-        let field: syn::Field = parse_quote! {
-            #[norito(json = "helpers::checked")]
-            value: u32
-        };
-        field_rename(&field.attrs)
-            .expect("schema parsing must accept Norito's combined JSON helper");
-        let exclusive_cases: [syn::Field; 2] = [
-            parse_quote! {
-                #[norito(json = "helpers::checked", with = "helpers")]
-                value: u32
-            },
-            parse_quote! {
-                #[norito(bounded_with = "helpers::bounded", json = "helpers::checked")]
-                value: u32
-            },
         ];
-        for field in exclusive_cases {
-            let error =
-                field_rename(&field.attrs).expect_err("combined JSON helper must remain exclusive");
-            assert!(
-                error
-                    .to_string()
-                    .contains("`json` cannot be combined with `with` or `bounded_with`")
-            );
+        for (declaration, expected) in cases {
+            let Err(error) = IntoSchemaInput::from_derive_input(&declaration) else {
+                panic!("invalid options must be rejected: {expected}");
+            };
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
+
     #[test]
-    fn malformed_and_duplicate_shared_meta_are_rejected() {
-        let malformed_field: syn::Field = parse_quote! {
-            #[norito(with = "bad::")]
-            value: u32
+    fn transparent_enum_ignores_wire_indices() {
+        let declaration = parse_quote! {
+            #[schema(transparent)]
+            enum Wrapper { Only(u32) = 1 << 3 }
         };
-        field_rename(&malformed_field.attrs).expect_err("malformed helper path must reject");
-        let attrs = vec![parse_quote!(
-            #[norito(reuse_archived, reuse_archived)]
-        )];
-        let error = NoritoContainerAttrs::from_attributes(&attrs)
-            .expect_err("duplicate shared flag must reject");
-        assert!(
-            error
-                .to_string()
-                .contains("duplicate reuse_archived attribute")
-        );
-    }
-    #[test]
-    fn required_json_field_marker_is_accepted_and_validated() {
-        let field: syn::Field = parse_quote! {
-            #[norito(required)]
-            value: Option<u32>
-        };
-        field_rename(&field.attrs).expect("schema derive accepts the JSON-only required marker");
-        let duplicate: syn::Field = parse_quote! {
-            #[norito(required, required)]
-            value: Option<u32>
-        };
-        let error =
-            field_rename(&duplicate.attrs).expect_err("duplicate required marker must reject");
-        assert!(error.to_string().contains("duplicate `required` attribute"));
+        let input = IntoSchemaInput::from_derive_input(&declaration).unwrap();
+        assert!(input.indices.is_empty());
     }
 }

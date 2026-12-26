@@ -991,8 +991,7 @@ pub struct CekRotationReceiptV1 {
     pub stream_id: TaikaiStreamId,
     /// Named custody-provider profile that issued the wrap key.
     ///
-    /// The field name is compatibility vocabulary and does not require a
-    /// managed KMS; software providers are valid.
+    /// The named profile may use a software provider.
     pub kms_profile: String,
     /// Label of the new wrap key provided by the selected custody provider.
     pub new_wrap_key_label: String,

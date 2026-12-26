@@ -811,12 +811,10 @@ mod tests {
 
     /// Native custody admits only an owner-only root, whatever the umask.
     fn owner_only(path: &Path) {
-        std::fs::create_dir(path).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        iroha_fs::OwnerDirectory::open(path.parent().unwrap())
+            .unwrap()
+            .create_private_child(path.file_name().unwrap())
+            .unwrap();
     }
 
     /// The custody checkpoint the current marker selects, as `custody_checkpoint` opens it.

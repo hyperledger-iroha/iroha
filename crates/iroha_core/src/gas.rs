@@ -15,7 +15,7 @@
 //!   `AddSignatory`, `RemoveSignatory`, `SetAccountQuorum` and
 //!   `FinalizeAccountRecovery` compute from State (write 4, open item 21).
 //!   Both are transaction-level executor charges priced by
-//!   [`account_controller_record_gas`].
+//!   `account_controller_record_gas`.
 //! - Conservative but simple to reason about.
 //!
 //! Non-goals
@@ -40,7 +40,7 @@ use std::borrow::Borrow;
 const BASE_REGISTER: u64 = 200;
 const BASE_UNREGISTER: u64 = 150;
 /// Fixed native charge for one asset or NFT transfer, also quoted before VM host dispatch.
-pub(crate) const BASE_TRANSFER: u64 = 180;
+pub(crate) const BASE_TRANSFER: u64 = ivm::gas::NATIVE_TRANSFER_GAS;
 const BASE_MINT: u64 = 150;
 const BASE_BURN: u64 = 150;
 const BASE_SET_KV: u64 = 64;
@@ -82,6 +82,15 @@ const BASE_KAIGI_RELAY_REGISTER: u64 = BASE_REGISTER
         * PER_KAIGI_RELAY_REGISTRY_ENTRY_SCAN;
 const BASE_KAIGI_RELAY_UNREGISTER: u64 = BASE_UNREGISTER;
 const BASE_KAIGI_RELAY_HEALTH: u64 = 180;
+/// Loading, checking and replacing the header of a typed Kaigi call, one roster page of at most
+/// 256 members and the few seat rows of one member.
+const KAIGI_SESSION_ESCROW: u64 = 4 * 1024;
+/// Removing one seat row of a closed typed Kaigi call.
+const PER_KAIGI_SEAT_REMOVAL: u64 = 32;
+/// One pass over the retained rekey history to find the present account of a member or host.
+const KAIGI_LINEAGE_ESCROW: u64 = 4 * 1024;
+/// Checking the Ed25519 signature of one usage voucher.
+const KAIGI_VOUCHER_SIGNATURE: u64 = 2_000;
 const BASE_KAIGI_JOIN_ZK: u64 = 1_520;
 const BASE_KAIGI_LEAVE_ZK: u64 = 1_520;
 const BASE_KAIGI_USAGE_ZK: u64 = 1_180;
@@ -808,6 +817,30 @@ fn meter_instruction_without_proof_attachment(
             .saturating_add(KAIGI_RELAY_STATE_READ_ESCROW)
             .saturating_add(PER_BYTE_JSON.saturating_mul(notes_bytes));
     }
+    if any.is::<dm_isi::kaigi_session::PruneKaigiV1>() {
+        return KAIGI_SESSION_ESCROW.saturating_add(
+            PER_KAIGI_SEAT_REMOVAL
+                .saturating_mul(iroha_data_model::kaigi::session::KAIGI_PRUNE_SEATS_V1 as u64),
+        );
+    }
+    if any.is::<dm_isi::kaigi_session::SetKaigiMediaKeyV1>()
+        || any.is::<dm_isi::kaigi_session::SetKaigiTariffV1>()
+    {
+        return KAIGI_SESSION_ESCROW.saturating_add(KAIGI_LINEAGE_ESCROW);
+    }
+    if any.is::<dm_isi::kaigi_session::FundKaigiUsageV1>()
+        || any.is::<dm_isi::kaigi_session::RefundKaigiUsageV1>()
+    {
+        return BASE_TRANSFER
+            .saturating_add(KAIGI_SESSION_ESCROW)
+            .saturating_add(KAIGI_LINEAGE_ESCROW);
+    }
+    if any.is::<dm_isi::kaigi_session::ClaimKaigiUsageV1>() {
+        return BASE_TRANSFER
+            .saturating_add(KAIGI_SESSION_ESCROW)
+            .saturating_add(KAIGI_LINEAGE_ESCROW)
+            .saturating_add(KAIGI_VOUCHER_SIGNATURE);
+    }
     if any
         .downcast_ref::<dm_isi::smart_contract_code::RegisterSmartContractCode>()
         .is_some()
@@ -844,6 +877,12 @@ fn meter_instruction_without_proof_attachment(
         iroha_data_model::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1,
     >() {
         return parliament_encoded_input_gas(transition.encode().len());
+    }
+    // A citizen referendum stores its title and question, so it pays for its encoded bytes.
+    if let Some(create) =
+        any.downcast_ref::<dm_isi::citizen_referendum::CreateCitizenReferendumV1>()
+    {
+        return parliament_encoded_input_gas(create.encode().len());
     }
     if let Some(gas) = sccp_instruction_gas(any) {
         return gas;
@@ -1586,6 +1625,30 @@ mod tests {
         if usize::BITS == u64::BITS {
             assert_eq!(maximum_host_length, u64::MAX);
         }
+    }
+    #[test]
+    fn a_citizen_referendum_pays_for_every_byte_it_stores() {
+        let gas = |question: String| {
+            let create = dm_isi::citizen_referendum::CreateCitizenReferendumV1 {
+                referendum_id: "park-hours".to_owned(),
+                title: "Park hours".to_owned(),
+                question,
+                details_digest: None,
+                start_height: 10,
+                end_height: 20,
+            };
+            let expected = parliament_encoded_input_gas(create.encode().len());
+            let instruction = InstructionBox::from(create);
+            assert_eq!(
+                meter_instruction(&instruction, &DEFAULT_ZK_GAS)
+                    .expect("gas attempt must complete in this fixture"),
+                expected
+            );
+            expected
+        };
+        let short = gas("Open the park at six?".to_owned());
+        assert!(short > BASE_CUSTOM);
+        assert!(gas("x".repeat(2_000)) > short);
     }
     #[test]
     fn anonymous_credential_registration_pays_for_its_bytes_and_proof() {

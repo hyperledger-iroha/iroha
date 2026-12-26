@@ -38,19 +38,13 @@ class ExpireReplicationOrderInstruction(
                 setOf("order_id_hex", "expiration_epoch"),
             )
             return ExpireReplicationOrderInstruction(
-                require(arguments, "order_id_hex"),
+                arguments.requiredArgument("order_id_hex"),
                 requireLong(arguments, "expiration_epoch"),
             )
         }
 
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
         private fun requireLong(arguments: Map<String, String>, key: String): Long {
-            val value = require(arguments, key)
+            val value = arguments.requiredArgument(key)
             try {
                 return value.toLong()
             } catch (ex: NumberFormatException) {

@@ -9,10 +9,11 @@ public integration guidance.
 
 The pure `iroha-python` wheel depends on the separate `iroha-native` wheel,
 whose `iroha_native._crypto` extension owns all cryptographic identity admission.
-Account constructors and exact I105 parsers require ABI 34 and preserve all eleven
-key algorithms and complete weighted multisig policies. `AccountId` is always
-domainless. Missing native validation fails explicitly, and canonical parsers
-reject surrounding whitespace.
+Building an `AccountAddress` from a key or a weighted multisig policy requires
+ABI 34 for key admission. The domainless `AccountId` is a 50-byte commitment
+and carries no key or policy. `AccountAddress.from_i105` uses the native codec
+and rejects surrounding whitespace. `from_canonical_bytes` checks the ID
+structure in Python.
 
 ## Native identifier policies and claims
 
@@ -836,7 +837,7 @@ call = client.call_contract_and_wait(
 
 policy = client.get_sns_policy(2)
 registration = client.get_sns_name("domain", "wonderland.is")
-vk_active = client.zk_verifying_key_active("halo2/ipa", "vk_transfer")
+vk_active = client.zk_verifying_key_active("pipa-r/pasta", "vk_transfer")
 ```
 
 Contract deployment is performed by locally signing the native code-upload,
@@ -847,14 +848,16 @@ Binding-only IVM verifier labels are retired and rejected. Production proof-back
 
 Verifying-key register/update helpers validate production backends, the
 required `authority`, height ranges, and inline verifier-key commitments before
-requesting an unsigned transaction draft from Torii:
+requesting an unsigned transaction draft from Torii. Supply the network's
+`network_id_literal`, the compiled confidential-transfer relation's
+`public_inputs_schema_hash_hex` and its padded Base64 key carrier
+`vk_bytes_b64`. Registration and withdrawal are separate examples. Request
+withdrawal only for an existing registration.
 
 ```python
 from iroha_python import LocalSigningContext, NetworkId, ToriiClient
 
-network_id = NetworkId.parse(
-    "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
-)
+network_id = NetworkId.parse(network_id_literal)
 
 signing_client = ToriiClient(
     "https://taira.sora.org",
@@ -864,24 +867,27 @@ signing_client = ToriiClient(
 
 register_draft = signing_client.register_zk_verifying_key({
     "authority": "<canonical-i105-account-id>",
-    "backend": "halo2/ipa",
+    "backend": "pipa-r/pasta",
     "name": "vk_transfer",
     "version": 1,
-    "circuit_id": "halo2/ipa::transfer_v1",
-    "public_inputs_schema_hash_hex": "a" * 64,
-    "gas_schedule_id": "halo2_default",
-    "vk_bytes": "AQID",
+    "circuit_id": "pipa-r/pasta/confidential-transfer-v1",
+    "public_inputs_schema_hash_hex": public_inputs_schema_hash_hex,
+    "gas_schedule_id": "native_pipa_r_default",
+    "curve": "vesta",
+    "vk_bytes": vk_bytes_b64,
     "status": "Active",
 })
 
 update_draft = signing_client.update_zk_verifying_key({
     "authority": "<canonical-i105-account-id>",
-    "backend": "halo2/ipa",
+    "backend": "pipa-r/pasta",
     "name": "vk_transfer",
     "version": 2,
-    "circuit_id": "halo2/ipa::transfer_v1",
-    "public_inputs_schema_hash_hex": "a" * 64,
-    "vk_bytes": "AQID",
+    "circuit_id": "pipa-r/pasta/confidential-transfer-v1",
+    "public_inputs_schema_hash_hex": public_inputs_schema_hash_hex,
+    "gas_schedule_id": "native_pipa_r_default",
+    "curve": "vesta",
+    "vk_bytes": vk_bytes_b64,
     "status": "Withdrawn",
 })
 
@@ -911,8 +917,8 @@ signing_client.register_zk_asset_and_wait(
     authority="<asset-owner>",
     fee_payment=register_fee_payment,
     private_key_hex="<64-hex-private-key>",
-    asset_definition_id="ds#wonderland.is",
-    vk_unshield="halo2/ipa:vk_unshield",
+    asset_definition_id=asset_definition_id,
+    vk_unshield="pipa-r/pasta:vk_unshield",
 )
 ```
 
@@ -1271,7 +1277,7 @@ client = create_torii_client(
 )
 
 # Event filters use the collection-query grammar over the event fields listed above.
-proof_filter = (F.proof_backend == "halo2/ipa") & (F.proof_call_hash == "deadbeef" * 8)
+proof_filter = (F.proof_backend == "pipa-r/pasta") & (F.proof_call_hash == "deadbeef" * 8)
 try:
     for event in client.stream_events(filter=proof_filter):
         if isinstance(event, ProofVerifiedEvent):
@@ -1528,7 +1534,7 @@ info = client.create_connect_session_info({
 })
 print(info.app_uri)
 print(info.wallet_token)
-```
+
 # Connect URI helpers
 from iroha_python.connect import ConnectUri, build_connect_uri, parse_connect_uri
 
@@ -1541,7 +1547,7 @@ uri = build_connect_uri(ConnectUri(
 ))
 parsed = parse_connect_uri(uri)
 assert parsed.sid == preview.sid_base64url
-
+```
 
 ## Sora VPN native lease flow
 
@@ -1819,7 +1825,7 @@ transaction bytes for the same accounts and terms. Constructor failures restore
 the prior ambient account context.
 
 `Instruction.from_norito_bytes` and `Instruction.to_json` operate on canonical
-prefix-neutral controller bytes. The latter returns a framed-base64 JSON string,
+instructions containing prefix-neutral account IDs. The latter returns a framed-base64 JSON string,
 not a textual account projection. `Instruction.from_json(..., chain_discriminant=...)`
 also admits structured account-bearing JSON under the selected context. Binary
 instructions retain no historical display prefix; adding them to another builder
@@ -2186,7 +2192,8 @@ print(json.dumps(manifest, indent=2))
 manifest_json = draft.to_manifest_json(indent=2)
 Path("transaction_manifest.json").write_text(manifest_json, encoding="utf-8")
 ```
-# Connect frames
+
+### Connect frames
 
 ```python
 from iroha_python import (
@@ -2294,7 +2301,6 @@ client.send_connect_control_frame(
 # Node operators may inspect the exact-network signed aggregate separately via
 # `operator_client.get_connect_status()`. Do not give its signing key to apps.
 ```
-```
 
 ```python
 # Encrypt and decrypt payloads post-approval
@@ -2336,8 +2342,11 @@ and cursor iteration (see [Collection queries](#collection-queries) and
 
 ## Governance helpers
 
-Protected-namespace admission flows can be orchestrated directly from the SDK. Setter
-endpoints require the Torii API token if the node enforces one.
+`draft_protected_namespaces` returns an unsigned draft of the transaction that
+replaces the protected contract namespaces. It requires the client's immutable
+`OperatorSigningContext`, changes nothing on the chain and refuses a draft that
+carries another list. Sign and submit the returned `iroha.set_parameter`
+instruction with an account that holds `CanSetParameters`.
 
 ```python
 from iroha_python import (
@@ -2349,8 +2358,7 @@ from iroha_python import (
 
 client = create_torii_client(
     "http://127.0.0.1:8080",
-    auth_token="admin-token",
-    api_token="torii-token",
+    operator_signing_context=operator_signing_context,
 )
 canonical_auth = ToriiCanonicalRequestAuth(
     network_id=exact_network_id,
@@ -2359,9 +2367,12 @@ canonical_auth = ToriiCanonicalRequestAuth(
     public_key=wallet.public_key,
 )
 
-client.set_protected_namespaces(["apps", "system"])
+draft = client.draft_protected_namespaces(["universal"])
+assert draft.submitted is False
+print("Instruction to check, sign and submit:", draft.tx_instructions[0])
 # Namespace labels are exact printable-ASCII tokens; whitespace and non-ASCII
 # aliases are rejected before dispatch rather than trimmed.
+# This reads the committed policy, not the draft.
 protected = client.get_protected_namespaces(canonical_auth=canonical_auth)
 governed_contract = client.get_governance_contract_typed(
     "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
@@ -2575,14 +2586,82 @@ the audit trail.
 ## Kaigi instruction identities
 
 The typed builders in `iroha_python.kaigi` obtain canonical `AccountId`,
-`DomainId`, and `Name` frames from the required native extension. Account inputs
-retain their full controller, including multisig member keys, weights, and
-threshold. Domain normalization and exact NFC name validation use the same
-pinned profiles as the node. Identity comparisons use the domainless controller
-bytes, so different I105 display prefixes cannot disguise duplicate accounts.
+`DomainId`, and `Name` frames from the required native extension. The account
+payload is a counted 50-byte commitment. Domain normalization and exact NFC
+name validation use the same pinned profiles as the node. Identity comparisons
+use the domainless ID bytes, so changing the I105 display prefix cannot hide
+a duplicate account.
 Use the SDK and extension from the same source revision; a missing canonical
 identity encoder is an error. The resulting instruction archive is decoded and
 checked again by the native transaction builder.
+
+## Private Kaigi calls
+
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native extension derives the public outputs, proves the action and verifies the
+proof before the builder returns.
+
+```python
+from iroha_python import KaigiBlindingV1, KaigiPrivateCallsV1
+
+with KaigiBlindingV1.generate() as blinding:
+    save_privately(blinding.export_copy())  # leaving needs the same opening
+    participation = client.get_kaigi_call_participation(call_id, canonical_auth=canonical_auth)
+    state = participation.call_state(host_id=host_id)
+    join = KaigiPrivateCallsV1.join(state, blinding).to_instruction()
+```
+
+`client` is a `ToriiClient`. Its read is signed by the account and returns only that
+account's standing. A missing call raises `ToriiNotFoundError`; a refused signature raises
+`ToriiUnauthorizedError` or `ToriiForbiddenError`. An account that was rekeyed also passes
+the identity it was created with. Without it the read is refused, and the error carries the
+account that the answer named as `named_account_id`: the call knows this member as that
+account; pass it as the original account if it is a former ID of yours.
+
+`create`, `leave`, `end` and `record_usage` work the same way; only a first join needs the
+`host_id` from the invitation. When a rejection maps to a value through
+`KaigiStaleStateV1.from_rejection`, the call changed after the proof was made:
+read the participation again and build a new instruction. Every other refusal is a
+`KaigiProofErrorV1` with a stable `KaigiProofErrorCodeV1`.
+
+## Typed Kaigi calls
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `set_media_key`,
+`withdraw_media_key`, `set_tariff`, `fund_usage`, `top_up_usage`, `claim_usage`,
+`refund_usage` and `prune`. A member pays by opening a deposit and signing vouchers
+for the service it received; the host claims with the newest voucher. A closed call stays
+readable for its members for seven days; the ledger refuses `prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person, open a
+deposit with exactly that tariff and instance, then read the serial number that the vouchers
+name.
+
+```python
+view = client.get_kaigi_call(call_id)
+confirm_price(view.tariff)  # the person agrees to exactly this tariff
+call = view.call_instance()
+with KaigiVoucherKeyV1.generate() as key:
+    save_privately(key.export_copy())  # every voucher of this deposit needs the same key
+    submit(KaigiSessionCallsV1.fund_usage(call, view.tariff, key, "12.5").to_instruction())
+
+    paying = client.get_kaigi_call_participation(call_id, canonical_auth=canonical_auth)
+    voucher = key.sign(
+        KaigiUsageVoucherBodyV1.for_call(
+            call,
+            payer=paying.original_account_id,
+            serial=paying.deposit.serial,
+            cumulative_ms=served_ms,
+        )
+    )
+    send_to_host(voucher.frame)
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or instance
+differs from the stored one. A voucher with a wrong serial or instance pays nothing.
+`tariff` is `None` until the host has set it, and `call_instance()` refuses a call that is
+not typed. `set_media_key(call_id, KaigiMediaKeyIdV1.of(media_public_key))` names a member's
+media key. This SDK does not carry encrypted media: it has no handshakes, rooms or certified
+roster reads.
 
 ## Kaigi relay inventory
 
@@ -2835,8 +2914,8 @@ python/iroha_python/scripts/run_integration.sh
 ```
 
 Harness options are available as CLI flags (see `--help`). Common environment
-variables follow. The compatibility-named `docker-compose.single.yml` fixture
-starts a four-validator committee by default.
+variables follow. The default `docker-compose.single.yml` fixture
+starts a four-validator committee.
 
 | Variable | Purpose |
 |----------|---------|
@@ -3308,6 +3387,11 @@ The `validator_staking` module exposes immutable `StakingMonetaryPlanV1`,
 compact layout uses the existing Norito codec and mandatory native identity
 validation. Monetary preconditions are typed; `fee_claim` binds one mandatory
 automatic entitlement, its custody, beneficiary revision, and replay sequence.
+A generation holds one voting suite, all BLS-normal or all ML-DSA-65 keys. The
+`beacon` of an authorization is `None` before the initial ceremony is installed,
+a `StakingInstalledBeaconV1`, or a `StakingPqBeaconV1`; its version is 2 only for
+the activation that hands voting from BLS-normal to ML-DSA-65, at epoch 3 or
+later. Both values apply the checks of the Rust `validate` methods.
 Amounts use `KotodamaQuantity`. Monetary plans require a positive activation
 height and a slash amount no greater than the declared exposure. These
 codecs do not authenticate preparation observations, the network's pinned XOR,
@@ -3329,6 +3413,28 @@ echoed request, epoch cut, expiry, recipients, selected accruals, and complete
 ordered balance set before returning the plan for review. There is one dispatch
 with no retry or redirect. Execution must recompute all monetary effects and
 preconditions before any signed plan changes ledger balances.
+
+Pass a reviewed preparation to `build_register_public_lane_validator_instruction`,
+`build_bond_public_lane_stake_instruction`,
+`build_finalize_public_lane_unbond_instruction` or
+`build_claim_public_lane_rewards_instruction`. Each builder takes the caller's own
+terms again, refuses a preparation that answers another request, and returns the
+canonical instruction for signing.
+
+Omit `delegation` at registration for self-stake only. To accept nominations,
+use the terms selected by the network for new registrations.
+
+* The baseline requires a positive unsigned 64-bit capacity in billionths of XOR
+  and a commission of 0 to 9,999 basis points. For a one-XOR capacity and no
+  commission, pass `StakingDelegationTermsV1(commission_bps=0, limit_xor_minor=1_000_000_000)`.
+* When `iroha.staking.commission.v1` is selected, omit the capacity. The
+  commission may range from 0 to 10,000 basis points inclusive.
+  `StakingDelegationTermsV1(commission_bps=10_000)` gives the operator full commission.
+
+Use plain integers. Each nomination or top-up must restate the validator's
+original signed terms, including any capacity, even after a policy change.
+The builder checks the individual amount against that capacity. The ledger
+also counts active and pending nominations. Omit `delegation` for self-bonds.
 
 Python preparation uses one original absolute deadline, including request
 preparation, worker startup, headers, body and validation. On POSIX and Windows,

@@ -10,12 +10,6 @@ private const val ARG_BUYER_AMOUNT = "buyer_amount"
 private const val ARG_SELLER_AMOUNT = "seller_amount"
 private const val ARG_EVIDENCE_HASHES = "evidence_hashes"
 
-private fun requireEscrowArgument(arguments: Map<String, String>, key: String): String {
-    val value = arguments[key]
-    require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-    return value
-}
-
 private fun validatedEscrowValue(value: String, name: String): String {
     val trimmed = value.trim()
     require(trimmed.isNotEmpty()) { "$name must not be blank" }
@@ -135,9 +129,9 @@ class OpenAssetEscrowInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): OpenAssetEscrowInstruction =
             OpenAssetEscrowInstruction(
-                escrowId = requireEscrowArgument(arguments, ARG_ESCROW_ID),
-                assetDefinition = requireEscrowArgument(arguments, ARG_ASSET_DEFINITION),
-                amount = requireCanonicalQuantity(requireEscrowArgument(arguments, ARG_AMOUNT)),
+                escrowId = arguments.requiredArgument(ARG_ESCROW_ID),
+                assetDefinition = arguments.requiredArgument(ARG_ASSET_DEFINITION),
+                amount = requireCanonicalQuantity(arguments.requiredArgument(ARG_AMOUNT)),
                 evidenceHashes = parseEscrowEvidenceHashes(arguments[ARG_EVIDENCE_HASHES]),
                 arguments = LinkedHashMap(arguments),
             )
@@ -166,7 +160,7 @@ class AcceptAssetEscrowInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): AcceptAssetEscrowInstruction =
             AcceptAssetEscrowInstruction(
-                escrowId = requireEscrowArgument(arguments, ARG_ESCROW_ID),
+                escrowId = arguments.requiredArgument(ARG_ESCROW_ID),
                 arguments = LinkedHashMap(arguments),
             )
     }
@@ -194,7 +188,7 @@ class MarkEscrowPaymentSentInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): MarkEscrowPaymentSentInstruction =
             MarkEscrowPaymentSentInstruction(
-                escrowId = requireEscrowArgument(arguments, ARG_ESCROW_ID),
+                escrowId = arguments.requiredArgument(ARG_ESCROW_ID),
                 arguments = LinkedHashMap(arguments),
             )
     }
@@ -222,7 +216,7 @@ class ReleaseAssetEscrowInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): ReleaseAssetEscrowInstruction =
             ReleaseAssetEscrowInstruction(
-                escrowId = requireEscrowArgument(arguments, ARG_ESCROW_ID),
+                escrowId = arguments.requiredArgument(ARG_ESCROW_ID),
                 arguments = LinkedHashMap(arguments),
             )
     }
@@ -250,7 +244,7 @@ class CancelAssetEscrowInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): CancelAssetEscrowInstruction =
             CancelAssetEscrowInstruction(
-                escrowId = requireEscrowArgument(arguments, ARG_ESCROW_ID),
+                escrowId = arguments.requiredArgument(ARG_ESCROW_ID),
                 arguments = LinkedHashMap(arguments),
             )
     }
@@ -284,7 +278,7 @@ class OpenEscrowDisputeInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): OpenEscrowDisputeInstruction =
             OpenEscrowDisputeInstruction(
-                escrowId = requireEscrowArgument(arguments, ARG_ESCROW_ID),
+                escrowId = arguments.requiredArgument(ARG_ESCROW_ID),
                 evidenceHashes = parseEscrowEvidenceHashes(arguments[ARG_EVIDENCE_HASHES]),
                 arguments = LinkedHashMap(arguments),
             )
@@ -339,9 +333,9 @@ class ResolveEscrowDisputeInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): ResolveEscrowDisputeInstruction =
             ResolveEscrowDisputeInstruction(
-                escrowId = requireEscrowArgument(arguments, ARG_ESCROW_ID),
-                buyerAmount = requireCanonicalQuantity(requireEscrowArgument(arguments, ARG_BUYER_AMOUNT)),
-                sellerAmount = requireCanonicalQuantity(requireEscrowArgument(arguments, ARG_SELLER_AMOUNT)),
+                escrowId = arguments.requiredArgument(ARG_ESCROW_ID),
+                buyerAmount = requireCanonicalQuantity(arguments.requiredArgument(ARG_BUYER_AMOUNT)),
+                sellerAmount = requireCanonicalQuantity(arguments.requiredArgument(ARG_SELLER_AMOUNT)),
                 evidenceHashes = parseEscrowEvidenceHashes(arguments[ARG_EVIDENCE_HASHES]),
                 arguments = LinkedHashMap(arguments),
             )

@@ -1,7 +1,8 @@
-General HTTP request builder.
+Build an HTTP request from its method, URL, query parameters, headers and body.
 
-To use custom builder with client, you need to implement this trait for some type and pass it
-to the client that will fill it with data.
+Implement [`new`](RequestBuilder::new), [`param`](RequestBuilder::param),
+[`header`](RequestBuilder::header) and [`body`](RequestBuilder::body).
+The default batch methods apply each parameter or header in iteration order.
 
-The order of builder methods invocation is not strict. There is no guarantee that builder user calls
-all methods. Only [`RequestBuilder::new`] is the required one.
+To customize how the client sends prepared requests, implement [`HttpTransport`]
+and install it with [`crate::client::ClientBuilder::http_transport`].

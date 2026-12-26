@@ -15,6 +15,9 @@ Prerequisites:
   with ``cargo install --locked --path crates/iroha_torii --features iso-native-payment-verifier --bin iroha-verify-iso-native-payment``
   and place it on PATH.
 
+  Windows receipt publication uses the sibling release_artifact_windows,
+  release_artifact_contract and workspace_source_keeper_windows helpers on local NTFS.
+
 Safety:
   The script never mutates Torii state and never deletes files. Plain HTTP
   endpoints are rejected unless ``--allow-insecure-http`` is supplied for local
@@ -488,7 +491,9 @@ def _optional_cli_path(value: Any, label: str) -> Path | None:
     if isinstance(value, bytes):
         raise AdapterError(f"{label} must be a path")
     if isinstance(value, str):
-        return Path(_plain_text(value, label))
+        value = _plain_text(value, label)
+        _reject_raw_output_path_smuggling(value, label)
+        return Path(value)
     if type(value) is type(Path()):
         return Path(value)
     raise AdapterError(f"{label} must be a path")
@@ -696,8 +701,20 @@ def _reject_percent_encoded_path_smuggling(raw: str, label: str) -> None:
         index += 3
 
 
-def _reject_output_path_smuggling(path: Path, label: str) -> None:
-    raw = str(path)
+def _reject_output_path_smuggling(
+    path: Path, label: str, *, resolved_output: bool = False
+) -> None:
+    raw = path.as_posix()
+    # The CLI has already checked the original spelling before Path construction.
+    # The writer subsequently anchors its checked relative path under the local cwd.
+    if (
+        resolved_output
+        and os.name == "nt"
+        and re.fullmatch(r"[A-Za-z]:", path.drive)
+        and path.is_absolute()
+        and path.is_relative_to(Path.cwd())
+    ):
+        raw = raw.removeprefix(path.drive)
     if not raw or not path.name:
         raise AdapterError(f"{label} must be a non-empty path")
     if len(raw) > MAX_LOCAL_PATH_CHARS:
@@ -953,8 +970,8 @@ def _ensure_output_directory(
     create: bool = True,
     check_leaf: bool = True,
 ) -> None:
-    _reject_output_path_smuggling(path, label)
-    if _path_is_repository_iso_fixture(str(path)):
+    _reject_output_path_smuggling(path, label, resolved_output=True)
+    if _path_is_repository_iso_fixture(path.as_posix()):
         raise AdapterError(
             f"{label} must not point to checked-in ISO fixture artifacts"
         )
@@ -1025,7 +1042,9 @@ def _ensure_output_file_target(path: Path, *, display_label: str | None = None) 
             raise AdapterError(f"cannot inspect {label} leaf: {detail}") from error
         except (RuntimeError, TypeError, ValueError):
             raise AdapterError(f"cannot inspect {label} leaf: I/O error") from None
-        if stat.S_ISLNK(metadata.st_mode):
+        if stat.S_ISLNK(metadata.st_mode) or (
+            os.name == "nt" and metadata.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
             raise AdapterError(f"{label} must not be a symlink")
         if not stat.S_ISREG(metadata.st_mode):
             raise AdapterError(f"{label} must be a regular file")
@@ -1033,10 +1052,77 @@ def _ensure_output_file_target(path: Path, *, display_label: str | None = None) 
             raise AdapterError(f"{label} must not be hard-linked")
 
 
+def _write_windows_receipt(path: Path, text: str, label: str) -> None:
+    """Publish the retained private creator under pinned, local NTFS ancestors."""
+    import ctypes
+    import msvcrt
+
+    if __package__:
+        from . import release_artifact_windows as windows
+    elif __name__ == "__main__":
+        import release_artifact_windows as windows
+    else:
+        from scripts import release_artifact_windows as windows
+
+    path = windows._local(path)
+    user = windows._current_user()
+    data = text.encode("utf-8")
+    with windows._parents(path.parent, root=path.parent, publication=True) as parent:
+        stage = path.with_name(f".iso-{secrets.token_hex(16)}.tmp")
+        fd = windows._new_output(stage, user, 0o600)
+        handle = msvcrt.get_osfhandle(fd)
+        published = False
+        try:
+            before = windows.native._snapshot(handle)
+            windows._check_access(before, user, private=True)
+            if before[6] != 1 or before[7] or before[8] or not any(before[0][1]):
+                raise AdapterError(f"{label} requires a private regular file")
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(fd)
+            parent.revalidate()
+            _ensure_output_file_target(path, display_label=label)
+            if path.exists():
+                # FileRenameInfo replaces an existing receipt by the original handle.
+                name = str(path).encode("utf-16-le")
+                info = ctypes.create_string_buffer(ctypes.sizeof(windows._RenameInfo) + len(name))
+                rename = windows._RenameInfo.from_buffer(info)
+                rename.replace = True
+                rename.length = len(name)
+                ctypes.memmove(
+                    ctypes.addressof(info) + windows._RenameInfo.name.offset, name, len(name)
+                )
+                if not windows._set_info(handle, 3, info, ctypes.sizeof(info)):
+                    raise windows.native._error()
+            else:
+                windows._publish_original(handle, path)
+            published = True
+            windows._sync_parent(parent)
+            after = windows.native._snapshot(handle)
+            with windows._metadata(path, 0) as named:
+                if (
+                    windows.native._snapshot(named) != after
+                    or after[0] != before[0]
+                    or after[5] != len(data)
+                    or after[6] != 1
+                    or after[7]
+                    or after[8]
+                    or after[9] != before[9]
+                ):
+                    raise AdapterError(f"{label} identity or security changed")
+        finally:
+            try:
+                if not published:
+                    windows._discard(handle)
+            finally:
+                os.close(fd)
+
+
 def _write_text_output(path: Path, text: str, *, display_label: str | None = None) -> None:
     label = display_label if display_label is not None else "output path"
-    _reject_output_path_smuggling(path, label)
-    if _path_is_repository_iso_fixture(str(path)):
+    _reject_output_path_smuggling(path, label, resolved_output=True)
+    if _path_is_repository_iso_fixture(path.as_posix()):
         raise AdapterError(
             f"{label} must not point to checked-in ISO fixture artifacts"
         )
@@ -1062,6 +1148,17 @@ def _write_text_output(path: Path, text: str, *, display_label: str | None = Non
     if not stat.S_ISDIR(parent_mode):
         raise AdapterError(f"{label} must be a directory")
     _ensure_output_file_target(path, display_label=label)
+    if os.name == "nt":
+        try:
+            _write_windows_receipt(path, text, label)
+        except AdapterError:
+            raise
+        except OSError as error:
+            detail = _safe_os_error_detail(error)
+            raise AdapterError(f"cannot publish {label}: {detail}") from error
+        except (ImportError, RuntimeError, TypeError, ValueError):
+            raise AdapterError(f"cannot publish {label}: native output unavailable") from None
+        return
     parent_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -2045,8 +2142,8 @@ def verify_anchor_file(
 
     anchor_label = "anchor source"
     exported_index_label = "exported audit index"
-    _reject_raw_output_path_smuggling(str(anchor_path), "anchor path")
-    if _path_is_repository_iso_fixture(str(anchor_path)):
+    _reject_raw_output_path_smuggling(anchor_path.as_posix(), "anchor path")
+    if _path_is_repository_iso_fixture(anchor_path.as_posix()):
         raise AdapterError(
             f"{anchor_label} must not point to checked-in ISO fixture artifacts"
         )
@@ -2072,7 +2169,7 @@ def verify_anchor_file(
     if anchor_record_count != audit_index.get("record_count"):
         raise AdapterError(f"{anchor_label} record_count does not match embedded audit index")
     store_dir = _record_store_dir(anchor_value, anchor_label)
-    if store_dir is not None and _path_is_repository_iso_fixture(str(store_dir)):
+    if store_dir is not None and _path_is_repository_iso_fixture(store_dir.as_posix()):
         raise AdapterError(
             f"{anchor_label}.store_dir must not point to checked-in ISO fixture artifacts"
         )
@@ -2765,7 +2862,7 @@ def receipt_value(anchor: VerifiedAnchor, result: PublishResult) -> dict[str, An
         "published_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
         "endpoint": result.endpoint,
         "endpoint_sha256": _endpoint_sha256(result.endpoint),
-        "anchor_path": str(anchor.path),
+        "anchor_path": anchor.path.as_posix(),
         "anchor_sha256": anchor.anchor_sha256,
         "index_sha256": anchor.index_sha256,
         "record_count": anchor.record_count,
@@ -2819,11 +2916,11 @@ def run(args: argparse.Namespace) -> int:
     receipt_dir = _absolute_path_without_resolving_leaf(
         receipt_dir_source
     )
-    if _path_is_repository_iso_fixture(str(receipt_dir)):
+    if _path_is_repository_iso_fixture(receipt_dir.as_posix()):
         raise AdapterError(
             "receipt_dir must not point to checked-in ISO fixture artifacts"
         )
-    if _path_is_repository_iso_fixture(str(args.export_dir)):
+    if _path_is_repository_iso_fixture(args.export_dir.as_posix()):
         raise AdapterError(
             "export_dir must not point to checked-in ISO fixture artifacts"
         )
@@ -2905,7 +3002,11 @@ def run(args: argparse.Namespace) -> int:
                 response_limit_bytes=response_limit_bytes,
                 bearer_token=bearer_token,
             )
-            receipts.append(str(write_receipt(receipt_dir, anchor, result)))
+            written = write_receipt(receipt_dir, anchor, result)
+            if os.name == "nt":
+                # A returned path must be usable as the verifier's --receipt argument.
+                written = receipt_dir_source / written.name
+            receipts.append(written.as_posix())
             if not result.ok:
                 failures += 1
 

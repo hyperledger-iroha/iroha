@@ -162,10 +162,24 @@ Let D=589,824 and C=9,216 be the restored degree bounds. All public fixed polyno
 |24 SHA union links|difference of products with at most four unpowered factors|4D|one point in H19|
 |108 CA cross links|f_MAIN(X)−public*g_MAIN(gamma*X)*h_CA(eta*X)|D+C|one point in H19|
 |MAIN six-chunk recomposition|sum X^(j*(D−137))*q_j(X)|D+5(D−137)|none|
-|CA local AIR|fixed-aware degree at most3|3C|H12|
+|CA local AIR|three committed factors and up to two fixed selectors|3C + 2(2^12−1) = 35,838|H12|
 |CA four-chunk recomposition|sum X^(j*(C−137))*q_j(X)|C+3(C−137)|none|
 
-No power32 evaluation occurs inside a product. Every active MAIN divisor is square-free and divides V_MAIN=X^(2^19)−1; the CA divisor is V_CA=X^(2^12)−1. Consequently conservative cleared relation degrees are B_MAIN=32D+2^19=19,398,656 and B_CA=4C+2^12=40,960. Honest cross quotient degree 532,297 is deliberately not used as an adversarial extraction bound.
+In `accumulator_stark.rs`, the SHA source recurrence multiplies the previous
+auxiliary cell by two `source_factor_v1` values. Each dynamic factor is
+`FIX_LEAF + FIX_NODE * factor`. The compressed word has degree at most C,
+including the fixed constants in `source_word_v1`. Each selector can add
+4,095 even though its values on H12 are Boolean. The symbolic degree three
+counts committed factors only. For honest columns the corresponding quotient
+bound is 3·6,195 + 2·4,095 − 4,096 = 22,679. For restored columns the local
+numerator bound is below 4C. The recomposition multiplied by the vanishing
+polynomial has degree at most C + 3(C−137) + 4,096 = 40,549.
+`local_ca_residues_charge_both_fixed_selectors_before_division` interprets all
+1,363 local equations with syntactic degree bounds, including both rows and
+the fixed schedule. `test_joint_ca_fixed_selectors_fit_the_cleared_degree`
+checks the budgets against the source parameters.
+
+No power32 evaluation occurs inside a product. Every active MAIN divisor is square-free and divides V_MAIN=X^(2^19)−1. The CA divisor is V_CA=X^(2^12)−1. Consequently conservative cleared relation degrees are B_MAIN=32D+2^19=19,398,656 and B_CA=4C+2^12=40,960. Honest cross quotient degree 532,297 is deliberately not used as an adversarial extraction bound.
 
 For a fixed invalid pair, choose a residue N that fails modulo its active
 divisor d. Since d divides V, divisibility of `N·(V/d)` by V would imply
@@ -934,9 +948,20 @@ Relevant controls include
 `private_sha_join_points_are_after_all_rfc_events_for_every_public_shape`,
 `each_union_equation_binds_every_source_and_accepts_zero_products` and
 `each_of_108_quotients_binds_original_main_start_and_ca_fields`.
-The descriptor check asserts the ceiling. The independent arithmetic
-replay checks the counts above. TODO(X.3) Check the correspondence of
-every gate with this census mechanically.
+`local_rfc_air_bounds_every_residue_including_fixed_selectors` evaluates
+the generic local equations without simplifying even a product by zero.
+The 2,179 bounds at degrees one through four have counts
+1, 917, 600 and 661. The separate maxima in base, auxiliary and fixed
+variables are three, two and three. Every one of the 280 auxiliary
+indices occurs. Occurrence alone says nothing about uniqueness.
+`first_move_census_matches_fixed_output_selectors_and_degree_budget`
+enumerates both output families for all 16 disclosure subsets with
+the remaining public fields fixed. It checks the one-hot selectors,
+endpoints, role and channel order, byte offsets, padding and counts and
+recomputes the 19 comparison budgets from the family populations.
+TODO(X.3) Prove that all admissible schedules and arbitrary satisfying
+rows obey the assumed event bounds and tuple interpretations. Check each
+gate and the external joins against credential semantics.
 
 ### DER first-move lemma
 
@@ -2909,9 +2934,15 @@ opening maps. They identified the
 need to count conflicting leaf hashes before merging, to use a single
 event per prefix across both forks, and to compare the count of CRL entry
 nodes directly with the time census. The revised bounds and verifier
-include these corrections. The [candidate record](../docs/validation/maximum_x509_macos.md)
-identifies the source, compiled profile and executable. The review includes
-work by the implementer. It does not certify the changes independently.
+include these corrections. A separate engineering review of the pre-edit
+sources at `ba47c243eee7ee7fdf25a14c9b691aafe41e4c80` (314-file manifest
+`66c4f7946544d2bfce7b91884c54fdab93ddbbe6703941c17e444f19223c95d3`)
+identified the CA fixed-selector omission and checked the conditional RFC
+census, classical bounds, terminal domains and availability call paths.
+The [candidate record](../docs/validation/maximum_x509_macos.md) distinguishes
+the compiled inputs and measurements. Subsequent prover changes and the
+new evaluator controls require independent review through the owner's
+process. No V.4 approval follows from these engineering checks.
 TODO(X.3) Complete the remaining checks above and the platform review.
 This review does not establish the hypotheses for every allowed statement.
 Retain the typed refusal until the construction and its correspondence

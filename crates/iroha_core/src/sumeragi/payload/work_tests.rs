@@ -125,23 +125,81 @@ fn reserved_proposal_keeps_canonical_bytes_and_exact_backing_across_retry() {
     // The bytes fit the original pool exactly. Sharing them requires a
     // separate control allocation, so only that admission may run again.
     let budget = AllocationBudget::new(length);
+    let reads = std::cell::Cell::new(0);
     let job = PayloadBuild::new(block, budget.clone(), length);
     let (job, error) = job
-        .finish_proposal(|source| source)
+        .finish_proposal(Some(length), |source| {
+            reads.set(reads.get() + 1);
+            source
+        })
         .expect_err("no shared-control credit");
+    assert_eq!(reads.get(), 1, "only the writer should revisit the block");
     assert!(error.is_local_refusal());
     let backing = job.encoded_backing_for_test().unwrap();
     assert_eq!(backing, expected);
     let allocation = backing.as_ptr();
     budget.set_limit_bytes(length + 4096);
     let (_, payload) = job
-        .finish_proposal(|_| panic!("completed proposal must not be read again"))
+        .finish_proposal(None, |_| {
+            panic!("completed proposal must not be read again")
+        })
         .ok()
         .expect("same source resumes");
     assert_eq!(payload.as_slice().as_ptr(), allocation);
     assert_eq!(payload.as_slice(), expected);
     assert!(payload.admitted_to(&budget));
     drop(payload);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn fresh_proposal_count_cannot_bypass_limits_or_publish_the_wrong_length() {
+    use crate::sumeragi::driver::payload_build::{PayloadBuild, PayloadBuildError};
+    use iroha_allocation::AllocationBudget;
+
+    let block = WireBlockBuilder::new(BlockHeader::new(
+        NonZeroU64::new(2).unwrap(),
+        None,
+        None,
+        2,
+        0,
+    ))
+    .build(iroha_data_model::block::BlockSignatures::default());
+    let len = block.resultless_proposal_wire_len().unwrap();
+    let budget = AllocationBudget::new(len + 4096);
+    let build = |cap| PayloadBuild::new(&block, budget.clone(), cap);
+    assert!(matches!(
+        build(len - 1).finish_proposal(Some(len), |_| panic!("over cap")),
+        Err((_, PayloadBuildError::TooLarge))
+    ));
+    for wrong in [len - 1, len + 1] {
+        let (job, error) = build(len + 1)
+            .finish_proposal(Some(wrong), |block| *block)
+            .expect_err("a miscount must never publish");
+        assert!(matches!(error, PayloadBuildError::Encoding(_)));
+        assert!(matches!(
+            job.finish_proposal(None, |_| panic!("poisoned")),
+            Err((_, PayloadBuildError::Poisoned))
+        ));
+    }
+    // A retry without a count and an active codec scope both require the
+    // ordinary length walk before even trying to reserve the backing.
+    let check = |measured| {
+        let reads = std::cell::Cell::new(0);
+        let job = PayloadBuild::new(&block, AllocationBudget::new(0), len);
+        let (_, error) = job
+            .finish_proposal(measured, |block| {
+                reads.set(reads.get() + 1);
+                *block
+            })
+            .expect_err("no backing credit");
+        assert!(matches!(error, PayloadBuildError::Admission(_)));
+        assert_eq!(reads.get(), 1);
+    };
+    check(None);
+    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+        check(Some(len))
+    });
     assert_eq!(budget.reserved_bytes(), 0);
 }
 

@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { followAbortSignal, followAbortSignals } from "./pipelineTransactionStatus.js";
 import { decodeTypedToriiErrorEnvelope } from "./toriiErrorEnvelope.js";
 import { awaitWithSignal, emitTransportTelemetry, scheduleTransportTimeout } from "./transportGuards.js";
 
@@ -184,7 +185,7 @@ export class NoritoRpcClient {
 
   /**
    * Invoke a Torii Norito RPC endpoint.
-   * @param {string} path Request path (e.g. /v1/pipeline/submit).
+   * @param {string} path Request path (e.g. /v1/pipeline/transactions).
    * @param {ArrayBuffer | ArrayBufferView | Buffer} payload Norito-encoded bytes.
    * @param {object} [options]
    * @param {number} [options.timeoutMs]
@@ -333,11 +334,11 @@ export class NoritoRpcClient {
       options.timeoutMs === undefined || options.timeoutMs === null
         ? this.#timeoutMs
         : normalizeTimeout(options.timeoutMs, "options.timeoutMs");
-    const caller = options.signal;
+    const caller = followAbortSignal(options.signal);
     caller?.throwIfAborted();
     const controller = timeout === null ? null : new AbortController();
     const signal = controller && caller
-      ? AbortSignal.any([caller, controller.signal])
+      ? followAbortSignals([caller, controller.signal])
       : controller?.signal ?? caller;
     // A single deadline covers headers and consumption of either body. Never
     // resend a binary request when its outcome is unknown.

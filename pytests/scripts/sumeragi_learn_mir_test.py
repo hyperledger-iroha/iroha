@@ -115,3 +115,49 @@ def test_unclassified_call_is_unsupported(gate, reducer_mir):
                               "    bb0: {\n        _97 = votes::<impl Core>::on_qc(copy _1, copy _96, copy _95) -> [return: bb1, unwind continue];\n    }\n\n    bb902: {\n")
     with pytest.raises(gate.Unsupported):
         gate.generate(mutated)
+
+
+def one_statement(statement):
+    return ("fn handler(_1: &mut Core, _2: Core) -> () {\n    let mut _3: Core;\n\n"
+            f"    bb0: {{\n        {statement}\n        return;\n    }}\n}}\n")
+
+
+@pytest.fixture
+def layout(gate, monkeypatch):
+    monkeypatch.setattr(gate.common, "layout", lambda mir, typ: {"high_pqc": 56, "high_tc": 57, "proposal": 34})
+
+
+LOCK = "((*_1).56: std::option::Option<message::Qc>)"
+CERT = "((*_1).57: std::option::Option<message::TimeoutCert>)"
+HELD = "((*_1).34: std::option::Option<machine::Held>)"
+CAPTURED = "((*(_1.0: &mut machine::Core)).56: std::option::Option<message::Qc>)"
+
+
+@pytest.mark.parametrize(("statement", "rows"), [
+    (f"{LOCK} = move _2;", ["handler | Core.high_pqc = move _;"]),
+    (f"_3 = &mut {CERT};", ["handler | _ = &mut Core.high_tc;"]),
+    (f"drop({HELD}) -> [return: bb1, unwind: bb2];", ["handler | drop(Core.proposal);"]),
+    # Reads leave the field unchanged through any projection.
+    (f"_3 = &{CAPTURED};", []),
+    (f"_3 = copy ((({LOCK} as Some).0: message::Qc).2: u64);", []),
+    (f"_3 = discriminant({HELD});", []),
+])
+def test_writer_scan_lists_direct_writes_and_skips_reads(gate, layout, statement, rows):
+    assert gate.writers(one_statement(statement)) == rows
+
+
+@pytest.mark.parametrize("statement", [
+    f"(({LOCK} as Some).0: message::Qc) = move _2;",
+    f"((({LOCK} as Some).0: message::Qc).2: u64) = const 7_u64;",
+    f"((({LOCK} as Some).0: message::Qc).3: [u8; 32])[_3] = const 0_u8;",
+    f"_3 = &mut (({LOCK} as Some).0: message::Qc);",
+    f"_3 = &raw mut (({CERT} as Some).0: message::TimeoutCert);",
+    f"drop((({CERT} as Some).0: message::TimeoutCert)) -> [return: bb1, unwind: bb2];",
+    f"{CAPTURED} = move _2;",
+    f"_3 = &mut {CAPTURED};",
+    f"_3 = &raw const {LOCK};",
+    f"discriminant({HELD}) = 0;",
+])
+def test_writer_scan_refuses_nested_and_unknown_projections(gate, layout, statement):
+    with pytest.raises(gate.Unsupported, match="nested projection|unknown use"):
+        gate.writers(one_statement(statement))

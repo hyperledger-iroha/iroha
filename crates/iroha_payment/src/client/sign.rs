@@ -9,7 +9,7 @@ use iroha_data_model::{
 
 use crate::TransactionSigningError;
 
-pub(crate) fn check_transaction_binding(
+fn check_transaction_binding(
     network: NetworkId,
     authority: &AccountId,
     key_pair: &KeyPair,

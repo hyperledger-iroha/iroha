@@ -58,7 +58,7 @@ rollout checks required before hosted production settlement.
 - Shared helpers (`CapacityMetadataEntry`, `PricingScheduleV1`, lane/assignment/SLA validators) provide deterministic key validation and error reporting that CI and downstream tooling can reuse.【crates/sorafs_manifest/src/capacity.rs:230】
 - Torii's capacity registry projection reads the committed world-state snapshot at `/v1/sorafs/capacity/state`, combining provider declarations, fee and credit ledgers, and disputes behind deterministic Norito JSON; there is no separate `PinProviderRegistry` authority. The projection uses the configured heavy-query admission budget and a panic-contained blocking worker. The optional `limit` is applied to every world-state collection before payload decoding and JSON projection, while the response reports each collection's total and returned counts plus a `truncated` flag. This keeps both runtime-worker occupancy and projection memory bounded by the requested page instead of the full registry.【crates/iroha_torii/src/sorafs/registry.rs:17】【crates/iroha_torii/src/routing.rs:33849】
 - Validation coverage exercises canonical handle enforcement, duplicate detection, per-lane bounds, replication assignment guards, and telemetry range checks so regressions surface immediately in CI.【crates/sorafs_manifest/src/capacity.rs:792】
-- Operator tooling: `sorafs_manifest_builder capacity {declaration, telemetry, replication-order}` converts human-readable specs into canonical Norito payloads, base64 blobs, and JSON summaries so operators can stage `/v1/sorafs/capacity/declare`, `/v1/sorafs/capacity/telemetry`, and replication order fixtures with local validation.【crates/sorafs_car/src/bin/sorafs_manifest_builder/capacity.rs:1】 Reference fixtures live in `fixtures/sorafs_manifest/replication_order/` (`order_v1.json`, `order_v1.to`) and are generated via `cargo run --locked -p sorafs_car --bin sorafs_manifest_builder -- capacity replication-order --spec fixtures/sorafs_manifest/replication_order/order_v1.json`.
+- Operator tooling: `sorafs_manifest_builder capacity {declaration, telemetry, replication-order}` converts human-readable specs into canonical Norito payloads, base64 blobs, and JSON summaries so operators can stage `/v1/sorafs/capacity/declare`, `/v1/sorafs/capacity/telemetry`, and replication order fixtures with local validation.【crates/sorafs_car/src/bin/sorafs_manifest_builder/capacity.rs:1】 Reference fixtures live in `fixtures/sorafs_manifest/replication_order/` (`order_v1.json`, `order_v1.to`). Follow the [replication order fixture instructions](../../fixtures/sorafs_manifest/replication_order/README.md) to supply the required chunking profile.
 
 ### 2. Smart Contract / Control Plane
 
@@ -240,7 +240,7 @@ in-sync with the implementation.
 
 1. Generate dispute payloads with the CLI harness
    (`sorafs_manifest_builder capacity dispute` and
-   `cargo test -p sorafs_car --features cli --test sorafs_car_integration capacity_cli`) so every `CapacityDisputeV1` bundle has
+   `cargo test -p sorafs_car --features cli,dev-tools,da_harness --test sorafs_car_integration capacity_cli`) so every `CapacityDisputeV1` bundle has
    canonical JSON/Norito artefacts.
 2. Exercise the deterministic ledger hooks with the focused selectors
    `register_capacity_dispute_exact_replay_is_idempotent`,
@@ -260,7 +260,7 @@ in-sync with the implementation.
 ### Provider onboarding & exit smoke tests
 
 1. Stage declarations with `sorafs_manifest_builder capacity declaration --spec=<file>` and
-   replay the CLI regression (`cargo test -p sorafs_car --features cli --test sorafs_car_integration capacity_cli::capacity_declaration`)
+   replay the CLI regression (`cargo test -p sorafs_car --features cli,dev-tools,da_harness --test sorafs_car_integration capacity_cli::capacity_declaration`)
    before handing submissions to Torii. The helper emits Norito `.to`, JSON, and Base64
    outputs. The JSON submission summary contains only `declaration_b64`; all
    provider fields and validity remain in the canonical declaration.

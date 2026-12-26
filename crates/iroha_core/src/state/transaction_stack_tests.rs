@@ -79,6 +79,101 @@ fn world_transaction_apply_discard_and_unwind_on_bounded_stack() {
         .expect("transaction apply and discard stay within the stack budget");
 }
 
+fn journal_event(name: &str) -> SharedDataEvent {
+    SharedDataEvent::from(DataEvent::Domain(data_pre::DomainEvent::Deleted(
+        DomainId::try_new(name, "universal").expect("domain id"),
+    )))
+}
+
+#[test]
+fn applied_siblings_reuse_empty_event_buffers_in_order() {
+    let state = blank_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let first = journal_event("first");
+    let second = journal_event("second");
+    let mut child = block.transaction();
+    child
+        .world
+        .emit_shared_data_events([first.clone(), second.clone()]);
+    let external = child.world.external_event_buf.as_ptr();
+    let internal = child.world.internal_event_buf.as_ptr();
+    assert!(
+        child
+            .execute_data_triggers_dfs(&ALICE_ID)
+            .unwrap()
+            .is_empty()
+    );
+    child.apply();
+
+    let mut sibling = block.transaction();
+    assert!(sibling.world.external_event_buf.is_empty());
+    assert!(sibling.world.internal_event_buf.is_empty());
+    assert_eq!(sibling.world.external_event_buf.as_ptr(), external);
+    assert_eq!(sibling.world.internal_event_buf.as_ptr(), internal);
+    sibling.world.emit_shared_data_events([first.clone()]);
+    sibling.apply();
+    assert_eq!(
+        block.world.external_event_buf,
+        vec![
+            EventBox::Data(first.clone()),
+            EventBox::Data(second),
+            EventBox::Data(first)
+        ]
+    );
+    // A direct apply without trigger dispatch must drop pending internal events.
+    let next = block.transaction();
+    assert_eq!(next.world.internal_event_buf.capacity(), 0);
+    assert_eq!(next.world.external_event_buf.as_ptr(), external);
+}
+
+#[test]
+fn discarded_and_unwinding_siblings_drop_private_event_buffers() {
+    let world = World::default();
+    let mut block = world.block();
+    let applied = journal_event("applied");
+    let discarded = journal_event("discarded");
+    let mut expected = Vec::new();
+    for unwind in [false, true] {
+        let mut warm = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+        warm.emit_shared_data_events([applied.clone()]);
+        warm.internal_event_buf.clear();
+        warm.apply();
+        expected.push(EventBox::Data(applied.clone()));
+
+        let mut child = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+        assert!(child.external_event_buf.capacity() > 0);
+        assert!(child.internal_event_buf.capacity() > 0);
+        child.emit_shared_data_events([discarded.clone()]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            assert!(!unwind, "discard private events during unwind");
+            drop(child);
+        }));
+        assert_eq!(result.is_err(), unwind);
+        assert_eq!(block.external_event_buf, expected);
+        let next = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+        assert_eq!(next.external_event_buf.capacity(), 0);
+        assert_eq!(next.internal_event_buf.capacity(), 0);
+    }
+}
+
+#[test]
+fn large_applied_child_publishes_events_without_retaining_its_buffers() {
+    let world = World::default();
+    let mut block = world.block();
+    let mut child = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    let event = journal_event("large");
+    child.emit_shared_data_events([(); MAX_RETAINED_EVENT_CAPACITY + 1].map(|()| event.clone()));
+    child.internal_event_buf.clear();
+    child.apply();
+    assert_eq!(
+        block.external_event_buf,
+        vec![EventBox::Data(event); MAX_RETAINED_EVENT_CAPACITY + 1]
+    );
+    let next = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    assert_eq!(next.external_event_buf.capacity(), 0);
+    assert_eq!(next.internal_event_buf.capacity(), 0);
+}
+
 #[test]
 fn world_sparse_map_children_retain_parent_application_counts() {
     let world = World::default();

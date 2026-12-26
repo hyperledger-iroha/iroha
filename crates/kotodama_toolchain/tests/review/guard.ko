@@ -1,0 +1,14 @@
+seiyaku Counter {
+    error enum Reason { Denied = 1 }
+    state int count;
+    hajimari() { count = 0; }
+    fn prepare_error() -> Reason {
+        count += 1;
+        Reason::Denied
+    }
+    kotoage fn touch() authorize(anyone)
+        requires(true, prepare_error())
+        ensures(count == old(count))
+    {}
+    view fn current() authorize(anyone) -> int { count }
+}

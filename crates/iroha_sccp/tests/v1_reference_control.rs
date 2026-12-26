@@ -104,11 +104,12 @@ const MATRIX_EXPIRY: u64 = T0 + 10 * DAY;
 const SUB_SECOND_EXPIRY: u64 = T0 + 2 * HOUR + 1;
 
 /// The profiles a control leaf can target, in tag order.
-const TARGETS: [SccpNetworkV1; 4] = [
+const TARGETS: [SccpNetworkV1; 5] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
     SccpNetworkV1::TonTestnet,
+    SccpNetworkV1::TonTestnetKusd,
 ];
 
 // §3.4 and §5.2.2 values that the specification pins. They are asserted on every build.
@@ -192,7 +193,9 @@ fn destination_word(target: SccpNetworkV1) -> [u8; 32] {
     match target {
         SccpNetworkV1::EthereumMainnet => word_address(&ETHEREUM_ADDRESS),
         SccpNetworkV1::BscMainnet => word_address(&BSC_ADDRESS),
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => TON_ACCOUNT_ID,
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
+            TON_ACCOUNT_ID
+        }
         other => panic!("{} has no destination word here", other.profile_key()),
     }
 }

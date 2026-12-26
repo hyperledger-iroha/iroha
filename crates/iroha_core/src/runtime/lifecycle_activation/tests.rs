@@ -711,31 +711,179 @@ fn global_custom_foundation_marker_remains_inert_but_child_authority_cannot_use_
     assert!(committed_policy(&child.view(), network, 1).is_err());
 }
 
+/// Move the root to `module` through a retained activated change set, as governance does.
+fn activate(
+    world: &World,
+    catalog: &ReleaseCatalog,
+    network: NetworkId,
+    module: &str,
+    height: u64,
+) {
+    let selection = world.view().runtime_selection().clone();
+    let mut block = world.block();
+    let published = super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
+    let change = catalog
+        .activation(module, &selection, &published, network, height, [0x61; 32])
+        .unwrap();
+    let applied = change.apply(&selection, &published).unwrap();
+    for (id, descriptor) in applied.published {
+        block.runtime_definitions.insert(id, descriptor);
+    }
+    let id = change.id().unwrap();
+    block.runtime_change_sets.insert(
+        id,
+        ChangeSetRecordV1 {
+            change_set: change,
+            status: ChangeSetStatusV1::Activated(height),
+            proposed_ms: 1,
+            approved_height: 1,
+            approved_ms: 1,
+            notice: RuntimeNoticeV1 {
+                blocks: 1,
+                ms: 0,
+                approval_cushion_ms: 0,
+            },
+            support_window_blocks: NonZeroU64::MIN,
+            attestations: Vec::new(),
+        },
+    );
+    *block.runtime_selection.get_mut() = applied.selection;
+    block.commit();
+}
+
+/// A recipe can contain another one, so its original definitions alone do not name it. A root
+/// that signed the larger recipe does not own the smaller name, and a root that signed the
+/// smaller one keeps it after it adopts the rest.
 #[test]
-fn private_swap_custom_value_never_substitutes_for_governed_provenance() {
+fn a_founded_root_owns_only_the_recipe_that_its_genesis_signed() {
+    use crate::runtime::catalog::additions::{CITIZEN_REFERENDA, SCCP_RISK};
+    use iroha_data_model::{
+        block::consensus::SumeragiRootScope,
+        parameter::{CustomParameter, Parameter},
+    };
+    const SCCP: &str = "runtime_sccp_foundation_v1";
+    const REFERENDA: &str = "runtime_citizen_referenda_foundation_v1";
+    const BOTH: &str = "runtime_sccp_citizen_referenda_foundation_v1";
+    let catalog = release_catalog().unwrap();
+    let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::new(b"founded root with a later addition"),
+    ));
+    let named = |name: &str| catalog.global_foundation(&name.parse().unwrap()).unwrap();
+    let owned = |world: &World| -> Vec<String> {
+        catalog
+            .global_foundations()
+            .iter()
+            .map(|found| found.parameter.id())
+            .filter(|id| owns_global_foundation(&world.view(), id))
+            .map(ToString::to_string)
+            .collect()
+    };
+    let both = named(BOTH);
+    assert!(
+        both.implementations
+            .is_superset(&named(SCCP).implementations)
+    );
+    assert!(
+        both.implementations
+            .is_superset(&named(REFERENDA).implementations)
+    );
+
+    let accounting = [SCCP_RISK.module, "iroha.sccp.light_client.ton-testnet.v2"];
+    let paths = catalog
+        .global_foundations()
+        .iter()
+        .map(|found| (found, Vec::new()))
+        .chain([
+            (named(SCCP), vec![CITIZEN_REFERENDA.module]),
+            (named(REFERENDA), accounting.to_vec()),
+        ]);
+    for (found, adopted) in paths {
+        let name = found.parameter.id().to_string();
+        let world = crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
+        let mut block = world.block();
+        for (id, descriptor) in &found.definitions {
+            block.runtime_definitions.insert(*id, descriptor.clone());
+        }
+        *block.runtime_selection.get_mut() = found.selection.clone();
+        block
+            .set_parameter_for_testing(Parameter::Custom(found.parameter.clone()))
+            .unwrap();
+        block.commit();
+        assert_eq!(owned(&world), [name.clone()]);
+
+        let complete = !adopted.is_empty();
+        let mut height = 2;
+        for module in adopted {
+            height += 1;
+            activate(&world, catalog, network, module, height);
+            assert_eq!(owned(&world), [name.clone()], "after {module}");
+        }
+        if complete {
+            assert_eq!(world.view().runtime_selection(), &both.selection);
+        }
+
+        // Every other recipe name is an ordinary parameter on this root, whatever it holds.
+        let mut block = world.block();
+        for other in catalog.global_foundations() {
+            if other.identity != found.identity {
+                block
+                    .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+                        other.parameter.id().clone(),
+                        iroha_primitives::json::Json::new("ordinary value"),
+                    )))
+                    .unwrap();
+            }
+        }
+        block.commit();
+        assert_eq!(owned(&world), [name]);
+        let policy = committed_policy(&world.view(), network, height).unwrap();
+        assert_eq!(
+            policy.selection,
+            world.view().runtime_selection().id().unwrap()
+        );
+
+        // Its own name is not: the lineage starts from the signed commitment.
+        let mut block = world.block();
+        block
+            .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+                found.parameter.id().clone(),
+                iroha_primitives::json::Json::new("ordinary value"),
+            )))
+            .unwrap();
+        block.commit();
+        assert!(committed_policy(&world.view(), network, height).is_err());
+    }
+}
+
+#[test]
+fn foundation_custom_value_never_substitutes_for_governed_provenance() {
     use iroha_data_model::{
         block::consensus::SumeragiRootScope,
         parameter::{CustomParameter, Parameter},
     };
     let catalog = release_catalog().unwrap();
-    let recipe = catalog.private_swap_foundation().unwrap();
+    assert_eq!(catalog.global_foundations().len(), 7);
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::new(b"ordinary global custom parameter"),
     ));
-    for marker in [
-        recipe.parameter.clone(),
-        CustomParameter::new(
+    let markers = catalog.global_foundations().iter().flat_map(|recipe| {
+        let ordinary = CustomParameter::new(
             recipe.parameter.id().clone(),
             iroha_primitives::json::Json::new("ordinary value"),
-        ),
-    ] {
+        );
+        [recipe.parameter.clone(), ordinary].map(|marker| (recipe, marker))
+    });
+    for (recipe, marker) in markers {
         let world = crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
         let mut block = world.block();
         block
             .set_parameter_for_testing(Parameter::Custom(marker))
             .unwrap();
         block.commit();
-        assert!(!private_swap_founded(&world.view()));
+        assert!(!owns_global_foundation(
+            &world.view(),
+            recipe.parameter.id()
+        ));
         assert_eq!(
             committed_policy(&world.view(), network, 1)
                 .unwrap()
@@ -745,50 +893,51 @@ fn private_swap_custom_value_never_substitutes_for_governed_provenance() {
 
         // Exercise the same selected closure through a retained activation edge. A copied
         // parameter, even an exact one, must never let a foreign activation pass as genesis.
-        let mut block = world.block();
-        let published = super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
-        let change = catalog
-            .activation(
-                super::super::catalog::additions::PRIVATE_SWAP.module,
-                &catalog.baseline,
-                &published,
-                network,
-                3,
-                [0x61; 32],
-            )
-            .unwrap();
-        let applied = change.apply(&catalog.baseline, &published).unwrap();
-        assert_eq!(applied.selection, recipe.selection);
-        for (id, descriptor) in applied.published {
-            block.runtime_definitions.insert(id, descriptor);
+        let mut height = 2;
+        for module in recipe.modules {
+            height += 1;
+            activate(&world, catalog, network, module, height);
+            for other in catalog.global_foundations() {
+                assert!(!owns_global_foundation(&world.view(), other.parameter.id()));
+            }
         }
-        let id = change.id().unwrap();
-        block.runtime_change_sets.insert(
-            id,
-            ChangeSetRecordV1 {
-                change_set: change,
-                status: ChangeSetStatusV1::Activated(3),
-                proposed_ms: 1,
-                approved_height: 1,
-                approved_ms: 1,
-                notice: RuntimeNoticeV1 {
-                    blocks: 1,
-                    ms: 0,
-                    approval_cushion_ms: 0,
-                },
-                support_window_blocks: NonZeroU64::MIN,
-                attestations: Vec::new(),
-            },
-        );
-        *block.runtime_selection.get_mut() = applied.selection;
-        block.commit();
-        assert!(!private_swap_founded(&world.view()));
+        assert_eq!(world.view().runtime_selection(), &recipe.selection);
         assert_eq!(
-            committed_policy(&world.view(), network, 3)
+            committed_policy(&world.view(), network, height)
                 .unwrap()
                 .selection,
             recipe.identity
         );
         assert!(committed_policy(&world.view(), network, 2).is_err());
     }
+}
+
+#[test]
+fn uncommissioned_taira_receipt_is_inert_when_scoped_and_refused_when_native() {
+    let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::from_marked_bytes(
+            iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+        )
+        .unwrap(),
+    ));
+    let path = taira_migration::CERTIFICATE_PATH;
+    let mut world = World::new();
+    let initial = committed_policy(&world.view(), network, 22_484).unwrap();
+    let scoped: iroha_model_base::state_path::StatePath =
+        format!("sc/contract/{path}").parse().unwrap();
+    *world.smart_contract_state_mut_for_testing() = [(scoped, vec![0])].into_iter().collect();
+    assert_eq!(
+        committed_policy(&world.view(), network, 22_484).unwrap(),
+        initial
+    );
+    let native: iroha_model_base::state_path::StatePath = path.parse().unwrap();
+    *world.smart_contract_state_mut_for_testing() = [(native, vec![0])].into_iter().collect();
+    let before = norito::json::to_json(world.smart_contract_state_mut_for_testing()).unwrap();
+    for height in [22_483, 22_484, 22_485] {
+        assert!(committed_policy(&world.view(), network, height).is_err());
+    }
+    assert_eq!(
+        before,
+        norito::json::to_json(world.smart_contract_state_mut_for_testing()).unwrap()
+    );
 }

@@ -237,4 +237,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Replay checks require Python assertions; remove -O/PYTHONOPTIMIZE")
     main()

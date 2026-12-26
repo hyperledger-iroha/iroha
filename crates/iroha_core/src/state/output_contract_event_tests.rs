@@ -9,6 +9,9 @@ use iroha_data_model::{
 };
 use iroha_model_base::topology::DataSpaceId;
 
+#[path = "output_kotodama_settlement_tests.rs"]
+mod kotodama_settlement;
+
 fn install(state: &State, source: &str) -> (ContractAddress, Hash) {
     let (code, manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(source)

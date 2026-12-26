@@ -45,9 +45,9 @@ cd kotlin
 ./gradlew :core-jvm:test --tests 'org.hyperledger.iroha.sdk.norito.*' --console=plain
 ```
 
-The JDK 21 toolchain enforces JDK 8 APIs for both Java and Kotlin sources.
-Gradle enables test assertions. The duplicate implementation and publication in
-this directory remain pending the complete JVM consumer migration.
+In `core-jvm`, the JDK 21 toolchain enforces JDK 8 APIs for both Java and
+Kotlin sources. Gradle enables test assertions. The separate Java implementation
+in this directory targets Java 21 and remains pending JVM consumer migration.
 
 ## Usage Example
 ```java
@@ -59,19 +59,21 @@ byte[] payload = NoritoCodec.encode(List.of(1L, 2L, 3L), "iroha.demo.Numbers", a
 List<Long> decoded = NoritoCodec.decode(payload, adapter, "iroha.demo.Numbers");
 ```
 
-Run the CLI to inspect a payload header:
+Run the CLI from the repository root to inspect a framed Norito payload.
+The example uses the Kotlin Gradle wrapper and a Unix classpath.
 
 ```bash
-javac -cp src/main/java src/main/java/org/hyperledger/iroha/norito/NoritoDump.java
-java -cp src/main/java org.hyperledger.iroha.norito.NoritoDump contract.to
+kotlin/gradlew -p java/norito_java classes writeRuntimeClasspath
+build=java/norito_java/build
+java -cp "$build/classes/java/main:$(cat "$build/runtime-classpath.txt")" \
+  org.hyperledger.iroha.norito.NoritoDump fixtures/norito_rpc/burn_asset.norito
 ```
 
 ## Packaging
-Publish the artifact locally via Gradle and reference the Maven coordinates:
+Publish the Java artifact locally from the repository root.
 
 ```bash
-cd java/norito_java
-./gradlew publishToMavenLocal -PnoritoJavaVersion=0.1.0
+kotlin/gradlew -p java/norito_java publishToMavenLocal -PnoritoJavaVersion=0.1.0
 ```
 
 Use the published coordinates (group `org.hyperledger.iroha`, artifact `norito-java`):
@@ -95,8 +97,9 @@ dependencies {
 ```
 
 ### Bundling `zstd-jni`
-`CompressionConfig.zstdProfile` and `CompressionConfig.zstd(level)` call into
-`com.github.luben:zstd-jni` directly. Gradle and Maven consumers receive version
+`NoritoCodec.CompressionConfig.zstdProfile` and `zstd(level)` choose a compression
+level. The codec calls `com.github.luben:zstd-jni` when compressing or
+decompressing a Zstandard payload. Gradle and Maven consumers receive version
 `1.5.7-25` transitively from `norito-java`; do not add a second optional backend or probe for one.
 If dependency constraints are managed centrally, keep the resolved version aligned:
 
@@ -126,13 +129,11 @@ Server-side or desktop JVM deployments need no additional setup beyond the trans
 dependency. Compression is not feature-gated and there is no optional-backend probe.
 
 ## Maintenance & Sync
-Changes to the Rust Norito crate require corresponding updates in both
-`python/norito_py`, `java/norito_java`, and `kotlin/core-jvm`. CI should run
-`scripts/check_norito_bindings_sync.sh` (which forwards to a cross-platform
-Python helper) to enforce this by executing schema-hash and columnar parity
-checks across bindings. Ordinary Cargo builds do not run the multi-SDK parity
-suite; set `NORITO_CHECK_BINDINGS_SYNC=1` for a local opt-in Cargo build guard
-or run the script directly.
+Run `scripts/check_norito_bindings_sync.sh` from the repository root to check
+schema hashes and columnar encoding. The Python helper tests `python/norito_py`
+and the Kotlin-owned JVM codec, including Java-source consumers. It does not
+execute the duplicate Java implementation in this directory. To opt in during
+a local Cargo build, set `NORITO_CHECK_BINDINGS_SYNC=1`.
 
 > Streaming manifests, control frames, and telemetry adapters now ship under
 > `NoritoStreaming`, while baseline RLE decoding and resume state helpers live
@@ -152,29 +153,13 @@ or run the script directly.
   so behaviour remains aligned; this note records the parity check for the
   release-mode change.
 
-### December 2027
-
-- Revalidated parity after the Rust Norito exact-length bare decode check;
-  Java bindings required no code changes beyond rerunning the parity suite.
-
 ## Installation (JDK 21 on macOS)
-Homebrew’s Temurin cask ships the current GA JDK 21 release:
-
-```bash
-brew update
-brew install --cask temurin
-```
-
-Select the installed JDK and verify:
+After installing a macOS JDK 21 distribution, select it and verify the version.
 
 ```bash
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)
-java -version
+"$JAVA_HOME/bin/java" -version
 ```
-
-Alternatively, download Oracle’s macOS bundle from
-https://www.oracle.com/java/technologies/downloads/ and set `JAVA_HOME` via
-`/usr/libexec/java_home -v 21` after installation.
 
 ## License
 Licensed under the Apache License, Version 2.0. See `LICENSE` for details.

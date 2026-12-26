@@ -1377,31 +1377,15 @@ final class TransactionPayloadAdapter implements TypeAdapter<TransactionPayload>
   private static final class CustomInstructionAdapter implements TypeAdapter<String> {
     private static final CustomInstructionAdapter INSTANCE = new CustomInstructionAdapter();
 
-    private static final TypeAdapter<String> PAYLOAD_FIELD_ADAPTER =
-        new TypeAdapter<>() {
-          @Override
-          public void encode(final NoritoEncoder encoder, final String value) {
-            encodeSizedField(encoder, JSON_VALUE_ADAPTER, value);
-          }
-
-          @Override
-          public String decode(final NoritoDecoder decoder) {
-            return decodeSizedField(decoder, JSON_VALUE_ADAPTER);
-          }
-        };
-
     @Override
     public void encode(final NoritoEncoder encoder, final String value) {
-      // CustomInstruction's derived struct field and Json's wire field are independently
-      // self-delimiting. Keep both envelopes: Rust and iroha-js therefore emit four compact
-      // lengths before the canonical UTF-8 document (Custom struct, Json field, String field,
-      // and String bytes).
-      encodeSizedField(encoder, PAYLOAD_FIELD_ADAPTER, value);
+      // This is CustomInstruction's field; JSON_VALUE_ADAPTER owns Json's wire field.
+      encodeSizedField(encoder, JSON_VALUE_ADAPTER, value);
     }
 
     @Override
     public String decode(final NoritoDecoder decoder) {
-      return decodeSizedField(decoder, PAYLOAD_FIELD_ADAPTER);
+      return decodeSizedField(decoder, JSON_VALUE_ADAPTER);
     }
   }
 

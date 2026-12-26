@@ -24,8 +24,7 @@ _LEVEL_PROFILES: Final[
         (512 * 1024, 4 * 1024 * 1024, 3),
         (4 * 1024 * 1024, None, 4),
     ),
-    # Matches the current Rust defaults: favour good compression while keeping
-    # encode cost reasonable for mid-sized manifests (< 4 MiB).
+    # Balance compression ratio and encode cost for mid-sized manifests.
     "balanced": (
         (0, 64 * 1024, 3),
         (64 * 1024, 512 * 1024, 5),
@@ -90,10 +89,9 @@ def resolve_zstd_level(
 ) -> int:
     """Resolve the effective Zstandard compression level.
 
-    Preference order:
-    1. Explicit *level* provided by the caller.
-    2. Profile-based selection via ``select_zstd_level``.
-    3. Legacy default (level 3).
+    Use the explicit level when provided, otherwise select a level by
+    profile and payload size. With neither option, use level 3. The public
+    encoder rejects requests that specify both options.
     """
 
     if level is not None:

@@ -421,7 +421,7 @@ impl Execute for AttestChildRuntimeSupportV1 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) mod certified_tests;

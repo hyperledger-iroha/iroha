@@ -2941,7 +2941,7 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
             .route
             .as_ref()
             .map(|route| route.path_prefix.as_str()),
-        Some("/")
+        Some("/api/site")
     );
     assert_eq!(
         webapp_service
@@ -3124,7 +3124,7 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
             .and_then(Value::as_object)
             .and_then(|revision| revision.get("route_path_prefix"))
             .and_then(Value::as_str),
-        Some("/")
+        Some("/api/site")
     );
     assert_eq!(
         webapp_snapshot

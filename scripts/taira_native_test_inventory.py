@@ -22,6 +22,7 @@ NATIVE_CORE_TEST_OWNERS = (
     ('native retained parent-service semantic QC source and typed refusal', 'sumeragi/certified_chain/state_certificate/parent_service_qc.rs', 'sumeragi/certified_chain/state_certificate/parent_service_qc/tests.rs', 'tests', 'sumeragi::certified_chain::state_certificate::parent_service_qc::tests', ('semantic_qc_requires_original_admitted_source_and_rejects_same_wire_substitution', 'semantic_qc_error_transport_retains_exact_original_capacity_and_allocator_fields', 'semantic_qc_projected_lend_preserves_original_source_pool_and_proposal_checks', 'semantic_qc_projection_refusal_retains_first_input_before_any_rebinding')),
     ('native original AMX Worker partial and completed retry custody', 'sumeragi/executor.rs', 'sumeragi/executor_amx_retry_tests.rs', 'amx_retry_tests', 'sumeragi::executor::amx_retry_tests', (
         'original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry',
+        'original_paid_amx_delivery_precheck_refusal_retains_leg_without_a_no_vote',
         'completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool',
         'completed_amx_worker_bank_preserves_equal_occurrences_and_metadata_refusal',
         'original_paid_amx_worker_retry_reauthenticates_changed_native_parent',

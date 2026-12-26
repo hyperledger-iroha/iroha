@@ -10,6 +10,7 @@ use iroha_data_model::musubi::{
     MUSUBI_MAX_PROVIDER_BUNDLE_ATTESTATION_CANONICAL_BYTES_V1,
     MusubiProviderBundleVerificationApprovalV1,
 };
+use sorafs_node::ProviderIngestCompletedMusubiAttestationDriveErrorV1;
 use sorafs_node::provider_attestation_native::{
     NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1, NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1,
     NATIVE_PROVIDER_ATTESTATION_INVENTORY_HANDLE_V1, NativeMusubiProviderAttestationCustodyV1,
@@ -337,36 +338,70 @@ impl MusubiProviderAttestationSignerV1 for NativeApprovalV1 {
     }
 }
 
+/// The supervised part of the driver: one bounded step at a time.
+trait AttestationStep: Send + 'static {
+    fn step(
+        &mut self,
+    ) -> impl Future<Output = Result<(), ProviderIngestCompletedMusubiAttestationDriveErrorV1>> + Send;
+}
+impl AttestationStep for ProviderIngestCompletedMusubiAttestationDriverV1 {
+    async fn step(&mut self) -> Result<(), ProviderIngestCompletedMusubiAttestationDriveErrorV1> {
+        self.drive_one_bounded_page().await.map(|_| ())
+    }
+}
+
+/// Repeat bounded steps until shutdown.
+///
+/// A full journal or a refused binding only stops attestation. The driver then runs no further
+/// step before an operator has repaired the cause and restarted the node.
+async fn supervise(
+    mut driver: impl AttestationStep,
+    scan_interval: Duration,
+    shutdown_signal: ShutdownSignal,
+) {
+    let mut interval = tokio::time::interval(scan_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let refusal = loop {
+        tokio::select! {
+            biased;
+            () = shutdown_signal.receive() => return,
+            _ = interval.tick() => {}
+        }
+        let result = tokio::select! {
+            biased;
+            () = shutdown_signal.receive() => return,
+            result = driver.step() => result,
+        };
+        match result {
+            Ok(()) => {}
+            Err(error) if error.is_retryable() => {
+                iroha_logger::warn!(%error, "native provider-attestation step deferred");
+            }
+            Err(error) => break error,
+        }
+    };
+    crate::sorafs_service_supervision::stopped_until_shutdown(
+        "native provider attestation",
+        refusal,
+        &shutdown_signal,
+    )
+    .await;
+}
+
 /// Supervise the existing bounded driver. Cancellation leaves exact retained journal recovery.
 pub fn start(
-    mut driver: ProviderIngestCompletedMusubiAttestationDriverV1,
+    driver: ProviderIngestCompletedMusubiAttestationDriverV1,
     scan_interval_ms: u64,
     shutdown_signal: ShutdownSignal,
 ) -> Result<Child> {
     if scan_interval_ms == 0 {
         bail!("provider-attestation scan interval must be finite and positive");
     }
-    let task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(scan_interval_ms));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown_signal.receive() => break,
-                _ = interval.tick() => {
-                    let result = tokio::select! {
-                        biased;
-                        () = shutdown_signal.receive() => break,
-                        result = driver.drive_one_bounded_page() => result,
-                    };
-                    if let Err(error) = result {
-                        assert!(error.is_retryable(), "native provider-attestation driver stopped: {error}");
-                        iroha_logger::warn!(%error, "native provider-attestation step deferred");
-                    }
-                }
-            }
-        }
-    });
+    let task = tokio::spawn(supervise(
+        driver,
+        Duration::from_millis(scan_interval_ms),
+        shutdown_signal,
+    ));
     Ok(Child::new(task, OnShutdown::Wait(SHUTDOWN_WAIT_FLOOR)))
 }
 

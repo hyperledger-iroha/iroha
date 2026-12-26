@@ -220,14 +220,20 @@ pub struct RuntimeProviderBrokerExecutableArgsV1 {
     #[arg(long = "broker-policy", value_name = "ABSOLUTE_TOML_PATH", value_parser = parse_runtime_provider_broker_policy_path_v1)]
     broker_policy: PathBuf,
 }
-fn parse_runtime_provider_broker_policy_path_v1(value: &str) -> Result<PathBuf, &'static str> {
+fn normal_policy_path(path: &Path) -> bool {
     use std::path::Component;
+    path.is_absolute()
+        && path.components().all(|component| match component {
+            Component::RootDir | Component::Normal(_) => true,
+            #[cfg(windows)]
+            Component::Prefix(prefix) => matches!(prefix.kind(), std::path::Prefix::Disk(_)),
+            _ => false,
+        })
+}
+
+fn parse_runtime_provider_broker_policy_path_v1(value: &str) -> Result<PathBuf, &'static str> {
     let path = PathBuf::from(value);
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
-    {
+    if !normal_policy_path(&path) {
         return Err("broker policy requires an absolute normal path");
     }
     Ok(path)
@@ -567,7 +573,9 @@ pub fn load_runtime_provider_broker_policy_file_v1(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = policy_path;
+        if !normal_policy_path(policy_path) {
+            return Err(RuntimeProviderBrokerExecutableErrorV1::InvalidPolicyPath);
+        }
         Err(RuntimeProviderBrokerExecutableErrorV1::UnsupportedPlatform)
     }
 }
@@ -1028,9 +1036,17 @@ mod tests {
         let base = [
             "sorafs_runtime_provider_broker",
             "--catalog",
-            "/var/lib/iroha/runtime-provider-catalog-v1.norito",
+            if cfg!(windows) {
+                r"C:\iroha\runtime-provider-catalog-v1.norito"
+            } else {
+                "/var/lib/iroha/runtime-provider-catalog-v1.norito"
+            },
             "--broker-policy",
-            "/var/lib/iroha/broker-policy.toml",
+            if cfg!(windows) {
+                r"C:\iroha\broker-policy.toml"
+            } else {
+                "/var/lib/iroha/broker-policy.toml"
+            },
         ];
         let args = RuntimeProviderBrokerExecutableArgsV1::try_parse_from(base)
             .expect("parse exact public launcher inputs");
@@ -1041,6 +1057,8 @@ mod tests {
         for invalid in [
             "../broker-policy.toml",
             "/var/lib/iroha/../broker-policy.toml",
+            r"C:\iroha\..\broker-policy.toml",
+            r"\\server\share\broker-policy.toml",
         ] {
             let mut arguments = base;
             arguments[4] = invalid;

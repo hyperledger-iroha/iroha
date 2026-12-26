@@ -180,6 +180,7 @@ mod authority_tests {
 }
 mod embed_pop;
 mod generate;
+pub(crate) use generate::RuntimeFoundationArg;
 mod materialize;
 mod normalize;
 mod npos;

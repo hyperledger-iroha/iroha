@@ -303,13 +303,7 @@ fn retain(
     } else {
         "KAGEMUSHA_EXECUTED_CHARGED_UNLOAD_OUTPUT"
     });
-    let mut directory = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        directory.mode(0o700);
-    }
-    directory.create(&output).unwrap();
+    let directory = create_export_directory(&output);
     let mut records = charges
         .originals
         .iter()
@@ -338,7 +332,7 @@ fn retain(
         "scope":"Actual ordinary signed Core execution with production installed proof verification and test-signed committee. Exact certified transaction history replay and fresh signed retry are covered. No four live peers, transport retry, native charged-Load absorption, native payout acknowledgement, physical hardware or release qualification.",
         "originals":records,
     })).unwrap());
-    File::open(&output).unwrap().sync_all().unwrap();
+    sync_export_directory(directory);
 }
 
 #[test]

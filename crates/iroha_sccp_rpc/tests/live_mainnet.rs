@@ -58,7 +58,7 @@ use iroha_sccp_rpc::{
         ethereum::EthereumEventV1,
         ton::TonBuilder,
     },
-    evm::{BlockId, BlockTag},
+    evm::BlockTag,
     ton::{LiteClient, LiteClientConfig, LiteServerSet},
 };
 
@@ -225,7 +225,7 @@ fn bootstrap_then_advance(
     bootstrap: &SccpLcBootstrapV1,
     minimum_finalized_height: Option<u64>,
     now: impl Fn() -> u64,
-    advance: impl FnOnce(u64, AdvanceBudgetV1) -> Result<SccpLcAdvanceBytesV1, BuildError>,
+    advance: impl FnOnce(&SccpLcHeadV1, AdvanceBudgetV1) -> Result<SccpLcAdvanceBytesV1, BuildError>,
 ) -> (LightClientReplayV1, CapturedRun) {
     let params = SccpLightClientParamsV1::defaults_for(network).expect("defaults");
     let profiles = SccpChainProfilesV1::latest();
@@ -250,7 +250,7 @@ fn bootstrap_then_advance(
         installed.head
     );
     let budget = AdvanceBudgetV1::for_params(&params, 262_144);
-    let advance = advance(installed.head.latest_set_id, budget)
+    let advance = advance(&installed.head, budget)
         .expect("the live test requires an advance; unavailable is not a pass");
     let advance_taira_now_ms = now();
     let delta = replay
@@ -295,16 +295,28 @@ fn bsc_bootstrap_checkpoints(finalized: u64, epoch: u64) -> Option<[u64; 2]> {
     Some([checkpoint.checked_sub(epoch)?, checkpoint])
 }
 
-/// The first successful receipt with a log in EVM block `number`.
+/// The first successful transaction with a log in EVM block `number`.
 fn receipt_with_log(client: &EvmClient, number: u64) -> [u8; 32] {
-    client
-        .block_receipts(BlockId::Tag(BlockTag::Number(number)))
-        .expect("receipts")
+    let receipts = client
+        .transport()
+        .json_rpc(
+            "eth_getBlockReceipts",
+            vec![iroha_sccp_rpc::evm::format_quantity(number).into()],
+        )
+        .expect("receipts");
+    let hash = receipts
+        .as_array()
         .expect("served")
-        .into_iter()
-        .find(|receipt| receipt.status == Some(1) && !receipt.logs.is_empty())
-        .expect("a successful receipt with a log")
-        .transaction_hash
+        .iter()
+        .find(|receipt| {
+            receipt["status"].as_str() == Some("0x1")
+                && receipt["logs"]
+                    .as_array()
+                    .is_some_and(|logs| !logs.is_empty())
+        })
+        .and_then(|receipt| receipt["transactionHash"].as_str())
+        .expect("a successful receipt with a log");
+    iroha_sccp_rpc::evm::parse_data_array(hash).expect("transaction hash")
 }
 
 #[test]
@@ -356,7 +368,7 @@ fn ethereum_bootstrap_and_advance_verify() {
         &bootstrap,
         Some(minimum),
         now_ms,
-        |latest, budget| builder.advance(latest, budget),
+        |head, budget| builder.advance(head, budget),
     );
     let execution = EvmClient::new(transport(endpoints::ETHEREUM_EXECUTION));
     let finalized = execution
@@ -419,7 +431,7 @@ fn bsc_bootstrap_and_advance_verify() {
         &bootstrap,
         Some(target),
         now_ms,
-        |latest, budget| builder.advance(latest, budget),
+        |head, budget| builder.advance(head, budget),
     );
     let head = replay.light_client().expect("installed").head;
     assert!(
@@ -505,7 +517,7 @@ fn verify_ton_bootstrap_and_advance(network: SccpNetworkV1) {
         &builder.bootstrap_at(previous).expect("earlier bootstrap"),
         Some(u64::from(newest)),
         || newest_time + 60_000,
-        |latest, budget| builder.advance(latest, budget),
+        |head, budget| builder.advance(head, budget),
     );
     let reached = replay.light_client().expect("installed").head.latest_set_id;
     assert!(

@@ -9,7 +9,8 @@ Artifacts in this directory:
 
 1. `01-readme.md` — this overview.
 2. `02-checklist.md` — operator pre-flight tasks.
-3. `03-config-example.toml` — baseline relay + orchestrator configuration.
+3. `03-relay.entry.json` and `03-orchestrator.json` — baseline configuration of the relay and
+   of the orchestrator. Replace every placeholder; the relay refuses to start with them.
 4. `04-telemetry.md` — required dashboards and alert wiring.
 5. `05-incident-playbook.md` — brownout/downgrade response workflow.
 6. `06-verification-report.md` — template to submit after smoke tests.

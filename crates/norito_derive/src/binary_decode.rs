@@ -86,19 +86,14 @@ pub(super) fn derive_struct_deserialize(
     ident: &syn::Ident,
     generics: &Generics,
     fields: &Fields,
-    container_attrs: &[Attribute],
-) -> TokenStream2 {
-    let attrs = match ContainerAttr::parse(container_attrs) {
-        Ok(attrs) => attrs,
-        Err(error) => return error.to_compile_error(),
-    };
+    attrs: &ContainerAttr,
+) -> syn::Result<TokenStream2> {
     if attrs.decode_fields {
-        return field_destination::derive(ident, generics, fields, container_attrs, &attrs);
+        return field_destination::derive(ident, generics, fields, attrs);
     }
-    let validation = attrs.validate;
-    let validated_value = decode_validation::value(validation.as_ref(), quote!(__value));
+    let validated_value = decode_validation::value(attrs.validate.as_ref(), quote!(__value));
     let mut r#gen = generics.clone();
-    let parsed_fields = struct_fields(fields);
+    let parsed_fields = struct_fields(fields)?;
     let deserialize_fields = match fields {
         Fields::Named(_) => parsed_fields
             .iter()
@@ -130,14 +125,10 @@ pub(super) fn derive_struct_deserialize(
     let (impl_generics, _, where_clause) = impl_gen.split_for_impl();
     let (_, ty_generics, _) = r#gen.split_for_impl();
 
-    match fields {
+    Ok(match fields {
         Fields::Named(_) => {
-            let __decode_from_slice_impl = slice_decode::derive(
-                ident,
-                &r#gen,
-                container_attrs,
-                slice_decode::DecodeBody::Prefix,
-            );
+            let __decode_from_slice_impl =
+                slice_decode::derive(ident, &r#gen, attrs, slice_decode::DecodeBody::Prefix);
 
             quote! {
                 impl #impl_generics norito::core::DeserializePayload<'de> for #ident #ty_generics #where_clause {
@@ -164,7 +155,7 @@ pub(super) fn derive_struct_deserialize(
             let __decode_from_slice_impl = slice_decode::derive(
                 ident,
                 &r#gen,
-                container_attrs,
+                attrs,
                 slice_decode::DecodeBody::Archived(decode_from_archived_body()),
             );
             quote! {
@@ -183,11 +174,11 @@ pub(super) fn derive_struct_deserialize(
             }
         }
         Fields::Unit => {
-            let unit_methods = decode_validation::unit_methods(ident, validation.as_ref());
+            let unit_methods = decode_validation::unit_methods(ident, attrs.validate.as_ref());
             let __decode_from_slice_impl = slice_decode::derive(
                 ident,
                 &r#gen,
-                container_attrs,
+                attrs,
                 slice_decode::DecodeBody::Archived(decode_from_archived_body()),
             );
             quote! {
@@ -197,7 +188,7 @@ pub(super) fn derive_struct_deserialize(
                 #__decode_from_slice_impl
             }
         }
-    }
+    })
 }
 
 /// Generate enum reconstruction with positional fields and optional slice decoding.
@@ -205,22 +196,15 @@ pub(super) fn derive_enum_deserialize(
     ident: &syn::Ident,
     generics: &Generics,
     data: &DataEnum,
-    container_attrs: &[Attribute],
-) -> TokenStream2 {
+    attrs: &ContainerAttr,
+) -> syn::Result<TokenStream2> {
+    if attrs.decode_fields {
+        return field_destination::derive_enum(ident, generics, data, attrs);
+    }
     let mut r#gen = generics.clone();
-    let validation = match ContainerAttr::parse(container_attrs) {
-        Ok(attrs) if attrs.decode_fields => {
-            return field_destination::derive_enum(ident, generics, data, container_attrs, &attrs);
-        }
-        Ok(attrs) => attrs.validate,
-        Err(error) => return error.to_compile_error(),
-    };
-    let validated_value = decode_validation::value(validation.as_ref(), quote!(value));
+    let validated_value = decode_validation::value(attrs.validate.as_ref(), quote!(value));
     let mut arms = Vec::new();
-    let discriminants = match enum_variant_indices(data) {
-        Ok(discriminants) => discriminants,
-        Err(error) => return error.to_compile_error(),
-    };
+    let discriminants = enum_variant_indices(data)?;
 
     for (variant, disc) in data.variants.iter().zip(discriminants) {
         let (bindings, constructor) = enum_variant_bindings(variant);
@@ -235,20 +219,17 @@ pub(super) fn derive_enum_deserialize(
             continue;
         }
 
-        let deser_stmts = variant
-            .fields
-            .iter()
-            .zip(&bindings)
-            .map(|(field, binding)| {
-                let ty = &field.ty;
-                let value = if FieldAttr::parse_validated(&field.attrs).skip {
-                    add_bound(&mut r#gen, ty, || quote!(Default));
-                    quote! { Default::default() }
-                } else {
-                    decode_framed_field(&mut r#gen, ty)
-                };
-                quote! { let #binding = #value; }
-            });
+        let mut deser_stmts = Vec::new();
+        for (field, binding) in variant.fields.iter().zip(&bindings) {
+            let ty = &field.ty;
+            let value = if FieldAttr::parse(&field.attrs)?.skip {
+                add_bound(&mut r#gen, ty, || quote!(Default));
+                quote! { Default::default() }
+            } else {
+                decode_framed_field(&mut r#gen, ty)
+            };
+            deser_stmts.push(quote! { let #binding = #value; });
+        }
         arms.push(quote! {
             #disc => {
                 let mut offset = __norito_tag_len;
@@ -266,13 +247,9 @@ pub(super) fn derive_enum_deserialize(
     let (impl_generics, _, where_clause) = impl_gen.split_for_impl();
     let (_, ty_generics, _) = r#gen.split_for_impl();
 
-    let __decode_from_slice_impl = slice_decode::derive(
-        ident,
-        &r#gen,
-        container_attrs,
-        slice_decode::DecodeBody::Prefix,
-    );
-    quote! {
+    let __decode_from_slice_impl =
+        slice_decode::derive(ident, &r#gen, attrs, slice_decode::DecodeBody::Prefix);
+    Ok(quote! {
         impl #impl_generics norito::core::DeserializePayload<'de> for #ident #ty_generics #where_clause {
 
             #infallible
@@ -297,5 +274,5 @@ pub(super) fn derive_enum_deserialize(
             }
         }
         #__decode_from_slice_impl
-    }
+    })
 }

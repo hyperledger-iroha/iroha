@@ -43,16 +43,10 @@ class BurnTriggerRepetitionsInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): BurnTriggerRepetitionsInstruction {
             return BurnTriggerRepetitionsInstruction(
-                triggerId = require(arguments, "trigger"),
-                repetitions = parseUnsignedInt(require(arguments, "repetitions")),
+                triggerId = arguments.requiredArgument("trigger"),
+                repetitions = parseUnsignedInt(arguments.requiredArgument("repetitions")),
                 _arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun parseUnsignedInt(value: String): Int {

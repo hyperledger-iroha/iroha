@@ -228,7 +228,7 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
     let amount: Numeric = args
         .amount
         .parse()
-        .map_err(|_| eyre!("invalid decimal XOR amount"))?;
+        .map_err(|_| eyre!("invalid decimal amount"))?;
     let units = iroha_sccp::v1::amount::taira_units(&amount)?;
     let intent = flows::intent(&norito::json::to_vec(&RecordIntent {
         sender: &context.config().account,
@@ -343,7 +343,7 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
             ton::TonDestination::connect(
                 &context.sccp_config()?,
                 &args.rpc_url,
-                deployment.master_account,
+                &deployment,
                 destination,
             )?
             .record_preflight(

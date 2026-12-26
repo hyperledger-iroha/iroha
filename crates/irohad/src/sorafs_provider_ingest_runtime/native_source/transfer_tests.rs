@@ -1,6 +1,6 @@
 //! Native transfer tests with deterministic transport outcomes and changing authority.
 use super::*;
-use sorafs_car::publisher::{PublisherSourceChunkV1, PublisherSourceUploadV1};
+use sorafs_car::publisher::PublisherSourceChunkV1;
 use std::cell::{Cell, RefCell};
 
 fn request() -> SorafsAssignedSourceRequestV1 {
@@ -38,17 +38,27 @@ fn header() -> PublisherSourceHeaderV1 {
     }
 }
 
-fn chunk(index: u32, bytes: &[u8]) -> ProviderSourceResponseV1 {
-    ProviderSourceResponseV1::Chunk(PublisherSourceUploadV1 {
-        index,
-        bytes: bytes.to_vec(),
-    })
+fn run(first: u32, chunks: &[&[u8]]) -> ProviderSourceResponseV1 {
+    ProviderSourceResponseV1::Chunks(
+        (first..)
+            .zip(chunks)
+            .map(|(index, bytes)| PublisherSourceUploadV1 {
+                index,
+                bytes: bytes.to_vec(),
+            })
+            .collect(),
+    )
 }
 
-fn candidates() -> Vec<([u8; 32], Url)> {
+fn chunk(index: u32, bytes: &[u8]) -> ProviderSourceResponseV1 {
+    run(index, &[bytes])
+}
+
+fn candidates() -> Vec<SourcePeerV1> {
     [3, 4, 5]
-        .map(|id| ([id; 32], origin(&format!("https://p{id}.example")).unwrap()))
-        .to_vec()
+        .into_iter()
+        .map(|id| SourcePeerV1::new([id; 32], origin(&format!("https://p{id}.example")).unwrap()))
+        .collect()
 }
 
 #[test]
@@ -71,6 +81,8 @@ fn each_untried_peer_gets_time_without_extending_the_deadline() {
     let mut peers = SourcePeers {
         candidates: candidates(),
         deadline: now,
+        stall: Duration::from_secs(30),
+        stopping: Box::new(|| false),
         fetch: |_: &Url,
                 _: &SorafsAssignedSourceRequestV1,
                 _: Instant|
@@ -91,6 +103,8 @@ fn mismatched_metadata_and_corrupt_chunks_fail_over_and_promote_the_healthy_peer
     let mut peers = SourcePeers {
         candidates: candidates(),
         deadline,
+        stall: Duration::from_secs(30),
+        stopping: Box::new(|| false),
         fetch: |endpoint: &Url, wire: &SorafsAssignedSourceRequestV1, until: Instant| {
             assert!(until <= deadline);
             let id = wire.source_provider[0];
@@ -155,6 +169,8 @@ fn revoked_contributor_interrupts_buffered_reads_later_chunks_and_eof_permanentl
         let peers = SourcePeers {
             candidates: candidates(),
             deadline: Instant::now() + Duration::from_secs(30),
+            stall: Duration::from_secs(30),
+            stopping: Box::new(|| false),
             fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| match (
                 wire.source_provider[0],
                 wire.chunk_index,
@@ -184,10 +200,41 @@ fn revoked_contributor_interrupts_buffered_reads_later_chunks_and_eof_permanentl
 }
 
 #[test]
+fn an_unreadable_local_authority_interrupts_a_transfer_and_a_refusal_is_charged() {
+    for (cause, interrupted) in [(unavailable(), true), (rejected(), false)] {
+        let checks = Cell::new(0);
+        let peers = SourcePeers {
+            candidates: candidates(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            stall: Duration::from_secs(30),
+            stopping: Box::new(|| false),
+            fetch: |_: &Url, _: &SorafsAssignedSourceRequestV1, _: Instant| Ok(chunk(0, b"abc")),
+        };
+        let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, _| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                Err(cause)
+            } else {
+                Ok(())
+            }
+        });
+        let mut bytes = [9; 6];
+        let error = reader.read(&mut bytes).unwrap_err();
+        assert_eq!(error.kind() == SOURCE_INTERRUPTED_V1, interrupted);
+        assert_eq!(bytes, [0, 0, 0, 9, 9, 9]);
+        // Either answer closes this stream.
+        assert!(reader.read(&mut bytes).is_err());
+        assert_eq!(checks.get(), 2);
+    }
+}
+
+#[test]
 fn loss_of_authority_during_fetch_clears_only_the_copied_bytes() {
     let peers = SourcePeers {
         candidates: candidates(),
         deadline: Instant::now() + Duration::from_secs(30),
+        stall: Duration::from_secs(30),
+        stopping: Box::new(|| false),
         fetch: |_: &Url, _: &SorafsAssignedSourceRequestV1, _: Instant| Ok(chunk(0, b"abc")),
     };
     let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, ids| {
@@ -215,6 +262,8 @@ fn rejected_metadata_consumes_retry_budget_even_when_another_peer_is_busy() {
         let mut peers = SourcePeers {
             candidates: candidates(),
             deadline: Instant::now() + Duration::from_secs(30),
+            stall: Duration::from_secs(30),
+            stopping: Box::new(|| false),
             fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| match wire
                 .source_provider[0]
             {
@@ -233,6 +282,8 @@ fn valid_frame_with_rejected_manifest_does_not_defer_as_unavailable() {
     let mut peers = SourcePeers {
         candidates: candidates(),
         deadline: Instant::now() + Duration::from_secs(30),
+        stall: Duration::from_secs(30),
+        stopping: Box::new(|| false),
         fetch: |_: &Url, _: &SorafsAssignedSourceRequestV1, _: Instant| {
             Ok(ProviderSourceResponseV1::Metadata(header()))
         },
@@ -249,6 +300,8 @@ fn contributor_revoked_after_authenticated_eof_cannot_publish() {
     let peers = SourcePeers {
         candidates: candidates(),
         deadline: Instant::now() + Duration::from_secs(30),
+        stall: Duration::from_secs(30),
+        stopping: Box::new(|| false),
         fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| match wire.chunk_index {
             Some(0) => Ok(chunk(0, b"abc")),
             Some(1) => Ok(chunk(1, b"def")),
@@ -270,4 +323,207 @@ fn contributor_revoked_after_authenticated_eof_cannot_publish() {
     assert!(reader.check().is_err());
     permitted.set(true);
     assert!(reader.check().is_err());
+}
+
+#[test]
+fn one_request_supplies_consecutive_chunks_and_a_bad_tail_rejects_the_whole_run() {
+    let calls = RefCell::new(Vec::new());
+    let peers = SourcePeers {
+        candidates: candidates(),
+        deadline: Instant::now() + Duration::from_secs(30),
+        stall: Duration::from_secs(30),
+        stopping: Box::new(|| false),
+        fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| {
+            let id = wire.source_provider[0];
+            calls.borrow_mut().push((id, wire.chunk_index));
+            Ok(match id {
+                // A corrupt later chunk must not leave the first one accepted.
+                3 => run(0, &[b"abc", b"bad"]),
+                // Bytes past the retained plan are refused too.
+                4 => run(0, &[b"abc", b"def", b"ghi"]),
+                _ => run(0, &[b"abc", b"def"]),
+            })
+        },
+    };
+    let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, ids| {
+        // Only the peer that supplied the accepted run becomes a contributor.
+        assert!(!ids.contains(&[3; 32]));
+        Ok(())
+    });
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"abcdef");
+    assert_eq!(reader.contributors, [[4; 32], [5; 32]]);
+    assert_eq!(
+        *calls.borrow(),
+        [(3, Some(0)), (4, Some(0)), (5, Some(0))],
+        "the second chunk needs no request of its own"
+    );
+}
+
+#[test]
+fn a_short_outage_of_the_only_source_does_not_discard_the_transfer() {
+    let attempts = Cell::new(0);
+    let peers = SourcePeers {
+        candidates: vec![candidates().remove(1)],
+        deadline: Instant::now() + Duration::from_secs(30),
+        stall: Duration::from_secs(30),
+        stopping: Box::new(|| false),
+        fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| {
+            attempts.set(attempts.get() + 1);
+            match (wire.chunk_index, attempts.get()) {
+                (Some(0), 1) => Ok(chunk(0, b"abc")),
+                // The source restarts while the second chunk is requested.
+                (Some(1), 2 | 3) => Err(unavailable()),
+                (Some(1), 4) => Ok(chunk(1, b"def")),
+                other => panic!("unexpected request {other:?}"),
+            }
+        },
+    };
+    let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, _| Ok(()));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"abcdef");
+    assert_eq!(attempts.get(), 4);
+}
+
+#[test]
+fn a_source_that_stays_away_ends_the_transfer_as_interrupted_after_the_stall_limit() {
+    let started = Instant::now();
+    let peers = SourcePeers {
+        candidates: vec![candidates().remove(1)],
+        deadline: started + Duration::from_secs(600),
+        stall: Duration::from_millis(600),
+        stopping: Box::new(|| false),
+        fetch: |_: &Url, _: &SorafsAssignedSourceRequestV1, until: Instant| {
+            assert!(until <= started + Duration::from_secs(60));
+            Err(unavailable())
+        },
+    };
+    let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, _| Ok(()));
+    let error = reader.read(&mut [0; 6]).unwrap_err();
+    assert_eq!(error.kind(), SOURCE_INTERRUPTED_V1);
+    assert!(started.elapsed() < Duration::from_secs(30));
+
+    // A source that only sends other bytes is a payload failure, not an outage.
+    let peers = SourcePeers {
+        candidates: vec![candidates().remove(1)],
+        deadline: Instant::now() + Duration::from_secs(30),
+        stall: Duration::from_secs(30),
+        stopping: Box::new(|| false),
+        fetch: |_: &Url, _: &SorafsAssignedSourceRequestV1, _: Instant| Ok(chunk(0, b"bad")),
+    };
+    let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, _| Ok(()));
+    let error = reader.read(&mut [0; 6]).unwrap_err();
+    assert_ne!(error.kind(), SOURCE_INTERRUPTED_V1);
+}
+
+#[test]
+fn a_transfer_that_uses_up_its_own_time_is_charged() {
+    let started = Instant::now();
+    let budget = Duration::from_secs(5);
+    let peers = SourcePeers {
+        candidates: vec![candidates().remove(1)],
+        deadline: started + budget,
+        // The source may stay away for longer than the whole transfer may take.
+        stall: Duration::from_secs(30),
+        stopping: Box::new(|| false),
+        fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| {
+            if wire.chunk_index == Some(0) {
+                Ok(chunk(0, b"abc"))
+            } else {
+                Err(unavailable())
+            }
+        },
+    };
+    let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, _| Ok(()));
+    let mut bytes = [0; 3];
+    reader.read_exact(&mut bytes).unwrap();
+    let error = reader.read(&mut bytes).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(started.elapsed() <= budget + Duration::from_secs(5));
+}
+
+#[test]
+fn sources_that_offer_the_payload_and_refuse_its_chunks_are_charged() {
+    for one_is_away in [false, true] {
+        let asked = Cell::new(0);
+        let peers = SourcePeers {
+            candidates: candidates(),
+            deadline: Instant::now() + Duration::from_secs(600),
+            stall: Duration::from_secs(5),
+            stopping: Box::new(|| false),
+            fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| {
+                asked.set(asked.get() + 1);
+                if one_is_away && wire.source_provider == [5; 32] {
+                    Err(unavailable())
+                } else {
+                    Err(rejected())
+                }
+            },
+        };
+        let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, _| Ok(()));
+        let error = reader.read(&mut [0; 6]).unwrap_err();
+        // While one source is away, nothing is known about its chunks.
+        assert_eq!(error.kind() == SOURCE_INTERRUPTED_V1, one_is_away);
+        assert_eq!(asked.get() == 3, !one_is_away);
+    }
+}
+
+#[test]
+fn a_stopping_node_ends_a_waiting_transfer_without_a_charge() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&stop);
+    let started = Instant::now();
+    let peers = SourcePeers {
+        candidates: vec![candidates().remove(1)],
+        deadline: started + Duration::from_secs(600),
+        stall: Duration::from_secs(600),
+        stopping: Box::new(move || observed.load(Ordering::Acquire)),
+        fetch: |_: &Url, _: &SorafsAssignedSourceRequestV1, _: Instant| {
+            stop.store(true, Ordering::Release);
+            Err(unavailable())
+        },
+    };
+    let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, _| Ok(()));
+    let error = reader.read(&mut [0; 6]).unwrap_err();
+    assert_eq!(error.kind(), SOURCE_INTERRUPTED_V1);
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+#[test]
+fn a_slow_source_gives_way_to_a_faster_one_but_not_to_a_failing_one() {
+    for (other_works, expected) in [
+        (true, vec![(4, 0), (5, 1), (5, 2)]),
+        (false, vec![(4, 0), (5, 1), (4, 1), (4, 2)]),
+    ] {
+        let mut header = header();
+        header.chunks.push(PublisherSourceChunkV1 {
+            offset: 6,
+            length: 3,
+            digest: *blake3::hash(b"ghi").as_bytes(),
+        });
+        let calls = RefCell::new(Vec::new());
+        let peers = SourcePeers {
+            candidates: candidates().split_off(1),
+            deadline: Instant::now() + Duration::from_secs(600),
+            stall: Duration::from_secs(600),
+            stopping: Box::new(|| false),
+            fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| {
+                let (id, index) = (wire.source_provider[0], wire.chunk_index.unwrap());
+                calls.borrow_mut().push((id, index));
+                if id == 4 {
+                    std::thread::sleep(SOURCE_PACE_TOLERANCE_V1 + Duration::from_millis(100));
+                } else if !other_works {
+                    return Err(rejected());
+                }
+                Ok(chunk(index, [b"abc", b"def", b"ghi"][index as usize]))
+            },
+        };
+        let mut reader = AssignedChunkReaderV1::new(peers, request(), header, |_, _| Ok(()));
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"abcdefghi");
+        assert_eq!(*calls.borrow(), expected);
+    }
 }

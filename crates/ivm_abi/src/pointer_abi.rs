@@ -32,13 +32,13 @@ pub enum PointerType {
     NftId = 0x0005,
     /// Raw bytes payload
     Blob = 0x0006,
-    /// Full AssetId (definition + account)
+    /// Balance bucket identified by asset definition, account and scope.
     AssetId = 0x0007,
     /// Domain identifier
     DomainId = 0x0008,
     /// Norito-encoded bytes payload (distinguishes structured Norito from raw blobs)
     NoritoBytes = 0x0009,
-    /// Identifier of a data space / lane group used for cross-DS routing.
+    /// Identifier of a data space used for routing and balance scoping.
     DataSpaceId = 0x000A,
     /// Descriptor of an atomic cross-transaction (AXT) envelope.
     AxtDescriptor = 0x000B,

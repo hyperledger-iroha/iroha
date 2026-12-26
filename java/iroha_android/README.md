@@ -275,56 +275,20 @@ submission still requires a wire-framed instruction.
 
 ## Subscriptions
 
+`SubscriptionToriiClient.getSubscription(id)` reads one subscription. The methods
+that create a plan or a subscription, pause, resume, cancel, keep or charge one, or
+record usage send nothing: each returns a failed future with a
+`SubscriptionToriiException`. Build and sign such a transaction locally and submit it
+with `HttpClientTransport.submitTransaction(...)`. This SDK has no builder for the
+subscription instructions, and it never sends a private key to Torii.
+
+Subscription, subscription-plan and UAID-manifest lists are owned by the
+Kotlin/JVM SDK, which reads the node's shared list pages. Java callers use
+`org.hyperledger.iroha.sdk.client.HttpClientTransport`:
+
 ```java
-import java.net.URI;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import org.hyperledger.iroha.android.client.SubscriptionToriiClient;
-import org.hyperledger.iroha.android.numeric.NumericV1;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateRequest;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateRequest;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionUsageRequest;
-
-SubscriptionToriiClient client =
-    SubscriptionToriiClient.builder()
-        .baseUri(URI.create("https://example.com"))
-        .build();
-
-Map<String, Object> plan = new LinkedHashMap<>();
-plan.put("kind", "fixed");
-plan.put("price", "120");
-plan.put("period", "month");
-
-SubscriptionPlanCreateResponse planResponse =
-    client.createSubscriptionPlan(
-            SubscriptionPlanCreateRequest.builder()
-                .authority("<provider_account_i105>")
-                .privateKey("<hex>")
-                .planId("aws_compute#commerce")
-                .plan(plan)
-                .build())
-        .join();
-
-SubscriptionCreateResponse subscriptionResponse =
-    client.createSubscription(
-            SubscriptionCreateRequest.builder()
-                .authority("<subscriber_account_i105>")
-                .privateKey("<hex>")
-                .subscriptionId("sub-001$subscriptions")
-                .planId("aws_compute#commerce")
-                .build())
-        .join();
-
-client.recordSubscriptionUsage(
-        "sub-001$subscriptions",
-        SubscriptionUsageRequest.builder()
-            .authority("<provider_account_i105>")
-            .privateKey("<hex>")
-            .unitKey("compute_ms")
-            .delta(NumericV1.QuantityValue.parseCanonical("3600000"))
-            .build())
+List<SubscriptionRow> active = transport.subscriptions()
+    .fetchAll(ListQuery.builder().filter(Filter.field("status").eq("active")).build())
     .join();
 ```
 
@@ -345,7 +309,11 @@ mutation routes fail before network I/O when it is absent. The draft parser
 binds the exact canonical genesis-derived `NetworkId` and rejects
 non-canonical Norito, another network or authority, extra/substituted
 instructions, any mismatch in the complete verifying-key record, and signing
-messages that do not match the payload prehash:
+messages that do not match the payload prehash.
+
+Use `vkBytes` and `publicInputsSchemaHashHex` from the compiled
+confidential-transfer relation. Registration and withdrawal are separate
+examples. Request withdrawal only for an existing registration.
 
 ```java
 NetworkId networkId = NetworkId.parse("<canonical_network_id_hash_literal>");
@@ -355,19 +323,19 @@ ClientConfig config =
         // Configure the Torii endpoint and other client policy here.
         .build();
 HttpClientTransport transport = HttpClientTransport.withExecutor(executor, config);
-byte[] vkBytes = new byte[] {1, 2, 3};
 
 VerifyingKeyTransactionDraft registerDraft =
     transport
     .registerVerifyingKey(
         VerifyingKeyRegisterRequest.builder()
             .authority("<authority_i105>")
-            .backend("halo2/ipa")
+            .backend("pipa-r/pasta")
             .name("vk_main")
             .version(1L)
-            .circuitId("halo2/ipa::transfer_v1")
-            .publicInputsSchemaHashHex("a".repeat(64))
-            .gasScheduleId("halo2_default")
+            .circuitId("pipa-r/pasta/confidential-transfer-v1")
+            .publicInputsSchemaHashHex(publicInputsSchemaHashHex)
+            .gasScheduleId("native_pipa_r_default")
+            .curve("vesta")
             .verifyingKeyBytes(vkBytes)
             .status("Active")
             .build())
@@ -378,11 +346,14 @@ VerifyingKeyTransactionDraft updateDraft =
     .updateVerifyingKey(
         VerifyingKeyUpdateRequest.builder()
             .authority("<authority_i105>")
-            .backend("halo2/ipa")
+            .backend("pipa-r/pasta")
             .name("vk_main")
             .version(2L)
-            .circuitId("halo2/ipa::transfer_v1")
-            .publicInputsSchemaHashHex("a".repeat(64))
+            .circuitId("pipa-r/pasta/confidential-transfer-v1")
+            .publicInputsSchemaHashHex(publicInputsSchemaHashHex)
+            .gasScheduleId("native_pipa_r_default")
+            .curve("vesta")
+            .verifyingKeyBytes(vkBytes)
             .status("Withdrawn")
             .build())
     .join();
@@ -429,7 +400,6 @@ java/iroha_android
 │   │       ├── subscriptions
 │   │       │   ├── SubscriptionPlanCreateRequest.java
 │   │       │   ├── SubscriptionCreateRequest.java
-│   │       │   ├── SubscriptionListResponse.java
 │   │       │   └── SubscriptionToriiException.java
 │   │       └── tx
 │   │           ├── SignedTransaction.java
@@ -492,8 +462,9 @@ assertions enabled, enforces the pinned Norito schema manifest (`verifyNoritoSch
 in sync. Lint and JVM publishing are covered by the default CI task list above, and
 `:android:testDebugUnitTest` exercises the Android-only harness alongside the shared tests.
 
-Set `NORITO_JAVA_VERSION=<version>` to exercise a different Norito drop; the manifest guard fails if
-it diverges from `schemas/norito_schema_manifest.json`.
+Set the Gradle property `-PnoritoJavaVersion=<version>` to select the Norito
+artifact version. The composite build resolves the codec from `../norito_java`
+and checks its version against `schemas/norito_schema_manifest.json`.
 
 `PlatformHttpTransportExecutor` now prefers the Android OkHttp factory when present (substituted in
 core tests), falling back to the JDK client elsewhere. The Android module exposes
@@ -992,19 +963,11 @@ transaction API; submission failures are reconciled by transaction hash.
 the exact lowercase BLAKE3-256 digest of the canonical UTF-8 JSON request
 payload. An omitted payload hashes the empty byte sequence; noncanonical hex or
 a digest mismatch fails closed before the draft is returned.
-Encrypted RAM-LFE is unavailable until its diagnostic exact-lift BFV profile is
-replaced. Execute responses contain ciphertext and a receipt; they do not provide
-a plaintext opening. Identifier requests require an independently authenticated
-opening. The retired execute `output_opening` field is rejected.
-Local plaintext encryption refuses with `ram_lfe_encryption_unavailable`; public
-seed overrides and the insecure production encryptor are removed. The canonical
-Kotlin/JVM API exposes `RamLfeEncryptionUnavailableException` to Java callers.
-Retired backend names and unknown modes are rejected on decode.
-
-Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify calls require
-`ToriiCanonicalRequestAuth` plus `ClientConfig.localSigningContext`. They sign the
-exact POST path and body once, reject precomputed canonical headers, and bind a
-claim-receipt path to the same exact canonical I105 signer account.
+Identifier policies, claims and receipts and RAM-LFE programs are owned by the
+Kotlin/JVM SDK. Java callers use `org.hyperledger.iroha.sdk.client`:
+`HttpClientTransport`, `IdentifierResolveRequest`, `RamLfeExecuteRequest` and
+`IdentifierReceiptVerifier`, which requires the caller's independently selected
+`NetworkId`. This library has no copy of those requests, parsers or verifier.
 
 ### Sora VPN native lease flow
 
@@ -1252,11 +1215,8 @@ provider capability or a request flag as proof of the selected key's security
 level.
 
 Call `IrohaKeyManager.providerMetadata()` to inspect the registered providers
-(name, hardware capability, attestation support) before deciding which
-alias/security preference to use, and use the new
-`IrohaKeyManager.verifyAttestation(...)` helper to validate the attestation
-chain exported by hardware providers without wiring keystore internals through
-application code.
+(name, hardware capability, attestation support) before choosing an alias and
+security preference.
 
 `IrohaKeyManager.hasStrongBoxProvider()` is a convenience check that reports
 whether a StrongBox-backed provider is registered, enabling applications to
@@ -1271,22 +1231,24 @@ for (KeyProviderMetadata meta : manager.providerMetadata()) {
 }
 ```
 
-Use `IrohaKeyManager.verifyAttestation(...)` (or the underlying
-`KeystoreKeyProvider.verifyAttestation(...)`) alongside `AttestationVerifier`
-when you need to validate the StrongBox/TEE attestation chain exported by the
-Android backend. The verifier checks the certificate path, decoded challenge,
-security level, explicit evaluation time, and a fresh governed offline
-revocation snapshot while surfacing parsed metadata. It also rejects an alias
-that resolves to different public keys across configured providers. A non-empty expected
-challenge is mandatory; the retained challenge-less overloads fail closed. For
-lab automation, pass the canonical `android-sdk-revocation-snapshot-v1.txt`,
+Pass a separately trusted, non-empty challenge to
+`IrohaKeyManager.verifyAttestation(alias, verifier, expectedChallenge)`.
+The manager rechecks the provider's evidence and rejects an alias that resolves
+to different public keys across configured providers. For a single provider,
+`KeystoreKeyProvider.verifyAttestation(alias, verifier, expectedChallenge)`
+checks the binding to that provider's key. Both use
+`AttestationVerifier.verify(attestation, expectedChallenge)` to validate the
+certificate path, challenge and security policy at an explicit evaluation time
+with a fresh governed offline revocation snapshot.
+
+For lab automation, pass the canonical `android-sdk-revocation-snapshot-v1.txt`,
 its SHA-256 commitment obtained from the separately authenticated governance
 record, and the evaluation time to `scripts/android_keystore_attestation.sh`
 together with separately trusted roots, alias, challenge, and expected leaf-SPKI
 digest. Never obtain those expectations from the untrusted evidence bundle. The snapshot commitment binds the
 payload digest, freshness metadata, and both deny lists as one object. The
-script compiles the same verifier and produces a JSON summary that should be
-archived with each attestation bundle.
+script runs the [Kotlin attestation tool](../../kotlin/tools/) and produces a
+JSON summary to archive with each attestation bundle.
 
 Android Keystore binds an attestation challenge only when it creates a key. To
 obtain evidence for a new challenge, set

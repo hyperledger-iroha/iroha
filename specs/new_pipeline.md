@@ -243,7 +243,7 @@ ISO 20022 integration
 - ACWC usage: only emit `ACWC` when an accepted instruction requires a deterministic change set (e.g., value-date shift, remittance truncation); use `PDNG` for holds/conditional processing and keep `RJCT` for terminal failures.
 - Status payload: Torii responses include the derived pacs.002 code plus `hold_reason_code`, `change_reason_codes`, and `rejection_reason_code` so operators can map transitions to SMPG/CBPR+ reason catalogues without inspecting raw bridge state.
 - Fees/charges: support `ChargeBearer` (CRED/DEBT/SHAR/SLEV) when posting fees; JDGs attest regulatory/sanctions screening without PII leaks.
-- IVM helpers: use `crates/ivm/docs/iso20022.md` opcodes/helpers for parsing/serialization under deterministic budgets.
+- Use the [host-side ISO 20022 library](../crates/ivm/docs/iso20022.md) for bounded parsing and serialization. IVM ABI V1 has no ISO 20022 opcodes.
 
 ISO Envelope (Norito schema; illustrative)
 ```

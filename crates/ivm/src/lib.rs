@@ -17,12 +17,9 @@
 //! * `vector` – SIMD helpers and crypto primitives such as [`sha256_compress`]
 //! * [`zk`] – zero‑knowledge mode support
 //!
-//! Run `cargo doc --open` to build the API reference locally. Documentation for
-//! the latest release is also hosted on <https://docs.rs/ivm>. Set
-//! `RUSTDOCFLAGS="--document-private-items"` for a more exhaustive view. The
-//! generated `instruction` module provides detailed
-//! commentary on every opcode constant and is summarised in
-//! [`docs/opcodes.md`](../docs/opcodes.md).
+//! Run `cargo doc -p ivm --no-deps --open` to build the API reference locally.
+//! Add `--document-private-items` to include internal modules. See
+//! [`instruction::wide`] for the canonical opcode and operand definitions.
 #[cfg(any(feature = "cuda", test))]
 mod acceleration_cost;
 mod aes;

@@ -6,6 +6,38 @@ use iroha_data_model::kagemusha::*;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
 use std::path::PathBuf;
 
+// A Windows TempDir inherits its parent's DACL. Let the native owner create
+// the private child exactly as it does for configured credentials.
+pub(super) fn private_directory(root: &tempfile::TempDir) -> iroha_fs::PrivateDirectory {
+    #[cfg(windows)]
+    let path = root.path().join("private");
+    #[cfg(not(windows))]
+    let path = root.path();
+    iroha_fs::PrivateDirectory::open_or_create(path).unwrap()
+}
+
+pub(super) fn change_original(path: &std::path::Path, bytes: &[u8]) {
+    #[cfg(not(windows))]
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Retention excludes data writers. Exercise the revision check with
+        // an attribute-only handle, which NTFS still permits during a read.
+        assert_eq!(
+            std::fs::write(path, bytes).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+}
+
 pub(super) fn public(key: &SigningKey) -> KagemushaDevicePublicKeyV1 {
     KagemushaDevicePublicKeyV1::from_sec1_bytes(key.verifying_key().to_sec1_point(false).as_bytes())
         .unwrap()

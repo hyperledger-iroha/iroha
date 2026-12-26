@@ -117,21 +117,45 @@ impl<T> PayloadBuild<T> {
 
     /// Give the original proposal access to its exact admitted backing. Keep
     /// the same source and completed bytes across a shared-control refusal.
+    /// Only the initial call may supply the exact count just obtained while
+    /// packing this proposal. Never retain the count across an admission retry.
     #[expect(
         clippy::result_large_err,
         reason = "retain the actual original source and backing"
     )]
     pub(in crate::sumeragi) fn finish_proposal(
         mut self,
+        fresh_wire_len: Option<usize>,
         block: impl Fn(&T) -> &SignedBlock,
     ) -> Result<(T, PayloadBytes), (Self, PayloadBuildError)> {
-        match self.finish_with_backing(
-            |source| block(source).resultless_proposal_wire_len(),
-            |source, writer| writer.write_proposal(block(source)),
-        ) {
+        match self.finish_retained_proposal(fresh_wire_len, block) {
             Ok(payload) => Ok((self.source, payload)),
             Err(error) => Err((self, error)),
         }
+    }
+
+    /// A Global proposal with certified ranges keeps the source after lending
+    /// its bytes. The same first-call count rule applies to both kinds of job.
+    pub(in crate::sumeragi) fn finish_retained_proposal(
+        &mut self,
+        fresh_wire_len: Option<usize>,
+        block: impl Fn(&T) -> &SignedBlock,
+    ) -> Result<PayloadBytes, PayloadBuildError> {
+        self.finish_with_backing(
+            |source| {
+                // The archive cap can change independently of the block limit.
+                // Recount on a cap miss for the original error before admission.
+                if let Some(length) = fresh_wire_len
+                    && norito::core::unmetered_encode_root()
+                    && let Some(payload) = length.checked_sub(1 + norito::core::Header::SIZE)
+                    && payload as u64 <= norito::core::max_archive_len()
+                {
+                    return Ok(length);
+                }
+                block(source).resultless_proposal_wire_len()
+            },
+            |source, writer| writer.write_proposal(block(source)),
+        )
     }
 
     /// Lend the same admitted output while this job retains its unchanged original source.

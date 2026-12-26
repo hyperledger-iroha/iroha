@@ -214,16 +214,19 @@ fi
 
 fn start_script(peers: u16) -> Result<String> {
     let (debug, release) = default_daemon_paths();
-    // The data directory layout is fixed, so the script names its paths literally.
+    // Render the fixed node layout with shell separators even when Windows
+    // generated the bundle. Both paths are derived from the node layout.
     let nodes = config::NODES_DIRECTORY;
     let records = config::records_dir_in_data_dir();
     let records = records
         .to_str()
-        .ok_or_else(|| eyre!("the safety-record directory name is not UTF-8"))?;
+        .ok_or_else(|| eyre!("the safety-record directory name is not UTF-8"))?
+        .replace('\\', "/");
     let log = config::installation_log_in_data_dir();
     let log = log
         .to_str()
-        .ok_or_else(|| eyre!("the installation log name is not UTF-8"))?;
+        .ok_or_else(|| eyre!("the installation log name is not UTF-8"))?
+        .replace('\\', "/");
     let decision = crate::first_boot::start_decision_function();
     Ok(format!(
         r#"#!/usr/bin/env bash

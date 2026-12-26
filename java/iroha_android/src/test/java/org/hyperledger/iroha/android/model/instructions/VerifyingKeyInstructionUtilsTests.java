@@ -6,19 +6,20 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
-import org.hyperledger.iroha.android.model.zk.VerifyingKeyBackendTag;
 import org.hyperledger.iroha.android.model.zk.VerifyingKeyRecordDescription;
 import org.hyperledger.iroha.android.model.zk.VerifyingKeyStatus;
+import org.hyperledger.iroha.sdk.core.model.zk.VerifyingKeyBackendCatalogTag;
+import org.hyperledger.iroha.sdk.core.model.zk.VerifyingKeyBackendTag;
 
 public final class VerifyingKeyInstructionUtilsTests {
 
   private static final String[] EXACT_REGISTRY = {
-    "halo2/ipa",
-    "halo2/pasta/kaigi-authorization-v1",
-    "halo2/pasta/kaigi-usage-v1",
-    "halo2/pasta/confidential-transfer-2x2-merkle16-axiom-poseidon-v3",
-    "halo2/pasta/confidential-unshield-full-merkle16-axiom-poseidon-v3",
-    "halo2/pasta/confidential-unshield-change-merkle16-axiom-poseidon-v4",
+    "pipa-r/pasta",
+    "pipa-r/pasta/kaigi-authorization-v1",
+    "pipa-r/pasta/kaigi-usage-v1",
+    "pipa-r/pasta/confidential-transfer-v1",
+    "pipa-r/pasta/confidential-unshield-full-v1",
+    "pipa-r/pasta/confidential-unshield-change-v1",
     "stark/fri/poseidon-x7-goldilocks-6x64-v1"
   };
 
@@ -46,23 +47,25 @@ public final class VerifyingKeyInstructionUtilsTests {
   private static void canonicalEngineTagsAreExact() {
     assert Arrays.equals(
             new VerifyingKeyBackendTag[] {
-              VerifyingKeyBackendTag.HALO2_IPA_PASTA, VerifyingKeyBackendTag.STARK
+              VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA, VerifyingKeyBackendTag.STARK
             },
             VerifyingKeyBackendTag.values())
         : "only the two native proof engines may be encoded";
-    assert VerifyingKeyBackendTag.HALO2_IPA_PASTA
-        == VerifyingKeyBackendTag.parse("halo2-ipa-pasta");
+    assert VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA
+        == VerifyingKeyBackendTag.parse("native-pipa-r-pasta");
     assert VerifyingKeyBackendTag.STARK == VerifyingKeyBackendTag.parse("stark");
 
     for (final String label :
         new String[] {
           "",
-          " halo2-ipa-pasta",
-          "halo2-ipa-pasta ",
-          "HALO2-IPA-PASTA",
+          "halo2-ipa-pasta",
+          "halo2/ipa",
+          " native-pipa-r-pasta",
+          "native-pipa-r-pasta ",
+          "NATIVE-PIPA-R-PASTA",
           "Stark",
           "stark ",
-          "halo2/ipa",
+          "pipa-r/pasta",
           "stark/fri",
           "halo2-bn254",
           "groth16",
@@ -80,7 +83,7 @@ public final class VerifyingKeyInstructionUtilsTests {
           label + " must not parse as a canonical engine tag");
     }
     assertThrows(
-        IllegalArgumentException.class,
+        NullPointerException.class,
         () -> VerifyingKeyBackendTag.parse(null),
         "null must not parse as a canonical engine tag");
   }
@@ -89,12 +92,12 @@ public final class VerifyingKeyInstructionUtilsTests {
     final Set<String> expected = new LinkedHashSet<>(Arrays.asList(EXACT_REGISTRY));
     assert expected.size() == 7 : "test registry must not contain duplicates";
     assert expected.equals(VerifyingKeyBackendTag.VERIFIER_BACKEND_REGISTRY_LABELS_V1)
-        : "Java registry must exactly mirror the native registry";
+        : "the canonical Kotlin registry must exactly mirror the native registry";
 
     for (final String label : EXACT_REGISTRY) {
       final VerifyingKeyBackendTag expectedTag =
-          label.startsWith("halo2/")
-              ? VerifyingKeyBackendTag.HALO2_IPA_PASTA
+          label.startsWith("pipa-r/")
+              ? VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA
               : VerifyingKeyBackendTag.STARK;
       assert expectedTag == VerifyingKeyBackendTag.verifierBackendRegistryTagV1(label)
           : label + " must resolve to the expected native engine";
@@ -174,7 +177,42 @@ public final class VerifyingKeyInstructionUtilsTests {
       "stark/fri/dev-fixture",
       "stark/fri/externally-audited",
       "halo2/ipa:production-ready",
-      "halo2/ipa:kzg"
+      "halo2/ipa:kzg",
+      "halo2/ipa",
+      "halo2/pasta/kaigi-authorization-v1",
+      "halo2/pasta/kaigi-usage-v1",
+      "halo2/pasta/confidential-transfer-2x2-merkle16-axiom-poseidon-v3",
+      "halo2/pasta/confidential-unshield-full-merkle16-axiom-poseidon-v3",
+      "halo2/pasta/confidential-unshield-change-merkle16-axiom-poseidon-v4",
+      "pipa-r/pasta/ivm-execution-v1",
+      "pipa-r/pasta/kaigi-roster-v1",
+      "pipa-r/pasta/kagemusha-v1-mint-fold-merkle16-axiom-poseidon-v1",
+      "native-pipa-r-pasta",
+      " pipa-r/pasta",
+      "pipa-r/pasta ",
+      "\tpipa-r/pasta",
+      "pipa-r/pasta\n",
+      "PIPA-R/PASTA",
+      "pipa-r//pasta",
+      "pipa-r/pasta/",
+      "pipa-r/pasta:",
+      "pipa-r/pasta:ivm-replay-binding-v1",
+      "pipa-r/pasta::ivm-replay-binding-v1",
+      "pipa-r/pasta/ivm-replay-binding-v1",
+      "pipa-r/pasta/ipa/ivm-replay-binding-v1",
+      "pipa-r/pasta/ivm_execution_v1",
+      "pipa-r/pasta/ivm-replay-binding-v1/",
+      "pipa-r/pasta/ivm-replay-binding-v1\u0000",
+      "pipa-r/pasta/ipa-pasta-cycle-v1",
+      "pipa-r/pasta-pasta-cycle-v1",
+      "pipa-r/pasta/ivm-overlay-bind",
+      "pipa-r/pasta/tiny-add",
+      "pipa-r\uFF0Fpasta",
+      "pipa-r/\u200Bpasta",
+      "pip\u0430-r/pasta",
+      "../pipa-r/pasta",
+      "pipa-r/pasta:production-ready",
+      "pipa-r/pasta:kzg"
     };
 
     for (final String label : rejected) {
@@ -221,7 +259,7 @@ public final class VerifyingKeyInstructionUtilsTests {
             .setInlineKeyBytes(new byte[] {1, 2, 3});
     assertThrows(
         IllegalStateException.class,
-        () -> missing.build("halo2/ipa"),
+        () -> missing.build("pipa-r/pasta"),
         "backendTag must be required");
 
     assertThrows(
@@ -233,7 +271,7 @@ public final class VerifyingKeyInstructionUtilsTests {
         VerifyingKeyRecordDescription.builder()
             .setVersion(1)
             .setCircuitId("vk-test")
-            .setBackendTag(VerifyingKeyBackendTag.HALO2_IPA_PASTA)
+            .setBackendTag(VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA)
             .setSchemaHashHex(repeatChar('a', 64))
             .setGasScheduleId("default")
             .setInlineKeyBytes(new byte[] {1, 2, 3});
@@ -257,8 +295,8 @@ public final class VerifyingKeyInstructionUtilsTests {
     final Map<String, String> arguments = baseArguments();
     arguments.put("record.deprecation_height", "42");
     final VerifyingKeyRecordDescription record =
-        VerifyingKeyInstructionUtils.parseRecord(arguments, "halo2/ipa");
-    final Map<String, String> encoded = record.toArguments("halo2/ipa");
+        VerifyingKeyInstructionUtils.parseRecord(arguments, "pipa-r/pasta");
+    final Map<String, String> encoded = record.toArguments("pipa-r/pasta");
     assert "42".equals(encoded.get("record.withdraw_height"));
     assert !encoded.containsKey("record.deprecation_height");
   }
@@ -269,7 +307,7 @@ public final class VerifyingKeyInstructionUtilsTests {
     arguments.put("record.deprecation_height", "8");
     assertThrows(
         IllegalArgumentException.class,
-        () -> VerifyingKeyInstructionUtils.parseRecord(arguments, "halo2/ipa"),
+        () -> VerifyingKeyInstructionUtils.parseRecord(arguments, "pipa-r/pasta"),
         "mismatched deprecation/withdraw heights must fail");
   }
 
@@ -285,14 +323,14 @@ public final class VerifyingKeyInstructionUtilsTests {
 
   private static void inlineKeyCommitmentMustMatchSerializationBackend() {
     final VerifyingKeyRecordDescription record =
-        VerifyingKeyInstructionUtils.parseRecord(baseArguments(), "halo2/ipa");
+        VerifyingKeyInstructionUtils.parseRecord(baseArguments(), "pipa-r/pasta");
     assertThrows(
         IllegalArgumentException.class,
         () -> record.toArguments("stark/fri/poseidon-x7-goldilocks-6x64-v1"),
         "record engine must not change during serialization");
     assertThrows(
         IllegalArgumentException.class,
-        () -> record.toArguments("halo2/pasta/kaigi-authorization-v1"),
+        () -> record.toArguments("pipa-r/pasta/kaigi-authorization-v1"),
         "inline verifier commitment must remain bound to the exact registry label");
 
     final VerifyingKeyRecordDescription mismatchedRecord =
@@ -301,7 +339,7 @@ public final class VerifyingKeyInstructionUtilsTests {
         IllegalArgumentException.class,
         () ->
             RegisterVerifyingKeyInstruction.builder()
-                .setBackend("halo2/ipa")
+                .setBackend("pipa-r/pasta")
                 .setName("vk_test")
                 .setRecord(mismatchedRecord)
                 .build(),
@@ -310,7 +348,7 @@ public final class VerifyingKeyInstructionUtilsTests {
         IllegalArgumentException.class,
         () ->
             UpdateVerifyingKeyInstruction.builder()
-                .setBackend("halo2/ipa")
+                .setBackend("pipa-r/pasta")
                 .setName("vk_test")
                 .setRecord(mismatchedRecord)
                 .build(),
@@ -336,7 +374,7 @@ public final class VerifyingKeyInstructionUtilsTests {
           "zk-x509",
           "sis-with-hints"
         }) {
-      assert VerifyingKeyBackendTag.CatalogBackendTag.UNSUPPORTED
+      assert VerifyingKeyBackendCatalogTag.UNSUPPORTED
           == VerifyingKeyBackendTag.fromCatalogLabel(label);
       assert !VerifyingKeyBackendTag.isProductionVerifyBackendLabel(label);
     }
@@ -345,15 +383,22 @@ public final class VerifyingKeyInstructionUtilsTests {
   private static void catalogClassifierAcceptsOnlyExactProductionLabels() {
     for (final String label :
         new String[] {
-          "halo2-ipa-pasta", "stark", "halo2/ipa",
+          "native-pipa-r-pasta", "stark", "pipa-r/pasta",
           "stark/fri/poseidon-x7-goldilocks-6x64-v1"
         }) {
-      assert VerifyingKeyBackendTag.CatalogBackendTag.PRODUCTION
+      assert VerifyingKeyBackendCatalogTag.PRODUCTION
           == VerifyingKeyBackendTag.fromCatalogLabel(label);
     }
     for (final String label :
-        new String[] {"HALO2/IPA", " halo2/ipa", "halo2/ipa ", "Stark"}) {
-      assert VerifyingKeyBackendTag.CatalogBackendTag.UNSUPPORTED
+        new String[] {
+          "PIPA-R/PASTA", " pipa-r/pasta", "pipa-r/pasta ", "Stark", "halo2-ipa-pasta", "halo2/ipa",
+          "halo2/pasta/kaigi-authorization-v1",
+          "halo2/pasta/kaigi-usage-v1",
+          "halo2/pasta/confidential-transfer-2x2-merkle16-axiom-poseidon-v3",
+          "halo2/pasta/confidential-unshield-full-merkle16-axiom-poseidon-v3",
+          "halo2/pasta/confidential-unshield-change-merkle16-axiom-poseidon-v4"
+        }) {
+      assert VerifyingKeyBackendCatalogTag.UNSUPPORTED
           == VerifyingKeyBackendTag.fromCatalogLabel(label);
     }
   }
@@ -368,7 +413,7 @@ public final class VerifyingKeyInstructionUtilsTests {
           "groth16/bls12-377/../../prod",
           "post-quantum-masp/audit-claimed"
         }) {
-      assert VerifyingKeyBackendTag.CatalogBackendTag.UNSUPPORTED
+      assert VerifyingKeyBackendCatalogTag.UNSUPPORTED
           == VerifyingKeyBackendTag.fromCatalogLabel(label);
       assertThrows(
           IllegalArgumentException.class,
@@ -379,13 +424,13 @@ public final class VerifyingKeyInstructionUtilsTests {
 
   private static void registerAndUpdateRejectUnsupportedProductionBackends() {
     final VerifyingKeyRecordDescription record =
-        VerifyingKeyInstructionUtils.parseRecord(baseArguments(), "halo2/ipa");
+        VerifyingKeyInstructionUtils.parseRecord(baseArguments(), "pipa-r/pasta");
     final IllegalArgumentException paddedError =
         assertThrows(
             IllegalArgumentException.class,
             () ->
                 VerifyingKeyBackendTag.requireProductionVerifyBackendLabel(
-                    " halo2/ipa", "backend"),
+                    " pipa-r/pasta", "backend"),
             "surrounding whitespace must fail before unsupported-backend classification");
     assert paddedError.getMessage().contains("surrounding whitespace");
     for (final String backend : rejectedRegistryBackends()) {
@@ -417,11 +462,11 @@ public final class VerifyingKeyInstructionUtilsTests {
 
     final RegisterVerifyingKeyInstruction validRegister =
         RegisterVerifyingKeyInstruction.builder()
-            .setBackend("halo2/ipa")
+            .setBackend("pipa-r/pasta")
             .setName("vk_test")
             .setRecord(record)
             .build();
-    assert "halo2/ipa".equals(validRegister.backend());
+    assert "pipa-r/pasta".equals(validRegister.backend());
 
     final UpdateVerifyingKeyInstruction validUpdate =
         UpdateVerifyingKeyInstruction.builder()
@@ -436,13 +481,13 @@ public final class VerifyingKeyInstructionUtilsTests {
 
   private static void registerAndUpdateRejectBlankNames() {
     final VerifyingKeyRecordDescription record =
-        VerifyingKeyInstructionUtils.parseRecord(baseArguments(), "halo2/ipa");
+        VerifyingKeyInstructionUtils.parseRecord(baseArguments(), "pipa-r/pasta");
     for (final String name : new String[] {"", "   ", "\t", "\n", " vk_test", "vk_test "}) {
       assertThrows(
           IllegalArgumentException.class,
           () ->
               RegisterVerifyingKeyInstruction.builder()
-                  .setBackend("halo2/ipa")
+                  .setBackend("pipa-r/pasta")
                   .setName(name)
                   .setRecord(record)
                   .build(),
@@ -451,7 +496,7 @@ public final class VerifyingKeyInstructionUtilsTests {
           IllegalArgumentException.class,
           () ->
               UpdateVerifyingKeyInstruction.builder()
-                  .setBackend("halo2/ipa")
+                  .setBackend("pipa-r/pasta")
                   .setName(name)
                   .setRecord(record)
                   .build(),
@@ -460,14 +505,22 @@ public final class VerifyingKeyInstructionUtilsTests {
   }
 
   private static void registerAndUpdateRejectNoncanonicalRecordFields() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> RegisterVerifyingKeyInstruction.builder().setBackend(null),
+        "a missing backend must be rejected by register builder");
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> UpdateVerifyingKeyInstruction.builder().setBackend(null),
+        "a missing backend must be rejected by update builder");
     final Map<String, String> canonical =
-        VerifyingKeyInstructionUtils.parseRecord(baseArguments(), "halo2/ipa")
-            .toArguments("halo2/ipa");
+        VerifyingKeyInstructionUtils.parseRecord(baseArguments(), "pipa-r/pasta")
+            .toArguments("pipa-r/pasta");
     final String[][] cases = {
       {"record.circuit_id", " vk-test"},
       {"record.circuit_id", "vk-test "},
-      {"record.backend_tag", " halo2-ipa-pasta"},
-      {"record.backend_tag", "HALO2-IPA-PASTA"},
+      {"record.backend_tag", " native-pipa-r-pasta"},
+      {"record.backend_tag", "NATIVE-PIPA-R-PASTA"},
       {"record.backend_tag", "stark"},
       {"record.curve", " pallas"},
       {"record.curve", "pallas "},
@@ -493,7 +546,7 @@ public final class VerifyingKeyInstructionUtilsTests {
     };
     for (final String[] entry : cases) {
       final Map<String, String> registerArguments = baseArguments();
-      registerArguments.put("backend", "halo2/ipa");
+      registerArguments.put("backend", "pipa-r/pasta");
       registerArguments.put("name", "vk_test");
       registerArguments.put(entry[0], entry[1]);
       assertThrows(
@@ -502,7 +555,7 @@ public final class VerifyingKeyInstructionUtilsTests {
           entry[0] + " mutation must fail register decoding");
 
       final Map<String, String> updateArguments = baseArguments();
-      updateArguments.put("backend", "halo2/ipa");
+      updateArguments.put("backend", "pipa-r/pasta");
       updateArguments.put("name", "vk_test");
       updateArguments.put(entry[0], entry[1]);
       assertThrows(
@@ -516,7 +569,7 @@ public final class VerifyingKeyInstructionUtilsTests {
     final Map<String, String> arguments = new HashMap<>();
     arguments.put("record.version", "1");
     arguments.put("record.circuit_id", "vk-test");
-    arguments.put("record.backend_tag", "halo2-ipa-pasta");
+    arguments.put("record.backend_tag", "native-pipa-r-pasta");
     arguments.put("record.public_inputs_schema_hash_hex", repeatChar('a', 64));
     arguments.put("record.gas_schedule_id", "default");
     arguments.put(
@@ -627,7 +680,64 @@ public final class VerifyingKeyInstructionUtilsTests {
       "halo2\uFF0Fipa",
       "halo2/\u200Bipa",
       "h\u0430lo2/ipa",
-      "halo2/ipa" + '\0'
+      "halo2/ipa" + '\0',
+      "halo2/ipa",
+      "halo2/pasta/kaigi-authorization-v1",
+      "halo2/pasta/kaigi-usage-v1",
+      "halo2/pasta/confidential-transfer-2x2-merkle16-axiom-poseidon-v3",
+      "halo2/pasta/confidential-unshield-full-merkle16-axiom-poseidon-v3",
+      "halo2/pasta/confidential-unshield-change-merkle16-axiom-poseidon-v4",
+      "pipa-r/pasta:unknown-native-v1",
+      " pipa-r/pasta",
+      "pipa-r/pasta ",
+      "\tpipa-r/pasta",
+      "pipa-r/pasta\n",
+      "PIPA-R/PASTA",
+      "pipa-r/pasta::ivm-replay-binding-v1",
+      "pipa-r/pasta/orchard",
+      "pipa-r/pasta/penumbra",
+      "pipa-r/pasta/masp",
+      "pipa-r/pasta/monero",
+      "pipa-r/pasta/curve-tree",
+      "pipa-r/pasta/tiny-add",
+      "pipa-r/pasta:tiny-add",
+      "pipa-r/pasta/tiny-commit-open",
+      "pipa-r/pasta/vote-bool-commit",
+      "pipa-r/pasta:vote-bool-commit",
+      "pipa-r/pasta/vote-bool-commit-merkle2",
+      "pipa-r/pasta/vote-bool-commit-merkle8",
+      "pipa-r/pasta:vote-bool-commit-merkle16",
+      "pipa-r/pasta/anon-transfer-2x2",
+      "pipa-r/pasta:anon-transfer-2x2",
+      "pipa-r/pasta/anon-transfer-2x2-merkle2",
+      "pipa-r/pasta/anon-transfer-2x2-merkle8",
+      "pipa-r/pasta:anon-transfer-2x2-merkle16",
+      "pipa-r/pasta/ipa-pasta-cycle-v1",
+      "pipa-r/pasta:production-ready",
+      "pipa-r/pasta:mainnet-ready",
+      "pipa-r/pasta:release-ready",
+      "pipa-r/pasta:certified-mainnet",
+      "pipa-r/pasta:third-party-audited",
+      "pipa-r/pasta:dev-fixture",
+      "pipa-r/pasta:dev",
+      "pipa-r/pasta:d-e-v",
+      "pipa-r/pasta:todo-proof",
+      "pipa-r/pasta:t-o-d-o-proof",
+      "pipa-r/pasta:draft-proof",
+      "pipa-r/pasta:d-r-a-f-t-proof",
+      "pipa-r/pasta:pending-audit",
+      "pipa-r/pasta:replace-before-production",
+      "pipa-r/pasta:not-for-production",
+      "pipa-r/pasta:dummy",
+      "pipa-r/pasta:f-a-k-e",
+      "pipa-r/pasta:stub",
+      "pipa-r/pasta:s-a-m-p-l-e",
+      "pipa-r/pasta:kzg",
+      "../pipa-r/pasta",
+      "pipa-r\uFF0Fpasta",
+      "pipa-r/\u200Bpasta",
+      "pip\u0430-r/pasta",
+      "pipa-r/pasta" + '\0'
     };
   }
 

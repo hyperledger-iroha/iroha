@@ -1,5 +1,6 @@
-// SccpTairaXorMinter: TEP-74 Jetton master of Taira XOR on TON with the SCCP
-// v1 bridge built in (specs/sccp.md §5.1, §5.3).
+// SccpTairaXorMinter: TEP-74 Jetton master of a Taira asset on TON (XOR, or
+// KUSD on the KUSD route) with the SCCP v1 bridge built in (specs/sccp.md
+// §5.1, §5.3).
 //
 // There is no owner, admin, upgrade path or setter. The minter trusts one
 // thing: a Sumeragi `CommitQC` of Taira's current committee generation over a
@@ -13,10 +14,11 @@
 // Replay flags live in `SccpConsumedBucket` children (512 nonces each), which
 // the minter activates once per index (§5.3.4 step 2).
 //
-// One code serves `ton-mainnet` and `ton-testnet`. A deployment binds the
-// `GLOBALID` of its chain in `MinterConfig.globalId`; every entry point
-// requires the chain to report that id (`WrongChain`), and the lane, payload
-// domain and route id are those of the bound profile (`sccp-profile.tolk`).
+// One code serves every TON route. A deployment binds its profile tag in
+// `MinterConfig.profileTag`; every entry point requires the chain to report
+// that profile's `GLOBALID` (`WrongChain`), and the lane, payload domain,
+// asset id, route id and token metadata are those of the bound profile
+// (`sccp-profile.tolk`).
 //
 // Every asynchronous step reserves bounded prepaid custody before dispatch.
 // Authenticated receipt deletion completes it; permissionless `sccp_retry`
@@ -42,7 +44,7 @@ import "sccp-verify"
 contract SccpTairaXorMinter {
     author: "Hyperledger Iroha"
     version: "1.0.0"
-    description: "SCCP v1 Taira XOR Jetton master with the bridge built in (TEP-74, TEP-89)"
+    description: "SCCP v1 Taira XOR or KUSD Jetton master with the bridge built in (TEP-74, TEP-89)"
     storage: MinterStorage
     incomingMessages: MinterMessage
 }
@@ -466,7 +468,7 @@ fun handleRecoveryAck(sender: address, incoming: coins, msg: SccpRecoveryAck) {
 /// step 1); the first failure is the exit code:
 ///
 /// 1. `initialized` (`NotInitialized`) and `GLOBALID` equal to the bound
-///    `globalId` (`WrongChain`);
+///    profile (`WrongChain`);
 /// 2. the proof cell and the payload with its recipient (`BadSnake`,
 ///    `BadPayload`, `BadRecipient`), before `X`, because the required value
 ///    depends on the payload nonce;
@@ -502,8 +504,7 @@ fun handleConsumeRequest(
     var st = lazy MinterStorage.load();
     assert (st.initialized) throw SccpErrors.NotInitialized;
     val config = st.config.load();
-    assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
-    val profile: SccpTonProfile = { globalId: config.globalId };
+    val profile = sccpRequireBoundChain(config.profileTag);
     val isMint = kind == SCCP_CONSUME_KIND_MINT;
     val proof = sccpOpenMessageProof(message);
     val minter = contract.getAddress();
@@ -628,7 +629,7 @@ fun handleConsumeRequest(
 /// Checks, in this order; the first failure is the exit code:
 ///
 /// 1. `initialized` (`NotInitialized`) and `GLOBALID` equal to the bound
-///    `globalId` (`WrongChain`);
+///    profile (`WrongChain`);
 /// 2. the proof cell (`BadSnake`);
 /// 3. the entry value (`NotEnoughValue`), before any signature work;
 /// 4. `X` and `Live` (`obtainX`);
@@ -654,7 +655,7 @@ fun handleApplyControl(
     var st = lazy MinterStorage.load();
     assert (st.initialized) throw SccpErrors.NotInitialized;
     val config = st.config.load();
-    assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
+    val profile = sccpRequireBoundChain(config.profileTag);
     val proof = sccpOpenControlProof(control);
     val required = sccpApplyControlRequiredValue();
     // §5.3.5: the value is checked before any signature is verified.
@@ -674,7 +675,7 @@ fun handleApplyControl(
     val (sccpRoot, messageCount) = sccpCheckBlockRef(proof.block, obtained.x);
     sccpVerifyLeaf(
         sccpControlLeaf(
-            { globalId: config.globalId },
+            profile,
             config.tairaNetworkId,
             contract.getAddress().accountId(),
             config.routeRevision,
@@ -730,7 +731,7 @@ fun handleApplyControl(
 /// Checks, in this order; the first failure is the exit code:
 ///
 /// 1. `initialized` (`NotInitialized`) and `GLOBALID` equal to the bound
-///    `globalId` (`WrongChain`);
+///    profile (`WrongChain`);
 /// 2. the entry value (`NotEnoughValue`), before any signature work;
 /// 3. `Live` (`Equivocated` when latched, `CommitteeNotAccepted` when
 ///    expired);
@@ -763,7 +764,7 @@ fun handleCheckpoint(
     var st = lazy MinterStorage.load();
     assert (st.initialized) throw SccpErrors.NotInitialized;
     val config = st.config.load();
-    assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
+    sccpRequireBoundChain(config.profileTag);
     val required = sccpCheckpointRequiredValue();
     // §5.3.5: the value is checked before any signature is verified.
     sccpCheckEntryValue(valueCoins, required);
@@ -903,8 +904,7 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             var st = lazy MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
             val config = st.config.load();
-            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
-            val profile: SccpTonProfile = { globalId: config.globalId };
+            val profile = sccpRequireBoundChain(config.profileTag);
             val owner = msg.burnInitiator;
             assert (
                 senderAddress == sccpWalletAddress(owner, contract.getAddress(), config.walletCode)
@@ -1040,7 +1040,7 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             var st = lazy MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
             val config = st.config.load();
-            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
+            sccpRequireBoundChain(config.profileTag);
             val first = msg.firstNonce;
             val count = msg.count;
             assert ((count >= 1) & (count <= SCCP_MAX_VOID_FROZEN_RANGE)) throw SccpErrors.BadRange;
@@ -1099,7 +1099,7 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             var st = MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
             val config = st.config.load();
-            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
+            sccpRequireBoundChain(config.profileTag);
             val count = msg.count;
             assert (
                 (count >= 1) & (count <= SCCP_MAX_DEPLOY_BUCKETS_PER_CALL)
@@ -1139,7 +1139,7 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             var st = MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
             val config = st.config.load();
-            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
+            sccpRequireBoundChain(config.profileTag);
             val required = sccpRetryRequiredValue();
             sccpCheckEntryValue(valueCoins, required);
             var recovery = st.recovery.load();
@@ -1176,12 +1176,12 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             // §5.3.1: completes the deployment, once and for anyone. Taira
             // recomputes the minter address from the canonical initial data
             // (§4.14.3 P3); these checks hold the deployed data to it. The
-            // data binds the TON network: this chain must be the one named
-            // by `config.globalId`.
+            // data binds the TON profile: this chain must be the one of
+            // `config.profileTag`.
             var st = MinterStorage.load();
             assert (!st.initialized) throw SccpErrors.AlreadyInitialized;
             val config = st.config.load();
-            assert (sccpGlobalId() == config.globalId) throw SccpErrors.WrongChain;
+            sccpRequireBoundChain(config.profileTag);
             // Canonical initial data: no latch, zero counters and supplies,
             // no pause, no bucket, no checkpoint and no retry.
             assert (
@@ -1195,14 +1195,14 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
                 Checkpoints.isCanonicalEmpty(st.checkpoints) &
                 (st.recovery.hash() == RecoveryBook.empty().toCell().hash())
             ) throw SccpErrors.BadConfig;
-            // A deployable configuration and pin (§5.1.1). The bound global
-            // id names one of the two TON profiles, so no profile lookup
-            // after this point meets an unknown id. The cap is below 2^96,
+            // A deployable configuration and pin (§5.1.1). The bound tag
+            // names one of the TON profiles, so no profile lookup after
+            // this point meets an unknown tag. The cap is below 2^96,
             // as `RegisterRoute` requires: supply never leaves the TON amount
             // range (§3.2).
             val pin = config.initial.load();
             assert (
-                sccpIsTonProfileId(config.globalId) & (config.tairaNetworkId != 0) &
+                sccpIsTonProfileTag(config.profileTag) & (config.tairaNetworkId != 0) &
                 (config.consensusInstance != 0) &
                 (config.routeRevision != 0) &
                 (config.maxSupply != 0) &
@@ -1330,11 +1330,15 @@ fun onBouncedMessage(in: InMessageBounced) {
 // ---------------------------------------------------------------------------
 // Get methods (§5.3.6).
 
-/// TEP-64 on-chain content built at run time from constants (§5.3.1).
-fun buildJettonContent(): Cell<OnchainMetadataReply> {
+/// TEP-64 on-chain content of `profile`'s token, built at run time from
+/// constants (§5.3.1). Both assets have 9 decimals on Taira and on TON.
+fun buildJettonContent(profile: SccpTonProfile): Cell<OnchainMetadataReply> {
+    val kusd = profile.isKusd();
+    val name = kusd ? "Taira KUSD" : "Taira XOR";
+    val symbol = kusd ? "tKUSD" : "tXOR";
     var metadata: OnchainMetadataReply = { contentDict: [] };
-    metadata.contentDict.set("name".sha256(), "Taira XOR".prefixWith00());
-    metadata.contentDict.set("symbol".sha256(), "tXOR".prefixWith00());
+    metadata.contentDict.set("name".sha256(), name.prefixWith00());
+    metadata.contentDict.set("symbol".sha256(), symbol.prefixWith00());
     metadata.contentDict.set("decimals".sha256(), "9".prefixWith00());
     return metadata.toCell();
 }
@@ -1346,7 +1350,7 @@ get fun get_jetton_data(): JettonDataReply {
         totalSupply: st.totalSupply,
         mintable: true,
         adminAddress: null,
-        jettonContent: buildJettonContent(),
+        jettonContent: buildJettonContent({ tag: config.profileTag }),
         jettonWalletCode: config.walletCode,
     };
 }

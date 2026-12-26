@@ -667,6 +667,61 @@ mod global_work;
 mod lane_sweep;
 
 #[test]
+fn proposal_releases_each_decoded_lane_batch_before_reading_the_next() {
+    use crate::test_allocations::live_allocations_during;
+
+    const MESSAGE_BYTES: usize = 256 * 1024;
+    let mut fixture = Fixture::start();
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    let record = fixture.record();
+    let budget = fixture.chain.state().ivm_execution_budget();
+    let measure = |height, message: &str, created| {
+        let tx = fixture.log(&lane_user(), message, created);
+        let hash = fixture.certify(height, 3, vec![tx]);
+        let tip = fixture
+            .stores
+            .block(LANE, &record.incarnation, height)
+            .unwrap()
+            .unwrap();
+        let result = tip.result.0;
+        drop(tip);
+        let view = fixture.chain.state().view();
+        let mut request = ProposalReadScope::new();
+        request.admit(&budget).unwrap();
+        let charged = budget.reserved_bytes();
+        let (proposal, work) = live_allocations_during(65_536, || {
+            propose(&view, &*fixture.stores, 4, &mut request).unwrap()
+        });
+        assert!(!work.incomplete);
+        assert_eq!(budget.reserved_bytes(), charged);
+        assert_eq!(proposal.transactions, usize::try_from(height).unwrap());
+        assert_eq!(proposal.time_floor_ms, created + 1);
+        assert_eq!(
+            proposal.merges,
+            [SumeragiLaneMerge {
+                lane: LANE,
+                incarnation: record.incarnation,
+                from: 1,
+                to: height,
+                tip_hash: hash.0,
+                tip_result: result,
+            }]
+        );
+        work
+    };
+    let one = measure(1, &"a".repeat(MESSAGE_BYTES), GENESIS_MS - 2);
+    let two = measure(2, &"b".repeat(MESSAGE_BYTES), GENESIS_MS - 1);
+    // The second full read adds at least its message to cumulative allocation.
+    // Retaining the first decoded Log across it would also add a whole message to peak.
+    assert!(two.cumulative_bytes >= one.cumulative_bytes + MESSAGE_BYTES);
+    assert!(
+        two.peak_live_bytes < one.peak_live_bytes + MESSAGE_BYTES / 2,
+        "decoded lane batches overlapped: one {one:?}, two {two:?}"
+    );
+}
+
+#[test]
 fn native_lane_queue_splits_at_global_input_capacity_and_merges_both_frames() {
     use super::super::global::QueueLaneTransactions;
     use crate::queue::Queue;

@@ -73,8 +73,7 @@ impl ReleaseCatalog {
                     &mut implementation.writes,
                     &mut implementation.scans,
                 ] {
-                    touched.push(storage);
-                    *touched = sorted(core::mem::take(touched));
+                    declare(touched, [storage]);
                 }
                 replacements.insert(
                     *id,

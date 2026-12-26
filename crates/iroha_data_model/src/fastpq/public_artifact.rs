@@ -18,7 +18,6 @@ use crate::{
     account::AccountId,
     asset::id::AssetDefinitionId,
     nexus::{AxtFastpqBinding, AxtRemoteSpendClaimV1, AxtSourceTransferOccurrenceV1},
-    privacy::GoldilocksDigest384V1,
 };
 use iroha_crypto::Hash;
 use iroha_model_base::topology::DataSpaceId;
@@ -314,9 +313,6 @@ pub struct FastpqAxtCompactArtifactV1 {
     frame = "iroha_data_model::fastpq::FastpqProofKindV1"
 )]
 pub enum FastpqProofKindV1 {
-    /// Existing replay-based proof, whose commitment covers preprocessing rows.
-    #[codec(index = 0)]
-    LegacyReplay,
     /// Ordinary compact complete-effect bundle, currently unqualified.
     #[codec(index = 1)]
     OrdinaryCompact,
@@ -349,7 +345,7 @@ pub struct FastpqOrderedCompactAirCommitmentsV1 {
     pub segment_air_row_roots: Vec<super::FastpqCommitmentV1>,
 }
 
-/// Untrusted commitment description with explicit, non-interchangeable meanings.
+/// Ordered AIR commitments advertised by a compact artifact. Tag zero is invalid.
 #[derive(
     Debug,
     Clone,
@@ -365,9 +361,6 @@ pub struct FastpqOrderedCompactAirCommitmentsV1 {
     frame = "iroha_data_model::fastpq::FastpqCommitmentDescriptionV1"
 )]
 pub enum FastpqCommitmentDescriptionV1 {
-    /// Advertised legacy preprocessing commitment; not a compact AIR row root.
-    #[codec(index = 0)]
-    LegacyPreprocessing(GoldilocksDigest384V1),
     /// Advertised ordered compact AIR row-root claims for every segment occurrence.
     #[codec(index = 1)]
     OrderedCompactAir(FastpqOrderedCompactAirCommitmentsV1),
@@ -1369,7 +1362,7 @@ mod tests {
             norito::decode_canonical::<FastpqArtifactIdentityDescriptionV1>(&encoded).unwrap(),
             identity
         );
-        for mutation in 0..9 {
+        for mutation in 0..8 {
             let mut changed = identity.clone();
             match mutation {
                 0 => changed.proof_kind = FastpqProofKindV1::AxtCompact,
@@ -1400,12 +1393,6 @@ mod tests {
                         },
                     )
                 }
-                8 => {
-                    changed.proof_kind = FastpqProofKindV1::LegacyReplay;
-                    changed.commitments = FastpqCommitmentDescriptionV1::LegacyPreprocessing(
-                        GoldilocksDigest384V1::new([1; 6]).unwrap(),
-                    );
-                }
                 _ => unreachable!(),
             }
             assert_ne!(
@@ -1417,39 +1404,35 @@ mod tests {
     }
 
     #[test]
-    fn commitment_descriptions_reject_noncanonical_words_without_truncating_roots() {
-        let canonical = GoldilocksDigest384V1::new([1, 2, 3, 4, 5, 6]).unwrap();
-        {
-            let (commitment, expected_roots) = (
-                FastpqCommitmentDescriptionV1::LegacyPreprocessing(canonical),
-                1,
-            );
-            let raw = norito::encode_canonical(&commitment).unwrap();
-            assert_eq!(
-                norito::decode_canonical::<FastpqCommitmentDescriptionV1>(&raw).unwrap(),
-                commitment
-            );
-            let header = norito::core::Header::read(&mut raw.as_slice()).unwrap();
-            let mut hostile = raw[norito::core::Header::SIZE..].to_vec();
-            let root_offsets: Vec<_> = hostile
-                .windows(48)
-                .enumerate()
-                .filter_map(|(offset, bytes)| (bytes == canonical.to_le_bytes()).then_some(offset))
-                .collect();
-            assert_eq!(root_offsets.len(), expected_roots);
-            let last_word = root_offsets.last().unwrap() + 40;
-            hostile[last_word..last_word + 8]
-                .copy_from_slice(&0xffff_ffff_0000_0001_u64.to_le_bytes());
-            // Keep the actual typed layout and repair the checksum so only the
-            // sixth field word violates the canonical digest representation.
+    fn compact_descriptions_reject_retired_discriminants() {
+        for (kind, tag) in [
+            (FastpqProofKindV1::OrdinaryCompact, 1_u8),
+            (FastpqProofKindV1::AxtCompact, 2_u8),
+        ] {
+            let (mut body, flags) = norito::codec::encode_with_header_flags(&kind);
+            assert_eq!(body[0], tag);
+            body[0] = 0;
             let frame =
-                norito::core::frame_bare_with_header_flags::<FastpqCommitmentDescriptionV1>(
-                    &hostile,
-                    header.flags,
-                )
-                .unwrap();
-            assert!(norito::decode_canonical::<FastpqCommitmentDescriptionV1>(&frame).is_err());
+                norito::core::frame_bare_with_header_flags::<FastpqProofKindV1>(&body, flags)
+                    .unwrap();
+            assert!(norito::decode_from_bytes::<FastpqProofKindV1>(&frame).is_err());
         }
+
+        // Use the current schema and a fresh checksum to isolate the discriminant.
+        let commitment = FastpqCommitmentDescriptionV1::OrderedCompactAir(
+            FastpqOrderedCompactAirCommitmentsV1 {
+                segment_count: 1,
+                segment_air_row_roots: vec![super::super::FastpqCommitmentV1::from_bytes([1; 32])],
+            },
+        );
+        let (mut body, flags) = norito::codec::encode_with_header_flags(&commitment);
+        assert_eq!(body[0], 1);
+        body[0] = 0;
+        let frame = norito::core::frame_bare_with_header_flags::<FastpqCommitmentDescriptionV1>(
+            &body, flags,
+        )
+        .unwrap();
+        assert!(norito::decode_from_bytes::<FastpqCommitmentDescriptionV1>(&frame).is_err());
     }
 
     #[test]
@@ -1478,9 +1461,8 @@ mod tests {
             );
         }
         let mut reversed = commitment.clone();
-        if let FastpqCommitmentDescriptionV1::OrderedCompactAir(ref mut c) = reversed {
-            c.segment_air_row_roots.reverse();
-        }
+        let FastpqCommitmentDescriptionV1::OrderedCompactAir(c) = &mut reversed;
+        c.segment_air_row_roots.reverse();
         assert_ne!(norito::encode_canonical(&reversed).unwrap(), raw);
     }
 

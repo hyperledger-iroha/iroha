@@ -151,6 +151,8 @@ _CURSOR = re.compile(r"[A-Za-z0-9_-]+")
 _UNSIGNED = re.compile(r"\+?[0-9]+")
 _OPERATORS = "and, or, not, eq, ne, lt, lte, gt, gte, in, nin, exists, is_null"
 _COMPARISON_SYMBOLS = {"eq": "=", "ne": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
+_COMPARISON_OPS = {symbol: op for op, symbol in _COMPARISON_SYMBOLS.items()}
+_COMPARISON_OPS.update({"==": "eq", "<>": "ne"})
 _RANGE_OPS = frozenset({"lt", "lte", "gt", "gte"})
 
 
@@ -1197,6 +1199,10 @@ _ASCII_LETTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 _WORD_START = _ASCII_LETTERS | {"_"}
 _WORD_CHARS = _WORD_START | _ASCII_DIGITS
 _HEX = frozenset("0123456789abcdefABCDEF")
+_SIMPLE_ESCAPES = {
+    '"': '"', "'": "'", "\\": "\\", "/": "/",
+    "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+}
 
 
 @dataclass(frozen=True)
@@ -1261,34 +1267,18 @@ class _Lexer:
             self.position += 1
             return _Token(ch, start)
         if ch == ".":
-            if self.peek(1) in _ASCII_DIGITS and self.peek(1):
+            if self.peek(1) in _ASCII_DIGITS:
                 raise self.error(start, "decimal literals need a leading digit, e.g. `0.5`")
             self.position += 1
             return _Token(_DOT, start)
-        if ch == "=":
-            self.position += 2 if self.peek(1) == "=" else 1
-            return _Token(_COMPARE, start, "eq")
-        if ch == "!":
-            if self.peek(1) == "=":
-                self.position += 2
-                return _Token(_COMPARE, start, "ne")
-            raise self.error(start, "use the keyword `not` instead of `!`")
-        if ch == "<":
-            following = self.peek(1)
-            if following == "=":
-                self.position += 2
-                return _Token(_COMPARE, start, "lte")
-            if following == ">":
-                self.position += 2
-                return _Token(_COMPARE, start, "ne")
-            self.position += 1
-            return _Token(_COMPARE, start, "lt")
-        if ch == ">":
-            if self.peek(1) == "=":
-                self.position += 2
-                return _Token(_COMPARE, start, "gte")
-            self.position += 1
-            return _Token(_COMPARE, start, "gt")
+        if ch in "=!<>":
+            symbol = text[start : start + 2]
+            if symbol not in _COMPARISON_OPS:
+                symbol = ch
+            if symbol == "!":
+                raise self.error(start, "use the keyword `not` instead of `!`")
+            self.position += len(symbol)
+            return _Token(_COMPARE, start, _COMPARISON_OPS[symbol])
         if ch == "&":
             raise self.error(start, "use the keyword `and` instead of `&` or `&&`")
         if ch == "|":
@@ -1298,7 +1288,7 @@ class _Lexer:
         if ch == "`":
             return self.quoted_segment()
         if ch == "-":
-            if self.peek(1) and self.peek(1) in _ASCII_DIGITS:
+            if self.peek(1) in _ASCII_DIGITS:
                 return self.number()
             if self.allow_minus:
                 self.position += 1
@@ -1314,7 +1304,7 @@ class _Lexer:
             while end < len(text) and text[end] in _WORD_CHARS:
                 end += 1
             self.position = end
-            if self.peek() == "-" and self.peek(1) and self.peek(1) in _ASCII_LETTERS:
+            if self.peek() == "-" and self.peek(1) in _ASCII_LETTERS:
                 word_end = end
                 while word_end < len(text) and (text[word_end] in _WORD_CHARS or text[word_end] == "-"):
                     word_end += 1
@@ -1355,7 +1345,7 @@ class _Lexer:
             raise self.error(
                 start, "exponent notation is not supported; write the full decimal value"
             )
-        if following and (following in _ASCII_LETTERS or following == "_"):
+        if following in _WORD_START:
             raise self.error(
                 start, "a number cannot be followed directly by letters; quote text values"
             )
@@ -1380,19 +1370,8 @@ class _Lexer:
                     raise self.error(escape_at, "unterminated escape sequence")
                 escaped = text[index + 1]
                 index += 2
-                simple = {
-                    '"': '"',
-                    "'": "'",
-                    "\\": "\\",
-                    "/": "/",
-                    "b": "\b",
-                    "f": "\f",
-                    "n": "\n",
-                    "r": "\r",
-                    "t": "\t",
-                }
-                if escaped in simple:
-                    out.append(simple[escaped])
+                if escaped in _SIMPLE_ESCAPES:
+                    out.append(_SIMPLE_ESCAPES[escaped])
                 elif escaped == "u":
                     decoded, index = self.unicode_escape(index, escape_at)
                     out.append(decoded)
@@ -1480,24 +1459,17 @@ class _Parser:
             raise self.error_at(token, "filter nests too deeply")
 
     def filter(self) -> Filter:
-        first = self.conjunction()
-        if not self.peek().is_keyword("or"):
-            return first
-        operands = [first]
-        while self.peek().is_keyword("or"):
-            self.advance()
-            operands.append(self.conjunction())
-        return Or(operands)
+        return self.group(Or, self.conjunction)
 
     def conjunction(self) -> Filter:
-        first = self.unary()
-        if not self.peek().is_keyword("and"):
-            return first
-        operands = [first]
-        while self.peek().is_keyword("and"):
+        return self.group(And, self.unary)
+
+    def group(self, kind: type[_Group], operand: Callable[[], Filter]) -> Filter:
+        operands = [operand()]
+        while self.peek().is_keyword(kind.op):
             self.advance()
-            operands.append(self.unary())
-        return And(operands)
+            operands.append(operand())
+        return operands[0] if len(operands) == 1 else kind(operands)
 
     def unary(self) -> Filter:
         if self.peek().is_keyword("not"):
@@ -1546,19 +1518,16 @@ class _Parser:
 
     def path(self) -> str:
         first = self.advance()
-        if first.kind == _WORD:
-            keyword = first.keyword()
-            if keyword is not None:
-                raise self.error_at(
-                    first,
-                    f"expected a field name, found the keyword `{keyword}`; "
-                    f"quote a field with this name as `{first.text}` in backticks",
-                )
-            path = first.text
-        elif first.kind == _QUOTED:
-            path = first.text
-        else:
+        if first.kind not in (_WORD, _QUOTED):
             raise self.error_at(first, f"expected a field name, found {first.describe()}")
+        keyword = first.keyword()
+        if keyword is not None:
+            raise self.error_at(
+                first,
+                f"expected a field name, found the keyword `{keyword}`; "
+                f"quote a field with this name as `{first.text}` in backticks",
+            )
+        segments = [first.text]
         while self.peek().kind == _DOT:
             self.advance()
             segment = self.advance()
@@ -1566,7 +1535,8 @@ class _Parser:
                 raise self.error_at(
                     segment, f"expected a field name after `.`, found {segment.describe()}"
                 )
-            path = f"{path}.{segment.text}"
+            segments.append(segment.text)
+        path = ".".join(segments)
         try:
             _validate_field_path(path)
         except FilterError as error:
@@ -1606,28 +1576,21 @@ class _Parser:
 
     def value_list(self) -> List[Literal]:
         opening = self.advance()
-        if opening.kind == _LBRACKET:
-            close = _RBRACKET
-        elif opening.kind == _LPAREN:
-            close = _RPAREN
-        else:
+        if opening.kind not in (_LBRACKET, _LPAREN):
             raise self.error_at(
                 opening, f"expected `[` to start a value list, found {opening.describe()}"
             )
-        values: List[Literal] = []
-        while True:
+        close = _RBRACKET if opening.kind == _LBRACKET else _RPAREN
+        if self.peek().kind == close:
+            raise self.error_at(self.peek(), "value lists must not be empty")
+        values = [self.literal()]
+        while self.peek().kind == _COMMA:
+            self.advance()
             if self.peek().kind == close:
-                if not values:
-                    raise self.error_at(self.peek(), "value lists must not be empty")
-                self.advance()
-                return values
+                break
             values.append(self.literal())
-            separator = self.peek()
-            if separator.kind == _COMMA:
-                self.advance()
-            elif separator.kind != close:
-                self.expect_close(close, opening)
-                return values  # pragma: no cover - expect_close always raises here
+        self.expect_close(close, opening)
+        return values
 
     def literal(self) -> Literal:
         token = self.advance()

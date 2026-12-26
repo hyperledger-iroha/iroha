@@ -230,7 +230,6 @@ _WORKER_NEW = """fn new(driver: Driver<N, R, B, K, C, E>, config: DriverConfig, 
 _WIRING = {
     "restartReplayRange": (f"{NODE}/node.rs", None, "fn prepare_with_checkpoint_writer_inner("),
     "restartGenesis": (f"{NODE}/node.rs", None, "fn prepare_genesis("),
-    "restartArchivedSuffix": (f"{NODE}/node.rs", "IsolatedSource", "fn admits_archived_suffix("),
     "restartReplayState": (f"{NODE}/node.rs", None, "fn prepare_restored("),
     # An isolated replay must retain the copied lane root and a certified successor.
     "restartArchivedSuffix": (f"{NODE}/node.rs", "IsolatedSource", "fn admits_archived_suffix("),

@@ -498,31 +498,85 @@ fn rust_packets_drive_actual_python_prepare_claim_and_recovery_protocol() {
         io::Write as _,
         process::{Command, Stdio},
     };
-    // This uses the real private parser, policy projection, explicit store initializer,
-    // prepared claim and serving loop. Fixed test clock samples and an external verifier
-    // returning Unavailable keep this platform-independent protocol fixture deterministic;
-    // neither Linux clock/launch qualification nor attestation admission is claimed.
+    // All hosts check the real private parser and policy projection. Unix also drives
+    // the store, prepared claim and serving loop with fixed clock samples and an
+    // unavailable external verifier. Windows must refuse launch and denylist custody.
+    // Neither Linux clock/launch qualification nor attestation admission is claimed.
     const SCRIPT: &str = r"
 import base64, hashlib, io, json, os, pathlib, sys, tempfile
 from unittest.mock import patch
 from iroha_app_attestation import wallet_enrollment_worker as w
 from iroha_app_attestation import wallet_enrollment_store as store
+root = pathlib.Path(sys.argv.pop()).resolve(strict=True)
+if sys.platform == 'win32':
+    from iroha_app_attestation.revocation import OperatorDenylistCustody, RevocationUnavailable
+    assert len(sys.argv) == 1 and not any(root.iterdir())
+    try:
+        w.main()
+    except w.AttestationRejected as error:
+        assert str(error) == 'private Linux runtime required'
+    else:
+        raise AssertionError('worker launched on Windows')
+    try:
+        # The missing lock facility must refuse custody before any descriptor use.
+        OperatorDenylistCustody(root, -1)
+    except RevocationUnavailable as error:
+        assert str(error) == 'operator denylist custody requires fcntl.flock'
+    else:
+        raise AssertionError('denylist custody accepted without flock')
 results = []
 for vector in json.load(sys.stdin):
     raw = base64.b64decode(vector['configuration_base64'], validate=True)
     config = w.exact_json(raw, w.MAX_CONFIG)
-    with tempfile.TemporaryDirectory(dir=sys.argv[1]) as path:
+    owner = object.__new__(w.VerifierOwner)
+    owner.config_digest = hashlib.sha256(raw).digest()
+    owner.platform = config['platform']
+    owner.app_policy = bytes.fromhex(config['app_policy_hex'])
+    owner.enrollment_policy = bytes.fromhex(config['enrollment_policy_hex'])
+    owner.policy = w.configured_policy(config['policy'], owner.platform)
+    assert owner.platform == vector['platform']
+    assert owner.policy.app.policy_digest() == owner.app_policy
+    assert owner.policy.enrollment.policy_digest() == owner.enrollment_policy
+    preparation = base64.b64decode(vector['preparation_base64'], validate=True)
+    original = base64.b64decode(vector['request_base64'], validate=True)
+    prepared, operation = owner.preparation(preparation)
+    request, scope = owner.request(original)
+    assert scope.challenge_digest() == operation
+    assert all(request[k] == prepared[k] for k in (
+        'challenge_transcript_base64', 'platform', 'issued_at_ms', 'expires_at_ms'))
+    packets = [base64.b64decode(x, validate=True) for x in vector['packets_base64']]
+    if sys.platform == 'win32':
+        # Check both directions of every DATA frame without fabricating a store or replies.
+        frames = []
+        for frame, reply in zip(packets, vector['responses_base64'], strict=True):
+            packet = w.read_packet(io.BytesIO(frame))
+            value = w.exact_json(packet, w.MAX_PACKET)
+            reply = base64.b64decode(reply, validate=True)
+            response = w.read_packet(io.BytesIO(reply))
+            expected = w.exact_json(response, w.MAX_PACKET)
+            assert value['schema'] == expected['schema'] == w.SCHEMA
+            assert value['version'] == expected['version'] == 1
+            assert value['exchange_id'] == expected['exchange_id']
+            if value['action'] != 'journal':
+                assert value['preparation_base64'] == vector['preparation_base64']
+            if value['action'] not in ('journal', 'prepare'):
+                assert value['original_base64'] == vector['request_base64']
+            assert expected['request_sha256'] == hashlib.sha256(packet).hexdigest()
+            assert expected['config_sha256'] == owner.config_digest.hex()
+            encoded_reply = io.BytesIO()
+            w.write_packet(encoded_reply, expected)
+            assert encoded_reply.getvalue() == reply
+            encoded = io.BytesIO()
+            w.write_packet(encoded, value)
+            frames.append(base64.b64encode(encoded.getvalue()).decode())
+        results.append(frames)
+        continue
+    with tempfile.TemporaryDirectory(dir=root) as path:
         path = pathlib.Path(path).resolve(strict=True)
         fd = os.open(path, os.O_RDONLY)
         with patch.object(store.os, 'urandom', return_value=bytes([10])*32):
             counters = store.E1CounterStore.initialize(path, fd)
-        owner = object.__new__(w.VerifierOwner)
         owner.counters = counters
-        owner.config_digest = hashlib.sha256(raw).digest()
-        owner.platform = config['platform']
-        owner.app_policy = bytes.fromhex(config['app_policy_hex'])
-        owner.enrollment_policy = bytes.fromhex(config['enrollment_policy_hex'])
-        owner.policy = w.configured_policy(config['policy'], owner.platform)
         owner.recheck = counters.recheck
         owner.openssl = pathlib.Path('/unadmitted-DATA/openssl')
         owner.current_time = None
@@ -531,11 +585,6 @@ for vector in json.load(sys.stdin):
             calls.append(1)
             raise w.VerificationUnavailable('protocol test unavailable')
         try:
-            preparation = base64.b64decode(vector['preparation_base64'], validate=True)
-            original = base64.b64decode(vector['request_base64'], validate=True)
-            owner.preparation(preparation)
-            owner.request(original)
-            packets = [base64.b64decode(x, validate=True) for x in vector['packets_base64']]
             output = io.BytesIO()
             complete = next(json.loads(packet[4:]) for packet in packets
                             if json.loads(packet[4:])['action'] == 'complete')
@@ -593,13 +642,26 @@ json.dump(results, sys.stdout, separators=(',', ':'))
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    #[cfg(windows)]
+    assert!(
+        std::fs::read_dir(temporary.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "the unsupported worker must not create counter-store files"
+    );
     let received: Value = json::from_slice(&result.stdout).unwrap();
+    let expected_field = if cfg!(windows) {
+        "packets_base64"
+    } else {
+        "responses_base64"
+    };
     let expected = Value::Array(
         vectors
             .as_array()
             .unwrap()
             .iter()
-            .map(|v| v["responses_base64"].clone())
+            .map(|v| v[expected_field].clone())
             .collect(),
     );
     assert_eq!(received, expected);

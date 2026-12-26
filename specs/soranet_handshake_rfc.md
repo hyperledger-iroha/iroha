@@ -168,7 +168,7 @@ MUST escalate to the governance channel.
 
 ## 8. Compliance & Monitoring
 
-- Consensus diff bundles (`consensus_diff.car`) require 4/5 directory signatures
+- Consensus diff bundles (`consensus_diff.car`, not implemented) require 4/5 directory signatures
   (3/5 in emergency with incident ticket).
 - Padding overhead targets: mean cover traffic ≤18 %; CI harness fails if median
   >20 %.
@@ -223,6 +223,10 @@ against the declared values during their interoperability suites.
 
 
 ## 11. Telemetry Payload Definitions
+
+No relay or client emits these records. `SoraNetTelemetryV1` exists only in the fixture
+harness, `DowngradeAlarmReportV1` only in this text. The relay exports the counters listed
+in `specs/soranet_handshake.md`, "Dashboards & Alerts".
 
 ### 11.1 DowngradeAlarmReportV1
 

@@ -406,3 +406,29 @@ fn zero_charge_observes_the_current_total_and_limit_without_modifying_it() {
     assert_eq!(charge_atomic_budget(&counter, 1, u64::MAX), Err(u64::MAX));
     assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
 }
+
+#[cfg(feature = "json")]
+#[test]
+fn scalar_json_checks_the_shared_budget_before_decoding() {
+    let context = DecodeBudgetContext::new(bytes_limit(6));
+    // Model overlapping charge_to_active calls that exceeded the shared limit.
+    context
+        .layer
+        .budget
+        .counters
+        .total_allocated_bytes
+        .store(7, Ordering::Relaxed);
+    for input in ["null", "true", "42", r#""hello""#] {
+        let error = context
+            .with(|| crate::json::parse_value(input))
+            .unwrap_err();
+        assert_eq!(
+            error.into_core_error().decode_resource_error(),
+            Some(DecodeResourceError::TotalAllocationExceeded {
+                attempted: 7,
+                limit: 6,
+            })
+        );
+        assert_eq!(context.consumed_allocated_bytes(), 7);
+    }
+}

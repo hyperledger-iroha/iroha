@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import taira_constants as constants
 import taira_deploy_genesis as genesis
 
-OVH_ORIGINS = tuple(f"https://taira.sora.org:{port}/" for port in (9442, 9444, 9443, 9441))
+OVH_ORIGINS = tuple(f"https://reset-{index}.sorafs.taira.sora.org/" for index in range(1, 5))
 
 
 # Run the real subprocess boundary, including umask, argv, separate credentials
@@ -57,7 +57,10 @@ elif args[:2] == ["sora-network", "generate"]:
         touch(network / f"peer{i}.toml", f"private-peer-{i}")
 elif "seat-parliament" in args:
     assert arg("--config") == str(path("--localnet-dir") / "client.toml")
-    assert "--sccp-operator-public-key" not in args
+    operator = Path("bridge-operator")
+    assert ("--sccp-operator-public-key" in args) == operator.exists()
+    if operator.exists():
+        assert arg("--sccp-operator-public-key") == operator.read_text()
     touch(Path("seated"))
 elif args[:2] == ["genesis", "sign"]:
     assert Path("seated").exists()
@@ -101,7 +104,7 @@ elif "prepare-runtime-clients" in args:
         rows[-1]["probe_origin"] = rows[0]["probe_origin"]
     touch(directory / "validator-clients.json", json.dumps(rows))
     touch(directory / "runtime-client.toml", "private-client-" + (
-        rows[0]["probe_origin"] if alternate else "https://taira.sora.org/"))
+        rows[0]["probe_origin"] if alternate else "https://reset.sorafs.taira.sora.org/"))
     touch(directory / "faucet-policy.json")
 elif "client-config-rebase" in args:
     assert arg("--expected-network-id") == arg("--network-id") == identity("3")
@@ -131,7 +134,7 @@ elif "inrou-stage" in args:
     assert arg("--mode") == "deploy" and "--json" in args
     expected = "public-clients" if alternate else "clients"
     assert path("--config") == Path.cwd() / expected / "runtime-client.toml"
-    assert path("--config").read_text() == "private-client-https://taira.sora.org/"
+    assert path("--config").read_text() == "private-client-https://reset.sorafs.taira.sora.org/"
     assert [args[i+1] for i, a in enumerate(args) if a == "--placement-target"] == [
         f"validator{i},peer{i}" for i in range(1,5)]
     assert sorted(p.name for p in path("--bind-validator-config-dir").iterdir()) == [
@@ -215,6 +218,11 @@ class FreshGenesisTests(unittest.TestCase):
         self.assertEqual(calls[1][calls[1].index("--chain-id") + 1], constants.CHAIN_ID)
         with self.assertRaisesRegex(ValueError, "new runtime directory"):
             self.prepare()
+
+    def test_bridge_operator_is_seated_only_when_selected(self):
+        key = "ed0120" + "A" * 64
+        (self.out / "bridge-operator").write_text(key)
+        self.assertEqual(self.prepare(sccp_operator=key)["qualification_scope"], "full_inrou")
 
     def test_ovh_slots_rebase_public_clients_without_mutating_native_bundle(self):
         (self.out / "alternate-ports").touch()

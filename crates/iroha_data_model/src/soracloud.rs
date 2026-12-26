@@ -347,6 +347,12 @@ pub fn derive_hf_shared_lease_pool_id_v1(
 pub const SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1: u16 = 1;
 /// Exact hosted-replica capacity of one qualified Inrou V1 host advert.
 pub const SORA_INROU_HOSTED_REPLICA_CAPACITY_V1: u16 = 1;
+/// Longest time between an Inrou host advert and its own heartbeat expiry.
+///
+/// The ledger retains the latest advert of a host for this long after its signing time. Every
+/// older advert has expired by then, so a delayed one can never replace a newer advert or undo a
+/// withdrawal.
+pub const SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1: u64 = 60 * 60 * 1_000;
 /// One canonical framed instruction returned by a Soracloud mutation-draft endpoint.
 #[derive(
     Clone,
@@ -522,6 +528,7 @@ pub const SORA_APP_INFRA_AUDIT_EVENT_VERSION_V1: u16 = 1;
 // These are textual includes, rather than nested modules, so the structural
 // split does not change public type paths or any path-derived wire identity.
 include!("soracloud/schema.rs");
+include!("soracloud/admission_rules.rs");
 include!("soracloud/fhe.rs");
 include!("soracloud/deployment.rs");
 include!("soracloud/hosting.rs");
@@ -613,6 +620,7 @@ pub fn require_fhe_material_support(
 
 #[cfg(test)]
 mod tests {
+    mod admission_rules;
     mod hosting_validation;
     mod runtime_state_validation;
     mod schema_assertions;

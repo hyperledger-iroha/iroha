@@ -16,9 +16,9 @@ crypto dependencies after a development build.
 Nothing in this crate may be consulted by validation code. Validity, gas,
 effects and certified roots never depend on a measurement, a target or a local
 limit. Every recording method returns `()` or an opaque guard, so instrumented
-code has nothing to branch on; a finished record leaves only through the
-`RecordSink` given to `Session::begin`. Two source-checked guards fail on
-drift:
+code has nothing to branch on. A finished record leaves only through the
+`RecordSink` supplied when starting the session. Two source-checked guards
+fail on drift:
 
 - `tests/public_api.rs` compares every `pub fn` and `pub` field of
   `src/recorder.rs` with a reviewed list, so a new method that returns a
@@ -68,7 +68,7 @@ states a bound with `--max-undivided-phase-ppm`.
 
 ## Public-only recording interface
 
-After `Session::begin` the recorder accepts only `&'static str` labels from a
+After a session starts the recorder accepts only `&'static str` labels from a
 closed grammar, enumerated kinds and unsigned integers, and identity text
 outside its grammar is replaced before it is recorded. Witness bytes, keys,
 hidden programs and formatted error text are therefore not attached by
@@ -190,6 +190,14 @@ same `FlowKind::Sdk` record through the existing recorder and original harness.
 The recorder is a dev-dependency of this explicit integration target; shipping
 SDK code gains no recorder dependency. The client uses an existing public test
 key and makes no HTTP request or ledger admission.
+
+Each diagnostic scopes one `Session::begin_operation` to one SDK workload.
+The `sdk_flow` root and its `sdk_operation` phase share the opening and closing
+wall, process CPU and thread CPU samples. This avoids measuring a gap between
+two recorder calls when a thread is descheduled. Nested calls still have
+independent samples. Time between them contributes to the operation's
+exclusive time and the largest undivided phase report. Use `Session::begin`
+for flows with setup, teardown or sibling phases outside the operation.
 
 The main workload performs 128 actual transactions at public-call granularity.
 Its scoped allocation counter covers only the canonical frame vectors it owns,

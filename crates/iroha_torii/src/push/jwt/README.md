@@ -24,8 +24,8 @@ this does not claim erasure of the caller's PEM/JSON buffers or parser scratch.
 Run the focused tests and opt-in benchmark from the workspace root:
 
 ```sh
-cargo iroha-fast -- test --locked -p iroha_torii --lib push::
-cargo iroha-fast -- test --locked -p iroha_torii --lib push::jwt::tests::benchmark_provider_tokens -- --ignored --nocapture
+scripts/cargo_fast.sh -- test --locked -p iroha_torii --lib push::
+scripts/cargo_fast.sh -- test --locked -p iroha_torii --lib push::jwt::tests::benchmark_provider_tokens -- --ignored --nocapture
 ```
 
 Tests preserve the token header/payload assertions, compare RS256 tokens from

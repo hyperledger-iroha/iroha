@@ -11,7 +11,7 @@
 //! this height. Every such rule reads the committed pre-state and the block alone, so every
 //! honest node executes the same entrypoints. Only a malformed reference (a lane that is not
 //! active, a gap, an oversized range, a tip that differs from the lane's committed block, or
-//! more work than the block's input slots, [`MergeBudget`]) makes the global block invalid.
+//! more work than the block's input slots, `MergeBudget`) makes the global block invalid.
 //! A fresh lane block too large for any global block is merged without effect.
 
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
@@ -423,12 +423,13 @@ impl MergeBudget {
     /// A local packing hint for ordinary Global work sharing a block with
     /// certified lanes. Count only ready, directly routed inputs on this page.
     /// A hint neither authorizes execution nor advances the Global FIFO cursor.
-    pub(super) fn direct_share(
+    pub(super) fn direct_share<'a>(
         self,
-        inputs: &super::routing::RoutingInputs<'_, impl WorldReadOnly>,
+        inputs: &super::routing::RoutingInputs<'a, impl WorldReadOnly>,
         height: u64,
         pending: &[crate::queue::QueuedTransaction],
         now: Duration,
+        literals: &mut super::routing::QueueLiterals<'a>,
     ) -> Result<usize, crate::execution_attempt::ExecutionDeferred> {
         let lanes = inputs
             .lanes
@@ -448,7 +449,7 @@ impl MergeBudget {
             {
                 continue;
             }
-            if let Some(lane) = inputs.route(tx.as_accepted(), height)?
+            if let Some(lane) = inputs.route_with_literals(tx.as_accepted(), height, literals)?
                 && inputs.global_candidate(lane, created)
             {
                 direct += 1;
@@ -956,9 +957,14 @@ fn merge_window_closed(record: &SumeragiLaneRecord, height: u64) -> bool {
         && record.retirement_height().is_some_and(|end| height > end)
 }
 
+/// The next merge rotation includes draining lanes until their final carrier.
+pub(super) fn in_merge_rotation(record: &SumeragiLaneRecord, height: u64) -> bool {
+    height > record.active_from && !merge_window_closed(record, height)
+}
+
 /// The merges a leader proposes at global height `height` over the committed state `view`
 /// (§4.2): per active lane, the next contiguous blocks its local store has committed, up to
-/// `max_merge_blocks` and the block's input slots ([`MergeBudget`]), and the slots they
+/// `max_merge_blocks` and the block's input slots (`MergeBudget`), and the slots they
 /// reserve. Lanes take turns filling the slots (rotating by height) so none starves; the
 /// merges themselves are listed in ascending lane order. A fresh block too large for any
 /// global block takes no slot: it is merged without effect.
@@ -986,7 +992,7 @@ pub fn propose<V: StateReadOnly>(
     let active = lanes
         .lanes
         .iter()
-        .filter(|record| height > record.active_from && !merge_window_closed(record, height))
+        .filter(|record| in_merge_rotation(record, height))
         .collect::<Vec<_>>();
     if active.is_empty() {
         return Ok(MergeProposal::default());
@@ -1058,17 +1064,19 @@ pub fn propose<V: StateReadOnly>(
             }
             used = next;
             time_floor_ms = time_floor_ms.max(time_floor(fresh));
-            end = Some((lane_height, block));
+            // Only the certified tip enters the proposal. Release this decoded batch
+            // before the next frame's independent authentication and decode.
+            end = Some((lane_height, block.block_hash.0, block.result.0));
         }
-        if let Some((to, block)) = end {
+        if let Some((to, tip_hash, tip_result)) = end {
             remaining -= to - record.merged.height;
             merges.push(SumeragiLaneMerge {
                 lane: record.lane,
                 incarnation: record.incarnation,
                 from,
                 to,
-                tip_hash: block.block_hash.0,
-                tip_result: block.result.0,
+                tip_hash,
+                tip_result,
             });
         }
     }

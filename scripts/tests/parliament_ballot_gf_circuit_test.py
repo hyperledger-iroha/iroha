@@ -410,6 +410,7 @@ def test_report_authenticates_exact_six_sources_and_keeps_all_exclusions():
     correspondence = result["field_source_correspondence"]
     assert correspondence["current_sha256"] == independent[M.FIELD]
     assert correspondence["previous_sha256"] == "6bd8298d50a513d29979928f964dcfd3f7de3d12f1950203673d694ad8ca2b1a"
+    assert correspondence["compared_sha256"] == json.loads((ROOT / M.FIELD_DELTA).read_bytes())["current_sha256"]
     previous = json.loads((ROOT / M.ACCOUNTING).read_text())
     assert correspondence["historical_sha256"] == previous["source_sha256_before"][M.FIELD]
     assert correspondence["historical_accounting_requalified"] is False
@@ -436,6 +437,21 @@ def test_field_correspondence_allows_only_exact_reviewed_changes(change):
         source += "\n// unreviewed change\n"
     with pytest.raises(ValueError, match="(reviewed field lint attribute differs|field source differs beyond)"):
         M.field_source_correspondence(source, delta)
+
+
+@pytest.mark.parametrize("before, after, message", (
+    ("            #[inline]\n            fn add(", "            fn add(", "reviewed field inline hint differs"),
+    ("            #[inline]\n            fn add_assign(", "            #[inline(always)]\n            fn add_assign(",
+     "reviewed field inline hint differs"),
+    ("*limb ^= other;", "*limb |= other;", "field comparison source differs"),
+))
+def test_inline_hint_step_hides_no_other_field_change(before, after, message, monkeypatch):
+    source = (ROOT / M.FIELD).read_text()
+    assert before in source
+    changed = source.replace(before, after, 1)
+    monkeypatch.setitem(M.PINS, M.FIELD, hashlib.sha256(changed.encode()).hexdigest())
+    with pytest.raises(ValueError, match=message):
+        M.field_source_correspondence(changed, (ROOT / M.FIELD_DELTA).read_bytes())
 
 
 def test_field_comparison_refuses_changed_hunks_even_if_the_final_source_matches(monkeypatch):

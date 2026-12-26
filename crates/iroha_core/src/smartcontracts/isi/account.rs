@@ -116,7 +116,8 @@ pub mod isi {
         .map_err(|error| invalid_account_recovery(error.to_string()))?
         .ok_or_else(|| {
             invalid_account_recovery(format!(
-                "account alias `{alias:?}` does not resolve to a strictly active account"
+                "account alias `{alias:?}` does not resolve to a strictly active account",
+                alias = crate::stable_debug::Ascii(&alias),
             ))
         })
     }
@@ -144,7 +145,7 @@ pub mod isi {
         {
             return Err(invalid_account_recovery(format!(
                 "account recovery request for `{:#?}` no longer matches the active alias lineage",
-                request.alias
+                crate::stable_debug::Ascii(&request.alias)
             )));
         }
         Ok(())
@@ -384,7 +385,8 @@ pub mod isi {
                 .is_some_and(AccountRecoveryRequest::is_pending)
             {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery policy for `{alias:?}` cannot be replaced while a request is pending"
+                    "account recovery policy for `{alias:?}` cannot be replaced while a request is pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             state_transaction
@@ -419,7 +421,8 @@ pub mod isi {
                 .is_some_and(AccountRecoveryRequest::is_pending)
             {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery policy for `{alias:?}` cannot be cleared while a request is pending"
+                    "account recovery policy for `{alias:?}` cannot be cleared while a request is pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if state_transaction
@@ -429,7 +432,8 @@ pub mod isi {
                 .is_none()
             {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery policy for `{alias:?}` does not exist"
+                    "account recovery policy for `{alias:?}` does not exist",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             state_transaction
@@ -463,14 +467,16 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
+                        "account recovery policy for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             if authority != &current_account
                 && !current_account_is_recovery_guardian(&policy, authority)
             {
                 return Err(invalid_account_recovery(format!(
-                    "only the active account or a configured guardian may propose recovery for `{alias:?}`"
+                    "only the active account or a configured guardian may propose recovery for `{alias:?}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if state_transaction
@@ -480,7 +486,8 @@ pub mod isi {
                 .is_some_and(AccountRecoveryRequest::is_pending)
             {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery for `{alias:?}` already has a pending request"
+                    "account recovery for `{alias:?}` already has a pending request",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let expected_generation = state_transaction
@@ -495,24 +502,28 @@ pub mod isi {
                         .and_then(NonZeroU64::new)
                         .ok_or_else(|| {
                             invalid_account_recovery(format!(
-                                "account recovery request generation for `{alias:?}` is exhausted"
+                                "account recovery request generation for `{alias:?}` is exhausted",
+                                alias = crate::stable_debug::Ascii(&alias),
                             ))
                         })
                 })?;
             if request_generation != expected_generation {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request generation mismatch for `{alias:?}`: expected {expected_generation}, received {request_generation}"
+                    "account recovery request generation mismatch for `{alias:?}`: expected {expected_generation}, received {request_generation}",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let candidate = proposed_account_id(&new_controller);
             if candidate == current_account {
                 return Err(invalid_account_recovery(format!(
-                    "replacement controller for `{alias:?}` must change the canonical account id"
+                    "replacement controller for `{alias:?}` must change the canonical account id",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if state_transaction.world.accounts.get(&candidate).is_some() {
                 return Err(invalid_account_recovery(format!(
-                    "replacement controller for `{alias:?}` resolves to existing account `{candidate}`"
+                    "replacement controller for `{alias:?}` resolves to existing account `{candidate}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let execute_after_ms = state_transaction
@@ -561,12 +572,14 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
+                        "account recovery policy for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             if !current_account_is_recovery_guardian(&policy, authority) {
                 return Err(invalid_account_recovery(format!(
-                    "account `{authority}` is not a guardian for `{alias:?}`"
+                    "account `{authority}` is not a guardian for `{alias:?}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let request = state_transaction
@@ -576,13 +589,15 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery request for `{alias:?}` does not exist"
+                        "account recovery request for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             ensure_recovery_request_generation(&request, request_generation)?;
             if !request.is_pending() {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is not pending"
+                    "account recovery request for `{alias:?}` is not pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             ensure_recovery_request_targets_current_lineage(
@@ -595,7 +610,8 @@ pub mod isi {
                 .contains(&authority.subject_id())
             {
                 return Err(invalid_account_recovery(format!(
-                    "guardian `{authority}` already approved cancellation for `{alias:?}`"
+                    "guardian `{authority}` already approved cancellation for `{alias:?}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let request = state_transaction
@@ -637,7 +653,8 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
+                        "account recovery policy for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             let request = state_transaction
@@ -647,13 +664,15 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery request for `{alias:?}` does not exist"
+                        "account recovery request for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             ensure_recovery_request_generation(&request, request_generation)?;
             if !request.is_pending() {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is not pending"
+                    "account recovery request for `{alias:?}` is not pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             ensure_recovery_request_targets_current_lineage(
@@ -665,7 +684,8 @@ pub mod isi {
             let guardian_can_vote = current_account_is_recovery_guardian(&policy, authority);
             if !owner_can_cancel && !guardian_can_vote {
                 return Err(invalid_account_recovery(format!(
-                    "account `{authority}` is not allowed to cancel recovery for `{alias:?}`"
+                    "account `{authority}` is not allowed to cancel recovery for `{alias:?}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let request = state_transaction
@@ -722,7 +742,8 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
+                        "account recovery policy for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             let mut request = state_transaction
@@ -732,23 +753,27 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery request for `{alias:?}` does not exist"
+                        "account recovery request for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             ensure_recovery_request_generation(&request, request_generation)?;
             if !request.is_pending() {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is not pending"
+                    "account recovery request for `{alias:?}` is not pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if !policy.quorum_reached(&request.approvals) {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` has not reached guardian quorum"
+                    "account recovery request for `{alias:?}` has not reached guardian quorum",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if state_transaction.block_unix_timestamp_ms() < request.execute_after_ms {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is still timelocked"
+                    "account recovery request for `{alias:?}` is still timelocked",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             ensure_recovery_request_targets_current_lineage(
@@ -763,7 +788,8 @@ pub mod isi {
                 )
                 .map_err(|error| {
                     invalid_account_recovery(format!(
-                        "failed to invalidate outstanding multisig proposals for `{alias:?}`: {error}"
+                        "failed to invalidate outstanding multisig proposals for `{alias:?}`: {error}",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?.into_iter().map(|id| *id.as_bytes()).collect();
             // Write 4 for a controller State supplies (the stored request): a

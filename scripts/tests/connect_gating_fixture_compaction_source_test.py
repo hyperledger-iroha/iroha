@@ -12,6 +12,11 @@ import re
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .rust_delimiters import GuardError, matching_delimiter
+else:
+    from rust_delimiters import GuardError, matching_delimiter
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_PATH = ROOT / "crates/iroha_torii/tests/connect_gating.rs"
@@ -147,83 +152,8 @@ SESSION_SEED = re.compile(
 )
 
 
-class GuardError(AssertionError):
-    """The compacted source no longer matches its authenticated contract."""
-
-
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
-
-
-
-
-def _skip_quoted(source: str, start: int) -> int:
-    raw = re.match(r'(?:b?r)(#*)"', source[start:])
-    if raw:
-        terminator = '"' + raw.group(1)
-        end = source.find(terminator, start + raw.end())
-        if end < 0:
-            raise GuardError("unterminated Rust raw string")
-        return end + len(terminator)
-    quote_start = start + (1 if source.startswith('b"', start) else 0)
-    quote = source[quote_start]
-    cursor = quote_start + 1
-    while cursor < len(source):
-        if source[cursor] == "\\":
-            cursor += 2
-        elif source[cursor] == quote:
-            return cursor + 1
-        else:
-            cursor += 1
-    raise GuardError("unterminated Rust string or character literal")
-
-
-def _matching_delimiter(source: str, opening: int) -> int:
-    pairs = {"(": ")", "[": "]", "{": "}"}
-    stack: list[str] = []
-    cursor = opening
-    while cursor < len(source):
-        if source.startswith("//", cursor):
-            newline = source.find("\n", cursor + 2)
-            cursor = len(source) if newline < 0 else newline + 1
-            continue
-        if source.startswith("/*", cursor):
-            depth = 1
-            cursor += 2
-            while cursor < len(source) and depth:
-                if source.startswith("/*", cursor):
-                    depth += 1
-                    cursor += 2
-                elif source.startswith("*/", cursor):
-                    depth -= 1
-                    cursor += 2
-                else:
-                    cursor += 1
-            if depth:
-                raise GuardError("unterminated Rust block comment")
-            continue
-        if source[cursor] == '"' or source.startswith(('b"', 'r"', 'br"'), cursor):
-            cursor = _skip_quoted(source, cursor)
-            continue
-        if re.match(r'(?:b?r)#+"', source[cursor:]):
-            cursor = _skip_quoted(source, cursor)
-            continue
-        if source[cursor] == "'" and cursor + 2 < len(source):
-            close = cursor + 2 if source[cursor + 1] != "\\" else cursor + 3
-            if close < len(source) and source[close] == "'":
-                cursor = close + 1
-                continue
-        character = source[cursor]
-        if character in pairs:
-            stack.append(character)
-        elif character in pairs.values():
-            if not stack or pairs[stack[-1]] != character:
-                raise GuardError(f"unbalanced Rust delimiter at byte {cursor}")
-            stack.pop()
-            if not stack:
-                return cursor
-        cursor += 1
-    raise GuardError("unterminated Rust delimiter")
 
 
 def _function(source: str, name: str) -> str:
@@ -237,7 +167,7 @@ def _function(source: str, name: str) -> str:
     opening = source.find("{", match.end())
     if opening < 0:
         raise GuardError(f"missing function body: {name}")
-    closing = _matching_delimiter(source, opening)
+    closing = matching_delimiter(source, opening, literal_name="string or character literal")
     return source[match.start() : closing + 1]
 
 
@@ -266,7 +196,7 @@ def _macro_surface(source: str) -> tuple[str, ...]:
     pattern = re.compile(r"\b(?:assert|assert_eq|assert_ne|panic)!\s*\(")
     for match in pattern.finditer(source):
         opening = source.find("(", match.start(), match.end())
-        closing = _matching_delimiter(source, opening)
+        closing = matching_delimiter(source, opening, literal_name="string or character literal")
         calls.append(_normalise(source[match.start() : closing + 1]))
     return tuple(calls)
 
@@ -341,6 +271,18 @@ class ConnectGatingFixtureCompactionSourceTest(unittest.TestCase):
     def test_compacted_source_contract(self) -> None:
         _validate(self.source)
         _validate_owner(self.owner)
+
+    def test_function_stops_at_the_original_closing_brace(self) -> None:
+        body = r'''fn sample() {
+    let text: &'a str = r##" } "# /* ) */ "##;
+    let bytes = br" ] ";
+    check([b'}', b'\''], b"\" )", /* } /* ] */ ) */ 2); // }
+}'''
+        self.assertEqual(_function(body + "\n/* unfinished", "sample"), body)
+
+    def test_unterminated_string_reports_the_connect_diagnostic(self) -> None:
+        with self.assertRaisesRegex(GuardError, "unterminated Rust string or character literal"):
+            _macro_surface('assert_eq!(x, "missing)')
 
     def test_fixture_owner_relocation_is_rejected(self) -> None:
         with self.assertRaises(GuardError):

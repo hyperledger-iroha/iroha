@@ -3236,9 +3236,11 @@ mod tests {
         fn height_config(
             &self,
             height: u64,
-        ) -> Result<Option<iroha_sumeragi::types::HeightConfig>, ExecutionAttemptError<io::Error>>
-        {
-            Ok((height == 2).then(|| self.config.clone()))
+        ) -> Result<
+            Option<iroha_sumeragi::availability::SourceConfig>,
+            ExecutionAttemptError<io::Error>,
+        > {
+            Ok((height == 2).then(|| self.config.clone().into()))
         }
     }
 

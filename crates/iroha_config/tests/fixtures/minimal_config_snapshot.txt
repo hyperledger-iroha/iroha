@@ -205,7 +205,7 @@ Root {
             kem_id: 1,
             sig_id: 1,
             resume_hash: None,
-            pow: SoranetPow { difficulty: 6, max_future_skew_secs: 300, min_ticket_ttl_secs: 30, ticket_ttl_secs: 300, outbound_mint_capacity: 3, inbound_verify_capacity: 3, revocation_store_capacity: 8192, revocation_max_ttl_secs: 900, revocation_store_path: ./storage/soranet/ticket_revocations.norito, puzzle: { memory_kib: 65536, time_cost: 2, lanes: 1 } },
+            pow: SoranetPow { difficulty: 6, max_future_skew_secs: 300, min_ticket_ttl_secs: 30, ticket_ttl_secs: 300, outbound_mint_capacity: 3, inbound_verify_capacity: 3, revocation_store_capacity: 65536, revocation_max_ttl_secs: 900, revocation_store_path: ./storage/soranet/ticket_revocations.norito, puzzle: { memory_kib: 65536, time_cost: 2, lanes: 1 } },
         },
         soranet_privacy: SoranetPrivacy {
             bucket_secs: 60,
@@ -219,14 +219,8 @@ Root {
         },
         soranet_vpn: SoranetVpn {
             enabled: false,
-            cell_size_bytes: 1024,
             flow_label_bits: 24,
-            cover_to_data_per_mille: 250,
-            max_cover_burst: 3,
-            heartbeat_ms: 500,
-            jitter_ms: 10,
             padding_budget_ms: 15,
-            guard_refresh: 3600s,
             lease: 600s,
             dns_push_interval: 90s,
             exit_class: "standard",
@@ -239,7 +233,7 @@ Root {
                     scale: 3,
                 },
             ),
-            settlement_grace: 60s,
+            settlement_grace: 900s,
             route_pushes: [
                 "0.0.0.0/0",
                 "::/0",
@@ -458,6 +452,9 @@ Root {
             http: ToriiHttpTransport {
                 max_connections: 1024,
                 max_connections_per_ip: 64,
+                max_connections_per_trusted_proxy: 768,
+                max_streams: 512,
+                max_streams_per_client: 32,
                 header_read_timeout: 10s,
                 write_timeout: 30s,
                 max_headers: 100,
@@ -689,16 +686,11 @@ Root {
             bundle_archive_max_total_file_bytes: 2147483648,
             start_grace: 30s,
             stop_grace: 10s,
+            ended_lease_retention: 604800s,
         },
         submission: SoracloudRuntimeSubmission {
             fee_payer: Authority,
             signer: None,
-        },
-        egress: SoracloudRuntimeEgress {
-            default_allow: false,
-            allowed_hosts: [],
-            rate_per_minute: None,
-            max_bytes_per_minute: None,
         },
     },
     musubi_publication: MusubiPublication {
@@ -1115,7 +1107,6 @@ Root {
                 latency_decay: 0.25,
             },
         },
-        legacy_genesis: None,
     },
     snapshot: Snapshot {
         mode: ReadWrite,
@@ -1937,9 +1928,6 @@ Root {
             session_lifetime_blocks: 37600,
             max_fresh_ballots_per_session: 1,
         },
-        parliament_tle_partial_release_signer_provider_handle: None,
-        parliament_tle_partial_release_signer_provider_revision: None,
-        parliament_tle_partial_release_signer_provider_policy_digest: None,
         rules_committee_size: 50,
         agenda_council_size: 150,
         interest_panel_size: 12,

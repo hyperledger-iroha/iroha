@@ -13,13 +13,8 @@ from types import ModuleType
 import pytest
 
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "check_sorafs_production_readiness.py"
-SPEC = importlib.util.spec_from_file_location("check_sorafs_production_readiness", MODULE_PATH)
-MODULE = importlib.util.module_from_spec(SPEC)
-assert SPEC and SPEC.loader  # pragma: no cover - defensive
-sys.modules[SPEC.name] = MODULE
-SPEC.loader.exec_module(MODULE)
-
+# Other suites run this file as a fixture. The normal import keeps one checker module for all of them.
+import check_sorafs_production_readiness as MODULE  # noqa: E402
 import release_evidence_crypto as EVIDENCE_CRYPTO  # noqa: E402
 import sorafs_topology_qualification as TOPOLOGY  # noqa: E402
 import sorafs_l1_lane_inventory_test_support as INVENTORY_SUPPORT  # noqa: E402

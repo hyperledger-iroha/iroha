@@ -70,9 +70,7 @@ class SorafsGatewayClient(
      * @throws SorafsStorageException when the gateway rejects the request or the transport fails.
      */
     fun fetch(request: GatewayFetchRequest): CompletableFuture<ClientResponse> {
-        if (request.options.transportPolicy == TransportPolicy.SORANET_STRICT ||
-            request.options.writeModeHint == WriteModeHint.UPLOAD_PQ_ONLY
-        ) {
+        if (request.options.requiresEstablishedRoute) {
             return CompletableFuture<ClientResponse>().apply {
                 completeExceptionally(
                     SorafsStorageException("soranet-strict requires an established SoraNet route"),

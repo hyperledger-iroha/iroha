@@ -35,6 +35,9 @@ use iroha_data_model::{
 };
 use iroha_sumeragi::{message::Qc, types::Hash32};
 
+#[cfg(windows)]
+mod snapshot_copy;
+
 use super::super::{
     IsolatedSource, NodeError, PrepareInputs, Prepared, prepare_genesis, prepare_restored,
 };
@@ -374,7 +377,6 @@ pub fn copy_store_with_history(
     copy_tree(
         &source.store_root(),
         directory.path(),
-        true,
         &mut copied,
         progress,
     )?;
@@ -395,9 +397,32 @@ pub fn copy_store_with_history(
 fn copy_tree(
     from: &Path,
     to: &Path,
-    root: bool,
     copied: &mut u64,
     progress: &mut dyn FnMut(u64),
+) -> Result<(), ReplayCheckError> {
+    #[cfg(windows)]
+    let mut shared = snapshot_copy::SharedLeaves::default();
+    copy_entries(
+        from,
+        to,
+        from,
+        copied,
+        progress,
+        #[cfg(windows)]
+        &mut shared,
+    )?;
+    #[cfg(windows)]
+    shared.copy(copied, progress)?;
+    Ok(())
+}
+
+fn copy_entries(
+    from: &Path,
+    to: &Path,
+    root: &Path,
+    copied: &mut u64,
+    progress: &mut dyn FnMut(u64),
+    #[cfg(windows)] shared: &mut snapshot_copy::SharedLeaves,
 ) -> Result<(), ReplayCheckError> {
     #[cfg(windows)]
     let input = iroha_fs::OwnerDirectory::open(from).map_err(copy_failure(from))?;
@@ -407,7 +432,7 @@ fn copy_tree(
         let entry = entry.map_err(copy_failure(from))?;
         let source = entry.path();
         // The copy takes its own lock when it opens.
-        if root && entry.file_name() == crate::kura::STORE_ROOT_LOCK_FILE_NAME {
+        if from == root && entry.file_name() == crate::kura::STORE_ROOT_LOCK_FILE_NAME {
             continue;
         }
         let target = to.join(entry.file_name());
@@ -418,7 +443,7 @@ fn copy_tree(
                 let child = output
                     .create_private_child(entry.file_name())
                     .map_err(copy_failure(&target))?;
-                copy_tree(&source, child.path(), false, copied, progress)?;
+                copy_entries(&source, child.path(), root, copied, progress, shared)?;
                 child.revalidate().map_err(copy_failure(&target))?;
                 continue;
             }
@@ -429,10 +454,17 @@ fn copy_tree(
                     .map_err(copy_failure(&source))?
                     .permissions();
                 std::fs::create_dir(&target).map_err(copy_failure(&target))?;
-                copy_tree(&source, &target, false, copied, progress)?;
+                copy_entries(&source, &target, root, copied, progress)?;
                 std::fs::set_permissions(&target, permissions).map_err(copy_failure(&target))?;
             }
         } else if kind.is_file() {
+            #[cfg(windows)]
+            if shared
+                .defer(root, &source, &input, &output)
+                .map_err(copy_failure(&source))?
+            {
+                continue;
+            }
             #[cfg(windows)]
             let length = copy_private_file(&input, &output, &entry.file_name())
                 .map_err(copy_failure(&source))?;
@@ -465,16 +497,32 @@ fn copy_private_file(
         .open_regular_optional(name)?
         .ok_or(io::ErrorKind::NotFound)?;
     let before = iroha_fs::FileSnapshot::of(&source, false)?;
-    let mut slot = None;
-    output.create_private_file_into(name, &mut slot)?;
-    let mut target = slot.ok_or_else(|| io::Error::other("missing replay copy original"))?;
-    let copied = io::copy(&mut source, &mut target)?;
-    target.sync_all()?;
-    output.require_same_lock(name, &target)?;
+    let copied = copy_extent(&mut source, before.local_parts().2, output, name)?;
     input.require_same_regular_file(name, &source)?;
     if iroha_fs::FileSnapshot::of(&source, false)? != before || copied != source.metadata()?.len() {
         return Err(io::Error::other("replay source changed during copy"));
     }
+    Ok(copied)
+}
+
+#[cfg(windows)]
+fn copy_extent(
+    source: impl io::Read,
+    length: u64,
+    output: &iroha_fs::OwnerDirectory,
+    name: &std::ffi::OsStr,
+) -> io::Result<u64> {
+    let mut slot = None;
+    output.create_private_file_into(name, &mut slot)?;
+    let mut target = slot.ok_or_else(|| io::Error::other("missing replay copy original"))?;
+    // Windows enforces an exclusive lane custody lock even on a read at EOF.
+    // Copy the observed extent. The caller rechecks the retained original.
+    let copied = io::copy(&mut source.take(length), &mut target)?;
+    if copied != length {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    target.sync_all()?;
+    output.require_same_lock(name, &target)?;
     Ok(copied)
 }
 

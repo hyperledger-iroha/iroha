@@ -1,5 +1,9 @@
 //! Canonical private-note witness and deterministic execution relation.
-use super::{codec::encode_private_program_v1, wallet::validate_ivm_private_encrypted_output_v1};
+use super::{
+    codec::encode_private_program_v1,
+    hybrid_wallet::validate_ivm_private_hybrid_encrypted_output_v1,
+    wallet::validate_ivm_private_encrypted_output_v1,
+};
 use iroha_data_model::privacy::{
     IrohaIvmPrivateNoteStarkStatementV1, PrivacyCommitmentV1, PrivacyNamespaceScopeV1,
     PrivacyNullifierV1, PrivacyPoolProgramNamespaceV1, PrivacyProgramIdV1, PrivacyRootV1,
@@ -1285,14 +1289,21 @@ pub fn validate_statement_with_profile_v1(
         .iter()
         .zip(&statement.output_commitments)
     {
-        if validate_ivm_private_encrypted_output_v1(
-            statement.pool_id,
-            statement.program_id,
-            *commitment,
-            encrypted,
-        )
-        .is_err()
-        {
+        // Settlement outputs carry the hybrid `IPH1` codec; ordinary notes keep `IPNE`.
+        let shape = match profile {
+            PrivateNoteRelationProfileV1::ExactThreeOutputBalanced { .. } => {
+                validate_ivm_private_hybrid_encrypted_output_v1(*commitment, encrypted)
+            }
+            PrivateNoteRelationProfileV1::IvmPrivateNote => {
+                validate_ivm_private_encrypted_output_v1(
+                    statement.pool_id,
+                    statement.program_id,
+                    *commitment,
+                    encrypted,
+                )
+            }
+        };
+        if shape.is_err() {
             return Err(IvmPrivateNoteRelationErrorV1::InvalidStatement);
         }
     }

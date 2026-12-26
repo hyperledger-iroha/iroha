@@ -453,6 +453,17 @@ REQUIRED_PROTOCOL_C_SYMBOLS=(
   connect_norito_parliament_wallet_finish_v1
   connect_norito_parliament_wallet_cancel_v1
   connect_norito_parliament_wallet_close_v1
+  connect_norito_kaigi_proof_revision_v1
+  connect_norito_kaigi_blinding_generate_v1
+  connect_norito_kaigi_verifying_key_hashes_v1
+  connect_norito_kaigi_derive_v1
+  connect_norito_kaigi_prove_v1
+  connect_norito_kaigi_verify_v1
+  connect_norito_kaigi_media_key_id_v1
+  connect_norito_kaigi_voucher_key_v1
+  connect_norito_kaigi_voucher_digest_v1
+  connect_norito_kaigi_voucher_sign_v1
+  connect_norito_kaigi_voucher_verify_v1
   connect_norito_domain_id_validate_v1
   connect_norito_name_validate_v1
   connect_norito_free
@@ -613,6 +624,19 @@ REQUIRED_PARLIAMENT_JNI_SYMBOLS=(
   Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_cancel
   Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_close
 )
+REQUIRED_KAIGI_JNI_SYMBOLS=(
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_revision
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_generateBlinding
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_verifyingKeyHashes
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_derive
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_prove
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_verify
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_mediaKeyId
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_voucherPublicKey
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_voucherDigest
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_signVoucher
+  Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_verifyVoucher
+)
 REQUIRED_LAYOUT_JNI_SYMBOLS=(
   Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeBridgeAbiVersion
   Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeTranscodeInstruction
@@ -688,7 +712,7 @@ check_android_binary_symbols() {
       -v required_c="${REQUIRED_PROTOCOL_C_SYMBOLS[*]}" -v retired_c="${RETIRED_PROTOCOL_C_SYMBOLS[*]}" \
       -v retired_prefix="$RETIRED_KAGEMUSHA_C_PREFIX" -v retired_jni="${RETIRED_AUTH_JNI_SYMBOLS[*]}" \
       -v wallet_jni="${REQUIRED_WALLET_JNI_SYMBOLS[*]} ${REQUIRED_LOAD_ORIGINAL_JNI_SYMBOLS[*]}" \
-      -v other_jni="${REQUIRED_PRIVACY_JNI_SYMBOLS[*]} ${REQUIRED_LAYOUT_JNI_SYMBOLS[*]} ${REQUIRED_PARLIAMENT_JNI_SYMBOLS[*]}" '
+      -v other_jni="${REQUIRED_PRIVACY_JNI_SYMBOLS[*]} ${REQUIRED_LAYOUT_JNI_SYMBOLS[*]} ${REQUIRED_PARLIAMENT_JNI_SYMBOLS[*]} ${REQUIRED_KAIGI_JNI_SYMBOLS[*]}" '
     function report(message) { print label " " message > "/dev/stderr"; failed = 1 }
     BEGIN {
       count_c = split(required_c, ordered_c)

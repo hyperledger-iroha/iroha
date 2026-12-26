@@ -252,18 +252,19 @@ default cadence. FASTPQ and execution-output capacity are immutable after genesi
 
 ## Seven-validator consensus thresholds
 
-Targets are evaluated during the steady-state window. View-change and
-backpressure rates are per-peer maxima.
+The test fails when the steady-state window exceeds one of these limits. The
+view-change rate is a per-peer maximum. Nothing compares the measured rate with
+the 10,000 transactions per second in the test names: the rate is a measurement,
+not a gate.
 
-| Mode | Commit p95 (ms) | Commit p99 (ms) | View-change rate (per sec) | Backpressure rate (per sec) | Queue saturation fraction |
-| ---- | -------------- | -------------- | -------------------------- | --------------------------- | ------------------------- |
-| Permissioned | <= 1500 | <= 2000 | <= 0.10 | <= 2.0 | <= 0.20 |
-| NPoS | <= 2000 | <= 3000 | <= 0.20 | <= 3.0 | <= 0.30 |
+| Mode | Commit p95 (ms) | Commit p99 (ms) | View-change rate (per sec) | Queue saturation fraction |
+| ---- | -------------- | -------------- | -------------------------- | ------------------------- |
+| Permissioned | <= 1500 | <= 2000 | <= 0.10 | <= 0.20 |
+| NPoS | <= 2000 | <= 3000 | <= 0.20 | <= 0.30 |
 
 Override via environment variables:
 `IROHA_THROUGHPUT_SLO_P95_MS`, `IROHA_THROUGHPUT_SLO_P99_MS`,
-`IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE`, `IROHA_THROUGHPUT_SLO_BACKPRESSURE_RATE`,
-`IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC`.
+`IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE`, `IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC`.
 
 ## Measurement Windows
 
@@ -336,15 +337,20 @@ Recommended wrapper:
 scripts/run_localnet_throughput.sh --release --artifact-dir ./artifacts/localnet-throughput
 ```
 
-For repeated local runs, add `--target-dir <dir>` to pin `CARGO_TARGET_DIR`.
-When an `iroha3d` binary already exists under that target root, the wrapper now
-reuses it and auto-sets `IROHA_TEST_SKIP_BUILD=1`; pass `--no-skip-build` to
-force the legacy nested-build path.
+The wrapper builds `iroha3d` in the selected profile with Cargo, which rebuilds it
+when a source changed, and passes that path to the test. A
+`TEST_NETWORK_BIN_IROHAD` set by the caller is measured as it is; the wrapper
+reports that its profile and sources were not checked. It sets
+`IROHA_TEST_REQUIRE_NETWORK=1`, so refused sockets fail the run, prints the
+measured rates and fails when the test printed none. Add `--target-dir <dir>` to
+pin `CARGO_TARGET_DIR` for repeated runs.
 
-Manual command:
+Manual command, after building the release `iroha3d`:
 
 ```bash
-IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
+IROHA_TEST_REQUIRE_NETWORK=1 \
+  TEST_NETWORK_BIN_IROHAD="$PWD/target/release/iroha3d" \
+  IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
   cargo test -p integration_tests --release \
   --test consensus_and_da \
   sumeragi_localnet_smoke::permissioned_localnet_throughput_10k_tps \
@@ -354,7 +360,9 @@ IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
 NPoS run:
 
 ```bash
-IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
+IROHA_TEST_REQUIRE_NETWORK=1 \
+  TEST_NETWORK_BIN_IROHAD="$PWD/target/release/iroha3d" \
+  IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
   cargo test -p integration_tests --release \
   --test consensus_and_da \
   sumeragi_localnet_smoke::npos_localnet_throughput_10k_tps \
@@ -401,7 +409,6 @@ Results
 - Committed TPS:
 - Commit p95/p99 (ms):
 - View-change rate (avg/max):
-- Backpressure rate (avg/max):
 - Queue saturation fraction:
 - Notes:
 ```
@@ -444,6 +451,10 @@ The caller looks up committed heights in order, including the separate
 carrier lookup for a reveal. Held refusals have no prepared owner.
 Serial preparation leaves misses lazy, and active codec budgets keep
 the work on the caller's thread.
+
+Signed duplicate detection borrows the covered envelope hashes in a
+preallocated membership index. The caller checks inputs in block order
+and drops the index before building the entrypoint root.
 
 ## Network admission after block-start effects
 
@@ -527,6 +538,12 @@ radix tree. The planner absorbs that path once and passes its sponge state
 to the workers for each distinct next pair. Even when a group spans workers,
 each distinct prefix of complete pairs costs one permutation for its last
 pair. The call hash, delimiter and final padding stay in each row's suffix.
+
+For runs of at least 128 rows the planner can keep the rows in prefix
+order and index calls in the same scratch budget. A two-byte prefix
+chooses a starting slot. Each lookup checks the full call and the packed
+preimage. Duplicate calls, more than 48 probes or unavailable index
+storage select a full call sort and binary search for that run.
 
 A preimage of `w` words costs `floor(w / 2) + 1` rate-two Poseidon
 permutations in isolation. The last five words cover the call hash and byte
@@ -695,6 +712,11 @@ the same scoped asset share one checked total. Distinct balances are checked
 in asset order to preserve the first refusal. Queue quotes and gas rejection
 tails still materialize the required reservation maps.
 
+Direct authority admission borrows the charge and the currently spendable
+balance from the active World overlay. Combining charges, deducting a
+reserve and exporting a quote still produce owned quantities. Settlement
+checks the actual debit against the signed asset and amount limit again.
+
 For the four nonnegative Nexus fee terms, settlement can align the rates
 to their greatest decimal scale and evaluate the dot product with counts
 `[1, bytes, instructions, gas]` in checked `u128` arithmetic. Every partial
@@ -728,6 +750,14 @@ the field modulus to subtract. A tie with the high limb of `q` or `2q`
 uses both full comparisons. A packed 64-bit word enters Montgomery form
 by multiplying by `B⁵ mod q` and cancelling one low limb for `B = 2⁶⁴`.
 The result represents the word times `B⁴ mod q`.
+
+Outside metered codec scopes, the BLS and Ed25519 batch passes use the
+authority's curve only to skip impossible members. Each candidate must
+still pass the full pre-signature checks before key use. For at least
+128 inputs, the pipeline pool can run the Ed25519 checks in windows of
+1,024. The caller collects eligible inputs in their original order across
+windows and handles any slot whose worker had an active codec scope.
+Metered calls and scratch allocation misses keep the serial checks.
 
 For a multi-group block, workers can order missing Ed25519 equations by
 public key to reuse fixed-base tables for interleaved signers. Each job borrows
@@ -793,7 +823,10 @@ The compact empty tape has two fixed framing sizes, one per route shape.
 An unmetered root can reuse these codec measurements. During publication,
 checking each pending baseline also determines whether its key adds a row.
 The census counts explicit journal rows during verification, distinguishing
-an explicitly empty entry from one with no stored row.
+an explicitly empty entry from one with no stored row. At an unmetered
+root it compares the next covered row directly when the full key matches
+the inventory. It checks the complete live commitment and inventory entry.
+A gap or reordered key uses the keyed lookup without advancing the cursor.
 
 For at least 256 entries at an unmetered root, the census can seal
 independent immutable tapes on the existing execution pool. The first
@@ -804,11 +837,23 @@ the original first failure. Serial and parallel passes use the same
 inventory order and allocation credit.
 
 The recorder moves checked transcript bundles in key order into a private
-owner. Synthetic State writes can edit only the ordinary witness. An
+owner. The finalizer can bind its immutable recorder copy to the exact
+inventory that sealed it. First drain still checks recorder generation,
+ordered keys, shapes, identities and occurrence counts under the lock.
+It can reuse that public hash only at the same unmetered archive limit.
+Mutable access, appends, replacements and overlay merges discard the
+binding. A separately supplied map always runs the full seal check.
+Synthetic State writes can edit only the ordinary witness. An
 unmetered finish with the identical inventory can consume that check once.
 A different inventory or active meter repeats bundle verification. A dense
 sealed projection still compares all current data space bindings and the
 transaction-set hash on every access. The independent proof checks remain.
+
+After Network execution the Pipeline phase checks both the baseline
+and C10 trigger registries. With zero reserved candidates, no live
+Pipeline candidates and an unmetered codec root it can omit event
+construction. It still checks each signed input's source, output position
+and route. A newly registered candidate requires the full event pass.
 
 Before checking the original proposal commitments, the parent service can
 prepare external entrypoint hashes on the execution pool. This requires
@@ -888,10 +933,18 @@ registry wire ID, and compares its length, balance scope variant and signed
 mantissa width for nonnegative values that fit a u64. A limit miss uses the
 ordinary writer to preserve its first refusal.
 
-For an unmerged proposal, the encoder can write canonical fields and
+For an unmerged proposal, the initial unmetered write can use the exact
+wire length just measured during selection. The proposer rechecks the
+archive and block limits before allocation. A retry without completed
+bytes measures the source again. The encoder can write canonical fields and
 patch lengths and checksum in the reserved destination. A size mismatch,
 merged suffix or active codec budget uses the ordinary writer. This
 preserves the original custody and availability checks.
+
+The borrowed proposal prefix uses the same routing encoder as the full
+execution context. When every route field matches, it encodes one row
+and substitutes each entrypoint's original hash. A different route,
+active codec budget or scratch miss keeps ordinary row serialization.
 
 The output owner holds a single State transaction and its witness overlay.
 Refusal or unwind before application drops both. Proof preverification in
@@ -975,6 +1028,11 @@ No preimage, authorization or reservation can cross a sibling boundary in
 this scratch space. The State child also keeps one successful FASTPQ source
 inline. A distinct source or an error promotes the observations to the
 ordered accumulator. The block checks each surviving source at apply.
+
+After World apply moves external events to the block, a sibling can reuse
+the empty external buffer and any drained internal event buffer. Only
+buffers with capacity at most eight return to the block. Discard and
+unwind drop the child's buffers along with its unpublished events.
 
 Each worker can retain the canonical physical retail activation key for
 recent asset definitions. Each policy read still checks the live contract
@@ -1524,11 +1582,16 @@ graph. A caller already under a codec budget retains the original walks.
 State measures the certificate-free frame while sealing the actual execution
 outputs. Attachment validates the proposal, output leaves and cached Merkle
 nodes. With an exact proposal match and simple network successes, Norito can
-encode the bare result once for the length, checksum and hash passes. Scratch
-uses up to 1 KiB per output within the remaining wire limit and a separate
-32 MiB process-wide budget. Partial encodings are discarded. A scratch miss
-keeps the typed traversal, and metered calls always use it. The complete
-wire limits and hash cover the same bytes on both paths.
+encode the bare result once for the length, checksum and hash passes.
+When at least 256 outputs and the same number of transcript keys are
+present, Merkle workers can retain the exact output bytes they hash
+and encode one transcript entry each. The result writer consumes outputs
+in execution order and transcripts in sorted key order. It requires every
+slot to be complete and bound to the original immutable collections.
+Scratch including slot metadata uses up to 1 KiB per output within the
+remaining wire limit and a separate 32 MiB process-wide budget. A partial
+set releases its storage before serial encoding. Metered calls keep the
+typed traversal. The complete wire limits and hash cover the same bytes.
 
 The original validated block carries that length and hash until its
 first mutable borrow. Cloning the block discards the measurement. The recorder
@@ -1706,12 +1769,12 @@ and `disjoint_pairs_20000_committed_tps` or `shared_recipient_20000_committed_tp
 in place of `four_validator_transfer_throughput_smoke`.
 
 ```bash
-cargo iroha-fast -- build -p irohad --bin iroha3d --bin iroha_test_runtime_provider_broker \
+scripts/cargo_fast.sh -- build -p irohad --bin iroha3d --bin iroha_test_runtime_provider_broker \
   --features test-network-disposable-broker
 TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" \
   TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER="$PWD/target/debug/iroha_test_runtime_provider_broker" \
   IROHA_TEST_SKIP_BUILD=1 \
-  cargo iroha-fast -- test -p integration_tests --test core_api \
+  scripts/cargo_fast.sh -- test -p integration_tests --test core_api \
   native_payment_network::transfer_throughput::four_validator_transfer_throughput_smoke \
   -- --exact --ignored --nocapture
 ```
@@ -1830,6 +1893,12 @@ for execution and blocks whose full estimated path fits the signed cadence.
 These counts include blocks whose background work did not settle before the
 sampling deadline. The report gives their number separately as `unsettled`.
 Smaller blocks can fit the cadence without carrying 20,000 transfers per second.
+
+For `--one-second` runs at the full 20,000-input limit, `budgets[].full_block`
+also reports the number of settled blocks, their maximum execution and
+path times, and how many fit the default 500 ms fresh proposal hint. The
+`within_hint_and_cadence` count requires the same settled block to fit
+both the execution hint and the 1,000 ms path budget.
 
 The benchmark does not measure ingress, gossip, queue selection, vote exchange, peer
 validation of a received block, or the network's finality. It bounds what one validator's

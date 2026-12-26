@@ -6,35 +6,29 @@ pub(crate) fn derive(
     ident: &syn::Ident,
     generics: &Generics,
     data: &DataEnum,
-    attributes: &[Attribute],
     attrs: &ContainerAttr,
-) -> TokenStream2 {
+) -> syn::Result<TokenStream2> {
     if !generics.params.is_empty() || generics.where_clause.is_some() {
-        return syn::Error::new_spanned(
+        return Err(syn::Error::new_spanned(
             generics,
             "decode_fields requires a closed enum without generic parameters",
-        )
-        .to_compile_error();
+        ));
     }
-    let discriminants = match enum_variant_indices(data) {
-        Ok(indices) => indices,
-        Err(error) => return error.to_compile_error(),
-    };
+    let discriminants = enum_variant_indices(data)?;
     let mut destination_bounds = Vec::new();
     let mut arms = Vec::new();
     for (variant, disc) in data.variants.iter().zip(discriminants) {
         let name = &variant.ident;
-        let parsed = struct_fields(&variant.fields);
+        let parsed = struct_fields(&variant.fields)?;
         let mut reads = Vec::new();
         let mut bindings = Vec::new();
         let mut restores = Vec::new();
         for (index, field) in parsed.iter().enumerate() {
             if field.attrs.skip || field.attrs.flatten {
-                return syn::Error::new_spanned(
+                return Err(syn::Error::new_spanned(
                     field.field,
                     "decode_fields requires every enum field; skip and flatten are unsupported",
-                )
-                .to_compile_error();
+                ));
             }
             let ty = &field.field.ty;
             let binding = format_ident!("__field_{index}");
@@ -89,13 +83,8 @@ pub(crate) fn derive(
         });
     }
     let validated = decode_validation::value(attrs.validate.as_ref(), quote!(__value));
-    let slice = slice_decode::derive(
-        ident,
-        generics,
-        attributes,
-        slice_decode::DecodeBody::Prefix,
-    );
-    quote! {
+    let slice = slice_decode::derive(ident, generics, attrs, slice_decode::DecodeBody::Prefix);
+    Ok(quote! {
         impl<__Destination> norito::core::DecodeValueFields<__Destination> for #ident
         where
             __Destination:norito::core::EnumFieldDestination + norito::core::DecodeValueDestination<#ident>,
@@ -136,5 +125,5 @@ pub(crate) fn derive(
             }
         }
         #slice
-    }
+    })
 }

@@ -10,25 +10,56 @@ import {
 
 const LONG_DIGIT_RUN = /\d{16}/u;
 const U64_MAX = 18_446_744_073_709_551_615n;
-const STRING_OR_LONG_INTEGER = /"(?:[^"\\]|\\.)*"|\d{16,}/gu;
 
-function protocolError(message, cause) {
+export function protocolError(message, cause) {
   return new ToriiError(message, { code: "invalid_response", cause });
 }
 
-function isPlainRecord(value) {
+export function isPlainRecord(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
 
-/** Whether `text` has an integer token of 16 or more digits outside strings. */
+export function rejectUnknownFields(record, allowed, context) {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) throw protocolError(`${context} contains unknown field \`${key}\``);
+  }
+}
+
+export function requireText(value, context) {
+  if (typeof value !== "string" || value.length === 0) {
+    throw protocolError(`${context} must be a non-empty string`);
+  }
+  return value;
+}
+
+/**
+ * Whether `text` has an integer token of 16 or more digits outside strings.
+ *
+ * Strings are skipped by index. A pattern that matches a whole string keeps backtracking state
+ * per character, and one string of 8,388,574 characters made it throw RangeError.
+ */
 export function hasUnquotedLongInteger(text) {
   if (!LONG_DIGIT_RUN.test(text)) return false;
-  for (const match of text.matchAll(STRING_OR_LONG_INTEGER)) {
-    if (match[0].charCodeAt(0) !== 0x22) return true;
+  for (let start = 0; ;) {
+    const open = text.indexOf('"', start);
+    if (LONG_DIGIT_RUN.test(text.slice(start, open < 0 ? text.length : open))) return true;
+    if (open < 0) return false;
+    const close = closingQuote(text, open);
+    if (close < 0) return false;
+    start = close + 1;
   }
-  return false;
+}
+
+/** Index of the quote that ends the JSON string opened at `open`, or -1. */
+function closingQuote(text, open) {
+  for (let quote = text.indexOf('"', open + 1); quote >= 0; quote = text.indexOf('"', quote + 1)) {
+    let before = quote - 1;
+    while (text[before] === "\\") before -= 1;
+    if ((quote - before) % 2 === 1) return quote;
+  }
+  return -1;
 }
 
 /** Copy a lossless-parser result into plain objects and arrays. */
@@ -90,11 +121,7 @@ export function decodePage(value, context = "collection page") {
   if (!isPlainRecord(value)) {
     throw protocolError(`${context} must be a JSON object`);
   }
-  for (const field of Object.keys(value)) {
-    if (!["items", "next_cursor", "total"].includes(field)) {
-      throw protocolError(`${context} contains unknown field \`${field}\``);
-    }
-  }
+  rejectUnknownFields(value, ["items", "next_cursor", "total"], context);
   if (!Array.isArray(value.items)) {
     throw protocolError(`${context} must contain an \`items\` array`);
   }

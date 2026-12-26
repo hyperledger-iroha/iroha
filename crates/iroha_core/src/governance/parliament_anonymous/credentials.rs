@@ -35,8 +35,8 @@ use iroha_data_model::{
     },
 };
 use iroha_parliament_ballot::board::{
-    BallotBoardV1, BoardSealFactsV1, RegisteredCredentialV1, RegistrationLedgerErrorV1,
-    RegistrationLedgerV1, SealedRosterV1,
+    BallotBoardV1, BoardErrorV1, BoardSealFactsV1, RegisteredCredentialV1,
+    RegistrationLedgerErrorV1, RegistrationLedgerV1, SealedRosterV1,
 };
 
 use super::{
@@ -90,6 +90,18 @@ pub struct AnonymousPlannedItemV1 {
 
 const fn restore(field: &'static str) -> Error {
     Error::Restore { field }
+}
+
+/// Why a stored board does not restore. Every refusal the node cannot decide, including an
+/// original codec refusal nested in the record or its context, is kept for a retry. Only a
+/// decided error reports the table as corrupt.
+pub(super) fn restored_board_refusal(error: BoardErrorV1) -> Error {
+    let error = Error::Board(Box::new(error));
+    if error.is_local() {
+        error
+    } else {
+        restore("boards")
+    }
 }
 
 /// The registration ledger of `context`, rebuilt from the records World keeps for its
@@ -525,13 +537,7 @@ impl AnonymousParliamentAttemptStateV1 {
             let (scope, board) = stored
                 .remove(&sealed.body_instance_id)
                 .ok_or_else(|| restore("boards"))?;
-            let restored = BallotBoardV1::restore(board.clone()).map_err(|error| {
-                if error.is_local() {
-                    Error::Board(Box::new(error))
-                } else {
-                    restore("boards")
-                }
-            })?;
+            let restored = BallotBoardV1::restore(board.clone()).map_err(restored_board_refusal)?;
             if restored.scope() != scope
                 || board.purpose != expected.purpose
                 || board.context != expected.context

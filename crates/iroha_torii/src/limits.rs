@@ -1354,6 +1354,7 @@ pub enum RejectReason {
     RateLimited { retry_after: Duration },
     Banned { retry_after: Duration },
     SchemeCap,
+    StreamCap,
 }
 impl RejectReason {
     pub fn metric_label(self) -> &'static str {
@@ -1363,6 +1364,7 @@ impl RejectReason {
             Self::RateLimited { .. } => "rate",
             Self::Banned { .. } => "ban",
             Self::SchemeCap => "scheme_cap",
+            Self::StreamCap => "stream_cap",
         }
     }
     /// Retry delay rounded up to HTTP's whole-second precision.
@@ -1372,7 +1374,9 @@ impl RejectReason {
     pub fn retry_after_seconds(self) -> u64 {
         let delay = match self {
             Self::RateLimited { retry_after } | Self::Banned { retry_after } => retry_after,
-            Self::GlobalCap | Self::IpCap | Self::SchemeCap => Duration::from_secs(1),
+            Self::GlobalCap | Self::IpCap | Self::SchemeCap | Self::StreamCap => {
+                Duration::from_secs(1)
+            }
         };
         delay
             .as_secs()
@@ -1397,6 +1401,9 @@ impl PreAuthGate {
             .filter(|limit| limit.max_connections > 0)
             .map(|limit| (limit.name.to_ascii_lowercase(), limit.max_connections))
             .collect();
+        // A zero cooldown never inserts a ban. Avoid the shared expiry lock
+        // on every request with the default configuration.
+        let ban_duration = ban_duration.filter(|duration| !duration.is_zero());
         let disabled = max_total.is_none()
             && max_per_ip.is_none()
             && rate_per_ip.is_none()
@@ -1446,16 +1453,16 @@ impl PreAuthGate {
             if inner.is_allowlisted(addr) {
                 return Ok(PreAuthPermit::bypass(inner.clone(), Some(addr)));
             }
-            if let Some(retry_after) = inner.bans.remaining_at(addr, Instant::now()) {
+            if inner.ban_duration.is_some()
+                && let Some(retry_after) = inner.bans.remaining_at(addr, Instant::now())
+            {
                 return Err(RejectReason::Banned { retry_after });
             }
         }
-        let counted_ip_addr = if let Some(addr) = ip {
+        let counted_ip_addr = if let (Some(addr), Some(limit)) = (ip, inner.max_per_ip) {
             match inner.active_per_ip.entry(addr) {
                 Entry::Occupied(mut occ) => {
-                    if let Some(limit) = inner.max_per_ip
-                        && *occ.get() >= limit
-                    {
+                    if *occ.get() >= limit {
                         return Err(RejectReason::IpCap);
                     }
                     *occ.get_mut() += 1;
@@ -2799,6 +2806,7 @@ mod tests {
             allow_nets: Vec::new(),
             scheme_limits: Vec::new(),
         });
+        assert_eq!(gate.inner.ban_duration, None);
         let ip = "198.51.100.1".parse().unwrap();
         drop(
             gate.acquire(Some(ip), Some("http"))
@@ -2835,6 +2843,7 @@ mod tests {
             .acquire(Some(ip), Some("norito_rpc"))
             .await
             .expect("first scheme connection allowed");
+        assert!(gate.inner.active_per_ip.is_empty());
         let err = gate
             .acquire(Some(ip), Some("norito_rpc"))
             .await

@@ -90,6 +90,23 @@ def test_native_hash_degrees_match_lean(monkeypatch):
     importlib.import_module("fastpq_degree_replay").main()
 
 
+def test_q77_challenges_and_verifier_calls(monkeypatch):
+    """Check the reference transcript's 5,630 calls independently of the 5,993 ceiling."""
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
+    replay = importlib.import_module("fastpq_challenge_replay")
+    replay.main()
+    frozen = next(row for row in replay.cases() if row[0] == "frozen-10")
+    tag, *indices = frozen[3].split()
+    assert tag == "Queries" and len(indices) == 77
+    # Each prefix in a tree names a distinct hash input, including the root.
+    hashes = []
+    for height in (23, 23, 19, 15, 12, 9, 7):
+        leaves = {int(i) % (1 << height) for i in indices}
+        hashes.append(sum(len({i >> depth for i in leaves}) for depth in range(height + 1)))
+    assert hashes == [1387, 1387, 1078, 774, 518, 301, 163]
+    assert sum(hashes) + 2 + 9 + 1 + 10 == 5630
+
+
 def test_native_transforms_match_lean(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts/formal"))
     importlib.import_module("fastpq_transform_replay").main()

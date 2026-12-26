@@ -128,13 +128,13 @@ impl PreparedReleases {
         }
         let route = store::routes::get(&*tx.world, &network)
             .ok_or_else(|| (0, refuse("SCCP route is not registered")))?;
-        let definition = sccp_taira_xor_asset_definition_id();
+        let definition = route_asset(network).map_err(|error| (0, error))?;
         let mut demand = 0;
         let mut plans = [None, None];
         let mut cumulative = QuantityAccumulator::zero();
         for (index, (to, value)) in credits.iter().flatten().enumerate() {
             let plan = (|| {
-                let amount = QuantityAccumulator::from_scaled_u128(*value, SCCP_XOR_SCALE)
+                let amount = QuantityAccumulator::from_scaled_u128(*value, SCCP_ASSET_SCALE)
                     .map_err(|_| refuse("SCCP amount is outside the canonical quantity domain"))?;
                 cumulative
                     .try_add_accumulator(&amount)
@@ -199,6 +199,7 @@ mod tests {
     use super::*;
     use crate::smartcontracts::isi::sccp::test_support::{authority, funded_xor_state, header};
     use iroha_allocation::AllocationBudget;
+    use iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id;
 
     fn multisig_holder() -> AccountId {
         use crate::smartcontracts::isi::sccp::test_support::authority_key;
@@ -214,7 +215,7 @@ mod tests {
         [123, 123, u128::MAX - 123, u128::MAX]
             .into_iter()
             .map(|value| {
-                QuantityAccumulator::from_scaled_u128(value, SCCP_XOR_SCALE)
+                QuantityAccumulator::from_scaled_u128(value, SCCP_ASSET_SCALE)
                     .unwrap()
                     .admission_layout()
                     .unwrap()
@@ -263,7 +264,7 @@ mod tests {
         assert_eq!(budget.reserved_bytes(), baseline + expected);
         assert_eq!(
             prepared.credits[1].as_ref().unwrap().2.get(),
-            &xor_quantity(u128::MAX).unwrap()
+            &unit_quantity(u128::MAX).unwrap()
         );
         drop(prepared);
         assert_eq!(budget.reserved_bytes(), baseline);
@@ -291,13 +292,13 @@ mod tests {
             }),
             0
         );
-        let layout = QuantityAccumulator::from_scaled_u128(123, SCCP_XOR_SCALE)
+        let layout = QuantityAccumulator::from_scaled_u128(123, SCCP_ASSET_SCALE)
             .unwrap()
             .admission_layout()
             .unwrap();
         assert_eq!(
             layout,
-            QuantityAccumulator::from_scaled_u128(246, SCCP_XOR_SCALE)
+            QuantityAccumulator::from_scaled_u128(246, SCCP_ASSET_SCALE)
                 .unwrap()
                 .admission_layout()
                 .unwrap()
@@ -480,13 +481,13 @@ mod tests {
         let mut tx = block.transaction();
         create_route_escrows(&mut tx).unwrap();
         let mut total =
-            QuantityAccumulator::from_scaled_u128(u128::MAX - 1, SCCP_XOR_SCALE).unwrap();
+            QuantityAccumulator::from_scaled_u128(u128::MAX - 1, SCCP_ASSET_SCALE).unwrap();
         let addend = total;
         total.try_add_accumulator(&addend).unwrap();
         let layout = total.admission_layout().unwrap();
         assert_ne!(
             layout,
-            QuantityAccumulator::from_scaled_u128(u128::MAX - 1, SCCP_XOR_SCALE)
+            QuantityAccumulator::from_scaled_u128(u128::MAX - 1, SCCP_ASSET_SCALE)
                 .unwrap()
                 .admission_layout()
                 .unwrap()
@@ -530,7 +531,7 @@ mod tests {
         let holder = authority(1);
         let state = funded_xor_state(&holder, 10_000_000_000);
         let mut block = state.block(header(1));
-        let value = QuantityAccumulator::from_scaled_u128(123, SCCP_XOR_SCALE).unwrap();
+        let value = QuantityAccumulator::from_scaled_u128(123, SCCP_ASSET_SCALE).unwrap();
         let bytes = value.admission_layout().unwrap().size();
         assert!(bytes > 0);
         let foreign = AllocationBudget::new(bytes);

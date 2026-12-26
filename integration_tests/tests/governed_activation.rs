@@ -305,6 +305,67 @@ fn candidate_digest_covers_the_whole_executable() -> Result<()> {
     Ok(())
 }
 
+// Authenticate the explicit original inputs. A later World value cannot replace
+// either genesis grant or supply a different activation notice.
+fn check_candidate_genesis(
+    network: &iroha_test_network::Network,
+    expect_activation: bool,
+) -> Result<iroha_data_model::parameter::CustomParameter> {
+    use iroha_data_model::{
+        block::consensus::SumeragiRootScope,
+        governance::anonymous_ballot::{
+            ParliamentCandidateTestingPolicyV1, authenticate_parliament_candidate_genesis_v1,
+        },
+        isi::SetParameter,
+        parameter::Parameter,
+        runtime::parliament_candidate_activation::parliament_candidate_activation_grant_v1,
+        transaction::Executable,
+    };
+
+    let genesis = network.genesis().0;
+    let (signed, policy) =
+        authenticate_parliament_candidate_genesis_v1(&genesis, &network.network_id())?;
+    let policy = policy.ok_or_else(|| eyre!("signed genesis omitted candidate testing"))?;
+    ensure!(
+        signed.metadata().sumeragi_context.root_scope == SumeragiRootScope::Global
+            && policy.policy() == &ParliamentCandidateTestingPolicyV1::CANDIDATE_V1,
+        "signed genesis selected another root or candidate policy"
+    );
+    let grant = parliament_candidate_activation_grant_v1();
+    let notice = harness::notice_policy()
+        .to_custom_parameter()
+        .map_err(|error| eyre!("runtime upgrade notice policy: {error}"))?;
+    let mut granted = false;
+    let mut noticed = false;
+    for transaction in genesis.external_transactions() {
+        let Executable::Instructions(operations) = transaction.instructions() else {
+            return Err(eyre!("unexpected non-instruction genesis"));
+        };
+        for instruction in operations.iter() {
+            let Some(set) = instruction.as_any().downcast_ref::<SetParameter>() else {
+                continue;
+            };
+            let Parameter::Custom(value) = set.inner() else {
+                continue;
+            };
+            if value.id() == grant.id() {
+                ensure!(!granted && value == &grant, "duplicate or altered grant");
+                granted = true;
+            }
+            if value.id() == notice.id() {
+                ensure!(!noticed && value == &notice, "duplicate or altered notice");
+                noticed = true;
+            }
+        }
+    }
+    ensure!(
+        noticed && granted == expect_activation,
+        "signed genesis differs from the required notice or activation grant"
+    );
+    eprintln!("BALLOT_STAGE stage=signed_genesis testing=true activation={granted}");
+    Ok(policy.policy().to_custom_parameter()?)
+}
+
 #[test]
 #[ignore = "requires four disposable validators, native DKG workers and the three ballot examples"]
 fn four_validators_activate_the_anonymous_ballot_candidate_and_replay() -> Result<()> {
@@ -335,6 +396,7 @@ fn four_validators_activate_the_anonymous_ballot_candidate_and_replay() -> Resul
     // The network drops before its runtime and beacon owners on every error path.
     let provisioned = anonymous_ballot::start_provisioned(builder, context)?;
     let (network, runtime, _) = &provisioned;
+    check_candidate_genesis(network, true)?;
     let daemon = std::env::var_os("TEST_NETWORK_BIN_IROHAD")
         .ok_or_else(|| eyre!("the matching daemon is required"))?;
     let digest = candidate_daemon_digest(std::fs::File::open(daemon)?)?;
@@ -500,7 +562,7 @@ fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition()
     use iroha_data_model::{
         governance::anonymous_ballot::{
             AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
-            ParliamentCandidateTestingPolicyV1, authenticate_parliament_candidate_genesis_v1,
+            ParliamentCandidateTestingPolicyV1,
         },
         isi::SetParameter,
         parameter::Parameter,
@@ -518,14 +580,7 @@ fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition()
         .ok_or_else(|| eyre!("candidate-only control requires real localhost sockets"))?;
     runtime.block_on(network.ensure_blocks(1))?;
     ensure!(network.validators().len() == 4, "four validators required");
-    let (_, original) =
-        authenticate_parliament_candidate_genesis_v1(&network.genesis().0, &network.network_id())?;
-    let original = original.ok_or_else(|| eyre!("signed genesis omitted candidate testing"))?;
-    ensure!(
-        original.policy() == &ParliamentCandidateTestingPolicyV1::CANDIDATE_V1,
-        "signed genesis selected another policy"
-    );
-    let parameter = original.policy().to_custom_parameter()?;
+    let parameter = check_candidate_genesis(&network, false)?;
     let before = harness::runtime_view(&network.peers()[0])?;
     let client = network.client();
     let height = harness::tip(&client)? + LEAD_BLOCKS;

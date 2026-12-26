@@ -496,30 +496,52 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
     ChildRuntimeFoundationV1::from_custom_parameter(&parameter).unwrap();
 }
 
+/// Every optional universal foundation, by the marker its release tool signs.
+fn markers() -> [CustomParameter; 7] {
+    [
+        crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sorafs_reliability_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::npos_election_genesis_parameter_v1().unwrap(),
+        crate::runtime::commission_only_genesis_parameter().unwrap(),
+    ]
+}
+
 #[test]
-fn private_swap_requires_one_exact_signed_global_selection() {
-    let marker = crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap();
-    assert!(!crate::state::is_consensus_owned_custom_parameter(
-        marker.id()
-    ));
-    let wrong = CustomParameter::new(
-        marker.id().clone(),
-        iroha_primitives::json::Json::new("other selection"),
-    );
+fn global_foundation_requires_one_exact_signed_global_selection() {
+    let markers = markers();
     let global = SumeragiRootScope::Global;
-    for (root, parameters) in [
-        (scope(), vec![marker.clone()]),
-        (global, vec![marker.clone(), marker.clone()]),
-        (global, vec![wrong]),
-        (
+    for (index, marker) in markers.iter().enumerate() {
+        assert!(!crate::state::is_consensus_owned_custom_parameter(
+            marker.id()
+        ));
+        assert_refused(
             global,
-            vec![recipe().to_custom_parameter().unwrap(), marker.clone()],
-        ),
-    ] {
-        let block = signed_source(root, &parameters);
-        let source =
-            authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-        assert!(source.initial_runtime_foundation(&block).is_err());
+            &[CustomParameter::new(
+                marker.id().clone(),
+                iroha_primitives::json::Json::new("other selection"),
+            )],
+        );
+        // A genesis signs one recipe, also where another recipe combines the two, and neither
+        // name accepts the other's selection.
+        for (_, other) in markers.iter().enumerate().filter(|(at, _)| *at != index) {
+            assert_refused(
+                global,
+                &[CustomParameter::new(
+                    marker.id().clone(),
+                    other.payload().clone(),
+                )],
+            );
+            assert_refused(global, &[marker.clone(), other.clone()]);
+        }
+        assert_refused(scope(), std::slice::from_ref(marker));
+        assert_refused(global, &[marker.clone(), marker.clone()]);
+        assert_refused(
+            global,
+            &[recipe().to_custom_parameter().unwrap(), marker.clone()],
+        );
     }
     let ordinary = signed_source(global, &[]);
     let source = authenticate_genesis_block_intents(&ordinary, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
@@ -529,14 +551,216 @@ fn private_swap_requires_one_exact_signed_global_selection() {
             .unwrap()
             .is_none()
     );
-    let block = signed_source(global, &[marker]);
+    for marker in markers {
+        let block = signed_source(global, &[marker]);
+        assert!(source.initial_runtime_foundation(&block).is_err());
+        assert!(authenticate_genesis_block_intents(&block, &iroha_test_samples::ALICE_ID).is_err());
+    }
+}
+
+#[test]
+fn a_foundation_name_that_this_release_does_not_publish_is_refused() {
+    let named = |name: &str, payload: &CustomParameter| {
+        CustomParameter::new(name.parse().unwrap(), payload.payload().clone())
+    };
+    let [_, _, reliability, ..] = markers();
+    for name in [
+        "runtime_sorafs_reliabillity_foundation_v1",
+        "runtime_sorafs_reliability_foundation_v2",
+        "runtime_sccp_foundation_v2",
+        "runtime_citizen_referenda_sccp_foundation_v1",
+        "runtime_from_a_later_release_foundation_v1",
+    ] {
+        for root in [SumeragiRootScope::Global, scope()] {
+            assert_refused(root, &[named(name, &reliability)]);
+        }
+    }
+    // Every published recipe has the reserved form, and other runtime parameters do not.
+    for id in markers()
+        .iter()
+        .map(CustomParameter::id)
+        .chain([ChildRuntimeFoundationV1::parameter_id()])
+    {
+        assert!(crate::runtime::catalog::has_foundation_form(id));
+    }
+    for name in [
+        "runtime_upgrade_policy_v1",
+        "runtime_foundation_v1",
+        "runtime_example_foundation_v",
+        "example_foundation_v1",
+    ] {
+        let ordinary = named(name, &reliability);
+        assert!(!crate::runtime::catalog::has_foundation_form(ordinary.id()));
+        let block = signed_source(SumeragiRootScope::Global, &[ordinary]);
+        let source =
+            authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+        assert!(source.initial_runtime_foundation(&block).unwrap().is_none());
+    }
+}
+
+fn assert_refused(root: SumeragiRootScope, parameters: &[CustomParameter]) {
+    let block = signed_source(root, parameters);
+    let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
     assert!(source.initial_runtime_foundation(&block).is_err());
-    assert!(authenticate_genesis_block_intents(&block, &iroha_test_samples::ALICE_ID).is_err());
 }
 
 #[test]
 fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
-    let parameter = crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap();
+    let [parameter, ..] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len() + 5
+    );
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn an_sccp_foundation_adds_only_accounting_and_the_second_ton_testnet_verifier() {
+    use crate::smartcontracts::isi::sccp::risk;
+    use iroha_data_model::bridge::SccpNetworkV1;
+    use iroha_sccp::light_client::profile::{
+        SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1, SccpLcProfileRefV1,
+    };
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let [_, marker, ..] = markers();
+    let found = catalog.global_foundation(marker.id()).unwrap();
+    assert!(!risk::selected(&catalog.baseline));
+    assert!(risk::selected(&found.selection));
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len() + 2
+    );
+    assert_eq!(
+        found.selection.installed_storage.len(),
+        catalog.baseline.installed_storage.len() + 2
+    );
+    let profiles = SccpLcProfileCatalogV1::compiled();
+    for network in SCCP_LC_PROFILE_NETWORKS_V1 {
+        for version in 2..=profiles.latest_version(network) {
+            let profile = SccpLcProfileRefV1 {
+                version,
+                profile_hash: profiles.profile_hash(network, version).unwrap(),
+            };
+            assert_eq!(
+                crate::runtime::catalog::sccp::selected(&found.selection, network, profile),
+                (network, version) == (SccpNetworkV1::TonTestnet, 2)
+            );
+        }
+    }
+    assert_eq!(catalog.unsupported(&found.selection), None);
+    global_installation_is_pristine_scoped_and_rollback_safe(marker);
+}
+
+#[test]
+fn sorafs_reliability_installation_is_pristine_scoped_and_rollback_safe() {
+    let [_, _, parameter, ..] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    // The bundle rebinds existing instructions and adds no interface.
+    let rebound = |selection: &RootSelectionV1| {
+        selection
+            .bindings
+            .iter()
+            .filter(|binding| found.implementations.contains(&binding.implementation))
+            .count()
+    };
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len()
+    );
+    assert_eq!(rebound(&catalog.baseline), 0);
+    assert_eq!(
+        rebound(&found.selection),
+        crate::runtime::catalog::additions::SORAFS_RELIABILITY
+            .rebinds
+            .len()
+    );
+    assert!(!crate::runtime::sorafs_reliability_enabled(&catalog.baseline).unwrap());
+    assert!(crate::runtime::sorafs_reliability_enabled(&found.selection).unwrap());
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn citizen_referenda_installation_is_pristine_scoped_and_rollback_safe() {
+    let [_, _, _, parameter, ..] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    // One new instruction and two empty tables. The two ballot instructions are rebound.
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len() + 1
+    );
+    assert_eq!(
+        found.selection.installed_storage.len(),
+        catalog.baseline.installed_storage.len() + 2
+    );
+    assert_eq!(
+        found
+            .selection
+            .bindings
+            .iter()
+            .filter(|binding| found.implementations.contains(&binding.implementation))
+            .count(),
+        3
+    );
+    assert!(!crate::runtime::citizen_referenda_enabled(&catalog.baseline).unwrap());
+    assert!(crate::runtime::citizen_referenda_enabled(&found.selection).unwrap());
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn an_sccp_network_can_also_be_founded_with_citizen_referenda() {
+    use crate::{runtime::citizen_referenda_enabled, smartcontracts::isi::sccp::risk};
+    let [_, sccp, _, referenda, parameter, ..] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    let selected = |marker: &CustomParameter| {
+        let part = catalog.global_foundation(marker.id()).unwrap();
+        (
+            risk::selected(&part.selection),
+            citizen_referenda_enabled(&part.selection).unwrap(),
+        )
+    };
+    assert_eq!(selected(&sccp), (true, false));
+    assert_eq!(selected(&referenda), (false, true));
+    assert_eq!(selected(&parameter), (true, true));
+    // The five accounting rebinds and two proofs of SCCP, and the three ballot instructions.
+    assert_eq!(
+        found
+            .selection
+            .bindings
+            .iter()
+            .filter(|binding| found.implementations.contains(&binding.implementation))
+            .count(),
+        10
+    );
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn npos_election_installation_is_pristine_scoped_and_rollback_safe() {
+    let [.., parameter, _] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    assert!(!crate::runtime::nomination_weighted_election(&catalog.baseline).unwrap());
+    assert!(crate::runtime::nomination_weighted_election(&found.selection).unwrap());
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn commission_only_installation_is_pristine_scoped_and_rollback_safe() {
+    let [.., parameter] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    assert!(!crate::runtime::commission_only_registration(&catalog.baseline).unwrap());
+    assert!(crate::runtime::commission_only_registration(&found.selection).unwrap());
+    assert!(!crate::runtime::nomination_weighted_election(&found.selection).unwrap());
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+fn global_installation_is_pristine_scoped_and_rollback_safe(parameter: CustomParameter) {
     let block = signed_source(SumeragiRootScope::Global, std::slice::from_ref(&parameter));
     let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
     let selected = source.initial_runtime_foundation(&block).unwrap().unwrap();
@@ -544,12 +768,8 @@ fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
     let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let generation = state.state_view_generation();
     let catalog = crate::runtime::release_catalog().unwrap();
-    let found = catalog.private_swap_foundation().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
     assert_ne!(found.identity, catalog.baseline_id);
-    assert_eq!(
-        found.selection.bindings.len(),
-        catalog.baseline.bindings.len() + 5
-    );
     assert_eq!(
         found.selection.services_profile,
         catalog.baseline.services_profile
@@ -562,9 +782,15 @@ fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
             let prepared = selected.prepare_installation(&block, overlay, &state, generation)?;
             assert!(prepared.authority.is_none());
             prepared.install(overlay);
-            assert!(crate::runtime::lifecycle_activation::private_swap_founded(
-                &overlay.world
-            ));
+            for marker in markers() {
+                assert_eq!(
+                    crate::runtime::lifecycle_activation::owns_global_foundation(
+                        &overlay.world,
+                        marker.id()
+                    ),
+                    marker == parameter
+                );
+            }
             assert!(selected.require_unchanged(overlay).is_err());
             overlay
                 .world
@@ -621,7 +847,7 @@ fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
             assert!(selected.require_unchanged(overlay).is_err());
             exercised = true;
             Err::<(), BlockValidationError>(invalid(
-                "intentional rollback after private swap installation",
+                "intentional rollback after foundation installation",
             ))
         },
         invalid,

@@ -28,8 +28,7 @@ use iroha_data_model::{
 use iroha_pasta::msm::MemoryBudget;
 use iroha_plonk::keys::pk::{CosetCachePolicy, artifact::ReadConfig};
 use std::{
-    fs::{self, OpenOptions},
-    io::Write as _,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -327,30 +326,21 @@ fn fresh_output(name: &str) -> PathBuf {
     path
 }
 fn private_dir(path: &Path) {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder
-        .create(path)
+    iroha_fs::OwnerDirectory::open(path.parent().unwrap())
+        .unwrap()
+        .create_private_child(path.file_name().unwrap())
         .expect("fresh private output, never overwrite");
 }
 fn publish(path: &Path, bytes: &[u8]) {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).unwrap();
-    file.write_all(bytes).unwrap();
-    file.sync_all().unwrap();
-    fs::File::open(path.parent().unwrap())
+    // Keep every original owner-private from creation. The native writer
+    // also synchronizes the retained parent on systems without directory File::open.
+    iroha_fs::OwnerDirectory::open(path.parent().unwrap())
         .unwrap()
-        .sync_all()
+        .write_private_atomic(
+            path.file_name().unwrap(),
+            bytes,
+            iroha_fs::PublishMode::CreateNew,
+        )
         .unwrap();
 }
 fn decode<T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>>(bytes: &[u8]) -> T {

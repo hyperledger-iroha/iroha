@@ -84,10 +84,16 @@ def multisigEnv : Env :=
 def multisigState : State :=
   ⟨1, 1000, selection, selection, fun _ => none,
     fun a => if a = ⟨5⟩ then some ⟨[⟨1⟩], true, 100, none⟩ else none,
-    fun _ => none, fun _ => none, fun _ => none⟩
+    fun _ => none, fun _ => none, fun _ => none, fun _ => false⟩
 
 theorem propose_succeeds :
     (propose multisigEnv ⟨1⟩ ⟨⟨5⟩, 1, 9, none⟩).succeeds ⟨emptyLedger, emptyAuthz, multisigState⟩ = true := by
+  decide +kernel
+
+/-- The same proposal is refused when the checkpoint reserved its occurrence. -/
+theorem propose_reserved_refused :
+    (propose multisigEnv ⟨1⟩ ⟨⟨5⟩, 1, 9, none⟩).succeeds
+      ⟨emptyLedger, emptyAuthz, {multisigState with reserved := fun i => i == 1}⟩ = false := by
   decide +kernel
 
 witness "iroha.runtime.consent.multisig.current.v1" := propose_succeeds

@@ -1,21 +1,22 @@
-//! Loopback-only UDP adapter and TLS fixtures for private read tests.
-use super::{MAX_LIFETIME, ReadConnector, ReadDeadline, ReadStream, RelayTarget};
+//! TLS fixtures for private read tests on loopback.
+pub(in crate::soranet) use super::local::{ANSWER, outbound};
+use super::{
+    MAX_LIFETIME, PRIVATE_READ_ALPN, ReadConnector, ReadDeadline, ReadIdentity, ReadStream,
+    RelayTarget,
+};
 use futures::FutureExt as _;
 use iroha_crypto::soranet::certificate::RelayEndpointV2;
 use iroha_crypto::{sha256, soranet::handshake::SORANET_QUIC_ALPN};
 use quinn::{
-    AsyncUdpSocket, Endpoint, Runtime, TransportConfig, UdpPoller,
-    crypto::rustls::QuicServerConfig,
-    udp::{RecvMeta, Transmit},
+    ClientConfig, Endpoint, TransportConfig,
+    crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use rcgen::PublicKeyData;
 use std::{
-    io::{self, ErrorKind, IoSliceMut},
-    net::{Ipv4Addr, SocketAddr},
+    io::{self, ErrorKind},
+    net::Ipv4Addr,
     num::NonZeroUsize,
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
@@ -26,49 +27,6 @@ use tokio_rustls::rustls::{
     self,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
-
-// Only the UDP backend translates the synthetic DNS answer. No packet is
-// sent off loopback. The real connector still checks the signed host, port,
-// address policy, certificate chain and pin on every hop.
-const ANSWER: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
-
-#[derive(Debug)]
-struct Loopback(Arc<dyn AsyncUdpSocket>);
-
-impl AsyncUdpSocket for Loopback {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.0.clone().create_io_poller()
-    }
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let mut local = transmit.clone();
-        assert_eq!(local.destination.ip(), ANSWER);
-        local.destination.set_ip(Ipv4Addr::LOCALHOST.into());
-        self.0.try_send(&local)
-    }
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let count = std::task::ready!(self.0.poll_recv(cx, bufs, meta))?;
-        for packet in &mut meta[..count] {
-            assert!(packet.addr.ip().is_loopback());
-            packet.addr.set_ip(ANSWER.into());
-        }
-        Poll::Ready(Ok(count))
-    }
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.local_addr()
-    }
-}
-
-pub(in crate::soranet) fn outbound() -> Endpoint {
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let runtime = Arc::new(quinn::TokioRuntime);
-    let socket = Loopback(runtime.wrap_udp_socket(socket).unwrap());
-    Endpoint::new_with_abstract_socket(Default::default(), None, Arc::new(socket), runtime).unwrap()
-}
 
 fn ordered_transport() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
@@ -84,12 +42,13 @@ fn ordered_transport() -> Arc<TransportConfig> {
 pub(in crate::soranet) struct Leaf {
     pub(in crate::soranet) server: quinn::ServerConfig,
     certificate: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
     pub(in crate::soranet) pin: [u8; 32],
 }
 
 impl Leaf {
     pub(in crate::soranet) fn new(name: &str) -> Self {
-        Self::with_alpn(name, SORANET_QUIC_ALPN)
+        Self::with_alpn(name, PRIVATE_READ_ALPN)
     }
 
     fn with_alpn(name: &str, alpn: &[u8]) -> Self {
@@ -104,7 +63,7 @@ impl Leaf {
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(vec![certificate.clone()], key)
+        .with_single_cert(vec![certificate.clone()], key.clone_key())
         .unwrap();
         tls.alpn_protocols = vec![alpn.to_vec()];
         tls.max_early_data_size = 0;
@@ -117,8 +76,33 @@ impl Leaf {
         Self {
             server,
             certificate,
+            key,
             pin,
         }
+    }
+
+    /// The same leaf under the settings that a relay uses.
+    pub(super) fn identity(&self) -> ReadIdentity {
+        ReadIdentity::new(vec![self.certificate.clone()], self.key.clone_key()).unwrap()
+    }
+
+    /// A client that trusts this leaf but speaks another protocol.
+    pub(super) fn client_config(&self, alpn: &[u8]) -> ClientConfig {
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(self.roots())
+        .with_no_client_auth();
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()))
+    }
+
+    fn roots(&self) -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.certificate.clone()).unwrap();
+        roots
     }
 
     pub(in crate::soranet) fn connector(&self, from: &Endpoint) -> ReadConnector {
@@ -126,9 +110,7 @@ impl Leaf {
     }
 
     fn with_capacity(&self, from: &Endpoint, open: NonZeroUsize) -> ReadConnector {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(self.certificate.clone()).unwrap();
-        ReadConnector::new(from.clone(), roots, NonZeroUsize::MIN, open).unwrap()
+        ReadConnector::new(from.clone(), self.roots(), NonZeroUsize::MIN, open).unwrap()
     }
 }
 
@@ -163,16 +145,12 @@ impl Listener {
     ) -> io::Result<ReadStream> {
         assert_eq!(target.endpoint().quic_multiaddr, self.address());
         assert_eq!(target.endpoint().tls_server_name, self.name);
-        assert!(
-            target
-                .verify_tls_peer(b"h3", self.leaf.certificate.as_ref())
-                .is_err()
-        );
-        assert!(
-            target
-                .verify_tls_peer(SORANET_QUIC_ALPN, b"invalid")
-                .is_err()
-        );
+        for (alpn, leaf) in [
+            (SORANET_QUIC_ALPN, self.leaf.certificate.as_ref()),
+            (PRIVATE_READ_ALPN, b"invalid"),
+        ] {
+            assert!(target.verify_tls_peer(alpn, leaf).is_err());
+        }
         connector
             .connect(target, |name| {
                 assert_eq!(name, self.name);
@@ -182,7 +160,7 @@ impl Listener {
     }
 }
 
-fn target(entry: &Listener) -> RelayTarget {
+pub(super) fn target(entry: &Listener) -> RelayTarget {
     RelayTarget {
         relay_id: [1; 32],
         admission: None,
@@ -191,7 +169,7 @@ fn target(entry: &Listener) -> RelayTarget {
             tls_server_name: entry.name.clone(),
             tls_spki_sha256: entry.leaf.pin,
             priority: 0,
-            tags: vec!["norito-stream".to_owned()],
+            tags: Vec::new(),
         },
         deadline: ReadDeadline::new(u64::MAX, Instant::now() + MAX_LIFETIME).unwrap(),
     }
@@ -203,7 +181,7 @@ async fn matching_pin_cannot_replace_tls_name_trust_or_alpn() {
         for (server, trust_other) in [
             (Leaf::new("wrong.example"), false),
             (Leaf::new("relay1.example"), true),
-            (Leaf::with_alpn("relay1.example", b"h3"), false),
+            (Leaf::with_alpn("relay1.example", SORANET_QUIC_ALPN), false),
         ] {
             let mut entry = Listener::new(1);
             let client = outbound();
@@ -216,7 +194,7 @@ async fn matching_pin_cannot_replace_tls_name_trust_or_alpn() {
             entry.leaf = server;
             let target = target(&entry);
             target
-                .verify_tls_peer(SORANET_QUIC_ALPN, &entry.leaf.certificate)
+                .verify_tls_peer(PRIVATE_READ_ALPN, &entry.leaf.certificate)
                 .unwrap();
             let peer = async {
                 if let Ok(conn) = entry.socket.accept().await.unwrap().await {

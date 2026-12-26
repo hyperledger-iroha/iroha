@@ -9,7 +9,7 @@ use iroha::data_model::{
         AtomicSettlementMovement, AtomicSettlementMovements, SettleAtomic, SettlementDetails,
         SettlementReceipt,
     },
-    query::settlement::FindSettlementReceiptById,
+    query::{asset::FindAssetDefinitionById, settlement::FindSettlementReceiptById},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::JsonSerialize)]
@@ -126,6 +126,10 @@ impl MatchedBenchmarkWorkloadV1 {
         )
     }
 
+    /// The public `universal` home of a matched definition. A Global root refuses general
+    /// restricted homes. Balances stay in `Dataspace(ordinal + 1)`, on the participant's
+    /// own route, but nothing confines such a definition to that data space, and its name
+    /// is public. This does not qualify a restricted home.
     fn domain(
         participants: usize,
         seed: u64,
@@ -143,7 +147,7 @@ impl MatchedBenchmarkWorkloadV1 {
         );
         DomainId::try_new(
             format!("matched{}", hex::encode(&identity[..16])),
-            participant_dataspace_alias(ordinal),
+            "universal",
         )
         .map_err(Into::into)
     }
@@ -353,16 +357,31 @@ impl MatchedBenchmarkWorkloadV1 {
         Ok(governed)
     }
 
-    pub(super) fn genesis(&self) -> Result<Vec<Vec<InstructionBox>>> {
+    /// Register both ends before funding. Account registration charges a bounded
+    /// record read per account, so batching all attempts in genesis exceeds block gas.
+    pub(super) fn register_accounts(
+        &self,
+        mut commit: impl FnMut(InstructionBox) -> Result<()>,
+    ) -> Result<()> {
         self.validate()?;
-        // Account registration has a universal route. Keep per-attempt
-        // monetary instructions out of the bounded topology bootstrap.
+        for (ordinal, payment) in self.payments.iter().enumerate() {
+            for id in [payment.source.account(), &payment.recipient] {
+                commit(Register::account(Account::new(id.clone())).into())
+                    .wrap_err_with(|| format!("register matched account for leg {ordinal}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Only the domains and their handoff to the sponsor require genesis.
+    pub(super) fn genesis(&self) -> Result<Vec<InstructionBox>> {
+        self.validate()?;
+        // Keep per-attempt monetary instructions out of the bounded topology bootstrap.
         // Only genesis can register the domains. Each is handed to the sponsor
         // so it can issue the assets on their actual routes after activation.
         // The test network already grants Alice the complete ledger read permission.
         let mut universal = Vec::new();
-        let mut routes = Vec::with_capacity(self.payments.len());
-        for (ordinal, payment) in self.payments.iter().enumerate() {
+        for ordinal in 0..self.payments.len() {
             let domain = Self::domain(
                 usize::from(self.participants),
                 self.seed,
@@ -370,20 +389,17 @@ impl MatchedBenchmarkWorkloadV1 {
                 self.warmup,
                 ordinal,
             )?;
-            universal
-                .push(Register::account(Account::new(payment.source.account().clone())).into());
-            universal.push(Register::account(Account::new(payment.recipient.clone())).into());
-            routes.push(vec![
-                Register::domain(Domain::new(domain.clone())).into(),
+            universal.push(Register::domain(Domain::new(domain.clone())).into());
+            universal.push(
                 Transfer::domain(
                     SAMPLE_GENESIS_ACCOUNT_ID.clone(),
                     domain,
                     self.sponsor.clone(),
                 )
                 .into(),
-            ]);
+            );
         }
-        Ok(std::iter::once(universal).chain(routes).collect())
+        Ok(universal)
     }
 }
 
@@ -421,7 +437,45 @@ pub(super) fn prepare_matched_assets(
     network: &Network,
     workloads: &[MatchedBenchmarkWorkloadV1],
 ) -> Result<()> {
-    commit_matched_setup(workloads, paid_setup(network))
+    commit_matched_setup(workloads, paid_setup(network))?;
+    let sponsor = network.client();
+    let client = sponsor.client();
+    check_matched_supply(
+        workloads,
+        |source| read_control_holding(client, source),
+        |definition| {
+            Ok(client
+                .query_single(FindAssetDefinitionById::new(definition.clone()))?
+                .total_quantity()
+                .clone())
+        },
+    )
+}
+
+/// The value of one source: its payment, a spare amount and any reimbursement.
+fn matched_mint(ordinal: usize, amount: u64) -> u64 {
+    amount + 8 + if ordinal == 0 { 5 } else { 0 }
+}
+
+/// Each definition's whole supply is in its payer's own data space bucket. Its home does
+/// not confine it, so no other account or data space may hold any of it before a run.
+fn check_matched_supply(
+    workloads: &[MatchedBenchmarkWorkloadV1],
+    mut holding: impl FnMut(&AssetId) -> Result<Quantity>,
+    mut supply: impl FnMut(&AssetDefinitionId) -> Result<Quantity>,
+) -> Result<()> {
+    for payment in workloads
+        .iter()
+        .flat_map(|workload| workload.payments.iter().enumerate())
+    {
+        let (ordinal, payment) = payment;
+        let minted = Quantity::from(matched_mint(ordinal, payment.amount));
+        ensure!(
+            holding(&payment.source)? == minted && supply(payment.source.definition())? == minted,
+            "matched leg {ordinal} is not held entirely in its own data space"
+        );
+    }
+    Ok(())
 }
 
 /// Separate the global fee transfer from each routed definition and mint.
@@ -432,7 +486,7 @@ fn commit_matched_setup(
 ) -> Result<()> {
     ensure!(!workloads.is_empty(), "session workload set is empty");
     for workload in workloads {
-        workload.validate()?;
+        workload.register_accounts(&mut commit)?;
         for (ordinal, payment) in workload.payments.iter().enumerate() {
             let domain = MatchedBenchmarkWorkloadV1::domain(
                 usize::from(workload.participants),
@@ -451,7 +505,7 @@ fn commit_matched_setup(
                 payer_fee_transfer(payment.source.account()),
                 Register::asset_definition(definition).into(),
                 Mint::asset_quantity(
-                    payment.amount + 8 + if ordinal == 0 { 5 } else { 0 },
+                    matched_mint(ordinal, payment.amount),
                     payment.source.clone(),
                 )
                 .into(),
@@ -465,37 +519,27 @@ fn commit_matched_setup(
     Ok(())
 }
 
-fn matched_genesis_batches(
-    shape: TopologyShape,
-    workloads: &[MatchedBenchmarkWorkloadV1],
-) -> Result<Vec<Vec<InstructionBox>>> {
-    ensure!(!workloads.is_empty(), "session workload set is empty");
-    let mut universal = Vec::new();
-    let mut routes = vec![Vec::new(); shape.participants];
-    for workload in workloads {
-        let mut entries = workload.genesis()?.into_iter();
-        let accounts = entries
-            .next()
-            .ok_or_else(|| eyre!("absent account setup"))?;
-        ensure!(
-            entries.len() == routes.len(),
-            "wrong matched data space count"
-        );
-        universal.extend(accounts);
-        for (data_space, entry) in routes.iter_mut().zip(entries) {
-            data_space.push(entry);
-        }
-    }
-    let mut batches = vec![universal];
-    for entries in routes {
-        batches.push(entries.into_iter().flatten().collect());
-    }
-    Ok(batches)
-}
-
 #[test]
 fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<()> {
-    for (participants, count) in [(2, 1), (3, 1), (4, 1), (8, 1), (2, 8), (3, 6), (3, 8)] {
+    // A registered session has five warmups and three measured attempts.
+    const SESSION: u64 = 8;
+    // The default `ivm_gas_limit_per_block`. Genesis is one block and has no exemption.
+    const BLOCK_GAS: u64 = 4_000_000;
+    let limit = FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize;
+    let mut generated = None;
+    for (participants, count) in [
+        (2, 1),
+        (3, 1),
+        (4, 1),
+        (8, 1),
+        (2, SESSION),
+        (3, 6),
+        (3, SESSION),
+        (4, SESSION),
+        (8, SESSION),
+        (16, 1),
+        (16, SESSION),
+    ] {
         let shape = TopologyShape::new(participants);
         let entries = (0..shape.process_count())
             .map(|i| {
@@ -518,23 +562,36 @@ fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<
         let workloads = (0..count)
             .map(|i| MatchedBenchmarkWorkloadV1::new(participants, 7, i, false))
             .collect::<Result<Vec<_>>>()?;
-        let mut routes = matched_genesis_batches(shape, &workloads)?;
-        assert_eq!(routes.len(), participants + 1);
-        original.push(routes.remove(0));
+        original.push(matched_session_genesis(shape, &workloads)?);
         let batches = pack_single_route_genesis(original.clone());
         assert!(batches.iter().flatten().eq(original.iter().flatten()));
-        if participants <= 3 {
+        let instructions = original.iter().flatten().cloned().collect::<Vec<_>>();
+        let gas =
+            iroha_core::gas::meter_instructions(&instructions, &iroha_core::gas::DEFAULT_ZK_GAS)
+                .map_err(|refusal| eyre!("meter matched genesis: {refusal:?}"))?;
+        if (participants, count) == (8, SESSION) {
+            // TODO: register the accounts of large sessions after genesis. Each account costs
+            // about 43,000 gas, and this session has 128, so its network cannot start.
+            assert!(gas > BLOCK_GAS, "N=8 sessions={count}: {gas}");
+        } else if participants < 16 {
             assert!(
-                batches.len() + routes.len() + 5
-                    <= FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize
+                gas < BLOCK_GAS,
+                "N={participants} sessions={count}: {gas} gas"
             );
-        }
-        for (ordinal, batch) in routes.iter().enumerate() {
-            let expected = workloads
-                .iter()
-                .flat_map(|w| w.genesis().unwrap().remove(ordinal + 1))
-                .collect::<Vec<_>>();
-            assert_eq!(batch, &expected);
+            // The builder adds the same generated entries for every topology.
+            let network = matched_benchmark_builder(shape, &workloads, "bounded")?.build();
+            let inputs = network.genesis().0.external_transactions().count();
+            assert!(
+                inputs <= limit,
+                "N={participants} sessions={count}: {inputs}"
+            );
+            assert_eq!(
+                *generated.get_or_insert(inputs - batches.len()),
+                inputs - batches.len()
+            );
+        } else {
+            // TODO: sixteen committees need more stake entries than bootstrap admits.
+            assert!(batches.len() + generated.unwrap() > limit);
         }
         let intrinsic = FastpqSourcePolicyV1::bootstrap().intrinsic;
         let cap = intrinsic.max_deltas.min(intrinsic.max_transcripts) as usize;
@@ -573,10 +630,16 @@ fn retained_n3_genesis_and_paid_setup_cover_warmups_and_measured_payers() -> Res
         Ok(())
     })?;
     let mut payers = BTreeSet::new();
-    let mut entries = committed.chunks_exact(3);
+    let mut entries = committed.iter();
     for workload in &workloads {
+        for payment in &workload.payments {
+            for id in [payment.source.account(), &payment.recipient] {
+                let registration: InstructionBox =
+                    Register::account(Account::new(id.clone())).into();
+                assert_eq!(entries.next(), Some(&registration));
+            }
+        }
         for (ordinal, payment) in workload.payments.iter().enumerate() {
-            let entry = entries.next().expect("one paid setup per source");
             let payer = payment.source.account().clone();
             assert!(payers.insert(payer.clone()));
             let transfer: InstructionBox = Transfer::asset_quantity(
@@ -585,23 +648,34 @@ fn retained_n3_genesis_and_paid_setup_cover_warmups_and_measured_payers() -> Res
                 payer,
             )
             .into();
-            assert_eq!(entry[0], transfer);
-            assert!(
-                entry[1]
+            assert_eq!(entries.next(), Some(&transfer));
+            let definition = entries.next().expect("paid asset registration");
+            assert!(matches!(
+                definition
                     .as_any()
-                    .is::<iroha::data_model::isi::RegisterBox>()
-            );
+                    .downcast_ref::<iroha::data_model::isi::RegisterBox>(),
+                Some(iroha::data_model::isi::RegisterBox::AssetDefinition(_))
+            ));
             let mint: InstructionBox = Mint::asset_quantity(
                 payment.amount + 8 + if ordinal == 0 { 5 } else { 0 },
                 payment.source.clone(),
             )
             .into();
-            assert_eq!(entry[2], mint);
+            assert_eq!(entries.next(), Some(&mint));
         }
     }
-    assert!(entries.next().is_none() && entries.remainder().is_empty());
+    assert!(entries.next().is_none());
     assert_eq!(payers.len(), 24);
-    for fail_at in [0, 1, 2, committed.len() - 1] {
+    let funding = 2 * workloads[0].payments.len();
+    for fail_at in [
+        0,
+        1,
+        2,
+        funding,
+        funding + 1,
+        funding + 2,
+        committed.len() - 1,
+    ] {
         let mut calls = 0;
         let result = commit_matched_setup(&workloads, |instruction| {
             assert_eq!(instruction, committed[calls]);
@@ -641,23 +715,28 @@ fn matched_builder_retains_signed_carrier_fee_policy() -> Result<()> {
 fn matched_session_genesis(
     shape: TopologyShape,
     workloads: &[MatchedBenchmarkWorkloadV1],
-) -> Result<Vec<Vec<InstructionBox>>> {
+) -> Result<Vec<InstructionBox>> {
     use iroha_executor_data_model::permission::query::CanReadRestrictedDataspace;
 
     shape.validate()?;
     ensure!(!workloads.is_empty(), "session workload set is empty");
-    let mut reads = Vec::new();
+    let mut universal = Vec::new();
+    for workload in workloads {
+        ensure!(
+            workload.payments.len() == shape.participants,
+            "wrong matched data space count"
+        );
+        universal.extend(workload.genesis()?);
+    }
     for ordinal in 0..shape.participants {
         if shape.participant_visibility(ordinal) == LaneVisibility::Restricted {
             let permission = CanReadRestrictedDataspace {
                 dataspace: DataSpaceId::new(u64::try_from(ordinal + 1)?),
             };
-            reads.push(Grant::account_permission(permission, ALICE_ID.clone()).into());
+            universal.push(Grant::account_permission(permission, ALICE_ID.clone()).into());
         }
     }
-    let mut post = matched_genesis_batches(shape, workloads)?;
-    post[0].extend(reads);
-    Ok(post)
+    Ok(universal)
 }
 
 pub(super) fn matched_benchmark_builder(
@@ -665,12 +744,11 @@ pub(super) fn matched_benchmark_builder(
     workloads: &[MatchedBenchmarkWorkloadV1],
     network_seed: &str,
 ) -> Result<NetworkBuilder> {
-    let mut post = matched_session_genesis(shape, workloads)?;
-    let accounts = post.remove(0);
+    let universal = matched_session_genesis(shape, workloads)?;
     // Benchmark sessions measure latency on the protocol-default signed cadence.
     let cadence = REAL_PROCESS_BENCHMARK_BLOCK_CADENCE;
     Ok(
-        localnet_builder_with_funding(shape, cadence, accounts, post)
+        localnet_builder_with_funding(shape, cadence, universal, Vec::new())
             .with_base_seed(network_seed.to_owned())
             .with_private_settlement_route_control(),
     )
@@ -1153,7 +1231,6 @@ mod tests {
             let session = matched_session_genesis(shape, &workloads)?;
             let grants = session
                 .iter()
-                .flatten()
                 .filter_map(|instruction| instruction.as_any().downcast_ref::<GrantBox>())
                 .collect::<Vec<_>>();
             assert_eq!(grants.len(), n - 1);
@@ -1196,11 +1273,24 @@ mod tests {
         );
         assert_eq!(a.digest().unwrap(), b.digest().unwrap());
         let genesis = a.genesis().unwrap();
-        assert_eq!(genesis.len(), 2 * a.payments.len() + 1);
+        assert_eq!(genesis.len(), 2 * a.payments.len());
+        for pair in genesis.chunks_exact(2) {
+            assert!(matches!(
+                pair[0]
+                    .as_any()
+                    .downcast_ref::<iroha::data_model::isi::RegisterBox>(),
+                Some(iroha::data_model::isi::RegisterBox::Domain(_))
+            ));
+            assert!(matches!(
+                pair[1]
+                    .as_any()
+                    .downcast_ref::<iroha::data_model::isi::TransferBox>(),
+                Some(iroha::data_model::isi::TransferBox::Domain(_))
+            ));
+        }
         assert!(
             genesis
                 .iter()
-                .flatten()
                 .all(|instruction| instruction.as_any().downcast_ref::<GrantBox>().is_none())
         );
         assert_eq!(
@@ -1208,6 +1298,73 @@ mod tests {
             norito::encode_canonical(&b.genesis().unwrap()).unwrap()
         );
         assert_ne!(private.request_id, control.request_id);
+    }
+
+    #[test]
+    fn matched_definitions_have_public_homes_and_one_data_space_bucket() -> Result<()> {
+        for n in [2, 3, 4, 8, 16] {
+            let workload = MatchedBenchmarkWorkloadV1::new(n, 8, 9, false)?;
+            for ordinal in 0..n {
+                let domain = MatchedBenchmarkWorkloadV1::domain(n, 8, 9, false, ordinal)?;
+                assert_eq!(domain.dataspace(), &"universal".parse()?);
+                let source = &workload.payments[ordinal].source;
+                assert_eq!(
+                    source.definition(),
+                    &AssetDefinitionId::derive_from_components(domain, "cbdc".parse()?)
+                );
+                assert_eq!(
+                    source.scope(),
+                    &AssetBalanceScope::Dataspace(DataSpaceId::new(u64::try_from(ordinal + 1)?))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matched_supply_must_be_entirely_in_the_payer_bucket() -> Result<()> {
+        let workloads = [
+            MatchedBenchmarkWorkloadV1::new(3, 8, 0, true)?,
+            MatchedBenchmarkWorkloadV1::new(3, 8, 1, false)?,
+        ];
+        let minted = workloads
+            .iter()
+            .flat_map(|w| w.payments.iter().enumerate())
+            .map(|(i, p)| (p.source.clone(), Quantity::from(matched_mint(i, p.amount))))
+            .collect::<BTreeMap<_, _>>();
+        let supply = |definition: &AssetDefinitionId| -> Result<Quantity> {
+            let (_, amount) = minted
+                .iter()
+                .find(|(source, _)| source.definition() == definition)
+                .ok_or_else(|| eyre!("unknown definition"))?;
+            Ok(amount.clone())
+        };
+        check_matched_supply(&workloads, |source| Ok(minted[source].clone()), supply)?;
+        // One unit held elsewhere, or missing from the bucket, stops the setup.
+        let one = Quantity::from(1_u64);
+        let last = workloads[1].payments[2].source.clone();
+        let elsewhere = |definition: &AssetDefinitionId| -> Result<Quantity> {
+            let amount = supply(definition)?;
+            Ok(if definition == last.definition() {
+                amount.checked_add(&one)?
+            } else {
+                amount
+            })
+        };
+        assert!(
+            check_matched_supply(&workloads, |source| Ok(minted[source].clone()), elsewhere)
+                .is_err()
+        );
+        let short = |source: &AssetId| -> Result<Quantity> {
+            let amount = &minted[source];
+            Ok(if source == &last {
+                amount.checked_sub(&one)?
+            } else {
+                amount.clone()
+            })
+        };
+        assert!(check_matched_supply(&workloads, short, supply).is_err());
+        Ok(())
     }
 
     #[test]

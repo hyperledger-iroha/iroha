@@ -1,6 +1,6 @@
 # Rust transport fixtures for the Makoto observer
 
-The [native observer](../../../../../iroha-makoto/bins/iroha3_peer/README.md) connects and maintains its history through its own Makoto implementation. The examples here provide Rust comparison traffic and offline bootstrap inputs.
+The native observer described in `../iroha-makoto/bins/iroha3_peer/README.md` (relative to the Iroha root) connects and maintains its history through its own Makoto implementation. The examples here provide Rust comparison traffic and offline bootstrap inputs.
 
 Build the transport against the same Rust release and feature set used by the
 service peer. The adapter uses the Rust SoraNet handshake, signed peer identity

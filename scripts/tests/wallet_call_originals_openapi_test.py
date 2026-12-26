@@ -25,7 +25,7 @@ MIRRORS = (
 BASE = "/v1/kagemusha/{scheme}/wallets/{wallet}"
 OFFLINE = (
     (BASE + "/loads/{request}", "kagemusha_load_issuance_get", 512),
-    (BASE + "/loads/{request}/finality", "kagemusha_load_finality_get", 262144),
+    (BASE + "/loads/{request}/finality", "kagemusha_load_finality_get", 1064960),
     (BASE + "/loads/{request}/epochs/{boundary}", "kagemusha_load_epoch_get", 1048576),
     (BASE + "/ledger/{entrypoint}/finality", "kagemusha_ledger_finality_get", 2113536),
     (BASE + "/ledger/{entrypoint}/epochs/{boundary}", "kagemusha_ledger_epoch_get", 1048576),

@@ -36,7 +36,7 @@ fn configured_execution_policy_binds_the_chain_and_tle_limits() {
 
 #[test]
 fn reserve_accounts_are_distinct_protocol_identities_bound_to_network_operations() {
-    use iroha_data_model::account::{AccountAlgorithmError, AccountClass};
+    use iroha_data_model::account::{AccountAlgorithmError, AccountClass, protocol_domains};
 
     let seed = [0x73; 32];
     let pair = KeyPair::try_from_seed(seed.to_vec(), iroha_crypto::Algorithm::Ed25519).unwrap();
@@ -53,7 +53,18 @@ fn reserve_accounts_are_distinct_protocol_identities_bound_to_network_operations
         operations.single_key_algorithm(),
         Ok(iroha_crypto::Algorithm::Ed25519)
     );
-    for account in [&accounts.custody, &accounts.treasury] {
+    let selection = norito::encode_canonical(&operations).unwrap();
+    for (account, domain) in [
+        (
+            &accounts.custody,
+            protocol_domains::LOCALNET_STREAM_TOKEN_RESERVE_CUSTODY,
+        ),
+        (
+            &accounts.treasury,
+            protocol_domains::LOCALNET_STREAM_TOKEN_RESERVE_TREASURY,
+        ),
+    ] {
+        assert_eq!(account, &AccountId::protocol(domain, &[&selection]));
         assert_eq!(account.class(), AccountClass::Protocol);
         assert_eq!(account.curve_id(), None);
         assert_eq!(

@@ -54,7 +54,7 @@ use rand::{TryRng as _, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Read, Seek, SeekFrom, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -2273,14 +2273,23 @@ fn read_credential_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, WorkerError> 
     if before.file_type().is_symlink() || !before.is_file() {
         return Err(WorkerError::InvalidCredentialPath);
     }
+    #[cfg(not(windows))]
     validate_file_security(&before)?;
+    // Pin the checked NTFS file and ancestors across both passes. Ordinary
+    // metadata cannot establish the owner, DACL or single-link requirement.
+    #[cfg(windows)]
+    let retained = iroha_fs::RetainedFile::open_private(path)
+        .map_err(|_| WorkerError::CredentialFileInsecure)?;
     if before.len() == 0 {
         return Err(WorkerError::CredentialFileEmpty);
     }
     if before.len() > MAX_CREDENTIAL_BYTES {
         return Err(WorkerError::CredentialFileTooLarge);
     }
-    let mut file = OpenOptions::new()
+    #[cfg(windows)]
+    let mut file = retained.file();
+    #[cfg(not(windows))]
+    let mut file = fs::OpenOptions::new()
         .read(true)
         .write(false)
         .create(false)
@@ -2348,6 +2357,10 @@ fn read_credential_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, WorkerError> 
         material.zeroize();
         return Err(WorkerError::CredentialChangedDuringImport);
     }
+    #[cfg(windows)]
+    retained
+        .revalidate()
+        .map_err(|_| WorkerError::CredentialChangedDuringImport)?;
     Ok(material)
 }
 #[cfg(unix)]
@@ -2358,7 +2371,7 @@ fn validate_file_security(metadata: &fs::Metadata) -> Result<(), WorkerError> {
     }
     Ok(())
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn validate_file_security(_metadata: &fs::Metadata) -> Result<(), WorkerError> {
     Err(WorkerError::CredentialFileInsecure)
 }
@@ -2498,8 +2511,33 @@ mod tests {
         );
         (vault, handle)
     }
+    #[cfg(windows)]
+    #[test]
+    fn credential_import_rejects_inherited_permissions_and_hard_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let inherited = directory.path().join("inherited");
+        fs::write(&inherited, b"unprotected").unwrap();
+        assert!(matches!(
+            read_credential_file(&inherited),
+            Err(WorkerError::CredentialFileInsecure)
+        ));
+        let path = credential_file(&directory, "private", b"protected");
+        assert_eq!(&**read_credential_file(&path).unwrap(), b"protected");
+        fs::hard_link(&path, directory.path().join("alias")).unwrap();
+        assert!(matches!(
+            read_credential_file(&path),
+            Err(WorkerError::CredentialFileInsecure)
+        ));
+    }
     fn credential_file(directory: &TempDir, name: &str, bytes: &[u8]) -> PathBuf {
         let path = directory.path().join(name);
+        #[cfg(windows)]
+        {
+            let mut file = iroha_fs::RetainedFile::create_new_private(&path).unwrap();
+            file.file_mut().write_all(bytes).unwrap();
+            file.seal().unwrap();
+        }
+        #[cfg(not(windows))]
         fs::write(&path, bytes).expect("write credential");
         #[cfg(unix)]
         {

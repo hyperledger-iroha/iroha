@@ -2,6 +2,8 @@
 //!
 //! [`X25519Sha256`] provides standalone X25519 key agreement. The SoraNet peer
 //! handshake combines X25519 with ML-KEM-768 by default. Connect v1 uses ML-KEM-768.
+//!
+//! [`X25519Sha256`]: crate::kex::X25519Sha256
 mod x25519;
 use crate::{Error, KeyGenOption, SessionKey, error::ParseError};
 pub use x25519::X25519Sha256;

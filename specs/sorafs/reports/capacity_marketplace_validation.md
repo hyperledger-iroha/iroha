@@ -18,9 +18,9 @@ The checklist below must be reviewed before enabling the marketplace for externa
 
 | Check | Validation | Evidence |
 |-------|------------|----------|
-| Registry accepts canonical capacity declarations | Integration test exercises `/v1/sorafs/capacity/declare` via the app API, verifying signature handling, metadata capture, and hand-off to the node registry. | `crates/iroha_torii/src/routing.rs:7654` |
-| Smart contract rejects mismatched payloads | Unit test ensures provider IDs and committed GiB fields match the signed declaration before persisting. | `crates/iroha_core/src/smartcontracts/isi/sorafs.rs:3445` |
-| CLI emits canonical onboarding artefacts | CLI harness writes deterministic Norito/JSON/Base64 outputs and validates round-trips so operators can stage declarations offline. | `crates/sorafs_car/tests/capacity_cli.rs:17` |
+| Torii mounts the capacity declaration endpoint | The router test checks the registration of `/v1/sorafs/capacity/declare`. Core tests exercise the governed provider owner and bond requirements. | [Torii route tests](../../../crates/iroha_torii/src/tests/lib_runtime_handlers/part_9.rs) and [Core execution tests](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs) |
+| Stored declarations agree with the registry | Validation rejects mismatched provider IDs and committed capacity. | [Core declaration checks](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs) |
+| CLI emits canonical onboarding artefacts | The CLI harness checks canonical declaration outputs and rejected options. | [Capacity CLI tests](../../../crates/sorafs_car/tests/capacity_cli.rs) |
 | Operator guide captures admission workflow and governance guardrails | Documentation enumerates declaration schema, policy defaults, the onboarding/exit runbook, and review steps for the council. | `specs/sorafs/storage_capacity_marketplace.md:1`,`specs/sorafs/capacity_onboarding_runbook.md:1` |
 
 ### Dispute Resolution
@@ -47,22 +47,26 @@ The checklist below must be reviewed before enabling the marketplace for externa
 Re-run the validation suite before sign-off:
 
 ```bash
-cargo test -p iroha_torii --features app_api -- capacity_declaration_handler_accepts_request
-cargo test -p iroha_core -- register_capacity_declaration_rejects_provider_mismatch
-cargo test -p iroha_core -- register_capacity_dispute_inserts_record
-cargo test -p iroha_core -- register_capacity_dispute_exact_replay_is_idempotent
-cargo test -p iroha_core -- capacity_dispute_requires_governed_recorder_authority
-cargo test -p iroha_core -- capacity_dispute_resolution_is_atomic_terminal_and_replay_safe
-cargo test -p iroha_core -- record_capacity_telemetry_does_not_mutate_capacity_disputes
-cargo test -p iroha_core -- proof_failure_telemetry_replay_is_deterministic
-cargo test -p iroha_core -- capacity_fee_ledger_30_day_soak_deterministic
-cargo test -p sorafs_car --features cli --test capacity_cli
+cargo test -p iroha_torii --lib --features test-fixtures sorafs_capacity_declare_route_is_mounted_in_api_router
+cargo test -p iroha_core --features iroha-core-tests --lib capacity_declaration_
+cargo test -p iroha_core --features iroha-core-tests --lib register_capacity_dispute_inserts_record
+cargo test -p iroha_core --features iroha-core-tests --lib register_capacity_dispute_exact_replay_is_idempotent
+cargo test -p iroha_core --features iroha-core-tests --lib capacity_dispute_requires_governed_recorder_authority
+cargo test -p iroha_core --features iroha-core-tests --lib capacity_dispute_resolution_is_atomic_terminal_and_replay_safe
+cargo test -p iroha_core --features iroha-core-tests --lib record_capacity_telemetry_does_not_mutate_capacity_disputes
+cargo test -p iroha_core --features iroha-core-tests --lib proof_failure_telemetry_replay_is_deterministic
+cargo test -p iroha_core --features iroha-core-tests --lib capacity_fee_ledger_30_day_soak_deterministic
+cargo test -p sorafs_car --features cli,dev-tools,da_harness --test sorafs_car_integration capacity_cli::
 python3 scripts/telemetry/capacity_reconcile.py --snapshot <state.json> --ledger <ledger.ndjson> --warn-only
 ```
 
 Operators should regenerate onboarding/dispute request payloads with `sorafs_manifest_builder capacity {declaration,dispute}` and archive the resulting JSON/Norito bytes alongside the governance ticket.
 
 ## Sign-off Artefacts
+
+The March checklist records these paths and digests. The signed packets
+are absent from this checkout. Verify them against the original release
+bundle before relying on the approvals below.
 
 | Artefact | Path | blake2b-256 |
 |----------|------|-------------|

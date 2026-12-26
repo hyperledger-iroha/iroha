@@ -18,7 +18,7 @@
  * }
  * ```
  */
-import { ToriiError } from "../toriiErrors.js";
+import { isPlainRecord, protocolError as invalid, rejectUnknownFields, requireText } from "./page.js";
 import { field } from "./grammar.js";
 import { ListQuery } from "./listQuery.js";
 
@@ -29,29 +29,6 @@ export const ACCOUNT_ALIAS_FIELDS = Object.freeze(["alias_scopes", "aliases"]);
 export const ACCOUNT_ALIAS_ROW_FIELDS = Object.freeze(["id", "uaid", "aliases"]);
 
 const ALIAS_BINDING_FIELDS = Object.freeze(["alias", "dataspace", "domain", "is_primary"]);
-
-function invalid(message) {
-  return new ToriiError(message, { code: "invalid_response" });
-}
-
-function isPlainRecord(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
-function rejectUnknownFields(record, allowed, context) {
-  for (const key of Object.keys(record)) {
-    if (!allowed.includes(key)) throw invalid(`${context} contains unknown field \`${key}\``);
-  }
-}
-
-function requireText(value, context) {
-  if (typeof value !== "string" || value.length === 0) {
-    throw invalid(`${context} must be a non-empty string`);
-  }
-  return value;
-}
 
 /**
  * Return the text after `@` in a canonical alias literal.

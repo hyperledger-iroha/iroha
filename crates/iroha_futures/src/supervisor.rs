@@ -993,7 +993,8 @@ mod tests {
         ));
         graceful
     }
-    #[tokio::test]
+    // Check the supervisor's Tokio deadlines independently of OS timer granularity.
+    #[tokio::test(start_paused = true)]
     async fn actually_waits_for_shutdown() {
         const ACTUAL_SHUTDOWN: Duration = Duration::from_millis(50);
         const TIMEOUT: Duration = Duration::from_millis(100);
@@ -1001,15 +1002,17 @@ mod tests {
         let signal = sup.shutdown_signal();
         let graceful = spawn_task_with_graceful_shutdown(&mut sup, ACTUAL_SHUTDOWN, TIMEOUT);
         let sup_fut = tokio::spawn(sup.start());
+        let started = tokio::time::Instant::now();
         signal.send();
         timeout(ACTUAL_SHUTDOWN + TICK_TIMEOUT, sup_fut)
             .await
             .expect("should finish within this time")
             .expect("supervisor should not panic")
             .expect("supervisor should exit fine");
+        assert!(started.elapsed() >= ACTUAL_SHUTDOWN);
         assert!(graceful.load(Ordering::Relaxed));
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn aborts_task_if_shutdown_takes_long() {
         const ACTUAL_SHUTDOWN: Duration = Duration::from_millis(100);
         const TIMEOUT: Duration = Duration::from_millis(50);
@@ -1019,12 +1022,14 @@ mod tests {
         let graceful = spawn_task_with_graceful_shutdown(&mut sup, ACTUAL_SHUTDOWN, TIMEOUT);
         let sup_fut = tokio::spawn(sup.start());
         // Initiate shutdown
+        let started = tokio::time::Instant::now();
         signal.send();
         timeout(TIMEOUT + TICK_TIMEOUT, sup_fut)
             .await
             .expect("should finish within this time")
             .expect("supervisor should not panic")
             .expect("shutdown took too long, but it is not an error");
+        assert!(started.elapsed() >= TIMEOUT);
         assert!(!graceful.load(Ordering::Relaxed));
         sleep(ACTUAL_SHUTDOWN + TICK_TIMEOUT).await;
         assert!(!graceful.load(Ordering::Relaxed));

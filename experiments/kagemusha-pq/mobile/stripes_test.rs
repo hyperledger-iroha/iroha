@@ -84,12 +84,17 @@ fn check_openings(batch: &Batch, expected: &MerkleTree<F, H>) {
     assert_eq!(batch.merkle_tree.cap, expected.cap);
     let span = expected.leaves.len() / expected.cap.len();
     if batch.merkle_tree.leaves.is_empty() && batch.degree_log >= 2 && span >= 8 {
-        // In-order sibling pairs. Only pairs at offsets 3, 7, ... within
-        // each cap entry remain after dropping the two lowest levels.
+        // In-order sibling pairs. Each group of g leaves retains the
+        // sibling pair at g-1 and then every g-th pair in the cap entry.
+        let group = if batch.blinding && batch.degree_log >= 6 && span >= 128 {
+            64
+        } else {
+            4
+        };
         let retained: Vec<_> = expected
             .digests
             .chunks_exact(2 * (span - 1))
-            .flat_map(|sub| sub.as_chunks::<2>().0.iter().skip(3).step_by(4))
+            .flat_map(|sub| sub.as_chunks::<2>().0.iter().skip(group - 1).step_by(group))
             .flatten()
             .copied()
             .collect();
@@ -107,6 +112,64 @@ fn check_openings(batch: &Batch, expected: &MerkleTree<F, H>) {
     let (mut changed, path) = batch.open_row(0);
     *changed.last_mut().unwrap() += F::ONE;
     assert!(verify_merkle_proof_to_cap::<F, H>(changed, 0, &expected.cap, &path).is_err());
+}
+
+#[test]
+fn private_groups_rebuild_six_levels_and_leave_public_cache_unchanged() {
+    // Exercise a single group per stripe, the exact cap-span cutover and
+    // its smaller neighbour, and several salt runs. An odd column count
+    // with monomials either side of a residue boundary checks indexing.
+    for (degree, rate, cap, group) in [
+        (32, 2, 0, 4),
+        (64, 1, 0, 64),
+        (64, 1, 1, 4),
+        (128, 1, 1, 64),
+        (512, 1, 1, 64),
+    ] {
+        let mut polys = polynomials(5, degree);
+        for (p, exponent) in polys
+            .iter_mut()
+            .zip([0, 63 % degree, 64 % degree, degree - 1])
+        {
+            p.coeffs.fill(F::ZERO);
+            p.coeffs[exponent] = -F::ONE;
+        }
+        let count = degree << rate;
+        let plain = Batch::from_stripes(polys.clone(), rate, false, cap);
+        let blinded = Batch::from_stripes(polys.clone(), rate, true, cap);
+        let mut expected = dense(rate, &polys, false, cap).merkle_tree;
+        assert_eq!(
+            plain.merkle_tree.digests.len(),
+            2 * (count / 4 - (1 << cap))
+        );
+        assert_eq!(
+            blinded.merkle_tree.digests.len(),
+            2 * (count / group - (1 << cap))
+        );
+        check_openings(&plain, &expected);
+        for (i, values) in expected.leaves.iter_mut().enumerate() {
+            let (opened, _) = blinded.open_row(i);
+            values.extend_from_slice(&opened[polys.len()..]);
+        }
+        let expected = MerkleTree::<F, H>::new(expected.leaves, cap);
+        check_openings(&blinded, &expected);
+        if group == 64 {
+            let (row, proof) = blinded.open_row(count - 1);
+            for level in 0..6 {
+                let mut wrong = proof.clone();
+                wrong.siblings[level].elements[0] += F::ONE;
+                assert!(
+                    verify_merkle_proof_to_cap::<F, H>(
+                        row.clone(),
+                        count - 1,
+                        &expected.cap,
+                        &wrong,
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
 }
 
 #[test]

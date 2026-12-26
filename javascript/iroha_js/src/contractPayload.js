@@ -171,7 +171,7 @@ function canonicalize(value) {
 const INT_PATTERN = /^-?(?:0|[1-9][0-9]*)$/u;
 const DECIMAL_PATTERN = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?$/u;
 const UNSIGNED_DIGITS_PATTERN = /^(?:0|[1-9][0-9]*)$/u;
-const HEX_BYTES_PATTERN = /^0x(?:[0-9a-f]{2})*$/u;
+const HEX_BYTES_PATTERN = /^0x(?:[0-9a-f]{2})*$/;
 
 function describeFound(value) {
   if (value === null) return "null";

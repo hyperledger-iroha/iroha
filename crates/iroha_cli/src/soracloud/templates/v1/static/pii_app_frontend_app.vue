@@ -25,7 +25,7 @@
         </label>
         <button type="submit">Login</button>
       </form>
-      <button type="button" @click="loadMe">Refresh /pii/api/auth/me</button>
+      <button type="button" @click="loadMe">Refresh /api/pii/auth/me</button>
       <button type="button" @click="logout">Logout</button>
       <p v-if="principal">principal: {{ principal }}</p>
       <p v-if="capabilities.length > 0">capabilities: {{ capabilities.join(", ") }}</p>
@@ -113,7 +113,7 @@ async function get(path: string) {
 }
 
 async function requestChallenge() {
-  const payload = await post("/pii/api/auth/challenge", { public_key: publicKey.value });
+  const payload = await post("/api/pii/auth/challenge", { public_key: publicKey.value });
   if (payload) {
     challengeId.value = payload.challenge_id ?? "";
     challengeMessage.value = payload.message ?? "";
@@ -122,7 +122,7 @@ async function requestChallenge() {
 }
 
 async function login() {
-  const payload = await post("/pii/api/auth/login", {
+  const payload = await post("/api/pii/auth/login", {
     public_key: publicKey.value,
     challenge_id: challengeId.value,
     signature: signature.value
@@ -135,7 +135,7 @@ async function login() {
 }
 
 async function loadMe() {
-  const payload = await get("/pii/api/auth/me");
+  const payload = await get("/api/pii/auth/me");
   if (payload) {
     principal.value = payload.principal ?? "";
     capabilities.value = payload.capabilities ?? [];
@@ -143,14 +143,14 @@ async function loadMe() {
 }
 
 async function logout() {
-  await fetch("/pii/api/auth/logout", { method: "POST" });
+  await fetch("/api/pii/auth/logout", { method: "POST" });
   principal.value = "";
   capabilities.value = [];
   message.value = "session closed";
 }
 
 async function grantConsent() {
-  const payload = await post("/pii/api/consent/grant", {
+  const payload = await post("/api/pii/consent/grant", {
     subject_id: subjectId.value,
     scope: scope.value
   });
@@ -160,7 +160,7 @@ async function grantConsent() {
 }
 
 async function revokeConsent() {
-  const payload = await post("/pii/api/consent/revoke", {
+  const payload = await post("/api/pii/consent/revoke", {
     subject_id: subjectId.value,
     scope: scope.value
   });
@@ -170,7 +170,7 @@ async function revokeConsent() {
 }
 
 async function runRetention() {
-  const payload = await post("/pii/api/records/retention/sweep", {
+  const payload = await post("/api/pii/records/retention/sweep", {
     jurisdiction: "us",
     policy_version: "retention-v1"
   });
@@ -180,7 +180,7 @@ async function runRetention() {
 }
 
 async function requestDeletion() {
-  const payload = await post("/pii/api/records/delete", {
+  const payload = await post("/api/pii/records/delete", {
     subject_id: subjectId.value,
     reason: "subject request"
   });
@@ -190,14 +190,14 @@ async function requestDeletion() {
 }
 
 async function listConsentState() {
-  const payload = await get("/pii/api/consent/state");
+  const payload = await get("/api/pii/consent/state");
   if (payload) {
     message.value = "consent state refreshed";
   }
 }
 
 async function listRetentionRuns() {
-  const payload = await get("/pii/api/retention/runs");
+  const payload = await get("/api/pii/retention/runs");
   if (payload) {
     message.value = "retention runs refreshed";
   }

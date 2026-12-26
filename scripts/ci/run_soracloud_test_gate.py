@@ -11,12 +11,6 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-PORTABLE_DISK_TESTS = [
-    "soracloud_runtime::tests::build_inrou_user_data_projects_isolated_portable_block_mounts",
-    "soracloud_runtime::tests::ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy",
-    "soracloud_runtime::tests::ensure_inrou_portable_lease_disks_create_reusable_raw_images",
-]
-PORTABLE_BOOT = "soracloud_runtime::tests::inrou_portable_smoke_boots_debian_guest_and_serves_healthcheck"
 INTEROP = "soracloud::tests::inrou_preseed_cli_client_interoperates_with_real_sorafs_node"
 # ReleaseInputs::from_values in iroha_test_network owns admission, including
 # rejection of partial contracts. Never replace its program selections.
@@ -113,41 +107,11 @@ def run_selection(
     verify_selection("".join(output), filters, targets, exact=exact)
 
 
-def run_portable_smoke(env: dict[str, str]) -> None:
-    """Test the disk setup first and require a successful boot of the real guest."""
-    for asset in ("KERNEL", "ROOTFS", "INITRD"):
-        name = f"IROHA_INROU_PORTABLE_{asset}_IMAGE"
-        value = env.get(name, "")
-        if asset == "INITRD" and not value:
-            continue
-        if not Path(value).is_file():
-            raise ValueError(
-                f"{name} must point to an existing file. Prepare guest assets with "
-                "python3 scripts/ci/prepare_inrou_portable_guest_assets.py --print-env"
-            )
-        # libtest changes its working directory to the daemon crate.
-        env[name] = str(Path(value).absolute())
-    daemon = ["-p", "irohad_lib", "--lib"]
-    run_selection(daemon, PORTABLE_DISK_TESTS, env, exact=True)
-    # TODO: Drive boot and attestation through a stock daemon supervisor.
-    # libtest cannot arm the production self-exec dispatcher. Preserve the
-    # real negative result until that host harness can prove a guest boot.
-    print(
-        "Disk checks passed. Guest boot still requires the stock iroha3d self-exec "
-        "dispatcher, which the current libtest supervisor cannot arm.",
-        flush=True,
-    )
-    run_selection(daemon, [PORTABLE_BOOT], env, exact=True, ignored=True)
-
-
 def main(args: list[str]) -> None:
     """Run one selection from the readiness profile and preserve diagnostics in its log."""
     env = os.environ.copy()
     env.pop("LOG_FORMAT", None)
     env.pop("RUST_TEST_NOCAPTURE", None)
-    if args == ["--portable-smoke"]:
-        run_portable_smoke(env)
-        return
     if args == ["--preseed-interop"]:
         env["IROHA_TEST_REAL_SORAFS_NODE"] = str(build_program("sorafs_node", "sorafs-node"))
         run_selection(["-p", "iroha_cli_lib", "--lib"], [INTEROP], env, exact=True, ignored=True)

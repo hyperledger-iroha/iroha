@@ -596,6 +596,30 @@ fn transaction_submission_receipt_hash_roundtrips_through_status_cli() {
         exported.get("fee_quote"),
         Some(&json_utils::json_value(&fee_quote).unwrap())
     );
+    // A command's own fields join the receipt instead of following it as a second document.
+    let fields = [("proposal_id", "ab".repeat(32))];
+    let mut json_context = super::test_context(CliOutputFormat::Json);
+    json_context
+        .print_submission(hash, &transaction, &fee_quote, "confirmed", &fields)
+        .unwrap();
+    let printed: json::Value = json::from_slice(&json_context.write).unwrap();
+    assert!(json_context.err_write.is_empty());
+    let printed = printed.as_object().unwrap();
+    assert_eq!(printed.len(), 4);
+    for name in ["hash", "transaction", "fee_quote"] {
+        assert_eq!(printed.get(name), exported.get(name), "{name}");
+    }
+    assert_eq!(
+        printed.get("proposal_id").and_then(json::Value::as_str),
+        Some("ab".repeat(32).as_str())
+    );
+    let mut text_context = super::test_context(CliOutputFormat::Text);
+    text_context
+        .print_submission(hash, &transaction, &fee_quote, "confirmed", &fields)
+        .unwrap();
+    let text = String::from_utf8(text_context.write).unwrap();
+    assert!(text.contains("confirmed\n") && text.contains(&hash.to_string()));
+    assert!(text.ends_with(&format!("proposal_id: {}\n", "ab".repeat(32))));
     let checked_network = json_utils::json_value(&config.network_id).unwrap();
     assert!(checked_network.as_str().unwrap().starts_with("hash:"));
     assert_eq!(

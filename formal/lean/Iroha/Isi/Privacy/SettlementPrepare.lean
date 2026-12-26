@@ -14,6 +14,12 @@ def liveKey (s : CarrierState) (height peer : Nat) : Bool :=
   (s.keyIndex peer).any fun id => id.1 && (s.keyRows id).any fun k =>
     !k.disabled && decide (k.activation ≤ height) && k.expiry.all (fun e => decide (height < e))
 
+/-- The lane record names exactly the roster's validators in order. A BLS-normal roster also carries
+the record's proofs of possession; an ML-DSA-65 roster has none to compare. -/
+def committeeMatches (c : Wire) (roster : Roster) (committee : List (Nat × List UInt8)) : Bool :=
+  committee.map Prod.fst == roster.validators &&
+  (roster.suite c == some .mldsa || committee.map Prod.snd == roster.pops)
+
 /-- The committed committee authority of every leg at the manifest's context height, with
 `route` deciding whether the leg's incarnation is usable at this block. -/
 def authoritiesWith (route : State → Route → Bool) (c : Material) (s : CarrierState)
@@ -27,7 +33,7 @@ def authoritiesWith (route : State → Route → Bool) (c : Material) (s : Carri
         (s.lanes r.lane).any (fun lane => h != 0 && r.lane != 0 && lane.space == r.space &&
           decide (lane.activeFrom ≤ h) && lane.closing.all (fun e => decide (h < e)) &&
           lane.incarnation % 2 == 1 && lane.incarnation == r.incarnation) &&
-        s.committees r.lane == roster.validators.zip roster.pops &&
+        committeeMatches c.toWire roster (s.committees r.lane) &&
         roster.validators.all (liveKey s h))
 
 /-- New work (Register) needs every incarnation to admit the preceding global anchor. -/
@@ -249,6 +255,11 @@ isi "iroha.private_settlement.register_atomic_prepare.v1" where
     "crates/iroha_core/src/state.rs::pub(crate) fn apply_private_settlement_prepare_locks_v1(",
     "crates/iroha_core/src/private_settlement/protocol.rs::pub fn validate_private_settlement_committee_authority_v1(",
     "crates/iroha_core/src/private_settlement/protocol.rs::pub fn validate_private_settlement_prepare_barrier_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement/committee_signature.rs::impl PrivateSettlementCommitteeSuiteV1 {",
+    "crates/iroha_data_model/src/nexus/private_settlement/committee_signature.rs::impl PrivateSettlementQuorumSignatureV1 {",
+    "crates/iroha_data_model/src/nexus/private_settlement/context/authority.rs::pub fn validate_private_settlement_authority_cryptography_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement/context/authority.rs::pub fn validate_private_settlement_committee_assignment_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement.rs::pub fn private_settlement_encrypted_output_has_codec_shape_v1(",
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_admission(",
     "crates/iroha_data_model/src/privacy/private_settlement_policy.rs::pub fn validate_private_settlement_sponsor_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_prepare_locks_v1(",

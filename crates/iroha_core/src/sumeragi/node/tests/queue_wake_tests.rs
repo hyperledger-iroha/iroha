@@ -165,6 +165,7 @@ fn duplicate_prepared_start(
         key_pair,
         beacon_signer: None,
         config: NodeConfig {
+            role: iroha_config::parameters::actual::NodeRole::Validator,
             records_dir: disk.dir.path().join("records"),
             installation_log: disk.dir.path().join("keys").join("installation.log"),
             bodies_dir: disk.dir.path().join("bodies"),
@@ -434,6 +435,7 @@ fn native_queue_admission_before_start_retains_original_prepared_state_and_commi
                 key_pair,
                 beacon_signer: None,
                 config: NodeConfig {
+                    role: iroha_config::parameters::actual::NodeRole::Validator,
                     records_dir: disk.dir.path().join("records"),
                     installation_log: disk.dir.path().join("keys").join("installation.log"),
                     bodies_dir: disk.dir.path().join("bodies"),

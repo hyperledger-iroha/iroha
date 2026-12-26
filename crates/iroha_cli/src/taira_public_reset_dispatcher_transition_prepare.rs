@@ -221,7 +221,7 @@ pub(super) fn validate_runtime(runtime: &CurrentRuntime) -> Result<()> {
         validate_lower_hex("current configuration revision", &prior.commit, 40)?;
         need(
             prior.release_root == format!("{service}/releases/{}", prior.commit)
-                && prior.service_state.stopped_state().is_some(),
+                && prior.service_state.is_stopped(),
             "exact stopped configuration binding required",
         )?;
         occupied::validate_prior_binding(prior, &service, &format!("iroha3d-{slug}.service"))?;
@@ -296,6 +296,20 @@ fn runtime_roles(runtime: &CurrentRuntime, observed: &mut Observed) -> Result<Ve
     Ok(roles)
 }
 
+/// The rollback restored the signed release on the signed state directory. The predecessor of the
+/// replacement may have been signed as running. The transition needs it stopped, and so records it.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn is_restored_release(
+    signed: &super::super::super::ValidatorAdmittedReleaseV1,
+    captured: &super::super::super::ValidatorAdmittedReleaseV1,
+) -> Result<bool> {
+    let mut stopped = signed.clone();
+    stopped.service_state = super::super::super::PriorValidatorServiceStateV1::Stopped(
+        signed.service_state.state_identity().clone(),
+    );
+    Ok(json::to_vec(&stopped)? == json::to_vec(captured)?)
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn validate_rolled_back_inventory(
     bytes: &[u8],
@@ -324,8 +338,7 @@ fn validate_rolled_back_inventory(
         need(
             row.slug == SLUGS[index]
                 && row.endpoint.upload_guard_sha256 == predecessor.guards[index].sha256
-                && json::to_vec(row.admitted_release()?)?
-                    == json::to_vec(&runtime.validators[index])?,
+                && is_restored_release(row.admitted_release()?, &runtime.validators[index])?,
             "rolled-back validator is not the restored stopped release",
         )?;
     }
@@ -568,7 +581,7 @@ mod tests {
             .map(|validator| {
                 let mut release = validator.admitted_release().unwrap().clone();
                 release.service_state =
-                    reset::PriorValidatorServiceStateV1::Stopped(reset::StoppedValidatorStateV1 {
+                    reset::PriorValidatorServiceStateV1::Stopped(reset::ValidatorStateIdentityV1 {
                         device: 1,
                         inode: 2,
                     });

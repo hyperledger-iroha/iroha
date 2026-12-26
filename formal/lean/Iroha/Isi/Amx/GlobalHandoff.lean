@@ -84,7 +84,8 @@ theorem handedOffGlobal_cases {ctx : PCtx A} {f g : PState A} {p : Participant} 
       · cases h
   · cases h
 
-/-- Pruning never removes an unresolved `Yes`, and never touches the escrow table. -/
+/-- Observation preserves unresolved Yes entries and logical history. Native publication
+reclaims closed escrow rows whose prepared entries are no longer present. -/
 theorem observe_keeps (p : Participant) (h : Nat) :
     (p.observe h).escrows = p.escrows ∧ (p.observe h).custody = p.custody ∧
     (p.observe h).dataspace = p.dataspace ∧ (p.observe h).parent = p.parent ∧

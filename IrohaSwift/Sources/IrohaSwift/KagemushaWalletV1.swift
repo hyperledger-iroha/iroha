@@ -310,7 +310,7 @@ struct KagemushaWalletOperationInputV1 {
        first: Data = Data(), second: Data = Data(), third: Data = Data()) throws {
     let limits: [Int]
     switch selector {
-    case 0: limits = [512, 256 * 1024, 0]
+    case 0: limits = [512, ToriiKagemushaWalletLoadSelectionV1.finalityMaximumBytes, 0]
     case 2: limits = [10_034, 1_024, 10_034]
     case 3, 4: limits = [1_024, 10_034, 0]
     case 5: limits = [65_536 * 34 + 512, 10_034, 0]

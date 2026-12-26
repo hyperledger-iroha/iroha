@@ -1,3 +1,5 @@
+> The [historical output index](../LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 **The Pixel results establish performance of particular kernels, not security of the proposed payment system. Path 2 is a credible research direction, but the supplied construction is not yet justified for real money.** The most urgent cryptographic issue is whether the single IPA binds **each earlier sumcheck commitment to its own polynomial before its challenges**. Proving only an aggregate commitment does not establish that property.
 
 Historical research record. See [the experiment README](../README.md) for current implementation status and production gaps.
@@ -147,7 +149,7 @@ At the proposed sizes:
 
 These IPA sizes exclude the separately carried generator claim.
 
-The measured Pixel k16 hiding IPA is approximately **1.55 s**, and the k16 restructuring opening approximately **1.50 s**. A full-width k16 MSM is about **140 ms**. Avoiding one masking MSM therefore suggests a saving around 0.14 s at that size, not elimination of the IPA’s entire cost. The proposed replacement remains unmeasured. [Pixel results:29](../../../output/kagemusha-100x-20261108/pixel-pasta/RESULTS.md), [opening/restructuring measurements:48](../../../output/kagemusha-100x-20261108/pixel-pasta/RESULTS.md)
+The measured Pixel k16 hiding IPA is approximately **1.55 s**, and the k16 restructuring opening approximately **1.50 s**. A full-width k16 MSM is about **140 ms**. Avoiding one masking MSM therefore suggests a saving around 0.14 s at that size, not elimination of the IPA’s entire cost. The proposed replacement remains unmeasured. [Pixel results:29](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-pixel-pasta-results-md), [opening/restructuring measurements:48](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-pixel-pasta-results-md)
 
 For comparison, at the measured approximately 2.1 μs per full-width committed scalar, committing one random \(2^{19}\)-entry witness and one \(2^{20}\)-entry error vector alone would cost about **3.3 s**. This is an illustrative full-vector masking charge, not a measured NovaBlindFold implementation.
 

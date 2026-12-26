@@ -1,6 +1,5 @@
 """Cross-check occupancy, interval and worker source premises for cold verification."""
 
-from copy import deepcopy
 from itertools import combinations
 from pathlib import Path
 import shutil
@@ -32,27 +31,25 @@ def test_production_report_uses_conditional_prefix_and_replay():
     report = storage.report(ROOT)
     assert not report["profile_qualified"] and not report["complete_workspace_certificate"]
     assert not report["native_completion_proved"] and not report["all_typed_prefixes_proved"]
-    assert report["provider_block_bytes"] == 1024
-    assert len(report["cases"]) == 8
+    assert len(report["cases"]) == 4
     for case in report["cases"]:
         placement = case["with_frontend"]
         assert placement["live_backend_owners_at_exit"] == 0
         assert case["isolated_backend"]["live_exit_block_bytes"] == 0
         assert placement["max_block_end_upper_bound"] <= 32 << 20
-        expected = 22_001_664 if case["row"] == "candidate" else 12_449_792
+        expected = 24_098_816 if case["row"] == "candidate" else 16_644_096
         assert case["largest_sufficient_prefix_bytes"] == expected
-        trace = storage.backend.backend_trace(case["row"], case["role"], 1000, case["accel"])
+        trace = storage.backend.backend_trace(case["row"], case["role"], 1000)
         assert storage.placement(trace, expected)["max_block_end_upper_bound"] <= 32 << 20
         with pytest.raises(ValueError, match="insufficient contiguous suffix"):
             storage.placement(trace, expected + storage.MIN_BLOCK)
         if case["row"] == "candidate" and case["role"] == "vote":
-            assert placement["max_block_end_upper_bound"] == 31_768_576
-            assert placement["provider_constructions_upper_bound"] == 19_133
+            assert placement["max_block_end_upper_bound"] == 29_769_728
             phase = case["canonical_backend_phase"]
-            assert phase["typed_plus_backend_requested_upper_bytes"] == 4_694_691
-            assert phase["typed_plus_backend_buddy_upper_bytes"] == 5_544_640
-            assert phase["with_hooks_requested_upper_bytes"] == 4_694_771
-            assert phase["with_hooks_buddy_upper_bytes"] == 5_544_832
+            assert phase["typed_plus_backend_requested_upper_bytes"] == 4_665_683
+            assert phase["typed_plus_backend_buddy_upper_bytes"] == 5_569_216
+            assert phase["with_hooks_requested_upper_bytes"] == 4_665_763
+            assert phase["with_hooks_buddy_upper_bytes"] == 5_569_408
             assert phase["scattered_placement"]["initially_free_regions_required"] == 3
             bins = phase["frontend_bins_before_free_regions"]
             assert bins["slots"] == 104 and bins["named_live_count_upper"] == 17
@@ -229,9 +226,8 @@ def test_prevalidation_widths_and_bin_occupancy_across_all_phases(extra, prefix_
         stage = stages[name]
         if name == "after_backend":
             before = arena.state()
-            for accel in (False, True):
-                arena.replay(storage.backend.backend_trace("candidate", "vote", 1000, accel))
-                assert arena.state() == before
+            arena.replay(storage.backend.backend_trace("candidate", "vote", 1000))
+            assert arena.state() == before
         for owner in stage["new_owners"]:
             arena.allocate(owner, 262144, 16)
         if extra == 87 and name in ("context_profile", "vote_profile", "vote_message"):
@@ -277,15 +273,15 @@ def test_prefix_accounting_rejects_owner_or_wire_drift():
         storage.canonical_phases(retained, widths)
 
 
-@pytest.mark.parametrize("vacancies, accel", [(4, True), (3, False), (3, True)])
-def test_scattered_bound_survives_every_region_choice_and_partial_occupancy(vacancies, accel):
-    trace = storage.backend.backend_trace("candidate", "vote", 1000, accel)
+@pytest.mark.parametrize("vacancies", [4, 3])
+def test_scattered_bound_survives_every_region_choice_and_partial_occupancy(vacancies):
+    trace = storage.backend.backend_trace("candidate", "vote", 1000)
     retained = list(storage.typed_retained(ROOT)["buddy_upper_bytes"].values())
     proof = storage.scattered_placement(trace, retained)
     region = 2 << 20
     assert proof["region_bytes"] == region
-    assert proof["whole_region_allocations"] == ["backend.columns", "backend.lifted", "backend.q"]
-    assert proof["small_trace_end_upper_bytes"] == 1_687_552
+    assert proof["whole_region_allocations"] == ["backend.columns", "backend.q"]
+    assert proof["small_trace_end_upper_bytes"] == 1_785_856
     assert proof["initially_free_regions_required"] == proof["peak_regions_with_release_credit"] == 3
     assert proof["intervals_charged_for_scratch"] == 2
     assert proof["typed_regions_upper"] == 11 and proof["additional_occupied_regions_allowed"] == 2
@@ -319,17 +315,23 @@ def test_region_credit_needs_release_and_accounts_for_intervening_scratch():
     arena = storage.Buddy()
     for i in range(14):
         arena.allocate(str(i), 2 << 20, 16)
-    with pytest.raises(ValueError, match=r"backend\.lifted"):
+    with pytest.raises(ValueError, match=r"backend\.q"):
         arena.replay(trace)
 
-    release = trace.index({"op": "free", "id": "backend.columns"})
-    delayed = trace.copy()
-    delayed[release], delayed[release + 1] = delayed[release + 1], delayed[release]
-    intervening = trace.copy()
-    intervening[release + 1:release + 1] = [
-        {"op": "alloc", "id": "extra", "size": 64, "align": 8},
-        {"op": "free", "id": "extra"},
-    ]
+    # Releasing a whole region pays for the next one only if no request comes between.
+    def whole(name):
+        return {"op": "alloc", "id": name, "size": 2 << 20, "align": 8}
+
+    def small(name):
+        return [{"op": "alloc", "id": name, "size": 64, "align": 8}, {"op": "free", "id": name}]
+
+    def free(name):
+        return {"op": "free", "id": name}
+
+    credited = [*small("first"), whole("a"), whole("b"), free("a"), whole("c"), free("b"), *small("last"), free("c")]
+    assert storage.scattered_placement(credited, [])["initially_free_regions_required"] == 3
+    delayed = [*credited[:4], credited[5], credited[4], *credited[6:]]
+    intervening = [*credited[:5], *small("extra"), *credited[5:]]
     for changed in (delayed, intervening):
         assert storage.scattered_placement(changed, [])["initially_free_regions_required"] == 4
         with pytest.raises(ValueError, match="insufficient free regions"):
@@ -373,7 +375,7 @@ def test_prefix_search_distinguishes_no_allocations_failed_bounds_and_bad_traces
 def test_placement_bound_survives_holes_and_preserves_existing_owners():
     for row in storage.backend.ROWS:
         for seats in (3, 409, 410, 819, 820, 1000):
-            events = storage.backend.backend_trace(row, "vote", seats, True)
+            events = storage.backend.backend_trace(row, "vote", seats)
             arena = storage.Buddy()
             for i in range(8):
                 arena.allocate(str(i), 1 << 20, 16)
@@ -394,10 +396,8 @@ def test_placement_bound_survives_holes_and_preserves_existing_owners():
 
 def test_unknown_lifetime_or_exhausted_suffix_is_not_a_bound():
     trace = storage.backend.backend_trace("candidate", "vote", 1000)
-    box = next(t for t in trace if t["op"] == "repeat_restoring")
-    wrong = deepcopy(box)
-    wrong["body"][1]["id"] = "other"
-    for events in ([wrong], [trace[0]], [trace[0]] * 2, [{"op": "free", "id": "lost"}]):
+    repeat = {"op": "repeat_restoring", "min": 0, "max": 2, "body": trace[:1]}
+    for events in ([repeat], [trace[0]], [trace[0]] * 2, [{"op": "free", "id": "lost"}]):
         with pytest.raises(ValueError):
             storage.placement(events, 0)
     for prefix in (True, -1, storage.HEAP_BYTES):
@@ -419,10 +419,9 @@ def test_changed_mapping_or_routing_requires_new_review(tmp_path):
 
 
 @pytest.mark.parametrize("row", ["candidate", "comparator"])
-@pytest.mark.parametrize("accel", [False, True])
-def test_only_product_vector_varies_across_all_vote_rosters(row, accel):
+def test_only_product_vector_varies_across_all_vote_rosters(row):
     """Compare every lifetime trace and both placement bounds for each rounded size."""
-    trace = storage.backend.backend_trace(row, "vote", 1000, accel)
+    trace = storage.backend.backend_trace(row, "vote", 1000)
     products, = (event for event in trace
                  if event["op"] == "alloc" and event["id"] == "backend.relation.products")
     assert products["size"] == 40_000 and products["align"] == 8
@@ -431,7 +430,7 @@ def test_only_product_vector_varies_across_all_vote_rosters(row, accel):
     limit = storage.largest_sufficient_prefix(trace)
     ends = {}
     for seats in range(3, 1001):
-        actual = storage.backend.backend_trace(row, "vote", seats, accel)
+        actual = storage.backend.backend_trace(row, "vote", seats)
         if row == "candidate":
             assert storage.scattered_placement(actual, [])["initially_free_regions_required"] == 3
         products["size"] = 40 * seats

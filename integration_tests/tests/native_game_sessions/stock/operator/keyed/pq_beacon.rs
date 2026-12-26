@@ -10,7 +10,7 @@ use iroha_data_model::{
     sumeragi_finality::{pq_beacon::MAX_FREEZE_BYTES, pq_beacon_parameter_v1},
 };
 use iroha_wallet::stock::{StockBeaconVerifierV1, StockHistoryPageV1};
-use std::num::NonZeroU64;
+use std::{collections::BTreeSet, num::NonZeroU64, time::Instant};
 
 // H6/H7 overlap runtime activation and support. H14/H15 overlap the
 // second paid join and Start. H16 is the checkpoint, H17 settlement.
@@ -156,6 +156,54 @@ pub(super) fn verify(deployment: &Deployment, through: u64) -> Result<()> {
         draws == 2,
         "expected two independently verified PQ elections"
     );
+    if through > 2 * EPOCH {
+        for root in &deployment.roots {
+            await_retired_first_round(root)?;
+        }
+    }
     eprintln!("Stock wallet verified both PQ draws through height {through}");
     Ok(())
+}
+
+// Applying the second boundary starts the third round. Every live worker then
+// removes the first round's private records and staged frames. The loop above
+// already re-read that round's certified originals from the committed archive.
+fn await_retired_first_round(root: &PrivateDirectory) -> Result<()> {
+    let deliveries = root
+        .open_child("beacon-custody")?
+        .open_child("deliveries")?;
+    let inbox = root.open_child("beacon-inbox")?;
+    let staged = [EPOCH - 2, EPOCH - 1].map(|height| format!("-{height:020}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // The live owner may change either directory during a scan.
+        if let (Ok(records), Ok(frames)) = (names(&deliveries), names(&inbox)) {
+            let rounds = records
+                .iter()
+                .filter_map(|name| name.strip_prefix("deal-")?.get(..96))
+                .collect::<BTreeSet<_>>();
+            ensure!(!rounds.is_empty(), "the worker lost its current custody");
+            if rounds.len() <= 2
+                && frames
+                    .iter()
+                    .all(|name| staged.iter().all(|height| !name.contains(height)))
+            {
+                return Ok(());
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "a finished PQ round stayed in local custody"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn names(directory: &PrivateDirectory) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    directory.visit_private_files(4096, |name, _| {
+        names.push(name.to_string_lossy().into_owned());
+        Ok(())
+    })?;
+    Ok(names)
 }

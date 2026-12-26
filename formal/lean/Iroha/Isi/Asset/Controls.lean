@@ -19,7 +19,7 @@ def exec (c : Change) (actor a : AccountId) (d : AssetDefId) : Prog Maintenance.
   let w ← view
   let _ ← readResult (authority (Maintenance.controlWorld w) c actor a d)
   let r ← readResult (prepare (Maintenance.controlWorld w) a d c)
-  Maintenance.settle ⟨a,d,.global⟩
+  Maintenance.settle (w.fam.amx.paymentAsset a d)
   let m ← view
   let s ← readResult (persisted m a r)
   setFam s
@@ -29,7 +29,7 @@ def authorized (w : W) (c : Change) (actor a : AccountId) (d : AssetDefId) :=
 
 def transition (w w' : W) (c : Change) (a : AccountId) (d : AssetDefId) :=
   ∃ r m s, prepare (Maintenance.controlWorld w) a d c = .ok r ∧
-    (Maintenance.settle ⟨a,d,.global⟩).run w = .ok ((),m) ∧
+    (Maintenance.settle (w.fam.amx.paymentAsset a d)).run w = .ok ((),m) ∧
     persisted m a r = .ok s ∧ w' = {m with fam := s}
 
 theorem ok_iff (c actor a d w w') :

@@ -17,16 +17,7 @@ macro_rules! native_isi {
             /// Construct the exact typed native instruction.
             pub fn new($($field: $ty,)*) -> Self { Self { $($field,)* } }
         }
-        impl<'a> norito::core::DecodeFromSlice<'a> for $name {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags);
-                let mut offset = 0;
-                $(let $field = super::decode_aos_canonical_field::<$ty>(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;)*
-                if offset != bytes.len() { return Err(norito::core::Error::LengthMismatch); }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field,)* }, offset))
-            }
-        }
+        super::impl_aos_decode_from_slice!($name { $($field: $ty),* });
     };
 }
 native_isi! {

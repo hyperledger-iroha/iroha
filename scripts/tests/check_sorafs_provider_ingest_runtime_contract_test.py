@@ -263,8 +263,8 @@ def _assert_quarantine_restart_contract(source: str, parent: str) -> None:
             Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
         ), "historical authorization cannot admit staging without current durable native finality");''',
         "assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);",
-        "assert_eq!(outcome.source_jobs_claimed, 1);",
-        "assert_eq!(outcome.manifests_stored, 0);",
+        "assert_eq!(started.source_jobs_claimed, 1);",
+        "assert_eq!(started.manifests_stored + ended.manifests_stored, 0);",
         '''assert_eq!(terminal.state, ProviderIngestDeliveryStateV1::DeadLetter {
             attempts: 2,
             reason: ProviderIngestDeadLetterReasonV1::StorageRejected,
@@ -309,7 +309,9 @@ def _assert_quarantine_restart_contract(source: str, parent: str) -> None:
         "Arc::clone(&fetch), storage, Arc::new(NeverBuildCompletionV1), "
         "Arc::new(NeverResolveSignerV1), Arc::new(NeverIngressV1),",
         ".checked_add(outbox_policy.source_lease_ttl_ms).and_then(|now| now.checked_add(1))",
-        "let outcome = runtime.tick().await",
+        "let started = runtime.tick_with_shutdown(&AtomicBool::new(false)).await",
+        # The recovered copy runs in the background. Its result counts only once it has ended.
+        "let ended = runtime.finish_transfers().await",
         "let terminal = node.finalized_provider_ingest_status_page(None, 1)",
         "drop(runtime); drop(node);",
         "let reopened = NodeHandle::try_new_with_runtime_deps(configured, runtime_deps())",
@@ -338,13 +340,17 @@ def test_quarantine_restart_proof_is_connected_and_preserves_recovery_invariants
         ("provider_ingest_authority_callback_v1(", "unrelated_authority_check("),
         ("provider_ingest_unix_now_v1", "historical_time"),
         ("assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);", ""),
-        ("assert_eq!(outcome.source_jobs_claimed, 1);", "assert_eq!(outcome.source_jobs_claimed, 0);"),
-        ("assert_eq!(outcome.manifests_stored, 0);", "assert_eq!(outcome.manifests_stored, 1);"),
+        ("assert_eq!(started.source_jobs_claimed, 1);", "assert_eq!(started.source_jobs_claimed, 0);"),
+        (
+            "assert_eq!(started.manifests_stored + ended.manifests_stored, 0);",
+            "assert_eq!(started.manifests_stored, 0);",
+        ),
         ("reason: ProviderIngestDeadLetterReasonV1::StorageRejected,", "reason: changed_reason,"),
         ("drop(runtime);\n    drop(node);", ""),
         (".read_payload_range(&shared_manifest_id, 0, payload.len())", ".read_payload_range(&manifest_id, 0, payload.len())"),
         ("if existing == manifest_id", "if existing != manifest_id"),
-        ("let outcome = runtime.tick().await", "let outcome = unrelated_runtime.tick().await"),
+        ("let started = runtime\n", "let started = unrelated_runtime\n"),
+        ("        .finish_transfers()\n", "        .abandon_transfers()\n"),
         (".checked_add(outbox_policy.source_lease_ttl_ms)", ".checked_add(0)"),
         (".provider_ingest_checkpoint_provider(Some(CrashRestartCheckpointRuntimeV1::binding()))", ""),
     ),

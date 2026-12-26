@@ -961,13 +961,11 @@ def _materialize_leakage_result(
     if replayed_tcpdump_statistics != tcpdump_statistics:
         raise HarnessError("tcpdump statistics changed between stop and evidence replay")
     try:
-        split_packet_counts = capture_split.packet_count_claims(
-            capture_split.split_capture(
-                raw_pcap,
-                evidence_dir,
-                groups,
-                expected_source_packets=captured_packets,
-            )
+        split_packet_counts = capture_split.split_capture(
+            raw_pcap,
+            evidence_dir,
+            groups,
+            expected_source_packets=captured_packets,
         )
         packet_bindings_before = {
             surface: runner.file_binding(evidence_dir / relative_name)

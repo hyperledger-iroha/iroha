@@ -95,7 +95,16 @@ inductive Dep where
   | registration (domain : Nat) (relay : AccountId)
   | feedback (domain : Nat) (relay : AccountId)
   | call (id : CallId)
+  /-- `KAIGI_DEPENDENCY_TYPED_CALL`: a call in the typed tables of `iroha.kaigi.sessions.v1`. -/
+  | typed (id : CallId)
   deriving DecidableEq, Repr
+
+/-- What the relay guard reads of a typed call. -/
+structure TypedUse where
+  /-- `session::rows::depends_on`. -/
+  needs : AccountId → Bool
+  /-- Expiry of the stored route and the relays on it. -/
+  route : Option (Nat × List AccountId)
 
 /-- Canonical public context of one private authorization. -/
 inductive Action where

@@ -19,7 +19,7 @@ use kotodama_surface::builtins::{Builtin, PointerConstructor};
 use kotodama_verify::rational::BigInt;
 use kotodama_verify::{
     rational::Rational,
-    term::{Arena, FormulaId, Poly},
+    term::{Arena, FormulaId, MapId, Poly},
 };
 use std::collections::BTreeSet;
 
@@ -347,7 +347,8 @@ fn for_each_in_statement(statement: &TypedStatement, visit: &mut dyn FnMut(&Type
         TypedStatement::Return(None)
         | TypedStatement::Break
         | TypedStatement::Continue
-        | TypedStatement::Prove(_) => {}
+        | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. } => {}
         TypedStatement::If {
             cond,
             then_branch,
@@ -659,7 +660,7 @@ pub(super) fn has_local_specification(block: &TypedBlock) -> bool {
     let mut found = false;
     for_each_statement(block, &mut |statement| {
         found |= match statement {
-            TypedStatement::Prove(_) => true,
+            TypedStatement::Prove(_) | TypedStatement::Ghost { .. } => true,
             TypedStatement::For { invariants, .. }
             | TypedStatement::ForEachMap { invariants, .. } => !invariants.is_empty(),
             _ => false,
@@ -950,14 +951,36 @@ pub(super) fn apply(
             // a committed registration establishes that policy, and only for
             // the registered id. Do not assume freshness or a zero argument
             // balance in this projection (which excludes network charges).
-            let partitioned = restricted(machine, values[0].scalar()?);
+            let partitioned = state
+                .durable
+                .ledger
+                .restricted(&mut machine.arena, values[0].scalar()?);
             state.commit.push(machine.arena.not(partitioned));
-            machine.may_fault(
-                &state,
-                ObligationKind::Presence,
-                "the asset display name is valid",
-            );
+            // The frontend folds the two words and checks string literals
+            // with the same validator as the registration decoder.
+            if !matches!(args[1].kind(), ExprKind::String(name)
+                if iroha_data_model::asset::definition::validate_asset_name(name).is_ok())
+            {
+                machine.may_fault(
+                    &state,
+                    ObligationKind::Presence,
+                    "the asset display name is valid",
+                );
+            }
             queue(machine, state, builtin, values, expr)
+        }
+        Builtin::UnregisterAsset if !machine.is_exact() => {
+            // Unregistration can retire a whole incarnation. Keep only the
+            // synchronous absence that CoreHost sees in the pending queue.
+            let definition = values[0].scalar()?.clone();
+            let mut ledger = Ledger::unrestricted(&mut machine.arena, &mut machine.fresh);
+            ledger.transfer_scope = machine.arena.store(
+                state.durable.ledger.transfer_scope,
+                vec![definition],
+                Poly::zero(),
+            );
+            state.durable.ledger = ledger;
+            Ok((state, Value::Unit))
         }
         Builtin::NftTransferAsset => {
             nft_transfer(machine, &mut state, values)?;
@@ -1029,7 +1052,7 @@ pub(super) fn queue_instruction(
     values: &[Value],
 ) -> Modelled<()> {
     if builtin == Builtin::RegisterAsset {
-        let [_, name, _, _, _] = values else {
+        let [definition, name, _, _, _] = values else {
             return Err(Unsupported::new("an incomplete asset registration"));
         };
         // Spec and mintability are folded by semantic analysis. A dynamic
@@ -1041,6 +1064,13 @@ pub(super) fn queue_instruction(
             std::slice::from_ref(name),
             "the asset display name is valid".to_owned(),
         )?;
+        // CoreHost::transfer_balance_policy scans this queue in reverse.
+        // Even before settlement it can find the new global definition.
+        state.durable.ledger.transfer_scope = machine.arena.store(
+            state.durable.ledger.transfer_scope,
+            vec![definition.scalar()?.clone()],
+            Poly::int(1),
+        );
     }
     let mut leaves = Vec::new();
     for value in values {
@@ -1236,9 +1266,13 @@ pub(super) fn account_balance(
     values: &[Value],
     ty: &Type,
 ) -> Modelled<Value> {
+    let title = "the balance can be read from the invocation snapshot";
     if machine.is_exact() {
-        let title = "the balance can be read".to_owned();
-        accepted(machine, state, "account_balance", values, title)?;
+        accepted(machine, state, "account_balance", values, title.to_owned())?;
+    } else {
+        // A missing account or definition, or a denied query, can trap.
+        // A registration in the queue cannot satisfy a snapshot query.
+        machine.may_fault(state, ObligationKind::Presence, title);
     }
     let account = values[0].scalar()?.clone();
     let definition = values[1].scalar()?.clone();
@@ -1248,7 +1282,7 @@ pub(super) fn account_balance(
         .select(observed, vec![account, definition.clone()]);
     let nonnegative = machine.arena.le(&Poly::zero(), &read);
     state.path.push(nonnegative);
-    let restricted = restricted(machine, &definition);
+    let restricted = machine.observed.restricted(&mut machine.arena, &definition);
     // Constant while the invocation runs, like every ledger read.
     let other = machine.opaque(state, "restricted_balance", values, ty)?;
     let value = machine.arena.ite(restricted, other.scalar()?.clone(), read);
@@ -1299,10 +1333,27 @@ pub(super) fn nonzero(machine: &mut Machine<'_>, state: &mut State, divisor: &Po
     );
 }
 
-/// The definition keeps one balance partition per data space.
-fn restricted(machine: &mut Machine<'_>, definition: &Poly) -> FormulaId {
-    let predicate = machine.arena.predicate("asset_definition.restricted");
-    machine.arena.pred(predicate, vec![definition.clone()])
+/// The handler can infer a partition from ambient state or account bindings.
+/// Each such choice is unconstrained. A proof must cover every routing choice.
+fn routed_space(machine: &mut Machine<'_>) -> Poly {
+    let mark = machine.fresh.mark();
+    let name = machine.fresh.name("ledger.routed_space");
+    machine.fresh.abstracted_since(mark);
+    Poly::term(machine.arena.var(&name, SCALAR_SORT))
+}
+
+/// Debit before reading the destination, including when the two keys alias.
+fn move_principal(
+    arena: &mut Arena,
+    before: MapId,
+    from: Vec<Poly>,
+    to: Vec<Poly>,
+    amount: &Poly,
+) -> MapId {
+    let held = arena.select(before, from.clone());
+    let debited = arena.store(before, from, held.sub(amount));
+    let received = arena.select(debited, to.clone());
+    arena.store(debited, to, received.add(amount))
 }
 
 /// Transfer of an asset: source, destination, definition, amount and, if named, data space.
@@ -1320,7 +1371,6 @@ pub(super) fn transfer(
     // with no explicit dataspace, traps even on a path that later rejects.
     // Prior registrations and successful children can change this lookup.
     let title = "the asset definition has an available transfer scope";
-    machine.may_fault(state, ObligationKind::Presence, title);
     if machine.is_exact() {
         let mut lookup = vec![
             Value::Scalar(state.durable.ledger.queued.clone()),
@@ -1328,31 +1378,52 @@ pub(super) fn transfer(
         ];
         lookup.extend_from_slice(&values[4..]);
         accepted(machine, state, "transfer_scope", &lookup, title.to_owned())?;
+    } else {
+        let scope = machine.arena.select(
+            state.durable.ledger.transfer_scope,
+            vec![definition.clone()],
+        );
+        let available = if values.len() == 4 {
+            machine.arena.eq(&scope, &Poly::int(1))
+        } else {
+            machine.arena.lt(&Poly::zero(), &scope)
+        };
+        machine.may_fault_unless(state, ObligationKind::Presence, title, available);
+        // Synchronous success is known before settlement, including on
+        // paths that will return an outer Err and drop the queued effect.
+        state.path.push(available);
     }
     queue_instruction(machine, state, Builtin::TransferAsset, values)?;
-    let restricted = restricted(machine, &definition);
-    let global = machine.arena.not(restricted);
+    let ledger = &mut state.durable.ledger;
+    let restricted = ledger.restricted(&mut machine.arena, &definition);
     let positive = machine.arena.lt(&Poly::zero(), &amount);
     state.commit.push(positive);
-    if values.len() < 5 {
-        // A restricted definition without a data space is refused.
-        state.commit.push(global);
-    }
-    let before = state.durable.ledger.balance;
     let from = vec![source, definition.clone()];
     let to = vec![destination, definition];
     // Whether the source held enough depends on charges outside the modelled effects, so it is not
     // a fact about them.
-    let held = machine.arena.select(before, from.clone());
-    let debited = machine.arena.store(before, from, held.sub(&amount));
-    let received = machine.arena.select(debited, to.clone());
-    let moved = machine.arena.store(debited, to, received.add(&amount));
-    // A restricted definition moves its data space partition, never the global balance.
-    state.durable.ledger.balance = if values.len() < 5 {
-        moved
+    if let Some(space) = values.get(4) {
+        let global = move_principal(
+            &mut machine.arena,
+            ledger.balance,
+            from.clone(),
+            to.clone(),
+            &amount,
+        );
+        ledger.balance = machine.arena.map_ite(restricted, ledger.balance, global);
+        // The syscall fixes only the source scope. The destination of a
+        // Transfer<Asset, Quantity, Account> is a bare account. On a
+        // universal route the handler may resolve a different partition.
+        let mut from = from;
+        let mut to = to;
+        from.push(space.scalar()?.clone());
+        to.push(routed_space(machine));
+        let moved = move_principal(&mut machine.arena, ledger.partition, from, to, &amount);
+        ledger.partition = machine.arena.map_ite(restricted, moved, ledger.partition);
     } else {
-        machine.arena.map_ite(restricted, before, moved)
-    };
+        state.commit.push(machine.arena.not(restricted));
+        ledger.balance = move_principal(&mut machine.arena, ledger.balance, from, to, &amount);
+    }
     Ok(())
 }
 
@@ -1372,25 +1443,34 @@ pub(super) fn supply(
         Builtin::BurnAsset
     };
     queue_instruction(machine, state, builtin, values)?;
-    let restricted = restricted(machine, &definition);
     let ledger = state.durable.ledger.clone();
-    let key = vec![account, definition.clone()];
+    let restricted = ledger.restricted(&mut machine.arena, &definition);
+    let mut key = vec![account, definition.clone()];
     let held = machine.arena.select(ledger.balance, key.clone());
     let total = machine
         .arena
         .select(ledger.supply, vec![definition.clone()]);
-    let (next_held, next_total) = if mint {
+    let delta = if mint {
         let positive = machine.arena.lt(&Poly::zero(), &amount);
         state.commit.push(positive);
-        (held.add(&amount), total.add(&amount))
+        amount
     } else {
-        (held.sub(&amount), total.sub(&amount))
+        amount.neg()
     };
-    let balance = machine.arena.store(ledger.balance, key, next_held);
-    state.durable.ledger.balance = machine.arena.map_ite(restricted, ledger.balance, balance);
-    state.durable.ledger.supply = machine
+    let balance = machine
         .arena
-        .store(ledger.supply, vec![definition], next_total);
+        .store(ledger.balance, key.clone(), held.add(&delta));
+    state.durable.ledger.balance = machine.arena.map_ite(restricted, ledger.balance, balance);
+    key.push(routed_space(machine));
+    let held = machine.arena.select(ledger.partition, key.clone());
+    let partition = machine.arena.store(ledger.partition, key, held.add(&delta));
+    state.durable.ledger.partition = machine
+        .arena
+        .map_ite(restricted, partition, ledger.partition);
+    state.durable.ledger.supply =
+        machine
+            .arena
+            .store(ledger.supply, vec![definition], total.add(&delta));
     Ok(())
 }
 

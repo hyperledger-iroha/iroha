@@ -532,7 +532,7 @@ struct Prepared<P> {
     account_index: usize,
 }
 trait Backend: Send + Sync + 'static {
-    type Payload: Send + 'static;
+    type Payload: Send + Sync + 'static;
     fn prepare(
         self: Arc<Self>,
         plan: Planned,
@@ -711,11 +711,29 @@ impl Backend for SdkBackend {
     }
 }
 
+/// Keep formatting out of the interval between the offer and transport checks.
+struct Offer {
+    index: usize,
+    hash: TransactionHash,
+    offset_ns: i64,
+}
+impl Offer {
+    fn value(&self) -> Value {
+        norito::json!({
+            "event": "offer", "index": (self.index),
+            "hash": (self.hash.to_string()), "offset_ns": (self.offset_ns)
+        })
+    }
+}
 trait Recorder: Send + Sync + 'static {
     fn record(&self, event: Value) -> Result<()>;
+    fn record_offer(&self, offer: Offer) -> Result<()> {
+        self.record(offer.value())
+    }
 }
 enum JournalCommand {
     Record(Value),
+    Offer(Offer),
     Barrier(mpsc::SyncSender<()>),
     // Box only the large request owner to keep every queue slot compact;
     // channel capacity and the canonical frame bound still limit retention.
@@ -746,6 +764,11 @@ impl Recorder for JournalSender {
     fn record(&self, event: Value) -> Result<()> {
         self.0
             .try_send(JournalCommand::Record(event))
+            .map_err(|_| eyre!("bounded diagnostic writer is saturated or unavailable"))
+    }
+    fn record_offer(&self, offer: Offer) -> Result<()> {
+        self.0
+            .try_send(JournalCommand::Offer(offer))
             .map_err(|_| eyre!("bounded diagnostic writer is saturated or unavailable"))
     }
 }
@@ -815,6 +838,7 @@ impl Journal {
             for command in receiver {
                 let event = match command {
                     JournalCommand::Record(event) => event,
+                    JournalCommand::Offer(offer) => offer.value(),
                     JournalCommand::RetainSignedRequest(request, acknowledgment) => {
                         if acknowledgment.is_closed() || !retained_requests.insert(request.index())
                         {
@@ -1299,10 +1323,11 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                     let offset = clock.now();
                     let plan = &records[index].plan;
                     let start = schedule.offer(plan, offset).and_then(|()| {
-                        recorder.record(norito::json!({
-                            "event": "offer", "index": index,
-                            "hash": (payload.hash.to_string()), "offset_ns": offset
-                        }))?;
+                        recorder.record_offer(Offer {
+                            index,
+                            hash: payload.hash,
+                            offset_ns: offset,
+                        })?;
                         // A delayed journal must not authorize a late send.
                         schedule.offer(plan, clock.now())
                     });
@@ -1356,7 +1381,14 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
             }
         }
 
-        while !closing && observations.len() < bounds.observations {
+        let prioritize_offer = failure.is_none()
+            && prepared.contains_key(&next_offer)
+            && submissions.len() < bounds.submissions
+            && outstanding.len() < bounds.in_flight;
+        while !closing
+            && observations.len() < bounds.observations
+            && !(prioritize_offer && offer_due())
+        {
             let Some(Reverse((due, index, scope))) = polls.peek().copied() else {
                 break;
             };
@@ -1375,7 +1407,10 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                 .hash
                 .ok_or_else(|| eyre!("offered request lost its exact hash"))?;
             let account = records[index].plan.account_index;
-            observations.push(dispatch_observation(
+            // One poll of FuturesUnordered can start several pending reads.
+            // Start each here so a signed offer that becomes due during
+            // dispatch takes priority before we start another scope.
+            let mut observation = dispatch_observation(
                 backend.clone(),
                 clock.clone(),
                 observation_start_tx.clone(),
@@ -1386,7 +1421,14 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                     scope,
                     deadline,
                 },
-            ));
+            );
+            if let Some(completed) = observation.as_mut().now_or_never() {
+                // Preserve the original completion time and charge this slot
+                // until the ordinary completion path consumes its result.
+                observations.push(futures::future::ready(completed).boxed());
+            } else {
+                observations.push(observation);
+            }
         }
 
         if failure.is_none()
@@ -1438,10 +1480,6 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
         // The timer below wakes this task. Recheck the clock on every poll:
         // a select guard alone only runs before the first sleep, so a reply
         // waking alongside the offer timer could otherwise take precedence.
-        let prioritize_offer = failure.is_none()
-            && prepared.contains_key(&next_offer)
-            && submissions.len() < bounds.submissions
-            && outstanding.len() < bounds.in_flight;
         tokio::select! {
             biased;
             () = std::future::poll_fn(|_| {

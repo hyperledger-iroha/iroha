@@ -10,10 +10,12 @@
 
 use ff::PrimeField;
 use iroha_pasta::msm::MemoryBudget;
-use iroha_plonk::Protocol;
 use norito::{NoritoDeserialize, NoritoSchema, NoritoSerialize};
 
 use super::{Error, Prover, Session, Terminal};
+use crate::a_relation::native::checkpoint::{
+    counted_payload_bytes, decode_exact, encode_exact, installed_identity,
+};
 
 /// Exact installed terminal A identity and canonical payload length.
 ///
@@ -50,28 +52,13 @@ impl CheckpointLayout {
         verifying_key_digest: [u8; 32],
         proof_bytes: usize,
     ) -> Result<Self, Error> {
-        if proof_bytes == 0 || u32::try_from(proof_bytes).is_err() {
-            return Err(Error::Artifact);
-        }
-        // Only a counting specimen: these zero bytes are never parsed as a proof,
-        // imported, decided or returned as an admitted checkpoint. Canonical frame
-        // length depends on the fixed field/sequence lengths, not their contents.
-        let mut proof = Vec::new();
-        proof
-            .try_reserve_exact(proof_bytes)
-            .map_err(|_| Error::Artifact)?;
-        proof.resize(proof_bytes, 0);
-        let specimen = Payload {
+        let payload_bytes = counted_payload_bytes(proof_bytes, |proof| Payload {
             version: 1,
             descriptor_digest,
             verifying_key_digest,
             source_context: [0; 32],
             proof,
-        };
-        let payload_bytes = norito::canonical_frame_len(&specimen).map_err(|_| Error::Artifact)?;
-        if u32::try_from(payload_bytes).is_err() {
-            return Err(Error::Artifact);
-        }
+        })?;
         Ok(Self {
             descriptor_digest,
             verifying_key_digest,
@@ -108,40 +95,21 @@ impl Payload {
         layout: &CheckpointLayout,
         source_context: [u8; 32],
     ) -> Result<Self, Error> {
-        // Bound the complete frame before any owned Norito sequence allocation.
-        if bytes.len() != layout.payload_bytes {
-            return Err(Error::Input);
-        }
-        let payload: Self = norito::decode_canonical_for_admission(
-            bytes,
-            norito::canonical_decode_limits(layout.payload_bytes),
-        )?;
+        let payload: Self = decode_exact(bytes, layout.payload_bytes)?;
         payload.check(layout, source_context)?;
         Ok(payload)
     }
     fn encode(self, layout: &CheckpointLayout, source_context: [u8; 32]) -> Result<Vec<u8>, Error> {
         self.check(layout, source_context)?;
-        let bytes = norito::encode_canonical(&self).map_err(|_| Error::Input)?;
-        if bytes.len() != layout.payload_bytes {
-            return Err(Error::Input);
-        }
-        Ok(bytes)
+        encode_exact(&self, layout.payload_bytes)
     }
 }
 
 impl Prover {
     fn checkpoint_layout(&self) -> Result<CheckpointLayout, Error> {
-        CheckpointLayout::new(
-            *self.terminal.binding().digest(),
-            self.terminal
-                .key()
-                .kagemusha_digest(self.terminal.binding())
-                .map_err(|_| Error::Artifact)?
-                .to_repr(),
-            Protocol::new(self.terminal.binding().descriptor())
-                .map_err(|_| Error::Artifact)?
-                .proof_length(),
-        )
+        let (descriptor_digest, verifying_key_digest, proof_bytes) =
+            installed_identity(&self.terminal)?;
+        CheckpointLayout::new(descriptor_digest, verifying_key_digest, proof_bytes)
     }
 
     /// Derive the single terminal A payload identity/length from the installed key.
@@ -177,7 +145,7 @@ impl Session<'_> {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<Vec<u8>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let layout = self.prover.checkpoint_layout()?;
         if terminal.proof.len() != layout.proof_bytes {
             return Err(Error::Input);
@@ -225,7 +193,7 @@ impl Session<'_> {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<Terminal, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let layout = self.prover.checkpoint_layout()?;
         let payload = Payload::decode(
             bytes,

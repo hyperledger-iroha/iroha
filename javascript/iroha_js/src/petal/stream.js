@@ -36,7 +36,7 @@ import {
   laneSpec,
 } from "./lanes.js";
 import { SECTORS } from "./layout.js";
-import { PetalError, requireIndex, toBytes } from "./support.js";
+import { PetalError, frameNumber, requireIndex, toBytes } from "./support.js";
 import { TURN_ATOMS, encodeTurnLane, turnData, turnFirstId } from "./turns.js";
 
 /** The only accepted beacon version and profile, format 6, profile 0. */
@@ -51,13 +51,6 @@ export const BEACON_INTERVAL = 4;
 export const DEFAULT_MAX_PENDING_ATOMS = 512;
 
 const BEACON_BODY_LEN = 9;
-
-function frameNumber(frame) {
-  if (!Number.isInteger(frame)) {
-    throw new TypeError("frame must be an integer");
-  }
-  return ((frame % 65536) + 65536) % 65536;
-}
 
 /** Whether `frame` (a `u16` counter) carries the beacon in lane D. */
 export function isBeaconFrame(frame) {

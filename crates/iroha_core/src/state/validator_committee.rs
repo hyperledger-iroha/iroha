@@ -680,29 +680,38 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
                     );
                 }
                 if outcome.decision == ValidatorEpochDecisionV1::Activate {
-                    let BeaconEpochBindingV1::Installed(previous) = current.authorization.beacon
-                    else {
-                        return Err("activation lacks the incumbent installed beacon".into());
-                    };
-                    let BeaconEpochBindingV1::Installed(next) = outcome.beacon else {
-                        return Err("activation lacks its target installed beacon".into());
-                    };
-                    let old = world
-                        .global_beacon_key_sessions()
-                        .get(&previous.session_id)
-                        .ok_or("activation snapshot omits incumbent beacon history")?;
-                    let new = world
-                        .global_beacon_key_sessions()
-                        .get(&next.session_id)
-                        .ok_or("activation snapshot omits target beacon history")?;
-                    if old.session.transcript_hash != previous.transcript_hash
-                        || old.retired_at_height != Some(outcome.first_height)
-                        || new.session.transcript_hash != next.transcript_hash
-                        || new.activated_at_height != Some(outcome.first_height)
-                    {
-                        return Err(
-                            "beacon lifecycle differs from certified native activation".into()
-                        );
+                    match (current.authorization.beacon, outcome.beacon) {
+                        // PQ seats sign directly. There is no threshold session to hand over,
+                        // and `validate_current_beacon` refuses any that the World retains.
+                        (BeaconEpochBindingV1::PqV1, BeaconEpochBindingV1::PqV1) => {}
+                        (
+                            BeaconEpochBindingV1::Installed(previous),
+                            BeaconEpochBindingV1::Installed(next),
+                        ) => {
+                            let old = world
+                                .global_beacon_key_sessions()
+                                .get(&previous.session_id)
+                                .ok_or("activation snapshot omits incumbent beacon history")?;
+                            let new = world
+                                .global_beacon_key_sessions()
+                                .get(&next.session_id)
+                                .ok_or("activation snapshot omits target beacon history")?;
+                            if old.session.transcript_hash != previous.transcript_hash
+                                || old.retired_at_height != Some(outcome.first_height)
+                                || new.session.transcript_hash != next.transcript_hash
+                                || new.activated_at_height != Some(outcome.first_height)
+                            {
+                                return Err(
+                                    "beacon lifecycle differs from certified native activation"
+                                        .into(),
+                                );
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                "activation lacks one incumbent and target beacon suite".into()
+                            );
+                        }
                     }
                 }
             }

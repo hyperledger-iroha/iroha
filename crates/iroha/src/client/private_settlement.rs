@@ -39,16 +39,16 @@ use iroha_data_model::{
     },
     nexus::{
         ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, AtomicPrivateSettlementV1,
-        PRIVATE_SETTLEMENT_BLS_BYTES_V1, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1,
-        PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1, PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1,
-        PrivateSettlementAbortReasonV1, PrivateSettlementAuthorityCatalogV1,
-        PrivateSettlementAvailabilityShareV1, PrivateSettlementCommitBundleV1,
-        PrivateSettlementCommitteeAuthorityV1, PrivateSettlementDeltaV1,
-        PrivateSettlementLegReceiptV1, PrivateSettlementPhaseBodyV1,
+        PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1, PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1,
+        PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1, PrivateSettlementAbortReasonV1,
+        PrivateSettlementAuthorityCatalogV1, PrivateSettlementAvailabilityShareV1,
+        PrivateSettlementCommitBundleV1, PrivateSettlementCommitteeAuthorityV1,
+        PrivateSettlementDeltaV1, PrivateSettlementLegReceiptV1, PrivateSettlementPhaseBodyV1,
         PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1,
         PrivateSettlementPhaseVoteV1, PrivateSettlementPrepareBarrierV1,
-        PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementSidecarAvailabilityBodyV1,
-        PrivateSettlementSidecarAvailabilityV1,
+        PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementQuorumSignatureV1,
+        PrivateSettlementSidecarAvailabilityBodyV1, PrivateSettlementSidecarAvailabilityV1,
+        validate_private_settlement_authority_cryptography_v1,
     },
     transaction::Executable,
 };
@@ -120,22 +120,57 @@ enum PrivateSettlementAvailabilityFailureV1 {
     SubstitutedResponse,
     #[error("substituted_endpoint_identity")]
     SubstitutedIdentity,
+    #[error("admission_refused={0}")]
+    Admission(PrivateSettlementAdmissionError),
     #[error("request_failed")]
     Request,
 }
 
+// io::Error::source skips the payload itself. A blocking response
+// reader can put the only typed HTTP error inside that payload.
+fn transport_causes(
+    error: &eyre::Report,
+) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+    std::iter::successors(error.chain().next(), |&cause| {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return Some(io.get_ref()?);
+        }
+        cause.source()
+    })
+}
+
 impl PrivateSettlementAvailabilityFailureV1 {
+    /// The closed category of one member's failed request, without its message text.
+    fn of(error: &eyre::Report) -> Self {
+        if let Some(failure) = error.downcast_ref::<Self>() {
+            return *failure;
+        }
+        if let Some(refusal) = error.downcast_ref::<PrivateSettlementAdmissionError>() {
+            return Self::Admission(*refusal);
+        }
+        if let Some(response) = error.downcast_ref::<PrivateSettlementHttpStatusErrorV1>() {
+            return Self::Http {
+                status: response.status.as_u16(),
+                public_code: response.public_code,
+            };
+        }
+        if transport_causes(error).any(|cause| {
+            cause.is::<std::io::Error>()
+                || cause.is::<reqwest::Error>()
+                || cause.is::<hyper::Error>()
+                || cause.is::<crate::blocking::BlockingCallError>()
+                || matches!(
+                    cause.downcast_ref::<crate::Error>(),
+                    Some(crate::Error::ResponseTooLarge { .. })
+                )
+        }) {
+            return Self::transport(error);
+        }
+        Self::Request
+    }
+
     fn transport(error: &eyre::Report) -> Self {
-        // io::Error::source skips the payload itself. A blocking response
-        // reader can put the only typed HTTP error inside that payload.
-        let causes = || {
-            std::iter::successors(error.chain().next(), |&cause| {
-                if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-                    return Some(io.get_ref()?);
-                }
-                cause.source()
-            })
-        };
+        let causes = || transport_causes(error);
         if causes().any(|cause| {
             cause
                 .downcast_ref::<reqwest::Error>()
@@ -217,6 +252,81 @@ impl std::fmt::Display for PrivateSettlementAvailabilityQuorumFailureV1 {
 }
 
 impl std::error::Error for PrivateSettlementAvailabilityQuorumFailureV1 {}
+
+/// A response with another HTTP status than its route promises. The public code is one of
+/// the recognized codes and stays out of the message, like everything else in the body.
+#[derive(Debug, thiserror::Error)]
+#[error("{context}: unexpected HTTP status {status}; expected {expected}")]
+struct PrivateSettlementHttpStatusErrorV1 {
+    context: &'static str,
+    status: StatusCode,
+    expected: StatusCode,
+    public_code: Option<&'static str>,
+}
+
+/// Which members failed one committee request and why, by roster position. It explains a
+/// missing quorum and never decides a retry.
+#[derive(Debug)]
+struct PrivateSettlementCommitteeFailuresV1(Vec<(usize, PrivateSettlementAvailabilityFailureV1)>);
+
+impl PrivateSettlementCommitteeFailuresV1 {
+    fn of<'a>(failures: impl IntoIterator<Item = (usize, &'a eyre::Report)>) -> Self {
+        Self(
+            failures
+                .into_iter()
+                .map(|(index, error)| (index, PrivateSettlementAvailabilityFailureV1::of(error)))
+                .collect(),
+        )
+    }
+
+    /// The latest failure of each member that has not since acknowledged a repeated request.
+    fn latest(failures: &[(usize, eyre::Report)], acknowledged: &[usize]) -> Self {
+        let latest: BTreeMap<_, _> = failures
+            .iter()
+            .filter(|(index, _)| !acknowledged.contains(index))
+            .map(|(index, error)| (*index, error))
+            .collect();
+        Self::of(latest)
+    }
+
+    fn of_responses<T>(responses: &[Result<T>]) -> Self {
+        Self::of(
+            responses
+                .iter()
+                .enumerate()
+                .filter_map(|(index, response)| Some((index, response.as_ref().err()?))),
+        )
+    }
+
+    /// Put these causes below the error the caller already receives: the preferred
+    /// admission refusal if a member refused, else the missing quorum.
+    fn explain(
+        self,
+        missing: eyre::Report,
+        admission: Option<PrivateSettlementAdmissionError>,
+    ) -> eyre::Report {
+        if self.0.is_empty() {
+            return missing;
+        }
+        let causes = eyre::Report::new(self);
+        match admission {
+            Some(refusal) => causes.wrap_err(refusal),
+            None => causes.wrap_err(missing),
+        }
+    }
+}
+
+impl std::fmt::Display for PrivateSettlementCommitteeFailuresV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("private-settlement committee requests failed")?;
+        for (index, failure) in &self.0 {
+            write!(formatter, "; roster[{index}]={failure}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PrivateSettlementCommitteeFailuresV1 {}
 
 /// Fewer than three distinct, roster-aligned, verified committee votes for one
 /// leg's Prepare or Commit phase.
@@ -639,11 +749,7 @@ fn collect_private_settlement_availability_shares_v1(
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                let cause = error
-                    .downcast_ref::<PrivateSettlementAvailabilityFailureV1>()
-                    .copied()
-                    .unwrap_or(PrivateSettlementAvailabilityFailureV1::Request);
-                failures.push((index, cause));
+                failures.push((index, PrivateSettlementAvailabilityFailureV1::of(&error)));
                 continue;
             }
         };
@@ -659,13 +765,15 @@ fn collect_private_settlement_availability_shares_v1(
         shares.push(response.share);
     }
     if shares.len() < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
-        if let Some(cause) = admission {
-            return Err(cause.into());
-        }
-        return Err(eyre!(PrivateSettlementAvailabilityQuorumFailureV1 {
+        let missing = eyre!(PrivateSettlementAvailabilityQuorumFailureV1 {
             valid_shares: shares.len(),
             failures,
-        }));
+        });
+        // The refusal keeps its retry rules. The other members' causes stay below it.
+        return Err(match admission {
+            Some(refusal) => missing.wrap_err(refusal),
+            None => missing,
+        });
     }
     Ok(shares)
 }
@@ -1098,8 +1206,7 @@ fn validate_availability_certificate_v1(
     certificate
         .validate_shape()
         .map_err(|_| eyre!("private-settlement availability certificate is invalid"))?;
-    authority
-        .validate()
+    validate_private_settlement_authority_cryptography_v1(authority)
         .map_err(|_| eyre!("private-settlement availability certificate is invalid"))?;
     let authority_digest = authority
         .digest()
@@ -1111,36 +1218,16 @@ fn validate_availability_certificate_v1(
             "private-settlement availability certificate is invalid"
         ));
     }
-    let mut signer_keys = Vec::with_capacity(3);
-    let mut signer_pops = Vec::with_capacity(3);
-    for (index, (validator, pop)) in authority
-        .validators
-        .iter()
-        .zip(&authority.validator_pops)
-        .enumerate()
-    {
-        if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-            || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-        {
-            return Err(eyre!(
-                "private-settlement availability certificate is invalid"
-            ));
-        }
-        if certificate.signers_bitmap & (1_u8 << index) != 0 {
-            signer_keys.push(validator.public_key());
-            signer_pops.push(pop.as_slice());
-        }
-    }
     let preimage = certificate
         .signature_preimage()
         .map_err(|_| eyre!("private-settlement availability certificate is invalid"))?;
-    iroha_crypto::bls_normal_verify_preaggregated_same_message(
-        &preimage,
-        &certificate.aggregate_signature,
-        &signer_keys,
-        &signer_pops,
-    )
-    .map_err(|_| eyre!("private-settlement availability certificate is invalid"))
+    authority
+        .verify_quorum_signature(
+            &certificate.quorum_signature,
+            certificate.signers_bitmap,
+            &preimage,
+        )
+        .map_err(|_| eyre!("private-settlement availability certificate is invalid"))
 }
 
 fn validate_availability_share_v1(
@@ -1151,40 +1238,26 @@ fn validate_availability_share_v1(
     share
         .validate_shape()
         .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
-    authority
-        .validate()
+    validate_private_settlement_authority_cryptography_v1(authority)
         .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
     let authority_digest = authority
         .digest()
         .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
-    let index = authority
-        .validators
-        .iter()
-        .position(|validator| validator == &share.signer)
-        .ok_or_else(|| eyre!("private-settlement availability share is invalid"))?;
-    let pop = authority
-        .validator_pops
-        .get(index)
-        .ok_or_else(|| eyre!("private-settlement availability share is invalid"))?;
     if &share.body != body
         || body.route != authority.route
         || body.authority_digest != authority_digest
-        || share.signer.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-        || iroha_crypto::bls_normal_pop_verify(share.signer.public_key(), pop).is_err()
     {
         return Err(eyre!("private-settlement availability share is invalid"));
     }
-    let signature = Signature::try_from_bytes(&share.signature)
-        .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
-    signature
-        .verify(
-            share.signer.public_key(),
+    authority
+        .verify_member_signature(
+            &share.signer,
+            &share.signature,
             &body
                 .signature_preimage()
                 .map_err(|_| eyre!("private-settlement availability share is invalid"))?,
         )
-        .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
-    Ok(index)
+        .map_err(|_| eyre!("private-settlement availability share is invalid"))
 }
 
 fn aggregate_availability_shares_v1(
@@ -1202,20 +1275,13 @@ fn aggregate_availability_shares_v1(
             return Err(eyre!("private-settlement availability share is invalid"));
         }
     }
-    let mut signers_bitmap = 0_u8;
-    let signatures = indexed
-        .into_iter()
-        .map(|(index, signature)| {
-            signers_bitmap |= 1_u8 << index;
-            signature
-        })
-        .collect::<Vec<_>>();
-    let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let (signers_bitmap, quorum_signature) =
+        PrivateSettlementQuorumSignatureV1::from_indexed_members(&indexed)
+            .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
     let certificate = PrivateSettlementSidecarAvailabilityV1 {
         body,
         signers_bitmap,
-        aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-            .map_err(|_| eyre!("private-settlement availability share is invalid"))?,
+        quorum_signature,
     };
     validate_availability_certificate_v1(&certificate, authority)?;
     Ok(certificate)
@@ -1333,35 +1399,18 @@ fn validate_phase_vote_v1(
 ) -> Result<usize> {
     vote.validate_shape()
         .map_err(|_| eyre!("private-settlement phase vote is invalid"))?;
-    authority
-        .validate()
+    validate_private_settlement_authority_cryptography_v1(authority)
         .map_err(|_| eyre!("private-settlement phase vote is invalid"))?;
-    let index = authority
-        .validators
-        .iter()
-        .position(|validator| validator == &vote.signer)
-        .ok_or_else(|| eyre!("private-settlement phase vote is invalid"))?;
-    let pop = authority
-        .validator_pops
-        .get(index)
-        .ok_or_else(|| eyre!("private-settlement phase vote is invalid"))?;
-    if &vote.body != expected_body
-        || vote.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
-        || vote.signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
-        || vote.signer.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-        || iroha_crypto::bls_normal_pop_verify(vote.signer.public_key(), pop).is_err()
-    {
+    if &vote.body != expected_body || vote.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1 {
         return Err(eyre!("private-settlement phase vote is invalid"));
     }
-    let signature = Signature::try_from_bytes(&vote.signature)
-        .map_err(|_| eyre!("private-settlement phase vote is invalid"))?;
-    signature
-        .verify(
-            vote.signer.public_key(),
+    authority
+        .verify_member_signature(
+            &vote.signer,
+            &vote.signature,
             &phase_signature_preimage_v1(&vote.body)?,
         )
-        .map_err(|_| eyre!("private-settlement phase vote is invalid"))?;
-    Ok(index)
+        .map_err(|_| eyre!("private-settlement phase vote is invalid"))
 }
 
 // A certificate kept from an earlier read of one leg is checked again against that leg's
@@ -1398,31 +1447,15 @@ fn validate_phase_certificate_v1(
     {
         return Err(eyre!("private-settlement phase certificate is invalid"));
     }
-    let mut signer_keys = Vec::with_capacity(usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1));
-    let mut signer_pops = Vec::with_capacity(usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1));
-    for (index, (validator, pop)) in authority
-        .validators
-        .iter()
-        .zip(&authority.validator_pops)
-        .enumerate()
-    {
-        if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-            || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-        {
-            return Err(eyre!("private-settlement phase certificate is invalid"));
-        }
-        if certificate.signers_bitmap & (1_u8 << index) != 0 {
-            signer_keys.push(validator.public_key());
-            signer_pops.push(pop.as_slice());
-        }
-    }
-    iroha_crypto::bls_normal_verify_preaggregated_same_message(
-        &phase_signature_preimage_v1(expected_body)?,
-        &certificate.aggregate_signature,
-        &signer_keys,
-        &signer_pops,
-    )
-    .map_err(|_| eyre!("private-settlement phase certificate is invalid"))
+    validate_private_settlement_authority_cryptography_v1(authority)
+        .map_err(|_| eyre!("private-settlement phase certificate is invalid"))?;
+    authority
+        .verify_quorum_signature(
+            &certificate.quorum_signature,
+            certificate.signers_bitmap,
+            &phase_signature_preimage_v1(expected_body)?,
+        )
+        .map_err(|_| eyre!("private-settlement phase certificate is invalid"))
 }
 
 #[derive(Clone, Copy)]
@@ -1569,21 +1602,14 @@ fn aggregate_phase_votes_v1(
             return Err(eyre!("private-settlement phase vote is duplicated"));
         }
     }
-    let mut signers_bitmap = 0_u8;
-    let signatures = indexed
-        .into_iter()
-        .map(|(index, signature)| {
-            signers_bitmap |= 1_u8 << index;
-            signature
-        })
-        .collect::<Vec<_>>();
-    let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let (signers_bitmap, quorum_signature) =
+        PrivateSettlementQuorumSignatureV1::from_indexed_members(&indexed)
+            .map_err(|_| eyre!("private-settlement phase aggregation failed"))?;
     let certificate = PrivateSettlementPhaseCertificateV1 {
         body: *body,
         authority_catalog_index,
         signers_bitmap,
-        aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-            .map_err(|_| eyre!("private-settlement phase aggregation failed"))?,
+        quorum_signature,
     };
     validate_phase_certificate_v1(&certificate, body, authority_catalog_index, authority)?;
     Ok(certificate)
@@ -1925,10 +1951,12 @@ impl Client {
         T: norito::json::JsonDeserializeOwned,
     {
         if response.status() != expected_status {
-            return Err(eyre!(
-                "{context}: unexpected HTTP status {}; expected {expected_status}",
-                response.status()
-            ));
+            return Err(eyre!(PrivateSettlementHttpStatusErrorV1 {
+                context,
+                status: response.status(),
+                expected: expected_status,
+                public_code: private_settlement_availability_public_code_v1(response),
+            }));
         }
         let content_type = Self::response_content_type(response);
         if !Self::is_json_content_type(content_type) {
@@ -3264,9 +3292,16 @@ impl Client {
     ///
     /// Fails under the same conditions as
     /// [`Self::build_private_settlement_prepare_registration_request_v1`] and
-    /// [`Self::submit_private_settlement_bundle_v1`], or when the exact signed
-    /// registration transaction is rejected, expires, or does not reach
-    /// state-resolved `Applied` finality within `wait_options`.
+    /// [`Self::submit_private_settlement_bundle_v1`]. After Torii accepts the
+    /// submission, the error chain tells the two remaining failures apart:
+    ///
+    /// - [`TransactionFinalityFailure`]: the registration was rejected or
+    ///   expired in global State. It can no longer become `Applied`.
+    /// - [`TransactionDispatchOutcomeUnknownError`]: the wait ended without a
+    ///   final answer, for example at the end of `wait_options`. The
+    ///   registration can still become `Applied`. Wait for the transaction hash
+    ///   that the error carries, or read the bundle status. Do not call this
+    ///   method again: it signs a new transaction, which pays its own fee.
     pub fn register_private_settlement_prepare_and_wait_v1(
         &self,
         barrier: &PrivateSettlementPrepareBarrierV1,
@@ -3275,9 +3310,13 @@ impl Client {
     ) -> Result<PrivateSettlementBundleSubmitResponseV1> {
         let request = self
             .build_private_settlement_prepare_registration_request_v1(barrier, max_carrier_bytes)?;
-        let transaction_hash = request.transaction.hash();
+        let identity =
+            TransactionDispatchOutcomeUnknownIdentity::for_transaction(&request.transaction);
         let accepted = self.submit_private_settlement_bundle_v1(&request)?;
-        self.wait_for_transaction_applied(transaction_hash, wait_options)?;
+        self.wait_for_transaction_applied(request.transaction.hash(), wait_options)
+            .map_err(|error| {
+                finalize_transaction_confirmation_error(error, Some(&identity.into()))
+            })?;
         Ok(accepted)
     }
 
@@ -3797,6 +3836,7 @@ impl Client {
             let mut promoted = 0;
             let mut failures = Vec::with_capacity(n);
             let mut rehydratable = Vec::with_capacity(n);
+            let mut acknowledged = Vec::with_capacity(n);
             let uploaded = collect_private_settlement_committee_responses_v1(upload)?;
             for (index, response) in uploaded.into_iter().enumerate() {
                 match response {
@@ -3807,7 +3847,7 @@ impl Client {
                         if !error.is::<PrivateSettlementAdmissionError>() {
                             rehydratable.push(index);
                         }
-                        failures.push(error);
+                        failures.push((index, error));
                     }
                 }
             }
@@ -3823,23 +3863,28 @@ impl Client {
                     }
                     rehydrate(index)
                 })?;
-                for result in rehydrated {
+                for (index, result) in rehydrated.into_iter().enumerate() {
                     match result {
-                        Ok(Some(_)) => promoted += 1,
-                        Err(error) => failures.push(error),
+                        Ok(Some(_)) => {
+                            promoted += 1;
+                            acknowledged.push(index);
+                        }
+                        Err(error) => failures.push((index, error)),
                         Ok(None) => {}
                     }
                 }
             }
             if promoted < required {
-                if let Some(cause) = preferred_admission(failures.iter()) {
-                    return Err(cause.into());
+                let causes = PrivateSettlementCommitteeFailuresV1::latest(&failures, &acknowledged);
+                if let Some(refusal) = preferred_admission(failures.iter().map(|(_, error)| error))
+                {
+                    return Err(eyre!(causes).wrap_err(refusal));
                 }
                 let error = failures
                     .into_iter()
                     .next()
-                    .unwrap_or_else(|| eyre!("private-settlement promotion has no quorum"));
-                return Err(error).wrap_err(format!("private-settlement promotion acknowledgements unavailable ({promoted}/{required})"));
+                    .map_or_else(|| eyre!("private-settlement promotion has no quorum"), |(_, error)| error);
+                return Err(error).wrap_err(causes).wrap_err(format!("private-settlement promotion acknowledgements unavailable ({promoted}/{required})"));
             }
             Ok(())
         })
@@ -4129,18 +4174,8 @@ impl Client {
     {
         validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         if let Some(authority) = expected_authority {
-            authority
-                .validate()
+            validate_private_settlement_authority_cryptography_v1(authority)
                 .map_err(|_| eyre!("private-settlement expected committee authority is invalid"))?;
-            for (validator, pop) in authority.validators.iter().zip(&authority.validator_pops) {
-                if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-                    || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-                {
-                    return Err(eyre!(
-                        "private-settlement expected committee authority is invalid"
-                    ));
-                }
-            }
             if authority.validators.len() != committee_endpoints.len() {
                 return Err(eyre!(
                     "private-settlement auditor endpoints must match the expected authority roster"
@@ -4158,6 +4193,7 @@ impl Client {
             )
         })?;
         let admission = committee_admission(&responses);
+        let failures = PrivateSettlementCommitteeFailuresV1::of_responses(&responses);
         for (endpoint_index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
@@ -4184,7 +4220,7 @@ impl Client {
             });
         }
         select_private_settlement_authenticated_quorum_v1(expected_authority, candidates)
-            .map_err(|error| admission.map_or(error, eyre::Report::new))
+            .map_err(|missing| failures.explain(missing, admission))
     }
 
     /// Fetch one authority-pinned committee-quorum auditor view.
@@ -4343,18 +4379,8 @@ impl Client {
     {
         validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         if let Some(authority) = expected_authority {
-            authority
-                .validate()
+            validate_private_settlement_authority_cryptography_v1(authority)
                 .map_err(|_| eyre!("private-settlement expected committee authority is invalid"))?;
-            for (validator, pop) in authority.validators.iter().zip(&authority.validator_pops) {
-                if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-                    || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-                {
-                    return Err(eyre!(
-                        "private-settlement expected committee authority is invalid"
-                    ));
-                }
-            }
             if authority.validators.len() != committee_endpoints.len() {
                 return Err(eyre!(
                     "private-settlement approval endpoints must match the expected authority roster"
@@ -4377,6 +4403,7 @@ impl Client {
             )
         })?;
         let admission = committee_admission(&responses);
+        let failures = PrivateSettlementCommitteeFailuresV1::of_responses(&responses);
         for (endpoint_index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
@@ -4396,7 +4423,7 @@ impl Client {
             });
         }
         select_private_settlement_authenticated_quorum_v1(expected_authority, candidates)
-            .map_err(|error| admission.map_or(error, eyre::Report::new))
+            .map_err(|missing| failures.explain(missing, admission))
     }
 
     /// Submit one approval to an authority-pinned four-validator committee.
@@ -4588,7 +4615,42 @@ mod tests {
         SnapshotStore, base_url, client_with_base_url, respond_with, with_mock_http,
     };
     use crate::client::tests::assert_canonical_account_signed_request;
-    use iroha_data_model::nexus::PrivateSettlementRouteV1;
+    use iroha_data_model::nexus::{
+        PRIVATE_SETTLEMENT_BLS_BYTES_V1, PrivateSettlementBlsSignatureV1,
+        PrivateSettlementMemberSignatureV1, PrivateSettlementMlDsa65SignatureV1,
+        PrivateSettlementRouteV1,
+    };
+
+    fn corrupt_bls_v1(signature: &mut PrivateSettlementBlsSignatureV1) {
+        let mut bytes = signature.as_bytes().to_vec();
+        bytes[0] ^= 1;
+        *signature = PrivateSettlementBlsSignatureV1::try_from_slice(&bytes).expect("same width");
+    }
+
+    fn corrupt_ml_dsa_v1(signature: &mut PrivateSettlementMlDsa65SignatureV1) {
+        let mut bytes = signature.as_bytes().to_vec();
+        bytes[0] ^= 1;
+        *signature =
+            PrivateSettlementMlDsa65SignatureV1::try_from_slice(&bytes).expect("same width");
+    }
+
+    /// Flip one bit of a member signature in whichever suite it is.
+    pub(super) fn corrupt_member_signature_v1(signature: &mut PrivateSettlementMemberSignatureV1) {
+        match signature {
+            PrivateSettlementMemberSignatureV1::BlsNormal(signature) => corrupt_bls_v1(signature),
+            PrivateSettlementMemberSignatureV1::MlDsa65(signature) => corrupt_ml_dsa_v1(signature),
+        }
+    }
+
+    /// Flip one bit of a quorum signature in whichever suite it is.
+    pub(super) fn corrupt_quorum_signature_v1(signature: &mut PrivateSettlementQuorumSignatureV1) {
+        match signature {
+            PrivateSettlementQuorumSignatureV1::BlsNormal(signature) => corrupt_bls_v1(signature),
+            PrivateSettlementQuorumSignatureV1::MlDsa65(quorum) => {
+                corrupt_ml_dsa_v1(&mut quorum.signatures[0]);
+            }
+        }
+    }
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
     use iroha_test_samples::private_settlement::{
         availability_material_fixture_v1, finalization_authority_v1, finalization_manifest_v1,
@@ -4861,7 +4923,7 @@ mod tests {
                 .map(|(index, vote)| {
                     let mut vote = vote.clone();
                     if case == 2 && index == 0 {
-                        vote.signature[0] ^= 1;
+                        corrupt_member_signature_v1(&mut vote.signature);
                     }
                     if case == 3 && index == 0 {
                         // Valid cryptography from the wrong roster endpoint is excluded;
@@ -5220,6 +5282,8 @@ mod tests {
         Aligned,
         /// Another roster member's genuine vote over the same body.
         SignedBy(usize),
+        /// Its own genuine vote over another bundle, claimed for this one.
+        OtherBundle,
         /// The vote request fails.
         Unavailable,
         /// Its own valid vote, then the certificate handoff request fails.
@@ -5327,6 +5391,12 @@ mod tests {
         )
         .expect("scripted phase body");
         let votes = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2, 3]);
+        let elsewhere = PrivateSettlementPhaseBodyV1 {
+            bundle_id: Hash::new(b"another bundle"),
+            manifest_digest: Hash::new(b"another manifest"),
+            ..body
+        };
+        let elsewhere = phase_votes_v1(&authority, &keys, &elsewhere, &[0, 1, 2, 3]);
         let recovery = PrivateSettlementPhaseCertificatesResponseV1 {
             bundle_id: barrier.manifest.bundle_id,
             payload_digest,
@@ -5371,6 +5441,7 @@ mod tests {
                             return Err(eyre!("scripted vote unavailable"));
                         }
                         ScriptedMemberV1::SignedBy(signer) => votes[signer].clone(),
+                        ScriptedMemberV1::OtherBundle => elsewhere[index].clone(),
                         ScriptedMemberV1::MissedPrepare
                         | ScriptedMemberV1::MissedPrepareRepairFails
                             if lacks_prepare(index) =>
@@ -5443,6 +5514,7 @@ mod tests {
                         ScriptedMemberV1::AcknowledgesWithoutPersisting => {}
                         ScriptedMemberV1::Aligned
                         | ScriptedMemberV1::SignedBy(_)
+                        | ScriptedMemberV1::OtherBundle
                         | ScriptedMemberV1::Unavailable
                         | ScriptedMemberV1::MissedPrepare
                         | ScriptedMemberV1::MissedPrepareRepairFails => {
@@ -5591,6 +5663,84 @@ mod tests {
     #[test]
     fn commit_collector_excludes_a_substituted_vote_and_still_requires_three_aligned() {
         assert_substituted_vote_is_excluded_and_never_counted_v1(PrivateSettlementPhaseV1::Commit);
+    }
+
+    // A member of the same committee answers with its own genuine vote for another bundle.
+    #[test]
+    fn phase_collectors_refuse_a_vote_for_another_bundle_and_certify_the_other_three() {
+        use ScriptedMemberV1::{Aligned, OtherBundle, Unavailable};
+        for phase in [
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        ] {
+            for (members, bitmap, responders) in [
+                ([OtherBundle, Aligned, Aligned, Aligned], 0b1110, [1, 2, 3]),
+                ([Aligned, Aligned, Aligned, OtherBundle], 0b0111, [0, 1, 2]),
+            ] {
+                let round = scripted_phase_round_v1(phase, members, false);
+                let certificate = round.result.as_ref().unwrap_or_else(|error| {
+                    panic!("{phase:?}: one vote for another bundle blocked the round: {error:#}")
+                });
+                validate_phase_certificate_v1(certificate, &round.body, 0, &round.authority)
+                    .expect("returned QC cryptographically validates");
+                assert_eq!(certificate.signers_bitmap, bitmap);
+                assert_eq!(round.asked("handoff"), BTreeSet::from(responders));
+            }
+            let round =
+                scripted_phase_round_v1(phase, [OtherBundle, Aligned, Aligned, Unavailable], false);
+            let error = round
+                .result
+                .as_ref()
+                .expect_err("two votes are not a quorum");
+            let typed = error
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .expect("typed phase quorum error");
+            assert_eq!(typed.verified_votes(), 2);
+        }
+    }
+
+    #[test]
+    fn member_replies_for_another_bundle_are_refused_in_both_committee_suites() {
+        let (bls, bls_keys, body) = phase_fixture_v1();
+        let ml_dsa_keys = (0xB1_u8..=0xB4)
+            .map(|seed| iroha_crypto::KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa))
+            .collect::<Vec<_>>();
+        let validators = ml_dsa_keys
+            .iter()
+            .map(|key| iroha_model_base::peer::PeerId::from(key.public_key().clone()))
+            .collect::<Vec<_>>();
+        let ml_dsa = PrivateSettlementCommitteeAuthorityV1 {
+            route: bls.route,
+            validator_set_hash: iroha_crypto::HashOf::new(&validators),
+            validators,
+            validator_pops: Vec::new(),
+        };
+        for (authority, keys) in [(&bls, &bls_keys), (&ml_dsa, &ml_dsa_keys)] {
+            let body = PrivateSettlementPhaseBodyV1 {
+                authority_digest: authority.digest().expect("authority digest"),
+                ..body
+            };
+            let foreign = PrivateSettlementPhaseBodyV1 {
+                bundle_id: Hash::new(b"another bundle"),
+                ..body
+            };
+            let vote = &phase_votes_v1(authority, keys, &foreign, &[2])[0];
+            assert_eq!(
+                validate_phase_vote_v1(vote, &foreign, authority).expect("genuine elsewhere"),
+                2
+            );
+            assert!(validate_phase_vote_v1(vote, &body, authority).is_err());
+
+            let share = &availability_shares_v1(authority, keys)[2];
+            let mut requested = share.body;
+            requested.bundle_id = Hash::new(b"requested bundle");
+            assert_eq!(
+                validate_availability_share_v1(share, &share.body, authority)
+                    .expect("genuine elsewhere"),
+                2
+            );
+            assert!(validate_availability_share_v1(share, &requested, authority).is_err());
+        }
     }
 
     // One leg collector's certificate-handoff threshold, with and without the reread.
@@ -6885,10 +7035,8 @@ mod tests {
                 version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                 body: *body,
                 signer: authority.validators[*index].clone(),
-                signature: Signature::try_new(keys[*index].private_key(), &preimage)
-                    .expect("phase signature")
-                    .payload()
-                    .to_vec(),
+                signature: PrivateSettlementMemberSignatureV1::sign(&keys[*index], &preimage)
+                    .expect("phase signature"),
             })
             .collect()
     }
@@ -6920,10 +7068,8 @@ mod tests {
                 version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                 body,
                 signer: authority.validators[index].clone(),
-                signature: Signature::try_new(key.private_key(), &preimage)
-                    .expect("availability signature")
-                    .payload()
-                    .to_vec(),
+                signature: PrivateSettlementMemberSignatureV1::sign(key, &preimage)
+                    .expect("availability signature"),
             })
             .collect()
     }
@@ -7343,7 +7489,7 @@ mod tests {
         duplicate[1] = duplicate[0].clone();
         assert!(aggregate_phase_votes_v1(&body, 0, &authority, &duplicate).is_err());
         let mut malformed = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2]);
-        malformed[2].signature[0] ^= 1;
+        corrupt_member_signature_v1(&mut malformed[2].signature);
         assert!(aggregate_phase_votes_v1(&body, 0, &authority, &malformed).is_err());
 
         let all_four = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2, 3]);
@@ -7902,7 +8048,11 @@ mod tests {
                     .expect("status cannot precede admission");
                 let mut polls = status_polls.lock().expect("status poll lock");
                 *polls += 1;
-                let resolved_from = if *polls == 1 { "cache" } else { "state" };
+                let resolved_from = match *polls {
+                    1 => "cache",
+                    2 => "state",
+                    _ => panic!("no status read may follow state finality"),
+                };
                 let response = norito::json!({
                     "hash": hash,
                     "status": { "kind": "Applied", "block_height": 10 },
@@ -7929,9 +8079,11 @@ mod tests {
                 &barrier,
                 u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
                     .expect("hard carrier ceiling fits u64"),
+                // The scripted responses end this wait after two polls, whatever the host's
+                // speed. `transaction_wait_tests` covers the deadline.
                 TransactionWaitOptions {
-                    timeout: Duration::from_millis(50),
                     poll_interval: Duration::from_millis(1),
+                    ..TransactionWaitOptions::default()
                 },
             )
         })
@@ -7958,6 +8110,93 @@ mod tests {
                 "/v1/pipeline/transactions/status",
             ]
         );
+    }
+
+    #[test]
+    fn prepare_registration_wait_types_an_unknown_outcome_apart_from_a_final_failure() {
+        // A zero wait ends before the first status read, so no clock decides this test.
+        for (timeout, expected_reads) in [(Duration::ZERO, 0), (Duration::from_secs(30), 1)] {
+            let submitted: Arc<Mutex<Option<Hash>>> = Arc::new(Mutex::new(None));
+            let reads = Arc::new(Mutex::new(0_u64));
+            let client = client_with_base_url(base_url());
+            let (barrier, _) = finalization_fixture_v1(&client);
+            let responder = {
+                let submitted = Arc::clone(&submitted);
+                let reads = Arc::clone(&reads);
+                move |snapshot: crate::http_default::RequestSnapshot| {
+                    let (status, body) = if snapshot.url.path()
+                        == "/v1/nexus/private-settlements/bundles"
+                    {
+                        let request: PrivateSettlementBundleSubmitRequestV1 =
+                            norito::json::from_slice(&snapshot.body)
+                                .expect("decode submitted Prepare registration");
+                        let manifest = exact_private_settlement_carrier_v1(&request.transaction)
+                            .expect("submitted registration is exact");
+                        let carrier_id = Hash::from(request.transaction.hash());
+                        assert_eq!(
+                            submitted.lock().expect("lock").replace(carrier_id),
+                            None,
+                            "one registration is submitted"
+                        );
+                        let response = PrivateSettlementBundleSubmitResponseV1 {
+                            bundle_id: manifest.bundle_id,
+                            accepted_at_height: 9,
+                            carrier_id,
+                        };
+                        (StatusCode::ACCEPTED, norito::json::to_vec(&response))
+                    } else {
+                        assert_eq!(snapshot.url.path(), "/v1/pipeline/transactions/status");
+                        *reads.lock().expect("lock") += 1;
+                        let hash = submitted.lock().expect("lock").expect("submitted first");
+                        let response = norito::json!({
+                            "hash": (hash.to_string()),
+                            "status": { "kind": "Expired" },
+                            "scope": "global",
+                            "resolved_from": "state"
+                        });
+                        (StatusCode::OK, norito::json::to_vec(&response))
+                    };
+                    Ok(Response::builder()
+                        .status(status)
+                        .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
+                        .body(body.expect("encode response"))
+                        .expect("response"))
+                }
+            };
+            let error = with_mock_http(responder, |mock_transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(mock_transport.clone())
+                    .register_private_settlement_prepare_and_wait_v1(
+                        &barrier,
+                        u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
+                            .expect("hard carrier ceiling fits u64"),
+                        TransactionWaitOptions {
+                            timeout,
+                            poll_interval: Duration::from_millis(1),
+                        },
+                    )
+            })
+            .expect_err("the registration is not applied");
+            let unknown = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<TransactionDispatchOutcomeUnknownError>());
+            let failure = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<TransactionFinalityFailure>());
+            assert_eq!(*reads.lock().expect("lock"), expected_reads);
+            if expected_reads == 0 {
+                let unknown = unknown.expect("an unanswered wait keeps the transaction identity");
+                assert_eq!(
+                    Some(Hash::from(*unknown.signed_transaction_hash())),
+                    *submitted.lock().expect("lock")
+                );
+                assert!(failure.is_none());
+            } else {
+                assert!(failure.is_some(), "an expired registration is final");
+                assert!(unknown.is_none());
+            }
+        }
     }
 
     #[test]
@@ -8098,7 +8337,7 @@ mod tests {
         );
 
         let mut unauthenticated = commits;
-        unauthenticated[0].aggregate_signature[0] ^= 1;
+        corrupt_quorum_signature_v1(&mut unauthenticated[0].quorum_signature);
         assert!(
             client
                 .build_private_settlement_finalization_request_v1(
@@ -8466,6 +8705,55 @@ mod tests {
     }
 
     #[test]
+    fn availability_public_certifier_refuses_a_share_for_another_bundle() {
+        let client = client_with_base_url(base_url());
+        let (material, mut shares) =
+            availability_material_fixture_v1(&client.network_id, &client.account);
+        let (authority, keys) = finalization_authority_v1(material.statement.route, 0);
+        assert_eq!(authority, material.committee_authority);
+        let expected =
+            aggregate_availability_shares_v1(material.availability_body, &authority, &shares[1..])
+                .expect("the other three members' certificate");
+        // The first member's genuine share for another bundle, claimed for this one.
+        let claimed = availability_response_fixture_v1(shares[0].clone());
+        shares[0].body.bundle_id = Hash::new(b"another bundle");
+        shares[0].signature = PrivateSettlementMemberSignatureV1::sign(
+            &keys[0],
+            &shares[0].body.signature_preimage().expect("preimage"),
+        )
+        .expect("availability signature");
+        validate_availability_share_v1(&shares[0], &shares[0].body, &authority)
+            .expect("genuine elsewhere");
+        let endpoints = availability_endpoints_fixture_v1();
+        let hosts = endpoints.clone();
+        let certificate = with_mock_http(
+            move |request| {
+                let index = hosts
+                    .iter()
+                    .position(|endpoint| endpoint.host_str() == request.url.host_str())
+                    .expect("requested fixture endpoint");
+                let response = PrivateSettlementAvailabilityShareResponseV1 {
+                    share: shares[index].clone(),
+                    ..claimed.clone()
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .header("Content-Type", APPLICATION_JSON)
+                    .body(norito::json::to_vec(&response)?)?)
+            },
+            |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .certify_private_settlement_leg_availability_v1(&endpoints, &material)
+            },
+        )
+        .expect("one share for another bundle does not block the quorum");
+        assert_eq!(certificate, expected);
+        assert_eq!(certificate.signers_bitmap, 0b1110);
+    }
+
+    #[test]
     fn availability_collection_preserves_every_three_of_four_quorum_and_roster_failure() {
         let (authority, keys, _) = phase_fixture_v1();
         let all_four = availability_shares_v1(&authority, &keys);
@@ -8804,7 +9092,96 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.downcast_ref(), Some(&expected));
+            // The refusal decides the caller's retry. The other causes stay readable.
+            assert_eq!(error.to_string(), expected.to_string());
+            let details = error
+                .downcast_ref::<PrivateSettlementAvailabilityQuorumFailureV1>()
+                .expect("the refusal keeps the quorum detail");
+            assert_eq!(details.valid_shares, 1);
+            let text = format!("{error:#}");
+            for cause in [
+                "roster[0]=request_failed".to_owned(),
+                "roster[1]=admission_refused=private_settlement_account_busy".to_owned(),
+                format!("roster[2]=admission_refused={expected}"),
+            ] {
+                assert!(text.contains(&cause), "{text}");
+            }
         }
+    }
+
+    #[test]
+    fn committee_failures_name_each_member_without_any_response_text() {
+        const CANARY: &str = "private-settlement-member-response-canary";
+        let status = |status: u16, code: &str| {
+            let response = Response::builder()
+                .status(status)
+                .header("Content-Type", APPLICATION_JSON)
+                .body(format!(r#"{{"code":"{code}","message":"{CANARY}"}}"#).into_bytes())
+                .unwrap();
+            Client::decode_private_settlement_response_v1::<norito::json::Value>(
+                &response,
+                "private-settlement member test",
+            )
+            .unwrap_err()
+        };
+        let lagging = status(404, "private_settlement_unavailable");
+        assert_eq!(
+            lagging.to_string(),
+            "private-settlement member test: unexpected HTTP status 404 Not Found; expected 200 OK"
+        );
+        // The route-loss harness accepts a status report only as one plain error.
+        assert_eq!(lagging.chain().count(), 1);
+        let timeout =
+            || eyre!(std::io::Error::new(std::io::ErrorKind::TimedOut, CANARY)).wrap_err(CANARY);
+        let busy = PrivateSettlementAdmissionError::AccountBusy { retry_after: None };
+        for (refused, outer) in [
+            (false, "missing quorum"),
+            (true, "private_settlement_account_busy"),
+        ] {
+            let responses: [Result<()>; 4] = [
+                Err(status(404, "private_settlement_unavailable")),
+                Ok(()),
+                Err(timeout()),
+                Err(if refused { busy.into() } else { eyre!(CANARY) }),
+            ];
+            let error = PrivateSettlementCommitteeFailuresV1::of_responses(&responses)
+                .explain(eyre!("missing quorum"), committee_admission(&responses));
+            assert_eq!(error.to_string(), outer);
+            assert_eq!(error.downcast_ref(), refused.then_some(&busy));
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(
+                    "roster[0]=http_status=404, public_code=Some(\"private_settlement_unavailable\")"
+                ),
+                "{text}"
+            );
+            assert!(!text.contains("roster[1]"));
+            assert!(text.contains("roster[2]=transport_timeout"));
+            let last = if refused {
+                "roster[3]=admission_refused=private_settlement_account_busy"
+            } else {
+                "roster[3]=request_failed"
+            };
+            assert!(text.contains(last), "{text}");
+            assert!(!text.contains(CANARY) && !format!("{error:?}").contains(CANARY));
+        }
+        // Members that answered but disagree leave the missing quorum unchanged.
+        let answered: [Result<()>; 4] = std::array::from_fn(|_| Ok(()));
+        let error = PrivateSettlementCommitteeFailuresV1::of_responses(&answered)
+            .explain(eyre!("missing quorum"), None);
+        assert_eq!(format!("{error:#}"), "missing quorum");
+        // A later answer replaces a member's first failure. A later acknowledgement removes it.
+        let failures = [
+            (0, timeout()),
+            (2, timeout()),
+            (0, eyre!(CANARY)),
+            (3, eyre!(CANARY)),
+        ];
+        assert_eq!(
+            PrivateSettlementCommitteeFailuresV1::latest(&failures, &[2]).to_string(),
+            "private-settlement committee requests failed; roster[0]=request_failed; \
+             roster[3]=request_failed"
+        );
     }
 
     #[test]

@@ -6,7 +6,9 @@ use norito::json::{JsonDeserialize, JsonSerialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
+    time::{Duration, SystemTime},
 };
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 // First-release semantic corridors for decoded `soranet-popctl` inputs. The
 // JSON decoder applies the per-container ceilings; these aggregate limits also
 // prevent validly nested inputs from amplifying retained validation results.
@@ -20,6 +22,8 @@ const CONFIG_VALIDATION_MAX_DIAGNOSTICS_V1: usize = 16_512;
 const HEALTH_SUMMARY_MAX_RESULTS_V1: usize =
     HEALTH_REPORT_MAX_CHECK_RESULTS_V1 + POP_CONFIG_MAX_COLLECTION_ENTRIES_V1;
 const PXE_LOG_MAX_DIAGNOSTICS_V1: usize = PXE_LOG_MAX_EVENTS_V1 + POP_CONFIG_MAX_NODES_V1;
+// How far the clock of the reporting host may be ahead.
+const HEALTH_REPORT_CLOCK_SKEW: Duration = Duration::from_secs(60);
 fn admit_count(field: &str, found: usize, maximum: usize) -> Result<(), String> {
     if found > maximum {
         return Err(format!(
@@ -69,6 +73,7 @@ impl BoundedDiagnostics {
 }
 /// Configuration describing a SoraNet PoP rollout.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct PopConfig {
     /// Top-level metadata about the PoP.
     pub metadata: PopMetadata,
@@ -89,6 +94,7 @@ pub struct PopConfig {
 }
 /// Static metadata attached to a PoP configuration.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct PopMetadata {
     /// Canonical identifier for the PoP (usually site code or city index).
     pub name: String,
@@ -102,6 +108,7 @@ pub struct PopMetadata {
 }
 /// Network topology and rack information for the PoP.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct NetworkConfig {
     /// Autonomous system number announced by the PoP.
     pub asn: u32,
@@ -117,6 +124,7 @@ pub struct NetworkConfig {
 }
 /// Rack specification describing the hardware footprint.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct RackSpec {
     /// Rack identifier, usually aligning with datacentre naming.
     pub name: String,
@@ -128,6 +136,7 @@ pub struct RackSpec {
 }
 /// Node specification inside a PoP rack.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct NodeSpec {
     /// Hostname assigned to the node.
     pub hostname: String,
@@ -139,6 +148,7 @@ pub struct NodeSpec {
 }
 /// Service configuration describing workloads deployed within the PoP.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// Human readable service name.
     pub name: String,
@@ -157,6 +167,7 @@ pub struct ServiceConfig {
 }
 /// Secrets required for PoP bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct SecretSpec {
     /// Logical name of the secret.
     pub name: String,
@@ -170,12 +181,14 @@ pub struct SecretSpec {
 }
 /// Promotion policy covering lifecycle transitions.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct PromotionPolicy {
     /// Ordered list of stages that a PoP must pass through.
     pub stages: Vec<PromotionStage>,
 }
 /// Individual promotion stage with explicit gates.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct PromotionStage {
     /// Stage identifier.
     pub name: String,
@@ -187,6 +200,7 @@ pub struct PromotionStage {
 }
 /// Promotion gate type.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct PromotionGate {
     /// Gate type identifier (e.g., `sigstore-attestation`, `health-check`, `manual-approval`).
     pub kind: String,
@@ -199,6 +213,7 @@ pub struct PromotionGate {
 }
 /// Sigstore policy configuration.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct SigstorePolicy {
     /// Fulcio root or mirror endpoint.
     pub fulcio_url: String,
@@ -213,12 +228,14 @@ pub struct SigstorePolicy {
 }
 /// Health policy capturing required probes.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct HealthPolicy {
     /// Expected probes that should report healthy before promotion.
     pub checks: Vec<HealthCheckSpec>,
 }
 /// Health check definition for the PoP.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 pub struct HealthCheckSpec {
     /// Unique identifier of the check.
     pub name: String,
@@ -228,7 +245,7 @@ pub struct HealthCheckSpec {
     pub endpoint: String,
     /// Polling interval in seconds.
     pub interval_seconds: u32,
-    /// Expected status labels accepted as healthy.
+    /// Status labels that pass the check. `healthy` always passes, `unhealthy` never.
     #[norito(default)]
     pub expect: Vec<String>,
     /// Optional latency threshold in milliseconds.
@@ -616,6 +633,17 @@ pub fn validate_config(config: &PopConfig) -> Result<(), PopValidationError> {
                     check.name
                 ));
             }
+            for label in &check.expect {
+                if !matches!(
+                    HealthState::from_label(label),
+                    Some(HealthState::Healthy | HealthState::Degraded)
+                ) {
+                    errors.push(format!(
+                        "health check `{}` cannot accept the status label `{label}`",
+                        check.name
+                    ));
+                }
+            }
         }
     }
     if errors.is_empty() {
@@ -701,6 +729,32 @@ pub struct HealthSummary {
     pub missing_checks: Vec<MissingCheck>,
     /// Checks that failed or reported degraded status.
     pub failed_checks: Vec<FailedCheck>,
+}
+impl HealthSummary {
+    /// Why the `PoP` must not be promoted, if there is a reason.
+    ///
+    /// `allow_degraded` accepts a service that reports a degraded state. It does not accept a check
+    /// without a result, because nobody knows whether that one is degraded or down.
+    #[must_use]
+    pub fn refusal(&self, allow_degraded: bool) -> Option<String> {
+        if !self.missing_checks.is_empty() {
+            return Some(format!(
+                "{} expected checks have no result, refusing promotion",
+                self.missing_checks.len()
+            ));
+        }
+        let is_accepted = match self.overall_status {
+            HealthState::Healthy => true,
+            HealthState::Degraded => allow_degraded,
+            HealthState::Unhealthy => false,
+        };
+        (!is_accepted).then(|| {
+            format!(
+                "health status is {}, refusing promotion",
+                self.overall_status.as_str()
+            )
+        })
+    }
 }
 /// Missing health check information.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -803,6 +857,38 @@ fn admit_health_summary_result(failed: usize, missing: usize) -> Result<(), Heal
     }
     Ok(())
 }
+/// Refuse a report that does not describe the present: an old one, or one from the future.
+///
+/// # Errors
+///
+/// Also fails when `generated_at` is not an RFC3339 timestamp.
+pub fn check_report_age(
+    report: &HealthReport,
+    now: SystemTime,
+    max_age: Duration,
+) -> Result<(), HealthError> {
+    let generated_at = OffsetDateTime::parse(&report.generated_at, &Rfc3339)
+        .map(SystemTime::from)
+        .map_err(|error| {
+            HealthError::InvalidInput(format!(
+                "`generated_at` is not an RFC3339 timestamp: {error}"
+            ))
+        })?;
+    match now.duration_since(generated_at) {
+        Ok(age) if age > max_age => Err(HealthError::InvalidInput(format!(
+            "the report is {} s old; at most {} s are accepted",
+            age.as_secs(),
+            max_age.as_secs()
+        ))),
+        Err(ahead) if ahead.duration() > HEALTH_REPORT_CLOCK_SKEW => {
+            Err(HealthError::InvalidInput(format!(
+                "the report is {} s ahead of the local clock",
+                ahead.duration().as_secs()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
 /// Evaluate PoP health by comparing the report against the configuration.
 pub fn evaluate_health(
     config: &PopConfig,
@@ -840,7 +926,11 @@ pub fn evaluate_health(
                     status: check.status.clone(),
                 }
             })?;
-            if seen.insert(check.name.as_str()) && check_state > HealthState::Healthy {
+            let accepted = check_state == HealthState::Healthy
+                || expected_checks
+                    .get(&(service.name.as_str(), check.name.as_str()))
+                    .is_some_and(|spec| spec.expect.contains(&check.status));
+            if seen.insert(check.name.as_str()) && !accepted {
                 if check_state > overall {
                     overall = check_state;
                 }
@@ -867,17 +957,20 @@ pub fn evaluate_health(
                 } else if let Some(threshold) = expected.latency_threshold_ms
                     && let Some(entry_check) =
                         entry.checks.iter().find(|check| check.name == *check_name)
-                    && let Some(latency) = entry_check.latency_ms
-                    && latency > threshold
+                    && entry_check
+                        .latency_ms
+                        .is_none_or(|latency| latency > threshold)
                 {
+                    let message = entry_check.latency_ms.map_or_else(
+                        || format!("no latency reported, threshold {threshold}ms"),
+                        |latency| format!("latency {latency}ms exceeded threshold {threshold}ms"),
+                    );
                     admit_health_summary_result(failed_checks.len(), missing_checks.len())?;
                     failed_checks.push(FailedCheck {
                         service: service.name.clone(),
                         check: (*check_name).to_string(),
                         status: HealthState::Degraded,
-                        message: Some(format!(
-                            "latency {latency}ms exceeded threshold {threshold}ms"
-                        )),
+                        message: Some(message),
                     });
                     if overall < HealthState::Degraded {
                         overall = HealthState::Degraded;
@@ -979,8 +1072,10 @@ fn validate_attestation_inputs(
     }
     Ok(())
 }
-/// Verify the attestation bundle against the configured sigstore policy.
-pub fn verify_attestation(
+/// Compare the claims of an attestation bundle with the configured policy.
+///
+/// This checks no signature. The image must be verified separately.
+pub fn check_attestation_claims(
     policy: &SigstorePolicy,
     bundle: &SigstoreBundle,
 ) -> Result<(), AttestationError> {
@@ -1328,16 +1423,17 @@ mod tests {
             annotations,
             issued_at: None,
         };
-        verify_attestation(&policy, &bundle).expect("exact policy and bundle counts must pass");
+        check_attestation_claims(&policy, &bundle)
+            .expect("exact policy and bundle counts must pass");
         bundle
             .annotations
             .insert("annotation-plus-one".to_string(), "value".to_string());
-        assert!(verify_attestation(&policy, &bundle).is_err());
+        assert!(check_attestation_claims(&policy, &bundle).is_err());
         bundle.annotations.remove("annotation-plus-one");
         policy
             .trusted_oidc_issuers
             .push("https://issuer-plus-one.example".to_string());
-        assert!(verify_attestation(&policy, &bundle).is_err());
+        assert!(check_attestation_claims(&policy, &bundle).is_err());
     }
     #[test]
     fn pxe_input_accepts_exact_event_and_node_limits_and_rejects_plus_one() {
@@ -1453,10 +1549,8 @@ mod tests {
             "error should identify the promotion gate and unknown service, got {message}"
         );
     }
-    #[test]
-    fn health_reports_success() {
-        let config = build_template(&TemplateOptions::default());
-        let report = HealthReport {
+    fn healthy_report() -> HealthReport {
+        HealthReport {
             generated_at: "2026-01-02T03:04:05Z".to_string(),
             services: vec![
                 ServiceHealth {
@@ -1493,7 +1587,69 @@ mod tests {
                     }],
                 },
             ],
-        };
+        }
+    }
+    #[test]
+    fn a_health_report_must_describe_the_present() {
+        let mut report = healthy_report();
+        let written = SystemTime::from(
+            OffsetDateTime::parse(&report.generated_at, &Rfc3339).expect("timestamp"),
+        );
+        let limit = Duration::from_secs(600);
+        let second = Duration::from_secs(1);
+        for now in [written, written + limit, written - HEALTH_REPORT_CLOCK_SKEW] {
+            check_report_age(&report, now, limit).expect("a current report");
+        }
+        for now in [
+            written + limit + second,
+            written - HEALTH_REPORT_CLOCK_SKEW - second,
+        ] {
+            check_report_age(&report, now, limit).expect_err("not a current report");
+        }
+        report.generated_at = "yesterday".to_owned();
+        check_report_age(&report, written, limit).expect_err("not a timestamp");
+    }
+    #[test]
+    fn a_check_passes_only_with_an_accepted_status() {
+        let config = build_template(&TemplateOptions::default());
+        // The template accepts `degraded` for `resolver-dnssec` only.
+        for (service, status, overall) in [
+            (1, "degraded", HealthState::Healthy),
+            (1, "unhealthy", HealthState::Unhealthy),
+            (0, "degraded", HealthState::Degraded),
+        ] {
+            let mut report = healthy_report();
+            report.services[service].checks[0].status = status.to_owned();
+            let summary = evaluate_health(&config, &report).expect("health evaluation");
+            assert_eq!(summary.overall_status, overall, "{service} {status}");
+            assert_eq!(
+                summary.failed_checks.is_empty(),
+                overall == HealthState::Healthy
+            );
+        }
+    }
+    #[test]
+    fn a_check_with_a_threshold_must_report_its_latency() {
+        let config = build_template(&TemplateOptions::default());
+        let mut report = healthy_report();
+        report.services[0].checks[0].latency_ms = None;
+        let summary = evaluate_health(&config, &report).expect("health evaluation");
+        assert_eq!(summary.overall_status, HealthState::Degraded);
+        assert_eq!(summary.failed_checks[0].check, "edge-http");
+    }
+    #[test]
+    fn validation_rejects_a_status_that_no_check_may_accept() {
+        for label in ["unhealthy", "Healthy", "ok"] {
+            let mut config = build_template(&TemplateOptions::default());
+            config.health.checks[0].expect.push(label.to_owned());
+            let error = validate_config(&config).expect_err("unusable status label");
+            assert!(error.to_string().contains(label), "{error}");
+        }
+    }
+    #[test]
+    fn health_reports_success() {
+        let config = build_template(&TemplateOptions::default());
+        let report = healthy_report();
         let summary = evaluate_health(&config, &report).expect("health evaluation succeeds");
         assert_eq!(summary.overall_status, HealthState::Healthy);
         assert!(summary.failed_checks.is_empty());
@@ -1551,6 +1707,16 @@ mod tests {
                 .any(|failed| failed.check == "resolver-dnssec"),
             "failed_checks should include degraded resolver-dnssec"
         );
+        let refusal = summary.refusal(true).expect("a check is missing");
+        assert!(refusal.contains("no result"), "{refusal}");
+        let mut complete = summary;
+        complete.missing_checks.clear();
+        assert_eq!(complete.refusal(true), None, "only degraded");
+        assert!(complete.refusal(false).is_some());
+        complete.overall_status = HealthState::Unhealthy;
+        assert!(complete.refusal(true).is_some());
+        complete.overall_status = HealthState::Healthy;
+        assert_eq!(complete.refusal(false), None);
     }
     #[test]
     fn health_unknown_status_errors() {
@@ -1589,7 +1755,7 @@ mod tests {
             annotations,
             issued_at: Some("2026-01-02T03:04:05Z".to_string()),
         };
-        verify_attestation(&config.sigstore, &bundle).expect("attestation should pass");
+        check_attestation_claims(&config.sigstore, &bundle).expect("attestation should pass");
     }
     #[test]
     fn attestation_missing_annotation_fails() {
@@ -1604,8 +1770,8 @@ mod tests {
             annotations: BTreeMap::new(),
             issued_at: None,
         };
-        let error =
-            verify_attestation(&config.sigstore, &bundle).expect_err("validation should fail");
+        let error = check_attestation_claims(&config.sigstore, &bundle)
+            .expect_err("validation should fail");
         match error {
             AttestationError::MissingAnnotation { key } => {
                 assert_eq!(key, "soranet.component");

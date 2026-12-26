@@ -169,6 +169,7 @@ is-it-maintained-open-issues = { repository = "https://github.com/hyperledger-ir
 maintenance = { status = "actively-developed" }
 
 [dependencies]
+crypto-bigint = { version = "0.7.10", default-features = false }
 arrayvec = "0.7.6"
 iroha_core_privacy = { workspace = true, default-features = false }
 iroha_private_swap_math = { path = "../iroha_private_swap_math" }

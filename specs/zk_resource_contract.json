@@ -2046,7 +2046,12 @@
         {
           "stage": "proposer",
           "path": "crates/iroha_core/src/sumeragi/lanes/global.rs",
-          "contains": "merge_budget.frame_cost(count, lane_payload_bound(next, count)) > fresh_capacity"
+          "contains": "let target = fresh_capacity.min(merge_budget.capacity.saturating_sub(direct));"
+        },
+        {
+          "stage": "proposer",
+          "path": "crates/iroha_core/src/sumeragi/lanes/global.rs",
+          "contains": "merge_budget.frame_cost(count, lane_payload_bound(next, count)) > allowed"
         }
       ],
       "tests": [
@@ -10998,7 +11003,7 @@
           "path": "crates/iroha_core/tests/zk_roots_get_cap.rs",
           "name": "zk_roots_get_respects_cap_and_max",
           "features": [
-            "zk-tests"
+            "iroha-core-tests"
           ]
         },
         {
@@ -14009,7 +14014,7 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_successor_resource_limits( committed_height, &parameters.transaction, next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
         },
         {
           "stage": "follower",
@@ -14173,6 +14178,20 @@
         {
           "path": "crates/iroha_core/src/resource_coherence/tests.rs",
           "name": "final_and_restored_policies_reserve_the_signed_x509_context_at_the_same_height"
+        },
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "ironwood_ceiling_proofs_stay_within_the_reserved_framing",
+          "features": [
+            "privacy-exact12-conformance"
+          ]
+        },
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "mixed_algorithm_rosters_stay_within_the_ceiling_reservation",
+          "features": [
+            "privacy-exact12-conformance"
+          ]
         }
       ],
       "enforcement": [
@@ -14199,7 +14218,49 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_successor_resource_limits( committed_height, &parameters.transaction, next, after_next, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+        }
+      ]
+    },
+    {
+      "id": "privacy_proof_attachment_fits_expansion",
+      "expr": "max(proof.privacy_max_proof_bytes_per_action, min(proof.privacy_max_action_bytes, proof.privacy_max_pgc_bootstrap_proof_bytes)) <= transaction.max_decompressed_bytes",
+      "why": "Admission counts the raw bytes of every signed attachment against the committed expansion cap. The proof cap bounds an X.509 attachment. A PGC bootstrap attaches at most its fixed proof cap, further bounded by the action cap. The byte cap then admits every permitted attachment at each effective height; separate activation gates still decide which operations may attach a proof. Executed genesis, governance and snapshot restore refuse a lower cap.",
+      "expect": {
+        "today": "holds",
+        "x2_target": "holds"
+      },
+      "tests": [
+        {
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "name": "expansion_cap_admits_every_permitted_attachment_at_each_effective_height"
+        },
+        {
+          "path": "crates/iroha_core/src/resource_coherence/tests.rs",
+          "name": "final_and_restored_policies_admit_every_permitted_attachment"
+        },
+        {
+          "path": "crates/iroha_core/src/resource_coherence/tests.rs",
+          "name": "genesis_and_governance_admit_every_permitted_attachment"
+        },
+        {
+          "path": "crates/iroha_data_model/tests/maximum_proof_transport_v1.rs",
+          "name": "ceiling_x509_attachment_fits_the_committed_expansion_cap",
+          "features": [
+            "privacy-exact12-conformance"
+          ]
+        }
+      ],
+      "enforcement": [
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "validate_privacy_action_attachment(transaction.max_decompressed_bytes, limits)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "let max_attachment_bytes = privacy.max_proof_bytes_per_action.max( privacy .max_action_bytes .min(TAIRA_PRIVACY_MAX_PGC_BOOTSTRAP_PROOF_BYTES_V1), ); if u64::from(max_attachment_bytes) > max_decompressed_bytes.get() { return Err(ResourceCoherenceError::PrivacyAttachmentExceedsExpansion {"
         }
       ]
     },
@@ -15854,7 +15915,7 @@
       "function": "execution_policy_digest_v1",
       "field_form": "policy_push",
       "source": "committed",
-      "what": "The typed catalog behind the execution-policy digest committed with State, outside [zk] and [nexus]: the function hashes each field. The code is authoritative; this view records which of its fields are resource bounds of the transaction and proof path and why every other field is not. The listed bounds are the execution limits of the pipeline. Their values come from the committed custom parameter pipeline_validity_policy_v1 (iroha_data_model::pipeline_validity_policy::PipelineValidityPolicyV1, applied by iroha_core::pipeline_validity_policy), set by an authorized SetParameter in genesis or later and effective from the next block, or from the protocol default when a chain commits none; the node configuration schema has no key for them. Gas fees have a separate validated committed projection in iroha_core::pipeline_gas_policy. The validity census records the remaining node-configured governance and oracle settings. Content and settlement-router limits use protocol defaults until the root selects their governed parameters. The retired crypto.default_hash, crypto.allowed_signing, crypto.sm2_distid_default and crypto.allowed_curve_ids entries are not fields of this digest. Ordinary signing and account-controller admission has the separately authenticated committed CryptoAdmissionPolicyV1 owner; this catalog removal does not qualify its consumers. Fraud admission is the exact committed FraudAdmissionPolicyV1 value, classified separately by fraud_admission_policy_v1; node endpoints and deadlines are excluded from the commitment. Two fields are digests of the other two policy catalogs (`digests`), whose fields are classified there. The checker reads the ordinary runtime field list from the function, including names a loop takes from a literal table, and fails on a field that is neither or on a field it cannot name. The separate push_frozen_runtime_provenance_v1 helper emits five immutable V1 signing slots (mode, require_sbom, require_slsa, trusted_signers, signature_threshold under governance.runtime_upgrade_provenance); they are not current runtime settings or resource bounds. Their original names, order, types and baseline values are pinned by the independent literal golden frozen_runtime_provenance_v1_matches_original_commitment_bytes; the scanner expands the recorded helper in source order and includes all five slots in the 163-field census. The quarantine budget helper forwards pipeline.quarantine_tx_max_gas into its signed slot. The scanner verifies that forwarding and classifies the current gas field.",
+      "what": "The typed catalog behind the execution-policy digest committed with State, outside [zk] and [nexus]: the function hashes each field. The code is authoritative; this view records which of its fields are resource bounds of the transaction and proof path and why every other field is not. The listed bounds are the execution limits of the pipeline. Their values come from the committed custom parameter pipeline_validity_policy_v1 (iroha_data_model::pipeline_validity_policy::PipelineValidityPolicyV1, applied by iroha_core::pipeline_validity_policy), set by an authorized SetParameter in genesis or later and effective from the next block, or from the protocol default when a chain commits none; the node configuration schema has no key for them. Gas fees have a separate validated committed projection in iroha_core::pipeline_gas_policy. The validity census records the remaining node-configured governance and oracle settings. Content and settlement-router limits use protocol defaults until the root selects their governed parameters. The retired crypto.default_hash, crypto.allowed_signing, crypto.sm2_distid_default and crypto.allowed_curve_ids entries are not fields of this digest. Ordinary signing and account-controller admission has the separately authenticated committed CryptoAdmissionPolicyV1 owner; this catalog removal does not qualify its consumers. Fraud admission is the exact committed FraudAdmissionPolicyV1 value, classified separately by fraud_admission_policy_v1; node endpoints and deadlines are excluded from the commitment. Two fields are digests of the other two policy catalogs (`digests`), whose fields are classified there. The checker reads the ordinary runtime field list from the function, including names a loop takes from a literal table, and fails on a field that is neither or on a field it cannot name. The separate push_frozen_runtime_provenance_v1 helper emits five immutable V1 signing slots (mode, require_sbom, require_slsa, trusted_signers, signature_threshold under governance.runtime_upgrade_provenance); they are not current runtime settings or resource bounds. Their original names, order, types and baseline values are pinned by the independent literal golden frozen_runtime_provenance_v1_matches_original_commitment_bytes; the scanner expands the recorded helper in source order and includes all five slots in the 163-field census. The push_frozen_parliament_tle_signer_binding_v1 helper emits three immutable absent slots (handle, revision and policy digest of the deleted Parliament TLE signer binding), pinned by frozen_parliament_tle_signer_binding_v1_keeps_its_absent_signed_slots; the 163 fields include them. The quarantine budget helper forwards pipeline.quarantine_tx_max_gas into its signed slot. The scanner verifies that forwarding and classifies the current gas field.",
       "fields": {
         "pipeline.overlay_max_instructions": "queued_effects.config_overlay_max_instructions",
         "pipeline.overlay_max_bytes": "queued_effects.config_overlay_max_bytes",
@@ -16005,9 +16066,6 @@
             "governance.parliament_timed_ovn.max_corpus_entries",
             "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
             "governance.parliament_tle_key_lifecycle.max_fresh_ballots_per_session",
-            "governance.parliament_tle_partial_release_signer_provider_handle",
-            "governance.parliament_tle_partial_release_signer_provider_revision",
-            "governance.parliament_tle_partial_release_signer_provider_policy_digest",
             "governance.rules_committee_size",
             "governance.agenda_council_size",
             "governance.interest_panel_size",
@@ -16055,6 +16113,14 @@
           ]
         },
         {
+          "reason": "Frozen V1 slots of the deleted Parliament TLE signer binding. No setting feeds them: the helper writes three absent options, the value every node without that signer committed, so the signed digest keeps its bytes.",
+          "fields": [
+            "governance.parliament_tle_partial_release_signer_provider_handle",
+            "governance.parliament_tle_partial_release_signer_provider_revision",
+            "governance.parliament_tle_partial_release_signer_provider_policy_digest"
+          ]
+        },
+        {
           "reason": "Five signed V1 baseline provenance slots remain in the preimage with frozen values after removal of their former node-local authority. The explicitly scanned builder helper emits mode 1, false SBOM and SLSA flags, an empty signer vector and threshold zero. Current release provenance is governed by the committed runtime provenance policy; these retained signed-identity fields are not resource limits or configurable provenance authority.",
           "fields": [
             "governance.runtime_upgrade_provenance.mode",
@@ -16071,6 +16137,7 @@
       },
       "policy_helpers": {
         "push_frozen_runtime_provenance_v1": "ExecutionPolicyFieldsV1",
+        "push_frozen_parliament_tle_signer_binding_v1": "ExecutionPolicyFieldsV1",
         "push_frozen_quarantine_tx_budget_v1": "ExecutionPolicyFieldsV1"
       }
     },
@@ -16932,6 +16999,16 @@
       },
       {
         "path": "crates/norito/src/core.rs",
+        "reason": "Norito batches records only when both lengths fit in single-byte varints. Longer records use the ordinary encoder with the same admission rules.",
+        "symbols": [
+          "BYTE_RECORD_MAX_LEN"
+        ],
+        "exprs": {
+          "BYTE_RECORD_MAX_LEN": "126"
+        }
+      },
+      {
+        "path": "crates/norito/src/core.rs",
         "reason": "Codec-internal decode guards (archive length, nesting depth, header padding, varint width). Each chain bound above is measured on the framed encoding and is far below them; they never decide admission.",
         "symbols": [
           "DEFAULT_MAX_ARCHIVE_LEN",
@@ -17615,6 +17692,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/state.rs",
+        "reason": "Transaction scratch reuses empty event vectors up to this capacity after moving external events to the block and consuming internal events. Larger vectors are dropped. The capacity limits only the allocation retained for reuse.",
+        "symbols": [
+          "MAX_RETAINED_EVENT_CAPACITY"
+        ],
+        "exprs": {
+          "MAX_RETAINED_EVENT_CAPACITY": "8"
+        }
+      },
+      {
         "path": "crates/fastpq_isi/src/resource_limits.rs",
         "reason": "FASTPQ proof geometry and proof-frame ceilings derived from the transition capacity work_budget.fastpq_default_max_transitions. B.1 and B.2 own the proof-size accounting.",
         "symbols": [
@@ -17823,6 +17910,18 @@
         ],
         "exprs": {
           "MAX_GENESIS_TRANSACTIONS": "16"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/block.rs",
+        "reason": "Local Ed25519 candidate preparation stages at most one window at a time and splits worker ranges at this grain. The caller visits every candidate in input order across windows and can prepare them serially. Batch membership and transaction admission use the same gate in both paths.",
+        "symbols": [
+          "WINDOW",
+          "GRAIN"
+        ],
+        "exprs": {
+          "WINDOW": "1_024",
+          "GRAIN": "32"
         }
       },
       {
@@ -18267,11 +18366,20 @@
             "exprs": {
               "HEADER_CAP": "512"
             }
+          },
+          {
+            "path": "crates/iroha_p2p/src/peer/receive_credit/stream.rs",
+            "symbols": [
+              "BODY_READ_BUDGET"
+            ],
+            "exprs": {
+              "BODY_READ_BUDGET": "4"
+            }
           }
         ]
       },
       {
-        "reason": "Connection establishment and admission of the P2P layer (handshake payload, DNS answers, proxy response header, first-packet reserve, pending ticket replays, the SoraNet delegation frame and the puzzle work capacities): they bound what a peer may do before or while it is authenticated, not a chain frame.",
+        "reason": "Connection establishment and admission of the P2P layer (handshake payload, DNS answers, proxy response header, first-packet reserve, pending ticket replays, the SoraNet delegation frame and the puzzle work capacities): they bound what a peer may do before or while it is authenticated, not a chain frame. The lead of the ticket replay store over the clock is a time: it only decides whether a refused handshake names the node's own clock as the cause.",
         "files": [
           {
             "path": "crates/iroha_p2p/src/dial_policy.rs",
@@ -18287,12 +18395,14 @@
             "symbols": [
               "MAX_HANDSHAKE_LENGTH",
               "MAX_PENDING_TICKET_REPLAYS",
-              "MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES"
+              "MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES",
+              "MAX_REPLAY_CLOCK_LEAD"
             ],
             "exprs": {
               "MAX_HANDSHAKE_LENGTH": "u16::MAX",
               "MAX_PENDING_TICKET_REPLAYS": "ActualSoranetPow::MAX_PUZZLE_WORK_CAPACITY_PER_DIRECTION",
-              "MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES": "12 * 1024"
+              "MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES": "12 * 1024",
+              "MAX_REPLAY_CLOCK_LEAD": "Duration::from_secs(30)"
             }
           },
           {
@@ -18578,15 +18688,6 @@
               "MAX_PRODUCT_SCALE": "MAX_DECIMAL_SCALE * 2",
               "MAX_VALUE_LIMBS": "(iroha_primitives::numeric::MAX_MANTISSA_BITS / 64) as u64",
               "MAX_PRODUCT_LIMBS": "MAX_VALUE_LIMBS * 2"
-            }
-          },
-          {
-            "path": "crates/ivm/src/state_overlay_fs.rs",
-            "symbols": [
-              "MAXIMUM_ALLOWED"
-            ],
-            "exprs": {
-              "MAXIMUM_ALLOWED": "0x0200_0000"
             }
           },
           {
@@ -19199,17 +19300,8 @@
         ]
       },
       {
-        "reason": "Input, output and evidence ceilings of command-line tools in src/bin (the KAGEMUSHA certificate, context and receipt codecs, the private signer process, the exact-12 privacy action driver and the validation-fee evidence verifier) and of the fixture generator exposed only under `test` or the `test-fixtures` feature. An operator or a test runs them; no transaction, proof or block meets them.",
+        "reason": "Input, output and evidence ceilings of command-line tools in src/bin (the KAGEMUSHA certificate, context and receipt codecs, the exact-12 privacy action driver and the validation-fee evidence verifier) and of the fixture generator exposed only under `test` or the `test-fixtures` feature. An operator or a test runs them; no transaction, proof or block meets them.",
         "files": [
-          {
-            "path": "crates/iroha_data_model/src/bin/private_signer_process.rs",
-            "symbols": [
-              "MAX_FDS"
-            ],
-            "exprs": {
-              "MAX_FDS": "1024"
-            }
-          },
           {
             "path": "crates/iroha_data_model/src/testing/cancel_asset_lock.rs",
             "symbols": [
@@ -20014,7 +20106,7 @@
         ]
       },
       {
-        "reason": "The SoraFS storage product in the node: decode, State-record, payload and query-read ceilings of its instruction handlers (pin registry, moderation, orderbook, proof-of-possession registry, proof outcomes, reputation, reserve and repair), and the history, row and frame ceilings of the node's finalized-source readers for final promotion, signer custody, stream-token authority and gateway, provider ingest and reputation. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. A history or read ceiling bounds one local replay or query and never decides the validity of a block. The reservation lifetime of a native stream-token operation (60,000 ms) is found by use. It is a validity window like the reservation lifetimes of final promotion and topology in the data model, not a byte, count or work bound.",
+        "reason": "The SoraFS storage product in the node: decode, State-record, payload and query-read ceilings of its instruction handlers (pin registry, moderation, orderbook, proof-of-possession registry, proof outcomes, reputation, reserve and repair), and the history, row and frame ceilings of the node's finalized-source readers for final promotion, signer custody, stream-token authority and gateway, provider ingest and reputation. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. A history or read ceiling bounds one local replay or query and never decides the validity of a block. The reservation lifetime of a native stream-token operation (60,000 ms) is found by use. It is a validity window like the reservation lifetimes of final promotion and topology in the data model, not a byte, count or work bound. A pin holds at most sixteen pending or completed replacement orders for each replica it paid for. That count decides whether one more replacement may be ordered, like the replica count itself, and it bounds the recovery scan of one pin.",
         "files": [
           {
             "path": "crates/iroha_core/src/query/final_promotion_authority/observation/completed_source.rs",
@@ -20239,6 +20331,15 @@
             }
           },
           {
+            "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery.rs",
+            "symbols": [
+              "MAX_REPLACEMENTS_PER_COPY"
+            ],
+            "exprs": {
+              "MAX_REPLACEMENTS_PER_COPY": "16"
+            }
+          },
+          {
             "path": "crates/iroha_core/src/smartcontracts/isi/sorafs_moderation.rs",
             "symbols": [
               "STATE_MAX_BYTES",
@@ -20341,7 +20442,7 @@
         ]
       },
       {
-        "reason": "The SoraFS services of Torii: request, response, page, scan, cache, queue, timing and file ceilings of its gateway, registry, moderation, orderbook, proof-of-possession, proof-of-retrievability, reserve, publication-proof, discovery, delegated-routing, evidence-viewer and billing endpoints and of their background workers. They are local serving limits of one HTTP service: a refused request can be sent again or to another node, and none decides validity. Two buffer sizes are found by use: the chunk in which a stream-token response body is handed to the HTTP stack (64 KiB) and the read buffer of the compliance feed transport (8 KiB, also its first allocation when a response states no length). Neither refuses anything. The paid stream-token path stores the unsigned original of one resumable signed-account request in at most 8 KiB, and one paid grant refreshes the current signer state at most eight times while the chain advances before it is refused as unavailable.",
+        "reason": "The SoraFS services of Torii: request, response, page, scan, cache, queue, timing and file ceilings of its gateway, registry, moderation, orderbook, proof-of-possession, proof-of-retrievability, reserve, publication-proof, discovery, delegated-routing, evidence-viewer and billing endpoints and of their background workers. They are local serving limits of one HTTP service: a refused request can be sent again or to another node, and none decides validity. Two buffer sizes are found by use: the chunk in which a stream-token response body is handed to the HTTP stack (64 KiB) and the read buffer of the compliance feed transport (8 KiB, also its first allocation when a response states no length). Neither refuses anything. The paid stream-token path stores the unsigned original of one resumable signed-account request in at most 8 KiB, and one paid grant refreshes the current signer state at most eight times while the chain advances before it is refused as unavailable. A routing lookup computes its answer at most three times while the routing state changes under it.",
         "files": [
           {
             "path": "crates/iroha_torii/src/routing.rs",
@@ -20478,7 +20579,8 @@
               "MAX_FILTER_TERM_BYTES",
               "MAX_ACCEPT_BYTES",
               "MAX_ACCEPT_RANGES",
-              "MAX_ENDPOINT_BYTES"
+              "MAX_ENDPOINT_BYTES",
+              "LOOKUP_ATTEMPTS"
             ],
             "exprs": {
               "JSON_RESULT_LIMIT": "100",
@@ -20490,7 +20592,8 @@
               "MAX_FILTER_TERM_BYTES": "63",
               "MAX_ACCEPT_BYTES": "1_024",
               "MAX_ACCEPT_RANGES": "32",
-              "MAX_ENDPOINT_BYTES": "512"
+              "MAX_ENDPOINT_BYTES": "512",
+              "LOOKUP_ATTEMPTS": "3"
             }
           },
           {
@@ -20989,8 +21092,25 @@
         ]
       },
       {
-        "reason": "The Soracloud product: identifier, replica, lease and guest-resource bounds of its service and Inrou schemas, ciphertext, nonce and result bounds of its FHE jobs, the BFV refresh-transcript shape and the byte ceilings of its FHE proof envelopes (native STARK/FRI envelope, wrapper and OpenVerify envelope for input admission, public-key, bootstrap-key and full-bootstrap proofs), with the training, model-weight and agent bounds of its instruction handler. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. The FHE proof envelopes are admitted by size up to 8 MiB (plus 16 to 64 KiB of wrapper), while the native STARK/FRI verifier that checks them refuses every envelope above proof.stark_fri_max_envelope_bytes (1 MiB): an envelope between the two passes the size check of the handler and cannot verify. The ciphertext ceiling of a secret envelope (32 MiB) is above the transaction cap and cannot be reached through a transaction. C.3 to C.9 own the FHE workload and both mismatches; the product proof ceilings are named in the declared item proof.product_proof_ceilings.",
+        "reason": "The Soracloud product: identifier, replica, lease and guest-resource bounds of its service and Inrou schemas, ciphertext, nonce and result bounds of its FHE jobs, the BFV refresh-transcript shape and the byte ceilings of its FHE proof envelopes (native STARK/FRI envelope, wrapper and OpenVerify envelope for input admission, public-key, bootstrap-key and full-bootstrap proofs), with the training, model-weight and agent bounds of its instruction handler. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. The FHE proof envelopes are admitted by size up to 8 MiB (plus 16 to 64 KiB of wrapper), while the native STARK/FRI verifier that checks them refuses every envelope above proof.stark_fri_max_envelope_bytes (1 MiB): an envelope between the two passes the size check of the handler and cannot verify. The ciphertext ceiling of a secret envelope (32 MiB) is above the transaction cap and cannot be reached through a transaction. C.3 to C.9 own the FHE workload and both mismatches; the product proof ceilings are named in the declared item proof.product_proof_ceilings. The path, material-name and segment ceilings of a service revision, which each hosting node applies again, and the longest lifetime of an Inrou host advert (one hour) are bounds of the same records.",
         "files": [
+          {
+            "path": "crates/iroha_data_model/src/soracloud/admission_rules.rs",
+            "symbols": [
+              "SORA_ARTIFACT_PATH_MAX_BYTES_V1",
+              "SORA_HTTP_PATH_MAX_BYTES_V1",
+              "SORA_SERVICE_MATERIAL_NAME_MAX_BYTES_V1",
+              "SORA_SERVICE_MATERIAL_NAME_MAX_SEGMENTS_V1",
+              "SORA_SERVICE_MATERIAL_NAME_SEGMENT_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "SORA_ARTIFACT_PATH_MAX_BYTES_V1": "4 * 1024",
+              "SORA_HTTP_PATH_MAX_BYTES_V1": "512",
+              "SORA_SERVICE_MATERIAL_NAME_MAX_BYTES_V1": "256",
+              "SORA_SERVICE_MATERIAL_NAME_MAX_SEGMENTS_V1": "4",
+              "SORA_SERVICE_MATERIAL_NAME_SEGMENT_MAX_BYTES_V1": "128"
+            }
+          },
           {
             "path": "crates/iroha_data_model/src/soracloud/fhe.rs",
             "symbols": [
@@ -21064,7 +21184,8 @@
               "SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_OPEN_VERIFY_BYTES",
               "SORA_UPLOADED_MODEL_IDENTIFIER_MAX_BYTES_V1",
               "SORA_HF_REPO_ID_MAX_BYTES_V1",
-              "SORA_INROU_HOSTED_REPLICA_CAPACITY_V1"
+              "SORA_INROU_HOSTED_REPLICA_CAPACITY_V1",
+              "SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1"
             ],
             "exprs": {
               "SORA_INROU_PORTABLE_PATH_MAX_COMPONENTS_V1": "64",
@@ -21086,7 +21207,8 @@
               "SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_OPEN_VERIFY_BYTES": "SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_STARK_WRAPPER_BYTES + 64 * 1024",
               "SORA_UPLOADED_MODEL_IDENTIFIER_MAX_BYTES_V1": "128",
               "SORA_HF_REPO_ID_MAX_BYTES_V1": "96",
-              "SORA_INROU_HOSTED_REPLICA_CAPACITY_V1": "1"
+              "SORA_INROU_HOSTED_REPLICA_CAPACITY_V1": "1",
+              "SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1": "60 * 60 * 1_000"
             }
           },
           {
@@ -21121,7 +21243,7 @@
         ]
       },
       {
-        "reason": "The Kaigi conferencing product: relay manifest, registry, participant, nullifier, commitment and metadata bounds of its records, the identity frame of its authorization, and the proof-size bound its client writes into the two governed Kaigi verifying-key records (64 KiB, which the Kaigi verifier enforces below the native PIPA-R ceilings proof.config_pipa_r_max_proof_bytes and proof.native_max_proof_bytes). A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached.",
+        "reason": "The Kaigi conferencing product: relay manifest, registry, participant, nullifier, commitment and metadata bounds of its records, the identity frame of its authorization, and the proof-size bound its client writes into the two governed Kaigi verifying-key records (64 KiB, which the Kaigi verifier enforces below the native PIPA-R ceilings proof.config_pipa_r_max_proof_bytes and proof.native_max_proof_bytes). A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. Typed calls add the page, retained-seat, open-deposit and profile limits of their State rows, the seat rows one removal step takes, the retention of a closed call and the two ends of the claim window. They follow from committed State and block time alone, and no proof is involved. The bounds of route credentials, revocations, frames, payloads, sessions and times belong to the SoraNet media transport outside consensus. The shared SDK prover bounds its statements, outputs and artifacts, a member's public key and a usage voucher before it reads them.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/kaigi/authorization.rs",
@@ -21173,6 +21295,80 @@
             ],
             "exprs": {
               "KAIGI_MAX_PROOF_BYTES_V1": "64 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/kaigi/session.rs",
+            "symbols": [
+              "KAIGI_ROSTER_PAGE_SEATS_V1",
+              "KAIGI_ROSTER_MAX_PAGES_V1",
+              "KAIGI_RETAINED_SEATS_MAX_V1",
+              "KAIGI_OPEN_DEPOSITS_MAX_V1",
+              "KAIGI_CALL_PROFILE_MAX_BYTES_V1",
+              "KAIGI_PRUNE_SEATS_V1",
+              "KAIGI_CLOSED_RETENTION_MS_V1",
+              "KAIGI_CLAIM_WINDOW_MIN_MS_V1",
+              "KAIGI_CLAIM_WINDOW_MAX_MS_V1"
+            ],
+            "exprs": {
+              "KAIGI_ROSTER_PAGE_SEATS_V1": "256",
+              "KAIGI_ROSTER_MAX_PAGES_V1": "KAIGI_MAX_PARTICIPANTS_V1 / KAIGI_ROSTER_PAGE_SEATS_V1",
+              "KAIGI_RETAINED_SEATS_MAX_V1": "65_536",
+              "KAIGI_OPEN_DEPOSITS_MAX_V1": "65_536",
+              "KAIGI_CALL_PROFILE_MAX_BYTES_V1": "8 * 1_024",
+              "KAIGI_PRUNE_SEATS_V1": "256",
+              "KAIGI_CLOSED_RETENTION_MS_V1": "7 * 24 * 60 * 60 * 1_000",
+              "KAIGI_CLAIM_WINDOW_MIN_MS_V1": "10 * 60 * 1_000",
+              "KAIGI_CLAIM_WINDOW_MAX_MS_V1": "24 * 60 * 60 * 1_000"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/soranet/kaigi_route.rs",
+            "symbols": [
+              "KAIGI_ROUTE_OPEN_WINDOW_MAX_MS_V1",
+              "KAIGI_ROUTE_SESSION_MAX_MS_V1",
+              "KAIGI_ROUTE_GRANT_MAX_MS_V1",
+              "KAIGI_ROUTE_MAX_SESSIONS_V1",
+              "KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1",
+              "KAIGI_ROUTE_CREDENTIAL_MAX_BYTES_V1",
+              "KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1",
+              "KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1",
+              "KAIGI_ROUTE_FRAME_MAX_BYTES_V1",
+              "KAIGI_ROUTE_HUB_MESSAGE_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "KAIGI_ROUTE_OPEN_WINDOW_MAX_MS_V1": "2 * 60 * 1_000",
+              "KAIGI_ROUTE_SESSION_MAX_MS_V1": "15 * 60 * 1_000",
+              "KAIGI_ROUTE_GRANT_MAX_MS_V1": "25 * 60 * 60 * 1_000",
+              "KAIGI_ROUTE_MAX_SESSIONS_V1": "2 * 4_097",
+              "KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1": "1_024",
+              "KAIGI_ROUTE_CREDENTIAL_MAX_BYTES_V1": "4 * 1_024",
+              "KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1": "72 * 1_024",
+              "KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1": "64 * 1_024",
+              "KAIGI_ROUTE_FRAME_MAX_BYTES_V1": "KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1 + 1_024",
+              "KAIGI_ROUTE_HUB_MESSAGE_MAX_BYTES_V1": "1 + if KAIGI_ROUTE_FRAME_MAX_BYTES_V1 > KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1 { KAIGI_ROUTE_FRAME_MAX_BYTES_V1 } else { KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1 }"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/kaigi_client_v1/session.rs",
+            "symbols": [
+              "KAIGI_PUBLIC_KEY_MAX_BYTES_V1",
+              "KAIGI_VOUCHER_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "KAIGI_PUBLIC_KEY_MAX_BYTES_V1": "8 * 1024",
+              "KAIGI_VOUCHER_MAX_BYTES_V1": "1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs",
+            "symbols": [
+              "KAIGI_STATEMENT_MAX_BYTES_V1",
+              "KAIGI_ARTIFACTS_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "KAIGI_STATEMENT_MAX_BYTES_V1": "4 * 1024",
+              "KAIGI_ARTIFACTS_MAX_BYTES_V1": "KAIGI_OUTPUTS_BYTES_V1 + super::KAIGI_MAX_PROOF_BYTES_V1 as usize"
             }
           }
         ]
@@ -21330,7 +21526,19 @@
         ]
       },
       {
-        "reason": "Parliament anonymous-ballot wire-schema caps and the still-unavailable node verifier budget: the canonical envelope of one anonymous input (E_max, 262,144 bytes) and its complete entrypoint wire reservation (E_wire, 263,168 bytes), the authenticated ballot context and published sealed list (C_max, 163,840 bytes), the verifier input charged to one verification (E_max + C_max = 425,984 bytes), the structural ceilings of the committed per-block ballot verification budgets (8 reservations, 3,407,872 verifier-input bytes) the governance block-start row caps (256 KiB, 1 KiB and 16 KiB) and their partition (1,048,576 complete row bytes in 256 rows, at most two rows per positioned item and sixteen prelude rows). These are fixed product schema bounds, not local scheduling allowances. TransactionEntrypoint now carries the canonical anonymous input, whose data-model codec enforces its structure and byte cap. Governance block-start rows are ExecutionOutputV1::GovernanceBlockStart, bounded by their own partition and row caps on the complete row frame. Core and Torii recognize these carriers but defer anonymous-ballot admission and execution because the authenticated State/context adapter is unavailable; no node depends on the standalone iroha_parliament_ballot crate or executes its verifier budget. The declared item proof.anonymous_ballot_verifier_budget owns full node integration and classification of each verifier and output budget with its enforcement sites and boundary tests. The stored board record (the context cap, 512 bytes per sealed seat and an 8 KiB allowance) and the credential registration input frame (164 KiB) are product schema caps of the same kind.",
+        "path": "crates/iroha_data_model/src/governance/citizen_referendum.rs",
+        "reason": "Core rejects a CreateCitizenReferendumV1 whose title or question exceeds its UTF-8 field limit. These governance rules constrain the text of one instruction. The enclosing transaction remains subject to transaction.max_tx_bytes and transaction.max_instructions.",
+        "symbols": [
+          "CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1",
+          "CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1"
+        ],
+        "exprs": {
+          "CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1": "160",
+          "CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1": "2_000"
+        }
+      },
+      {
+        "reason": "Parliament anonymous-ballot wire-schema caps and the ceilings of the node verifier budget: the canonical envelope of one anonymous input (E_max, 262,144 bytes) and its complete entrypoint wire reservation (E_wire, 263,168 bytes), the authenticated ballot context and published sealed list (C_max, 163,840 bytes), the verifier input charged to one verification (E_max + C_max = 425,984 bytes), the structural ceilings of the committed per-block ballot verification budgets (8 reservations, 3,407,872 verifier-input bytes) the governance block-start row caps (256 KiB, 1 KiB and 16 KiB) and their partition (1,048,576 complete row bytes in 256 rows, at most two rows per positioned item and sixteen prelude rows). These are fixed product schema bounds, not local scheduling allowances. TransactionEntrypoint now carries the canonical anonymous input, whose data-model codec enforces its structure and byte cap. Governance block-start rows are ExecutionOutputV1::GovernanceBlockStart, bounded by their own partition and row caps on the complete row frame. Core depends on the iroha_parliament_ballot crate. On a root whose committed selection installs the anonymous Parliament family, the queue's ballot partition and block execution verify each ballot, and block validation charges it against the per-block budget the parent block commits. The declared item proof.anonymous_ballot_verifier_budget owns the classification of each verifier and output budget with its enforcement sites and boundary tests. The stored board record (the context cap, 512 bytes per sealed seat and an 8 KiB allowance) and the credential registration input frame (164 KiB) are product schema caps of the same kind.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/governance/anonymous_ballot.rs",
@@ -22256,7 +22464,7 @@
         }
       },
       {
-        "reason": "Other product shapes in the data model: the confidential memo ciphertext and wire widths, the DA ingest admission windows and pin-intent alias, the FASTPQ source-statement frames (structural bounds, as their definitions state, not admission quotas), fee-evidence record, page and window bounds and the retail catch-up months, the jurisdiction identifier, the oracle reputation score, the QR stream chunk, payload and frame bounds, the SoraNet ticket uses and VPN integer widths, and the Taikai anchor identifier and segment window. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached.",
+        "reason": "Other product shapes in the data model: the confidential memo ciphertext and wire widths, the DA ingest admission windows and pin-intent alias, the FASTPQ source-statement frames (structural bounds, as their definitions state, not admission quotas), fee-evidence record, page, window and chain bounds and the retail catch-up months, the jurisdiction identifier, the oracle reputation score, the QR stream chunk, payload and frame bounds, the SoraNet ticket uses and VPN integer widths, and the Taikai anchor identifier and segment window. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/confidential.rs",
@@ -22315,6 +22523,15 @@
               "MAX_RETAIL_FEE_RECEIPT_PAGE_COUNT_V1": "100",
               "MAX_RETAIL_FEE_RECEIPT_PAGE_BYTES_V1": "1024 * 1024",
               "MAX_FEE_EVIDENCE_WINDOW_BLOCKS_V1": "crate::sumeragi::finality::NATIVE_FINALITY_MAX_BLOCK_COUNT"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/fee_evidence/chain.rs",
+            "symbols": [
+              "MAX_FEE_EVIDENCE_CHAIN_RECORDS_V1"
+            ],
+            "exprs": {
+              "MAX_FEE_EVIDENCE_CHAIN_RECORDS_V1": "1 << 26"
             }
           },
           {
@@ -23010,6 +23227,16 @@
         ]
       },
       {
+        "path": "crates/iroha_data_model/src/soranet/vpn_session.rs",
+        "reason": "The first handshake frame of a paid VPN circuit, which the client helper sends to the relay. The relay refuses a longer frame before it decodes it. The frame passes only between these two: no transaction, block or proof carries it.",
+        "symbols": [
+          "VPN_SESSION_OPEN_MAX_BYTES"
+        ],
+        "exprs": {
+          "VPN_SESSION_OPEN_MAX_BYTES": "1_200"
+        }
+      },
+      {
         "reason": "Snapshots and streaming of the node: digest, signature, manifest and Merkle overhead sizes and the generation count of a State snapshot on disk, and the entry, plaintext, ciphertext, key and decode bounds of a streaming session snapshot. Local files a node writes and reads back. Runtime-checkpoint transfer reads a peer's response in bounded chunks with a bounded transfer marker, independent of the length the response claims, and at most two checkpoint images (one visible awaiting promotion, one new original) are staged at once; they bound local reads and staging, not a transaction, block or proof.",
         "files": [
           {
@@ -23119,11 +23346,13 @@
             "path": "crates/iroha_core/src/telemetry.rs",
             "symbols": [
               "CHANNEL_CAPACITY",
-              "ACCOUNTS_GAUGE_MAX_DOMAINS"
+              "ACCOUNTS_GAUGE_MAX_DOMAINS",
+              "BATCH_LIMIT"
             ],
             "exprs": {
               "CHANNEL_CAPACITY": "1024",
-              "ACCOUNTS_GAUGE_MAX_DOMAINS": "256"
+              "ACCOUNTS_GAUGE_MAX_DOMAINS": "256",
+              "BATCH_LIMIT": "16"
             }
           },
           {
@@ -23439,7 +23668,7 @@
         ]
       },
       {
-        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind.",
+        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind. The largest piece of a buffered tenant response handed to the HTTP writer at once splits a body and refuses nothing. A VPN quote is valid a short time before its signature, and its id is chosen anew a few times until an address slot is free; the client can ask again, and the ledger judges the lease by its own rules.",
         "files": [
           {
             "path": "crates/iroha_torii/src/app_api.rs",
@@ -24123,13 +24352,17 @@
               "VPN_RUNTIME_ACCOUNT_CAPACITY",
               "VPN_MUTATION_REQUEST_MAX_BYTES_V1",
               "VPN_MAX_SIGNED_RELAY_RECEIPT_NORITO_BYTES_V1",
-              "VPN_MAX_CLIENT_VOUCHER_NORITO_BYTES_V1"
+              "VPN_MAX_CLIENT_VOUCHER_NORITO_BYTES_V1",
+              "VPN_QUOTE_CLOCK_ALLOWANCE_MS",
+              "VPN_QUOTE_ID_ATTEMPTS"
             ],
             "exprs": {
               "VPN_RUNTIME_ACCOUNT_CAPACITY": "4_096",
               "VPN_MUTATION_REQUEST_MAX_BYTES_V1": "16 * 1_024",
               "VPN_MAX_SIGNED_RELAY_RECEIPT_NORITO_BYTES_V1": "2 * 1_024",
-              "VPN_MAX_CLIENT_VOUCHER_NORITO_BYTES_V1": "1_024"
+              "VPN_MAX_CLIENT_VOUCHER_NORITO_BYTES_V1": "1_024",
+              "VPN_QUOTE_CLOCK_ALLOWANCE_MS": "5_000",
+              "VPN_QUOTE_ID_ATTEMPTS": "16"
             }
           },
           {
@@ -24197,6 +24430,15 @@
             ],
             "exprs": {
               "MAX_PRIVATE_KEY_PEM_BYTES": "64 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/tenant_lane.rs",
+            "symbols": [
+              "HELD_BODY_CHUNK_BYTES"
+            ],
+            "exprs": {
+              "HELD_BODY_CHUNK_BYTES": "64 * 1024"
             }
           }
         ]
@@ -24536,15 +24778,6 @@
             }
           },
           {
-            "path": "crates/iroha_data_model/src/bin/private_signer_process.rs",
-            "symbols": [
-              "PACKET_LEN"
-            ],
-            "exprs": {
-              "PACKET_LEN": "24"
-            }
-          },
-          {
             "path": "crates/iroha_data_model/src/confidential.rs",
             "symbols": [
               "CONFIDENTIAL_MEMO_XCHACHA_TAG_BYTES_V1"
@@ -24560,6 +24793,17 @@
             ],
             "exprs": {
               "max_payload_len": "VPN_CELL_LEN - VPN_HEADER_LEN"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/soranet/vpn_packet.rs",
+            "symbols": [
+              "IPV6_HEADER_BYTES",
+              "MIN_PACKET_LEN"
+            ],
+            "exprs": {
+              "IPV6_HEADER_BYTES": "40",
+              "MIN_PACKET_LEN": "IPV4_HEADER_BYTES"
             }
           },
           {
@@ -24862,6 +25106,15 @@
             ],
             "exprs": {
               "RETAIL_FEE_QUOTE_TTL_MS": "60_000"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/retail_fee.rs",
+            "symbols": [
+              "QUOTE_CLOCK_MARGIN_MS"
+            ],
+            "exprs": {
+              "QUOTE_CLOCK_MARGIN_MS": "10_000"
             }
           },
           {
@@ -25624,6 +25877,20 @@
             }
           },
           {
+            "path": "crates/iroha_data_model/src/soranet/vpn_packet.rs",
+            "symbols": [
+              "IPV4_HEADER_BYTES"
+            ],
+            "exprs": {
+              "IPV4_HEADER_BYTES": "20"
+            },
+            "term_of": {
+              "IPV4_HEADER_BYTES": [
+                "crates/iroha_data_model/src/soranet/vpn_packet.rs: MIN_PACKET_LEN"
+              ]
+            }
+          },
+          {
             "path": "crates/iroha_torii/src/collections/cursor.rs",
             "symbols": [
               "DIGEST_BYTES"
@@ -25777,6 +26044,20 @@
             "term_of": {
               "PAYLOAD_BYTES": [
                 "crates/iroha_core/src/state/storage_transactions/block/membership_record.rs: FRAME_BYTES"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs",
+            "symbols": [
+              "KAIGI_OUTPUTS_BYTES_V1"
+            ],
+            "exprs": {
+              "KAIGI_OUTPUTS_BYTES_V1": "96"
+            },
+            "term_of": {
+              "KAIGI_OUTPUTS_BYTES_V1": [
+                "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs: KAIGI_ARTIFACTS_MAX_BYTES_V1"
               ]
             }
           },
@@ -26202,12 +26483,10 @@
             "path": "crates/iroha_torii_shared/src/validation_fee_api.rs",
             "symbols": [
               "VALIDATION_FEE_PROPOSAL_PAGE_MAX_LIMIT_V1",
-              "VALIDATION_FEE_POLICY_PROOF_MAX_FINALITY_CHAIN_BYTES",
               "VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES"
             ],
             "exprs": {
               "VALIDATION_FEE_PROPOSAL_PAGE_MAX_LIMIT_V1": "100",
-              "VALIDATION_FEE_POLICY_PROOF_MAX_FINALITY_CHAIN_BYTES": "3 * 1024 * 1024",
               "VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES": "4 * 1024 * 1024"
             }
           },
@@ -27036,7 +27315,7 @@
               "KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1"
             ],
             "exprs": {
-              "KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1": "256 * 1024"
+              "KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1": "MAX_COMMIT_CERTIFICATE_BYTES_V1 + KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1"
             }
           },
           {
@@ -27749,10 +28028,7 @@
               "DA_INGEST_QUOTA_MAX_BYTES_PER_ACCOUNT",
               "DA_ROTATION_MAX_HITS_PER_WINDOW",
               "PIPELINE_AMX_PER_DATASPACE_BUDGET_MS",
-              "PIPELINE_AMX_GROUP_BUDGET_MS",
-              "STAKING_MAX_STAKE_SHARES_PER_VALIDATOR",
-              "STAKING_MAX_PENDING_UNBONDS_PER_SHARE",
-              "STAKING_MAX_SLASH_BPS"
+              "PIPELINE_AMX_GROUP_BUDGET_MS"
             ],
             "exprs": {
               "MAX_NEXUS_AMX_CONTEXT_BYTES_V1": "1 << 20",
@@ -27765,10 +28041,7 @@
               "DA_INGEST_QUOTA_MAX_BYTES_PER_ACCOUNT": "\"nexus.da.ingest_quota_max_bytes_per_account\"",
               "DA_ROTATION_MAX_HITS_PER_WINDOW": "\"nexus.da.rotation.max_hits_per_window\"",
               "PIPELINE_AMX_PER_DATASPACE_BUDGET_MS": "\"pipeline.amx_per_dataspace_budget_ms\"",
-              "PIPELINE_AMX_GROUP_BUDGET_MS": "\"pipeline.amx_group_budget_ms\"",
-              "STAKING_MAX_STAKE_SHARES_PER_VALIDATOR": "\"nexus.staking.max_stake_shares_per_validator\"",
-              "STAKING_MAX_PENDING_UNBONDS_PER_SHARE": "\"nexus.staking.max_pending_unbonds_per_share\"",
-              "STAKING_MAX_SLASH_BPS": "\"nexus.staking.max_slash_bps\""
+              "PIPELINE_AMX_GROUP_BUDGET_MS": "\"pipeline.amx_group_budget_ms\""
             }
           }
         ]
@@ -27844,7 +28117,7 @@
               "SCCP_MIN_EPOCH_MS_V1": "3_600_000",
               "SCCP_MIN_HEARTBEAT_MS_V1": "3_600_000",
               "SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1": "86_400_000",
-              "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1": "2 + super::registry::SCCP_ROUTE_NETWORKS_V1.len() as u32",
+              "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1": "2 + super::registry::SCCP_SOURCE_CHAINS_V1.len() as u32",
               "SCCP_MIN_FAST_PAUSE_SEAT_ACCEPT_WINDOW_MS_V1": "600_000",
               "SCCP_MIN_FAST_PAUSE_ENDORSE_WINDOW_MS_V1": "300_000",
               "SCCP_FAST_PAUSE_HOLD_MARGIN_MS_V1": "86_400_000",
@@ -28276,7 +28549,8 @@
             },
             "term_of": {
               "KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1": [
-                "crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/ledger_finality.rs: KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1"
+                "crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/ledger_finality.rs: KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1",
+                "crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/load_finality.rs: KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1"
               ]
             }
           }
@@ -28657,6 +28931,20 @@
         }
       },
       {
+        "path": "crates/iroha_torii/src/gov/account_reads.rs",
+        "reason": "Torii's governance reads return 25 rows by default and at most 50. The same ceiling truncates the displayed citizenship bond blockers. A cursor encodes an eight-byte list tag and up to 128 key bytes in hexadecimal. These limits govern read requests and responses only. They do not decide a vote or a bond release.",
+        "symbols": [
+          "DEFAULT_LIMIT",
+          "MAX_LIMIT",
+          "MAX_TEXT"
+        ],
+        "exprs": {
+          "DEFAULT_LIMIT": "25",
+          "MAX_LIMIT": "50",
+          "MAX_TEXT": "2 * (8 + 128)"
+        }
+      },
+      {
         "reason": "Field ceilings of registered bond terms, checked by `BondTerms::validate` when `RegisterBond` is admitted (specs/finance/bond_ops.md, section 1): the number of scheduled cash flows of one bond, the ISO 6166 ISIN, ISO 10962 CFI and ISO 17442 LEI identifier lengths, the BDT version label length, and the longest payment grace period (366 days; its day length is recorded with the terms of excluded limits). They bound one record of the bond product, which travels in one instruction bounded by transaction.max_tx_bytes and transaction.max_instructions; recording is paged by the separately named page size, so none of them sizes a quantity on the path.",
         "path": "crates/iroha_data_model/src/bond.rs",
         "symbols": [
@@ -28869,16 +29157,6 @@
         ]
       },
       {
-        "path": "crates/iroha_data_model/src/nexus/staking/delegation.rs",
-        "reason": "DelegationTerms uses this metadata key to read the validator's nomination capacity in XOR minor units. It names a stake amount and sets no byte limit.",
-        "symbols": [
-          "LIMIT"
-        ],
-        "exprs": {
-          "LIMIT": "\"delegation_limit_xor_minor\""
-        }
-      },
-      {
         "path": "crates/iroha_data_model/src/nexus/staking/lots.rs",
         "reason": "Each bonded position or pending unbond request retains at most 64 distinct liability start heights. This bounds stake history independently of proof and transaction bytes.",
         "symbols": [
@@ -28886,6 +29164,16 @@
         ],
         "exprs": {
           "MAX_LOTS": "64"
+        }
+      },
+      {
+        "path": "crates/iroha_torii/src/history_producer.rs",
+        "reason": "Output room that an Explorer block-list page keeps while it decodes its first block: each of the four output phases of a one-row page, or the owner's own ceiling when that is smaller. Subtracting less than a full page's reserve lets one large block be read; the output itself still allocates from the same admitted owner, so an estimate that is too small ends that read with a capacity refusal. It is node-local read-response accounting, not a transaction, proof or block-validity limit.",
+        "symbols": [
+          "ONE_ROW_PHASE_BYTES"
+        ],
+        "exprs": {
+          "ONE_ROW_PHASE_BYTES": "64 * 1024"
         }
       },
       {
@@ -29041,6 +29329,16 @@
             }
           }
         ]
+      },
+      {
+        "path": "crates/iroha_core/src/state/fastpq_source_inventory.rs",
+        "reason": "The transcript recorder observes Norito's existing maximum archive length only at an unmetered encode root with no active decode flags. Reuse of the original public seal requires the same inventory, unchanged codec policy and an ordered preflight. Otherwise the recorder verifies the finalized transcript map in full. This helper sets no archive or transcript limit.",
+        "symbols": [
+          "unmetered_limit"
+        ],
+        "exprs": {
+          "unmetered_limit": "(norito::core::unmetered_encode_root() && norito::core::effective_decode_flags().is_none()) .then(norito::core::max_archive_len)"
+        }
       },
       {
         "path": "crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs",
@@ -29789,6 +30087,31 @@
         ]
       },
       {
+        "reason": "One operator's local ledger lists the PQ beacon rounds whose private records it still holds. A full ledger forgets only an already retired round. The inbox scan bound limits the removal of staged public frames for finished rounds. Neither limit controls block, transaction or proof admission.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/pq_beacon/live/retention.rs",
+            "symbols": [
+              "MAX_LEDGER_BYTES",
+              "MAX_ROUNDS"
+            ],
+            "exprs": {
+              "MAX_LEDGER_BYTES": "64 * 1024",
+              "MAX_ROUNDS": "128"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/pq_beacon/inbox.rs",
+            "symbols": [
+              "MAX_INPUT_ENTRIES"
+            ],
+            "exprs": {
+              "MAX_INPUT_ENTRIES": "64 * 1024"
+            }
+          }
+        ]
+      },
+      {
         "reason": "Only the authenticated PQ beacon topic uses these packet and outer network frame ceilings. The packet carries a contiguous chunk of one ceremony object. FREEZE marks the first packet kind still requested after the freeze height. CHUNK fixes the fragment width. Block propagation and transaction gossip have separate message types.",
         "files": [
           {
@@ -29893,7 +30216,7 @@
         }
       },
       {
-        "reason": "The fee rewards exporter and offline verifier share these ceilings for a historical accounting window and its independently authenticated checkpoint. An oversized evidence file prevents offline reconciliation. These limits do not control transaction admission, execution or block validity.",
+        "reason": "The fee rewards exporter and offline verifier share these ceilings for a historical accounting window and its independently authenticated checkpoint. An oversized evidence file prevents offline reconciliation. A longer period continues in further windows, whose producer reads its finality proofs in batches of at most 64. These limits do not control transaction admission, execution or block validity.",
         "files": [
           {
             "path": "crates/iroha_core/src/query/native_receipts.rs",
@@ -29904,6 +30227,15 @@
             "exprs": {
               "MAX_FEE_EVIDENCE_WINDOW_BYTES": "128 * 1024 * 1024",
               "MAX_FEE_EVIDENCE_ANCHOR_BYTES": "iroha_data_model::sumeragi_finality::MAX_FINALITY_CHECKPOINT_BYTES + 64 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/query/native_receipts/fee_windows.rs",
+            "symbols": [
+              "FINALITY_BATCH_PROOFS"
+            ],
+            "exprs": {
+              "FINALITY_BATCH_PROOFS": "64"
             }
           }
         ]
@@ -29976,6 +30308,91 @@
             }
           }
         ]
+      },
+      {
+        "reason": "Test only: how many times in total the Core unit-test harness launches one disposable child of its own test image while macOS refuses the launch with ESRCH. The module unit_test_support is declared under #[cfg(test)], so no node contains the constant.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/unit_test_support.rs",
+            "symbols": [
+              "MAX_TEST_CHILD_LAUNCHES"
+            ],
+            "exprs": {
+              "MAX_TEST_CHILD_LAUNCHES": "8"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "CAPACITY_OWNER names the metadata entry that holds the owner account of a stored SoraFS capacity declaration. The offline Taira restoration finds and rewrites that one entry when the owner receives a new account identifier. Its value is a metadata key.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/state/taira_successor/encoding.rs",
+            "symbols": [
+              "CAPACITY_OWNER"
+            ],
+            "exprs": {
+              "CAPACITY_OWNER": "\"sorafs.owner_account_id\""
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Fixed facts of the one commissioned Taira migration. Heights 22,483 (the last block of the old runtime), 22,484 (the first of the new one) and 22,436 (the anchor of the SCCP transfer history), the committed timestamp of archived block 10,471 and the 87 pairs of old and new multisig proposal identifiers each match exactly one pinned archive, and a digest pins the same content again. LIMIT and HISTORY_LIMIT cap the stored migration receipt (8 KiB) and the re-encoded five-row runtime journal (4 MiB) before those digests are compared. Only the Taira network reads them, and none is a ceiling of a live transaction, block or proof.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/runtime/taira_migration.rs",
+            "symbols": [
+              "LAST",
+              "FIRST",
+              "LIMIT",
+              "HISTORY_LIMIT"
+            ],
+            "exprs": {
+              "LAST": "22_483",
+              "FIRST": "LAST + 1",
+              "LIMIT": "8192",
+              "HISTORY_LIMIT": "4 << 20"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/runtime/taira_migration/repair.rs",
+            "symbols": [
+              "AT_MS"
+            ],
+            "exprs": {
+              "AT_MS": "1_794_054_860_464"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+            "symbols": [
+              "PAIRS"
+            ],
+            "exprs": {
+              "PAIRS": "87"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+            "symbols": [
+              "ANCHOR"
+            ],
+            "exprs": {
+              "ANCHOR": "22_436"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Exact roster size of one private-settlement participant committee: four validators, with a certificate by exactly three of them. Validation requires equality, and the vote and bitmap checks reject an index or a bit outside the four. It is committee geometry, a protocol structure rule, and bounds no bytes, work or resource of its own; a receipt that repeats it stays inside transaction.private_settlement_native_receipt_bytes and transaction.private_settlement_native_max_legs.",
+        "path": "crates/iroha_data_model/src/nexus/private_settlement.rs",
+        "symbols": [
+          "PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1"
+        ],
+        "exprs": {
+          "PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1": "4"
+        }
       }
     ],
     "literals": {
@@ -30037,6 +30454,28 @@
                 "missing < 32": 1,
                 "missing / pool.current_num_threads() < 16": 1,
                 "missing.div_ceil(pool.current_num_threads()).min(256)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Four grains select parallel preparation of Ed25519 candidates when a worker pool and scratch are available. Shorter inputs use the same ordered serial walk.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/block.rs",
+              "sites": {
+                "count >= 4 * GRAIN": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A test-only admission fixture spans the 1,024-slot staging window to check that skipped and refused inputs preserve group boundaries. The iterator length sets only the test population.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/block/valid/admission_batching.rs",
+              "sites": {
+                "txs.iter().cycle().take(1_029)": 1
               }
             }
           ]
@@ -30121,7 +30560,12 @@
             {
               "path": "crates/iroha_core/src/query/native_receipts.rs",
               "sites": {
-                "height < 2": 1,
+                "height < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/query/native_receipts/fee_windows.rs",
+              "sites": {
                 "opening < 2": 1
               }
             },
@@ -30691,6 +31135,12 @@
               }
             },
             {
+              "path": "crates/iroha_torii/src/validation_fee_api.rs",
+              "sites": {
+                "page.len() < 2": 1
+              }
+            },
+            {
               "path": "crates/iroha_data_model/src/block/mod.rs",
               "sites": {
                 "bytes.len() < 8": 1
@@ -30761,9 +31211,9 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/gov.rs",
+              "path": "crates/iroha_torii/src/gov/account_reads.rs",
               "sites": {
-                "e.tally.len() >= 2": 1
+                "election.tally.len() >= 2": 1
               }
             },
             {
@@ -30869,6 +31319,12 @@
               }
             },
             {
+              "path": "crates/iroha_data_model/src/soranet/vpn_packet.rs",
+              "sites": {
+                "packet.len().saturating_sub(offset) < 2": 2
+              }
+            },
+            {
               "path": "crates/iroha_torii/src/kagemusha_enrollment/worker/process.rs",
               "sites": {
                 "packet.len() < 5": 1
@@ -30963,7 +31419,7 @@
             {
               "path": "crates/iroha_core/src/validation_fee_rewards/exposure.rs",
               "sites": {
-                "commission_bps >= 10_000": 1
+                "commission_bps > 10_000": 1
               }
             },
             {
@@ -30975,7 +31431,7 @@
             {
               "path": "crates/iroha_data_model/src/nexus/staking/delegation.rs",
               "sites": {
-                "commission_bps >= 10_000": 1
+                "commission_bps > 10_000": 1
               }
             },
             {
@@ -31046,7 +31502,7 @@
             {
               "path": "crates/iroha_data_model/src/validation_fee_rewards.rs",
               "sites": {
-                "cohort.commission_bps >= 10_000": 1,
+                "cohort.commission_bps > 10_000": 1,
                 "value.scale > 18": 1,
                 "xor_scale > 18": 2
               }
@@ -31488,14 +31944,6 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/sorafs/gateway/feed_transport.rs",
-              "sites": {
-                "(18..=19).contains(&b)": 1,
-                "(64..=127).contains(&b)": 1,
-                "a >= 240": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/sorafs/site.rs",
               "sites": {
                 "bits >= 5": 1,
@@ -31509,21 +31957,10 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/telemetry/peers/monitor.rs",
-              "sites": {
-                "(18..=19).contains(&octets[1])": 1,
-                "(64..=127).contains(&octets[1])": 1,
-                "octets[0] >= 240": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/utils.rs",
               "sites": {
                 "(0x23..=0x7e).contains(byte)": 1,
-                "(18..=19).contains(&b)": 1,
-                "(64..=127).contains(&b)": 1,
                 "*byte >= 0x80": 1,
-                "a >= 240": 1,
                 "value.len() <= max_characters.saturating_mul(4)": 1
               }
             },
@@ -31532,9 +31969,7 @@
               "sites": {
                 "(100..200).contains(&status)": 1,
                 "(100..600).contains(&code)": 1,
-                "(200..300).contains(&code)": 1,
-                "(64..=127).contains(&b)": 1,
-                "a >= 240": 1
+                "(200..300).contains(&code)": 1
               }
             },
             {
@@ -31735,9 +32170,7 @@
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
               "sites": {
-                "amount.scale().max(9)": 1,
-                "join_fee.scale().max(9)": 1,
-                "window_fee.scale().max(9)": 1
+                "base_fee.scale().max(9)": 1
               }
             },
             {
@@ -32043,6 +32476,28 @@
           ]
         },
         {
+          "reason": "Output staging starts at 256 rows, matching the output tree worker threshold. Smaller batches use the ordinary leaf hashes and result encoding. This choice leaves the executed block wire limit and allocation checks unchanged.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/block/output_staging.rs",
+              "sites": {
+                "outputs.len() < 256": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "At 128 prepared payments a local digest run may allocate a charged call index. Smaller runs, refused allocations and unsuccessful indexing use the sorted lookup. Both paths check the full call and packed words. This threshold changes no payment count or admission rule.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/fastpq/transfer_digest_plan.rs",
+              "sites": {
+                "count >= 128": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The event count selects when a worker can hash immutable publication events alongside quantity witness retention. Small buffers and any worker miss use the ordinary ordered digest. The threshold only changes local scheduling.",
           "files": [
             {
@@ -32071,6 +32526,17 @@
           ]
         },
         {
+          "reason": "XOR minor-unit conversion checks that the input fits the 72-byte U576 buffer before copying four bytes per u32 digit. This checks the numeric representation width. It does not limit the number of candidates or nominations.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/epoch_election/phragmen.rs",
+              "sites": {
+                "digits.len() > bytes.len() / 4": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Under specs/sumeragi.md section 1, a voting committee has 3f + 1 members with f from 1 to 10, so at least 4 and at most 31, and an epoch has at least three blocks. The wire ceiling of a signer set is the listed transport.max_committee_size (1,024), far above them. The fault bound f is written `(n - 1) / 3` where a readiness quorum of n - f is counted. The native cadence of a SoraFS authority term grid applies the same three-block epoch minimum. The installation estimate and roster check use the same committee range. A beacon row carries f + 1 coefficients and identifies a zero-based seat. The first PQ beacon epoch needs four heights to freeze after genesis. The upgrade rehearsal reports insufficient support beyond f missing members.",
           "files": [
             {
@@ -32088,7 +32554,7 @@
             {
               "path": "crates/iroha_core/src/sumeragi/epoch_election.rs",
               "sites": {
-                "self.count < 4": 1
+                "cap < 4": 1
               }
             },
             {
@@ -32284,8 +32750,8 @@
               "path": "crates/iroha_data_model/src/soracloud/deployment.rs",
               "sites": {
                 "component.len() > 255": 1,
-                "value.len() > 256": 2,
-                "value.len() > 512": 2
+                "value.len() > 256": 1,
+                "value.len() > 512": 1
               }
             },
             {
@@ -33003,12 +33469,6 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/soracloud.rs",
-              "sites": {
-                "value.len() > 256": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/sorafs/api.rs",
               "sites": {
                 "cids.len() <= 64": 1,
@@ -33443,13 +33903,6 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery.rs",
-              "sites": {
-                "outcome.finalized_at_unix_ms / 1000 > order.issued_at": 1,
-                "ReplicationOrderStatus::Completed(at) if at <= outcome.finalized_at_unix_ms / 1000": 1
-              }
-            },
-            {
               "path": "crates/iroha_core/src/query/provider_admission.rs",
               "sites": {
                 "admission_time_secs.max(ledger_ms / 1_000)": 1
@@ -33458,8 +33911,8 @@
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery/planning.rs",
               "sites": {
-                "target.submitted_at_unix_ms / 1_000 <= receipt.completion_epoch": 1,
-                "report.submitted_at_unix > target.submitted_at_unix_ms / 1_000": 1
+                "report.submitted_at_unix > target.submitted_at_unix_ms / 1_000": 1,
+                ".submitted_at_unix .min(target.submitted_at_unix_ms / 1_000)": 1
               }
             },
             {
@@ -33471,7 +33924,7 @@
           ]
         },
         {
-          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit. A Parliament ranking keeps a working buffer of twice the demanded prefix before it discards the less preferred half (the ranked prefix is exact either way), and a proposer's learned input limit probes upward to at most twice its current value. Execution taking at least twice the local hint causes immediate backoff. A quantity archive sizes its short run by the cube root of its row count. With no spare backing it can switch from rotations to an in-place sort above 32 tail entries. Both preserve the exact frozen key order. A proposer scales its scan to usable slots with a 4,096-entry lookahead floor and a fixed local ceiling. Peers validate the proposal independently.",
+          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit. A Parliament ranking keeps a working buffer of twice the demanded prefix before it discards the less preferred half (the ranked prefix is exact either way), and a proposer's learned input limit probes upward to at most twice its current value. Execution taking at least twice the local hint causes immediate backoff. A quantity archive sizes its short run by the cube root of its row count. With no spare backing it can switch from rotations to an in-place sort above 32 tail entries. Both preserve the exact frozen key order. A proposer scales its scan to usable slots with a 4,096-entry lookahead floor and a fixed local ceiling. Peers validate the proposal independently. After a refused batch the fee-evidence exporter doubles its finality batch back up to the named maximum.",
           "files": [
             {
               "path": "crates/iroha_torii/src/collections/engine.rs",
@@ -33585,6 +34038,12 @@
               "path": "crates/iroha_core/src/governance/draw.rs",
               "sites": {
                 "candidates.len().min(limit.saturating_mul(2))": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/query/native_receipts/fee_windows.rs",
+              "sites": {
+                "self.batch.saturating_mul(2).min(FINALITY_BATCH_PROOFS)": 1
               }
             },
             {
@@ -33761,7 +34220,7 @@
               "sites": {
                 "count >= 2 * HISTORY": 1,
                 "self.samples[(self.next + HISTORY - 2) % HISTORY].1 < budget": 1,
-                "t < budget - budget / 4": 1
+                "t < budget.saturating_sub(budget / 4)": 1
               }
             }
           ]
@@ -34737,7 +35196,7 @@
           ]
         },
         {
-          "reason": "The offline validation fee evidence verifier accepts payment counts from 1 through 1,000 per receipt and requires funded claims by a validator and two distinct nominators from one conversion. These conditions apply to the evidence sample.",
+          "reason": "The offline validation fee evidence verifier accepts payment counts from 1 through 1,000 per receipt and requires funded claims by a validator and two distinct nominators from one conversion. It retains at most three nominators of one group, which is enough to find two that differ from the validator. These conditions apply to the evidence sample.",
           "files": [
             {
               "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify/funding.rs",
@@ -34746,9 +35205,10 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify.rs",
+              "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify/staking_claims.rs",
               "sites": {
-                "group.nominators.len() >= 2": 1
+                "distinct.count() >= 2": 1,
+                "recipients.nominators.len() < 3": 1
               }
             }
           ]
@@ -34877,6 +35337,73 @@
               "path": "crates/iroha_core/src/state/taira_successor.rs",
               "sites": {
                 "prefix.len().saturating_add(tip.len()) > 500_000": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The base of the fixed-width hexadecimal time in a State key. The key orders the open replication orders of the SoraFS ledger by deadline, and the parsed deadline is compared with the block time. The literal is a number base, not a byte, count or work bound.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability.rs",
+              "sites": {
+                "u64::from_str_radix(deadline, 16).map_err(|_| invalid())? >= now": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The offline Taira restoration maps the name of a rejected World field to a diagnostic category. These comparisons decide whether that category replaces the general one and select the store label printed with it. The refusal is already decided, and they bound no size, count or work.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/taira_successor/cold.rs",
+              "sites": {
+                "category >= 279": 2
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The offline Taira genesis rehearsal accepts a stopped cut only while at least two more heights of the founding epoch remain, together with no pending boundary and equal parameters of the next two epochs. The comparison selects a height inside one epoch and bounds no size, count or work.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/snapshot/taira_genesis.rs",
+              "sites": {
+                "schedule.height.saturating_add(2) > schedule.current.authorization.last_height": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The local packing hint of the Global and lane proposers for a block in which ordinary inputs and certified lanes share the slots. A block of one slot has nothing to share, and the extra routing scan covers at most four block widths, under the listed queue scan ceiling. The hint only lowers what one proposer selects: it authorizes no execution and moves no queue cursor, and peers validate the proposal independently.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/lanes/merge.rs",
+              "sites": {
+                ".min( std::num::NonZeroUsize::new(self.capacity.saturating_mul(4)) .unwrap_or(std::num::NonZeroUsize::MIN), )": 1,
+                "self.capacity < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The restored Taira multisig reservations are exactly two rows for each of the 87 pinned pairs. This comparison stops the walk at the first surplus row; the exact count and the pinned digest decide afterwards.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+              "sites": {
+                "count > 2 * PAIRS": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Start of a VPN quote before its signature: the named clock allowance, but at most a tenth of the lease, so that a short lease keeps most of its paid time. The literal is a fraction of a time. Torii only proposes the quote; the ledger requires the exact lease duration between its two times.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/vpn.rs",
+              "sites": {
+                "VPN_QUOTE_CLOCK_ALLOWANCE_MS.min(lease_duration_ms / 10)": 1
               }
             }
           ]

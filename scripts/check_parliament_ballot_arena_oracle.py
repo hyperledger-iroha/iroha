@@ -105,13 +105,11 @@ def cases() -> list[dict]:
     """Select complete source schedules, rejection boundaries and allocator controls."""
     rows = []
     for row in ("candidate", "comparator"):
-        for accel in (False, True):
-            for lengths in ((0,) * 7, (65, 0, 1, 64, 65, 128, 256), frontend.REG_CAPS):
-                rows.append({"name": f"{row}/{accel}/registration/{lengths}",
-                             "trace": {"events": full_trace(row, "registration", lengths=lengths, accel=accel)}})
-            for seats in (3, 500, 1000):
-                rows.append({"name": f"{row}/{accel}/vote/{seats}",
-                             "trace": {"events": full_trace(row, "vote", seats=seats, accel=accel)}})
+        for lengths in ((0,) * 7, (65, 0, 1, 64, 65, 128, 256), frontend.REG_CAPS):
+            rows.append({"name": f"{row}/registration/{lengths}",
+                         "trace": {"events": full_trace(row, "registration", lengths=lengths)}})
+        for seats in (3, 500, 1000):
+            rows.append({"name": f"{row}/vote/{seats}", "trace": {"events": full_trace(row, "vote", seats=seats)}})
         for role, stops in (("registration", frontend.COMMON_STOPS + frontend.REG_STOPS),
                             ("vote", frontend.COMMON_STOPS + frontend.VOTE_STOPS)):
             for stop in stops:

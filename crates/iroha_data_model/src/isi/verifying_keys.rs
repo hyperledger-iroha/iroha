@@ -27,34 +27,14 @@ isi! {
 // Seal implementations so these types participate as instructions
 impl crate::seal::Instruction for RegisterVerifyingKey {}
 impl crate::seal::Instruction for UpdateVerifyingKey {}
-fn verifying_key_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_decode_verifying_key_instruction {
-    ($ty:ident) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = verifying_key_decode_flags();
-                let mut offset = 0usize;
-                let id = super::decode_aos_canonical_field::<VerifyingKeyId>(
-                    super::read_aos_field(bytes, &mut offset, flags)?,
-                    flags,
-                )?;
-                let record = super::decode_aos_canonical_field::<VerifyingKeyRecord>(
-                    super::read_aos_field(bytes, &mut offset, flags)?,
-                    flags,
-                )?;
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { id, record }, offset))
-            }
-        }
-    };
-}
-impl_decode_verifying_key_instruction!(RegisterVerifyingKey);
-impl_decode_verifying_key_instruction!(UpdateVerifyingKey);
+super::impl_aos_decode_from_slice!(RegisterVerifyingKey {
+    id: VerifyingKeyId,
+    record: VerifyingKeyRecord,
+});
+super::impl_aos_decode_from_slice!(UpdateVerifyingKey {
+    id: VerifyingKeyId,
+    record: VerifyingKeyRecord,
+});
 #[cfg(test)]
 mod tests {
     use super::*;

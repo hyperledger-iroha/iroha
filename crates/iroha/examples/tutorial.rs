@@ -30,7 +30,7 @@ fn account_definition_test() -> Result<(), Error> {
     let (public_key, _) = KeyPair::try_random()
         .wrap_err("Failed to generate tutorial account keypair")?
         .into_parts();
-    // Materialize a scoped AccountId for `looking_glass` from the account subject's public key
+    // Derive a domainless account ID from the public key.
     let longhand_account_id = AccountId::new(public_key.clone());
     // Create an AccountId instance by parsing the canonical I105 account address form
     let canonical_account_id = longhand_account_id
@@ -61,18 +61,17 @@ fn account_registration_test(config: Config) -> Result<(), Error> {
     let (public_key, _) = KeyPair::try_random()
         .wrap_err("Failed to generate tutorial account-registration keypair")?
         .into_parts();
-    // Materialize a scoped AccountId in the domain where this registration is performed
+    // The public key alone determines this single-key account ID.
     let account_id = AccountId::new(public_key);
     // #endregion register_account_create
     // #region register_account_generate
-    // Generate a new account
+    // The domain below is independent of registration. This instruction binds no alias.
     let _account_domain: DomainId =
         DomainId::try_new("wonderland", "universal").expect("valid domain id");
     let create_account = Register::account(Account::new(account_id.clone()));
     // #endregion register_account_generate
     // #region register_account_prepare_tx
-    // Prepare a transaction using the
-    // Account's RegisterBox
+    // Prepare and sign the registration with the configured account.
     let metadata = Metadata::default();
     let instructions: Vec<InstructionBox> = vec![create_account.into()];
     let tx = {
@@ -87,7 +86,7 @@ fn account_registration_test(config: Config) -> Result<(), Error> {
     }?;
     // #endregion register_account_prepare_tx
     // #region register_account_submit_tx
-    // Submit a prepared account registration transaction
+    // This call returns on Torii acceptance without waiting for finality.
     client.submit_transaction(&tx)?;
     // #endregion register_account_submit_tx
     // Finish the test successfully
@@ -106,14 +105,14 @@ fn asset_registration_test(config: Config) -> Result<(), Error> {
     // Create an Iroha client
     let client = Client::new(config)?;
     // #region register_asset_create_asset
-    // Create an asset
+    // Derive the definition ID for `time` in the `looking_glass` domain.
     let asset_def_id = AssetDefinitionId::derive_from_components(
         DomainId::try_new("looking_glass", "universal").expect("valid domain identifier"),
         "time".parse().expect("valid asset identifier"),
     );
     // #endregion register_asset_create_asset
     // #region register_asset_init_submit
-    // Initialise the registration time
+    // Allow the numeric asset to be minted once, with global balances.
     let register_time = Register::asset_definition(
         AssetDefinition::numeric(
             asset_def_id.clone(),
@@ -123,7 +122,7 @@ fn asset_registration_test(config: Config) -> Result<(), Error> {
         )
         .mintable_once(),
     );
-    // Submit a registration time
+    // Wait for the definition to be registered before minting.
     client.submit(
         register_time,
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
@@ -133,10 +132,10 @@ fn asset_registration_test(config: Config) -> Result<(), Error> {
     let (public_key, _) = KeyPair::try_random()
         .wrap_err("Failed to generate tutorial asset-holder keypair")?
         .into_parts();
-    // Materialize a scoped AccountId in the domain used for this minting example
+    // The holder's ID is independent of the asset definition's domain.
     let account_id = AccountId::new(public_key);
     // #region register_asset_mint_submit
-    // Create a MintBox using a previous asset and account
+    // Mint 12.34 units of the registered asset for the holder.
     let mint = Mint::asset_quantity(
         "12.34".parse::<Quantity>().expect("quantity"),
         AssetId::new(asset_def_id, account_id),

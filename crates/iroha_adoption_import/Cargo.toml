@@ -16,7 +16,10 @@ workspace = true
 [features]
 adoption-tools = []
 # Only the offline successor builder links the full native execution engine.
-native-successor = ["adoption-tools", "dep:base64", "dep:iroha_core", "dep:iroha_core_privacy"]
+native-successor = [
+    "adoption-tools", "dep:base64", "dep:iroha_core", "dep:iroha_core_privacy",
+    "dep:ivm_abi", "dep:ivm_artifact_admission",
+]
 
 [[bin]]
 name = "taira-observe-boundary"
@@ -66,6 +69,8 @@ iroha_crypto = { workspace = true, default-features = false }
 iroha_primitives = { workspace = true }
 iroha_sccp = { workspace = true }
 iroha_sumeragi = { workspace = true }
+ivm_abi = { workspace = true, optional = true }
+ivm_artifact_admission = { path = "../ivm_artifact_admission", optional = true }
 hex = { workspace = true }
 sha2 = { version = "0.11.1", default-features = false }
 thiserror = { workspace = true }

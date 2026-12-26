@@ -146,6 +146,26 @@ impl LoadedFixture {
         );
     }
 }
+#[cfg(windows)]
+fn lock_fixture_directory(root: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // Windows rejects byte-range locks on directories. An exclusive directory
+    // handle pins the original name and rejects competing owners until drop.
+    let directory = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x0220_0000) // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        .open(root)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+        return Err(std::io::Error::other(
+            "fixture must be an original directory",
+        ));
+    }
+    Ok(directory)
+}
+
 /// Read only exact selected identities; no hardcoded historical or alternate keys.
 pub fn load_selected(
     root: &Path,
@@ -154,10 +174,16 @@ pub fn load_selected(
     key_sha: [u8; 32],
 ) -> LoadedFixture {
     assert!(fs::symlink_metadata(root).unwrap().file_type().is_dir());
-    let guard = File::open(root).unwrap();
-    guard
-        .try_lock()
-        .expect("immutable separate fixture; never live cache");
+    #[cfg(windows)]
+    let guard = lock_fixture_directory(root).expect("immutable separate fixture; never live cache");
+    #[cfg(not(windows))]
+    let guard = {
+        let guard = File::open(root).unwrap();
+        guard
+            .try_lock()
+            .expect("immutable separate fixture; never live cache");
+        guard
+    };
     let manifest_bytes = bounded(&root.join("fixture.norito"), 8192);
     assert_eq!(sha(&manifest_bytes), manifest_sha);
     let manifest = decode_manifest(&manifest_bytes);
@@ -292,7 +318,14 @@ mod tests {
         read.recheck();
         assert_eq!(read.originals, values);
         assert_eq!(read.manifest, value);
+        #[cfg(windows)]
+        assert_eq!(
+            lock_fixture_directory(&dir.0).unwrap_err().raw_os_error(),
+            Some(32),
+            "a selected original must deny a second fixture owner"
+        );
         drop(read);
+        load_selected(&dir.0, pins[0], pins[1], pins[2]).recheck();
         for i in 0..3 {
             let mut wrong = pins;
             wrong[i][0] ^= 1;

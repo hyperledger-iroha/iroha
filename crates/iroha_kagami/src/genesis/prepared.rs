@@ -126,7 +126,13 @@ fn read_prepared_file_bounded_with_custody(
     label: &str,
     custody: PreparedFileCustody,
 ) -> color_eyre::Result<Vec<u8>> {
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if custody == PreparedFileCustody::OwnerOnly {
+        let mut raw = iroha_fs::read_private(path, max_bytes)
+            .wrap_err_with(|| format!("read owner-only {label} {}", path.display()))?;
+        return Ok(std::mem::take(&mut *raw));
+    }
+    #[cfg(not(any(unix, windows)))]
     ensure!(
         custody == PreparedFileCustody::Public,
         "{label} requires owner-only file custody, which Kagami cannot verify on this platform"
@@ -825,19 +831,17 @@ mod tests {
             let config_dir = directory
                 .path()
                 .join(format!("taira-validator-{}", index + 1));
-            std::fs::create_dir(&config_dir).expect("create fixture validator directory");
             let path = config_dir.join("config.toml");
-            std::fs::write(
-                &path,
-                toml::to_string_pretty(&table).expect("render prepared-verifier config"),
-            )
-            .expect("write prepared-verifier config");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                    .expect("protect prepared-verifier config");
-            }
+            iroha_fs::PrivateDirectory::open_or_create(&config_dir)
+                .expect("create fixture validator directory")
+                .write_atomic(
+                    "config.toml",
+                    toml::to_string_pretty(&table)
+                        .expect("render prepared-verifier config")
+                        .as_bytes(),
+                    iroha_fs::PublishMode::CreateNew,
+                )
+                .expect("write prepared-verifier config");
             config_tables.push(table);
             config_paths.push(path);
         }

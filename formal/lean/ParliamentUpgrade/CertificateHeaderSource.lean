@@ -36,11 +36,12 @@ inductive Purpose
 
 def profileV1 : Nat := 100988685125528030482068368266942466051071181610013331329515948164155626041792216611511392193722575064841070353995333552080095148833394556407071013460520
 def bootstrapAuthority : Nat := 48484838253797758925936469683099511408714103860455800321581461656244315160096
+def bootstrap2536Authority : Nat := 113381929192663466130812654693083892701330490414193247906074050634774113135158
 
 def purposeValid : Purpose → Bool
   | .candidate version profile => decide (version = 1 ∧ profile = profileV1)
   | .qualified _ => false
-  | .bootstrap auth plan => decide (auth = bootstrapAuthority ∧ plan ≠ 0)
+  | .bootstrap auth plan => decide ((auth = bootstrapAuthority ∨ auth = bootstrap2536Authority) ∧ plan ≠ 0)
 
 inductive ExpectedHead
   | absent (subject : Nat)

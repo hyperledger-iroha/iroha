@@ -1,0 +1,8 @@
+module CountTests {
+    koto_test { target: "./visits.ko" }
+    #[test]
+    fn count_visits() {
+        let visits = test::invoke_kotoage(kotoage: "count", arguments: {});
+        test::assert_eq(actual: visits, expected: 4);
+    }
+}

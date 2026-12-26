@@ -66,11 +66,14 @@ fn main() {
 @pytest.mark.parametrize('mode', ['read-error', 'unknown', 'close-error', 'outer-unwind', 'read-error-cleanup'])
 def test_one_shot_cli_retains_originals_until_known_completion(tmp_path, compiled, mode):
     image, bridge = compiled
-    source = tmp_path / 'source'
-    modules = tmp_path / 'modules'
+    # SourceKeeper watches each root's immediate parent on Windows. Give
+    # both inputs dedicated parents so opening one or writing a handshake
+    # cannot invalidate the other input's retained namespace.
+    source = tmp_path / 'program-input' / 'source'
+    modules = tmp_path / 'bridge-input' / 'modules'
     controls = tmp_path / 'controls'
     for path in (source, modules, controls):
-        path.mkdir()
+        path.mkdir(parents=True)
     program = source / image.name
     library = modules / bridge.name
     shutil.copyfile(image, program)

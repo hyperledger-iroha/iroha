@@ -50,11 +50,16 @@ fun canonicalDefault(): MinterStorage {
 }
 
 /// The default deployment bound to `ton-testnet`: the same data with the
-/// other global id.
+/// other profile tag.
 fun canonicalTestnet(): MinterStorage {
+    return canonicalTagged(SCCP_TAG_TON_TESTNET);
+}
+
+/// The default deployment bound to the profile with the tag `tag`.
+fun canonicalTagged(tag: int): MinterStorage {
     val committee = testCommittee(4, 0);
     return canonicalStorageOn(
-        SCCP_TON_TESTNET_GLOBAL_ID,
+        tag,
         VEC_NETWORK_ID,
         VEC_CONSENSUS_INSTANCE,
         TEST_REVISION,
@@ -360,83 +365,75 @@ get fun `test a ton-testnet deployment completes in its deploy message on GLOBAL
     expect(minter.address).toEqual(SccpTairaXorMinter.fromStorage(canonicalTestnet()).address);
 }
 
-get fun `test the bound global id moves the minter address and nothing else of the data`() {
+get fun `test the bound profile tag moves the minter address and nothing else of the data`() {
     val mainnet = canonicalDefault();
     val testnet = canonicalTestnet();
-    // minter_config starts with the bound id as an int32 and is equal after it
+    // minter_config starts with the bound tag as a uint8 and is equal after it
     var a = mainnet.config.beginParse();
     var b = testnet.config.beginParse();
-    expect(a.loadInt(32)).toEqual(SCCP_TON_MAINNET_GLOBAL_ID);
-    expect(b.loadInt(32)).toEqual(SCCP_TON_TESTNET_GLOBAL_ID);
+    expect(a.loadUint(8)).toEqual(SCCP_TAG_TON_MAINNET);
+    expect(b.loadUint(8)).toEqual(SCCP_TAG_TON_TESTNET);
     expect(SCCP_TON_MAINNET_GLOBAL_ID).toEqual(-239);
     expect(SCCP_TON_TESTNET_GLOBAL_ID).toEqual(-3);
     expect(
         beginCell().storeSlice(a).endCell().hash(),
     ).toEqual(beginCell().storeSlice(b).endCell().hash());
-    expect(mainnet.config.load().globalId).toEqual(SCCP_TON_MAINNET_GLOBAL_ID);
-    expect(testnet.config.load().globalId).toEqual(SCCP_TON_TESTNET_GLOBAL_ID);
+    expect(mainnet.config.load().profileTag).toEqual(SCCP_TAG_TON_MAINNET);
+    expect(testnet.config.load().profileTag).toEqual(SCCP_TAG_TON_TESTNET);
     // every other cell of the canonical data is the same cell
     expect(mainnet.committee.hash()).toEqual(testnet.committee.hash());
     expect(mainnet.checkpoints.hash()).toEqual(testnet.checkpoints.hash());
     expect(mainnet.recovery.hash()).toEqual(testnet.recovery.hash());
     expect(mainnet.config.hash() == testnet.config.hash()).toBeFalse();
-    // so one code has one address per bound network
+    // so one code has one address per bound route, also where two routes share a chain
+    val kusdMinter = SccpTairaXorMinter.fromStorage(canonicalTagged(SCCP_TAG_TON_TESTNET_KUSD));
     val mainnetMinter = SccpTairaXorMinter.fromStorage(mainnet);
     val testnetMinter = SccpTairaXorMinter.fromStorage(testnet);
     expect(mainnetMinter.address == testnetMinter.address).toBeFalse();
+    expect(kusdMinter.address == testnetMinter.address).toBeFalse();
+    expect(kusdMinter.address == mainnetMinter.address).toBeFalse();
+    expect(kusdMinter.stateInit!.code.hash()).toEqual(testnetMinter.stateInit!.code.hash());
     expect(mainnetMinter.stateInit!.code.hash()).toEqual(testnetMinter.stateInit!.code.hash());
-    // the profile table has exactly these two rows
-    expect(sccpIsTonProfileId(SCCP_TON_MAINNET_GLOBAL_ID)).toBeTrue();
-    expect(sccpIsTonProfileId(SCCP_TON_TESTNET_GLOBAL_ID)).toBeTrue();
-    val others = [
-        0,
-        -1,
-        1,
-        3,
-        239,
-        -2,
-        -4,
-        -217,
-        -238,
-        -240,
-        0x7fffffff,
-        -0x80000000,
-    ];
-    var i = 0;
-    repeat (others.size()) {
-        expect(sccpIsTonProfileId(others.get(i))).toBeFalse();
-        i += 1;
+    // the profile table has exactly these three rows
+    var tag = 0;
+    var rows = 0;
+    repeat (256) {
+        val known = (tag == 0x44) | (tag == 0x45) | (tag == 0x46);
+        expect(sccpIsTonProfileTag(tag)).toEqual(known);
+        rows += known ? 1 : 0;
+        tag += 1;
     }
+    expect(rows).toEqual(3);
 }
 
-get fun `test init refuses a bound global id outside the two profiles`() {
+get fun `test init refuses a bound tag outside the TON profiles`() {
     testing.setNow(T0);
-    val ids = [
-        -217,
+    val tags = [
         0,
-        -1,
-        239,
-        3,
-        -240,
-        -2,
+        0x40,
+        0x41,
+        0x42,
+        0x43,
+        0x47,
+        0xff,
     ];
     var i = 0;
-    repeat (ids.size()) {
-        val id = ids.get(i);
+    repeat (tags.size()) {
+        val tag = tags.get(i);
         var config = canonicalDefault().config.load();
-        config.globalId = id;
+        config.profileTag = tag;
         val minter = deployUninitialized(withConfig(canonicalDefault(), config));
-        // on a chain that reports the bound id, the id itself is refused
-        setGlobalId(id);
+        // no chain completes it: the unknown tag is refused on testnet
+        setGlobalId(SCCP_TON_TESTNET_GLOBAL_ID);
         val code = outcomeOf(sendInit(minter));
         if (code != SccpErrors.BadConfig as int) {
-            println("bound global id {} observed {}", id, code);
+            println("bound profile tag {} observed {}", tag, code);
         }
         expect(code).toEqual(SccpErrors.BadConfig as int);
-        // on the chain of a profile, the chain check comes first
+        // and on every other chain the chain check comes first
         setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
         expectOutcome(sendInit(minter), SccpErrors.WrongChain);
-        setGlobalId(SCCP_TON_TESTNET_GLOBAL_ID);
+        setGlobalId(-217);
         expectOutcome(sendInit(minter), SccpErrors.WrongChain);
         expect(minter.getSccpState().initialized).toBeFalse();
         i += 1;
@@ -1007,7 +1004,7 @@ fun expectBoundToItsChain(env: Env, others: array<int>) {
         0,
     );
     // the chain the deployment binds
-    setGlobalId(env.profile.globalId);
+    setGlobalId(env.profile.globalId());
     expectOutcome(sendCheckpoint(env, user.address, cert, null, grams("2")), 0);
     val minted = sendFinalize(env, user.address, d, finalizeValue(env, 0));
     expect(minted).toHaveSuccessfulTx<SccpFinalize>({ to: env.minter.address });
@@ -1085,6 +1082,12 @@ get fun `test every operation of a ton-testnet minter requires GLOBALID -3`() {
     expectBoundToItsChain(env, [SCCP_TON_MAINNET_GLOBAL_ID, -217, 0]);
 }
 
+get fun `test every operation of a ton-testnet-kusd minter requires GLOBALID -3`() {
+    val env = setupKusdEnv();
+    expect(env.minter.address.accountId()).toEqual(VEC_MINTER_ACCOUNT_ID);
+    expectBoundToItsChain(env, [SCCP_TON_MAINNET_GLOBAL_ID, -217, 0]);
+}
+
 get fun `test every operation of a ton-mainnet minter requires GLOBALID -239`() {
     val env = setupEnv();
     expectBoundToItsChain(env, [SCCP_TON_TESTNET_GLOBAL_ID, -217, 0]);
@@ -1111,11 +1114,11 @@ get fun `test canonical storage matches the TL-B bit layout`() {
     expect(recovery.loadUint(10)).toEqual(0);
     expect(recovery.loadUint(64)).toEqual(0);
     expect(recovery.loadUint(1)).toEqual(0);
-    // minter_config: global_id(32) network(256) instance(256) revision(32) cap(Coins)
+    // minter_config: profile_tag(8) network(256) instance(256) revision(32) cap(Coins)
     var config = storage.config.beginParse();
-    expect(config.remainingBitsCount()).toEqual(32 + 256 + 256 + 32 + 4 + 64);
+    expect(config.remainingBitsCount()).toEqual(8 + 256 + 256 + 32 + 4 + 64);
     expect(config.remainingRefsCount()).toEqual(3);
-    expect(config.loadInt(32)).toEqual(SCCP_TON_MAINNET_GLOBAL_ID);
+    expect(config.loadUint(8)).toEqual(SCCP_TAG_TON_MAINNET);
     expect(config.loadUint(256)).toEqual(VEC_NETWORK_ID);
     expect(config.loadUint(256)).toEqual(VEC_CONSENSUS_INSTANCE);
     expect(config.loadUint(32)).toEqual(TEST_REVISION);
@@ -1142,10 +1145,10 @@ get fun `test canonical storage matches the TL-B bit layout`() {
     }
     expect(chunk.remainingBitsCount()).toEqual(385);
     expect(chunks).toEqual(SCCP_MAX_KEY_CHUNKS);
-    // a cap of 2^120 − 1 is the widest Coins value: 700 bits of configuration
+    // a cap of 2^120 − 1 is the widest Coins value: 676 bits of configuration
     var widest = storage.config.load();
     widest.maxSupply = (1 << 120) - 1;
-    expect(widest.toCell().beginParse().remainingBitsCount()).toEqual(700);
+    expect(widest.toCell().beginParse().remainingBitsCount()).toEqual(676);
 }
 
 get fun `test get methods return their fields in the order of the specification`() {

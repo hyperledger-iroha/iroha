@@ -18168,8 +18168,6 @@ extension ToriiStreamError: LocalizedError {
 }
 
 public enum ToriiClientError: Error, Sendable {
-    /// No secure RAM-LFE input-encryption profile is currently available.
-    case ramLfeEncryptionUnavailable
     case invalidURL(String)
     case transport(Swift.Error)
     case invalidResponse
@@ -18219,8 +18217,6 @@ public extension ToriiClientError {
 extension ToriiClientError: LocalizedError {
     public var errorDescription: String? {
         switch self {
-        case .ramLfeEncryptionUnavailable:
-            return "ram_lfe_encryption_unavailable: No secure RAM-LFE input-encryption profile is available."
         case .invalidURL(let value):
             return "Failed to construct Torii URL from path '\(value)'."
         case .transport(let error):
@@ -18399,6 +18395,9 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     private var observedServerClock: ObservedServerClock?
     private static let feeQuoteResponseMaximumBytes = 64 * 1024
     private static let feeSponsorProgramResponseMaximumBytes = 64 * 1024
+    /// A call record holds at most 1 MiB of JSON, and its view adds a few short fields.
+    private static let kaigiCallResponseMaximumBytes = 2 * 1024 * 1024
+    private static let kaigiParticipationResponseMaximumBytes = 64 * 1024
     private static let contractCallResponseMaximumBytes = 32 * 1_024 * 1_024
     private static let assetTransferResponseMaximumBytes = 32 * 1_024 * 1_024
     private static let timeNowResponseMaximumBytes = 64 * 1_024
@@ -19285,29 +19284,29 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     // MARK: - Governance (Completion)
 
     @discardableResult
-    public func submitGovernancePlainBallot(_ requestBody: ToriiGovernancePlainBallotRequest,
-                                            canonicalAuth: ToriiCanonicalRequestAuth,
-                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
-        runTask(completion) {
-            try await self.submitGovernancePlainBallot(requestBody, canonicalAuth: canonicalAuth)
-        }
-    }
-
-    @discardableResult
-    public func submitGovernanceZkBallotV1(_ requestBody: ToriiGovernanceZkBallotV1Request,
+    public func draftGovernancePlainBallot(_ requestBody: ToriiGovernancePlainBallotRequest,
                                            canonicalAuth: ToriiCanonicalRequestAuth,
                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
         runTask(completion) {
-            try await self.submitGovernanceZkBallotV1(requestBody, canonicalAuth: canonicalAuth)
+            try await self.draftGovernancePlainBallot(requestBody, canonicalAuth: canonicalAuth)
         }
     }
 
     @discardableResult
-    public func submitGovernanceZkBallotProofV1(_ requestBody: ToriiGovernanceZkBallotProofRequest,
-                                                canonicalAuth: ToriiCanonicalRequestAuth,
-                                                completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
+    public func draftGovernanceZkBallotV1(_ requestBody: ToriiGovernanceZkBallotV1Request,
+                                          canonicalAuth: ToriiCanonicalRequestAuth,
+                                          completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
         runTask(completion) {
-            try await self.submitGovernanceZkBallotProofV1(requestBody, canonicalAuth: canonicalAuth)
+            try await self.draftGovernanceZkBallotV1(requestBody, canonicalAuth: canonicalAuth)
+        }
+    }
+
+    @discardableResult
+    public func draftGovernanceZkBallotProofV1(_ requestBody: ToriiGovernanceZkBallotProofRequest,
+                                               canonicalAuth: ToriiCanonicalRequestAuth,
+                                               completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
+        runTask(completion) {
+            try await self.draftGovernanceZkBallotProofV1(requestBody, canonicalAuth: canonicalAuth)
         }
     }
 
@@ -20521,6 +20520,69 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         return try decodeJSON(ToriiVpnReceiptListResponse.self, from: data)
     }
 
+    /// Read one Kaigi call as the ledger shows it to everyone. The read is not signed.
+    ///
+    /// A missing call fails with `ToriiClientError.api` status 404 and an answer for another call
+    /// with `KaigiProofErrorV1`.
+    public func getKaigiCall(callID: KaigiIdV1) async throws -> KaigiCallViewV1 {
+        guard let networkID = localSigningContext?.networkId else {
+            throw ToriiClientError.invalidPayload("Kaigi reads require ToriiLocalSigningContext.")
+        }
+        let request = try makeRequest(
+            path: kaigiCallPath(callID),
+            headers: ["Accept": "application/json"]
+        )
+        let data = try await exactJSONResponse(
+            request,
+            context: "kaigi call",
+            maximumBytes: Self.kaigiCallResponseMaximumBytes
+        )
+        return try KaigiCallViewV1(networkID: networkID, callID: callID, response: data)
+    }
+
+    private func kaigiCallPath(_ callID: KaigiIdV1) -> String {
+        "/v1/kaigi/calls/\(encodePathComponent("\(callID.domainID):\(callID.callName)"))"
+    }
+
+    /// Read the signing account's own standing in one Kaigi call.
+    ///
+    /// A missing call fails with `ToriiClientError.api` status 404 and a refused signature with
+    /// status 401 or 403. An answer for another call or account fails with `KaigiProofErrorV1`.
+    /// `originalAccountID` is the identity that the ledger keeps across rekeys: pass it when the
+    /// signing account was rekeyed. The error for another account names it as `namedAccountID`:
+    /// pass that one if it is a former ID of yours.
+    public func getKaigiCallParticipation(
+        callID: KaigiIdV1,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+        originalAccountID: String? = nil
+    ) async throws -> KaigiParticipationV1 {
+        guard let networkID = localSigningContext?.networkId else {
+            throw ToriiClientError.invalidPayload(
+                "Canonical request authentication requires ToriiLocalSigningContext."
+            )
+        }
+        let account = try kaigiCanonicalAccountID(
+            originalAccountID ?? canonicalAuth.accountId,
+            field: "original account"
+        )
+        let request = try makeCanonicalAccountRequest(
+            path: "\(kaigiCallPath(callID))/participation",
+            headers: ["Accept": "application/json"],
+            canonicalAuth: canonicalAuth
+        )
+        let data = try await exactJSONResponse(
+            request,
+            context: "kaigi call participation",
+            maximumBytes: Self.kaigiParticipationResponseMaximumBytes
+        )
+        return try KaigiParticipationV1(
+            networkID: networkID,
+            callID: callID,
+            originalAccountID: account,
+            response: data
+        )
+    }
+
     func validatePipelineStatusObservation(
         _ status: ToriiPipelineTransactionStatus,
         expectedHash: String
@@ -21158,7 +21220,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     // MARK: Governance (Async)
 
-    public func submitGovernanceDeployContractProposal(
+    public func draftGovernanceDeployContractProposal(
         _ requestBody: ToriiGovernanceDeployContractProposalRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceProposalResponse {
@@ -21302,7 +21364,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    public func submitGovernancePlainBallot(
+    public func draftGovernancePlainBallot(
         _ requestBody: ToriiGovernancePlainBallotRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
@@ -21316,7 +21378,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    public func submitGovernanceZkBallotV1(
+    public func draftGovernanceZkBallotV1(
         _ requestBody: ToriiGovernanceZkBallotV1Request,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
@@ -21330,7 +21392,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    public func submitGovernanceZkBallotProofV1(
+    public func draftGovernanceZkBallotProofV1(
         _ requestBody: ToriiGovernanceZkBallotProofRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
@@ -22267,7 +22329,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 || [408, 409, 425, 429].contains(apiError.status):
             // An unexpected success or redirect may follow admission, too.
             return error
-        case .ramLfeEncryptionUnavailable, .invalidURL, .api, .invalidQuery, .stream,
+        case .invalidURL, .api, .invalidQuery, .stream,
              .dataModelMismatch, .transactionSchemaMismatch:
             return nil
         }
@@ -23666,7 +23728,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         try Task.checkCancellation()
         try await requireCurrentOwner()
         let request = try makeKagemushaWalletLoadFinalityRequestV1(selection: selection, canonicalAuth: canonicalAuth)
-        return try await readKagemushaLedgerOriginal(request, maximum: 256 * 1024,
+        return try await readKagemushaLedgerOriginal(request,
+            maximum: ToriiKagemushaWalletLoadSelectionV1.finalityMaximumBytes,
             requireCurrentOwner: requireCurrentOwner)
     }
 

@@ -133,10 +133,14 @@ fn role_credential_replacement_cannot_select_another_role_or_account() {
     };
     assert_redacted(read_role_key(&directory, &wrong_account).unwrap_err());
     // Replace the original inode with a private, canonical credential for another registered role.
-    let original = directory
-        .open_read(authority.role.credential_filename())
-        .unwrap();
-    let identity = iroha_fs::FileIdentity::of(&original).unwrap();
+    // Close the observation handle before publication, as required for Windows
+    // replacement. The staged file is created while the old identity still exists.
+    let identity = iroha_fs::FileIdentity::of(
+        &directory
+            .open_read(authority.role.credential_filename())
+            .unwrap(),
+    )
+    .unwrap();
     directory
         .write_atomic(
             authority.role.credential_filename(),
@@ -154,7 +158,6 @@ fn role_credential_replacement_cannot_select_another_role_or_account() {
         .unwrap()
     );
     assert_redacted(read_role_key(&directory, &authority).unwrap_err());
-    drop(original);
     directory
         .write_atomic(
             authority.role.credential_filename(),

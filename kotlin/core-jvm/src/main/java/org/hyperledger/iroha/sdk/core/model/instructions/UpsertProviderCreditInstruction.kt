@@ -117,15 +117,15 @@ class UpsertProviderCreditInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): UpsertProviderCreditInstruction {
             require(arguments["action"] == ACTION) { "Instruction action must be '$ACTION'" }
-            val guard = require(arguments, "expected_current")
+            val guard = arguments.requiredArgument("expected_current")
             val expectedCurrent = if (guard == "null") null else validatedExpectedCurrent(guard)
-            val providerIdHex = require(arguments, "record.provider_id_hex")
-            val availableCreditNano = BigInteger(require(arguments, "record.available_credit_nano"))
-            val bondedNano = BigInteger(require(arguments, "record.bonded_nano"))
-            val requiredBondNano = BigInteger(require(arguments, "record.required_bond_nano"))
-            val expectedSettlementNano = BigInteger(require(arguments, "record.expected_settlement_nano"))
-            val onboardingEpoch = require(arguments, "record.onboarding_epoch").toLong()
-            val lastSettlementEpoch = require(arguments, "record.last_settlement_epoch").toLong()
+            val providerIdHex = arguments.requiredArgument("record.provider_id_hex")
+            val availableCreditNano = BigInteger(arguments.requiredArgument("record.available_credit_nano"))
+            val bondedNano = BigInteger(arguments.requiredArgument("record.bonded_nano"))
+            val requiredBondNano = BigInteger(arguments.requiredArgument("record.required_bond_nano"))
+            val expectedSettlementNano = BigInteger(arguments.requiredArgument("record.expected_settlement_nano"))
+            val onboardingEpoch = arguments.requiredArgument("record.onboarding_epoch").toLong()
+            val lastSettlementEpoch = arguments.requiredArgument("record.last_settlement_epoch").toLong()
 
             val lowBalanceSinceEpoch = arguments["record.low_balance_since_epoch"]
                 ?.takeIf { it.isNotBlank() }?.toLong()
@@ -158,12 +158,6 @@ class UpsertProviderCreditInstruction private constructor(
                 lastPenaltyEpoch = lastPenaltyEpoch,
                 metadata = metadata,
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun buildArguments(

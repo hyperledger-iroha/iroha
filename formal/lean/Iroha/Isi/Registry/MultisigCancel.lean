@@ -26,7 +26,7 @@ def proposal (c : Codec) (s : State) (a : AccountId) (i : Nat) : Proposal :=
 def readGuards (c : Codec) (s : State) (a : AccountId) (i : Nat) : Metadata.Guards :=
   let bytes := rowAt c s a i
   let p := proposal c s a i
-  [(bytes.isSome, .notFound)] ++ rowGuards c (liveKey c a i, bytes.getD []) ++
+  [(unreserved c s i, .verification), (bytes.isSome, .notFound)] ++ rowGuards c (liveKey c a i, bytes.getD []) ++
     [(p.account == a && p.id == i, .verification), (p.network == s.network, .verification)]
 
 def read (c : Codec) (a : AccountId) (i : Nat) : Prog State Proposal := do
@@ -205,6 +205,11 @@ theorem immutable {c d a target i hash w w'} (h : (exec c d a target i hash).run
   obtain ⟨_, rfl⟩ := (exec_ok ..).1 h
   exact fill_preserves old
 
+/-- A reserved occurrence cannot be canceled, whatever row its key holds. -/
+theorem not_reserved {c d a target i hash w w'} (h : (exec c d a target i hash).run w = .ok ((),w')) :
+    unreserved c w.fam i = true :=
+  ((exec_ok ..).1 h).1.1 (unreserved c w.fam i,.verification) (by simp [before, readGuards])
+
 isi "iroha.custom" / "Cancel" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn execute_cancel(",
     "crates/iroha_core/src/runtime/ironwood/admission.rs::pub(crate) fn multisig_instruction(",
@@ -218,6 +223,7 @@ isi "iroha.custom" / "Cancel" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn proposal_state_value(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_proposal_state_prefix(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_proposal_state_key(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_terminal_execution_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub fn multisig_proposal_terminal_execution_state_key(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_terminal_state(",
@@ -231,13 +237,14 @@ isi "iroha.custom" / "Cancel" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn prune_expired_with_guard(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn proposal_state_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn read_proposal_state",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn read_sized_proposal_state",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn proposal_instruction_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn maybe_store_terminal_proposal_state("]
   model := exec
   characterization := [exec_ok]
   effects := [exec_within]
   authority := [authority]
-  invariant := [no_replay, immutable]
+  invariant := [no_replay, immutable, not_reserved]
   property := [expired_cannot_cancel]
 
 end Iroha.Isi.Registry.Multisig.Cancel

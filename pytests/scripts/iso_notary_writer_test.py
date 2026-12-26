@@ -4,6 +4,7 @@ The Torii torii_protocols integration target supplies its native payment decoder
 """
 
 import base64
+import contextlib
 import copy
 import json
 import os
@@ -354,6 +355,58 @@ class IsoNotaryWriterTest(unittest.TestCase):
             self.verify_file(FIXTURES / "reported_return.json", load_record("reported_return"))
             self.verify_file(FIXTURES / "null_context.json", load_record("null_context"))
 
+    def test_raw_cli_paths_are_checked_before_native_path_conversion(self):
+        for validate, flag, failure in (
+            (
+                audit.ADAPTER._preflight_output_cli_paths,
+                "--export-dir",
+                audit.ADAPTER.AdapterError,
+            ),
+            (
+                receipt.VERIFIER._preflight_cli_paths,
+                "--receipt-dir",
+                receipt.VERIFIER.ReceiptError,
+            ),
+        ):
+            validate([flag, "local/export"], {flag})
+            for raw in (r"local\export", "C:/local/export", "local/../export", "local//export"):
+                with self.subTest(flag=flag, raw=raw), self.assertRaises(failure):
+                    validate([flag, raw], {flag})
+
+    @unittest.skipUnless(os.name == "nt", "retained Windows receipt publication")
+    def test_windows_receipt_replacement_rejects_shared_targets_and_sync_failure(self):
+        from scripts import release_artifact_windows as windows
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            path = Path("receipts") / "writer.receipt.json"
+            write = audit.ADAPTER._write_text_output
+            write(path, "first\n")
+            original = path.stat()
+            write(path, "second\n")
+            self.assertFalse(os.path.samestat(original, path.stat()))
+            self.assertEqual(path.read_bytes(), b"second\n")
+            with windows._metadata(path.absolute(), 0) as handle:
+                windows._check_access(
+                    windows.native._snapshot(handle), windows._current_user(), private=True
+                )
+            with patch.object(os, "fsync", side_effect=OSError("refused")):
+                with self.assertRaisesRegex(audit.ADAPTER.AdapterError, "cannot publish"):
+                    write(path, "refused")
+            self.assertEqual(path.read_bytes(), b"second\n")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            other = Path("other")
+            other.hardlink_to(path)
+            with self.assertRaisesRegex(audit.ADAPTER.AdapterError, "hard-linked"):
+                write(path, "refused")
+            self.assertTrue(other.samefile(path))
+            self.assertEqual(other.read_bytes(), b"second\n")
+            other.unlink()
+            with patch.object(windows, "_sync_parent", side_effect=OSError("refused")):
+                with self.assertRaisesRegex(audit.ADAPTER.AdapterError, "cannot publish"):
+                    write(path, "unconfirmed\n")
+            self.assertEqual(path.read_bytes(), b"unconfirmed\n")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     @unittest.skipUnless(
         shutil.which(NATIVE_DECODER), "covered by the torii_protocols integration target"
     )
@@ -398,10 +451,11 @@ class IsoNotaryWriterTest(unittest.TestCase):
                 )
 
             with audit.capture_server() as (endpoint, requests):
+                # Both CLIs resolve from root and reject drive prefixes and backslashes.
                 publish = (
                     "iso_audit_notary_adapter.py",
                     "--export-dir",
-                    str(export),
+                    export.relative_to(root).as_posix(),
                     "--endpoint",
                     endpoint,
                     "--allow-insecure-http",
@@ -409,13 +463,22 @@ class IsoNotaryWriterTest(unittest.TestCase):
                 verify = (
                     "iso_operator_receipt_verify.py",
                     "--receipt-dir",
-                    str(export / "receipts"),
+                    (export / "receipts").relative_to(root).as_posix(),
                     "--allow-insecure-http",
                     "--require-source-files",
                 )
                 result = run_cli(*publish)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([request["body"] for request in requests], [anchor.read_bytes()])
+                [published] = (export / "receipts").glob("*.receipt.json")
+                self.assertEqual(
+                    json.loads(published.read_bytes())["anchor_path"], "export/latest.notary.json"
+                )
+                [receipt_arg] = json.loads(result.stdout)["receipts"]
+                self.assertEqual((root / receipt_arg).resolve(), published.resolve())
+                direct = run_cli(verify[0], "--receipt", receipt_arg, *verify[3:])
+                self.assertEqual(direct.returncode, 0, direct.stderr)
+                self.assertEqual(json.loads(direct.stdout)["verified_receipts"], 1)
                 result = run_cli(*verify)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["verified_receipts"], 1)

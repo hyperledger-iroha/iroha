@@ -118,22 +118,25 @@ pub(in crate::state) fn inspect(
 ) -> Result<ColdReadback, ColdError> {
     let map = SnapshotJsonMap::parse_admitted(source, "state", STATE_SNAPSHOT_FIELDS, budget)
         .map_err(ColdError::decode)?;
-    let (mut data, mut map) = DecodedStorage::decode(map, budget).map_err(|error| {
-        let fault = ColdError::phase(error, 270);
-        if fault.code() != 270 {
-            return fault;
-        }
-        match check_world_only(source, budget) {
-            Ok(()) => ColdError::new(290, "world"),
-            Err(second) => {
-                if ColdError::phase(second, 270) == fault {
-                    ColdError::new(291, "world")
-                } else {
-                    fault
+    // This projection never returns a World or a State. Check the original
+    // transfer even on the uncommissioned donor used for cold rehearsal.
+    let (mut data, mut map) =
+        DecodedStorage::decode(map, budget, Some(height)).map_err(|error| {
+            let fault = ColdError::phase(error, 270);
+            if fault.code() != 270 {
+                return fault;
+            }
+            match check_world_only(source, budget) {
+                Ok(()) => ColdError::new(290, "world"),
+                Err(second) => {
+                    if ColdError::phase(second, 270) == fault {
+                        ColdError::new(291, "world")
+                    } else {
+                        fault
+                    }
                 }
             }
-        }
-    })?;
+        })?;
     if data.chain_id.as_str() != TAIRA_CHAIN_ID_V1
         || data.network_id.as_bytes() != &TAIRA_NETWORK_ID_V1
     {
@@ -396,7 +399,9 @@ pub(in crate::state) fn inspect_fields(
         private_settlement_governance, private_settlement_padding, private_settlement_pools,
         private_settlement_roots, private_settlement_nullifiers, private_settlement_outputs,
         private_settlement_staged_locks, private_settlement_receipts, private_settlement_aborts,
-        sccp_risk, sccp_release_at, private_swap_pools, priced_settlement_bundles,
+        sccp_risk, sccp_release_at, private_swap_pools, kaigi_calls, kaigi_roster_pages,
+        kaigi_seats, kaigi_deposits, citizen_referenda, citizen_referendum_proposers,
+        priced_settlement_bundles,
         private_swap_head_locks, private_swap_transitions, privacy_pgc_accounts,
         privacy_pgc_pool_invariants, privacy_nullifiers, privacy_commitments, privacy_roots,
         privacy_root_heads, proofs, proof_tags, contract_manifests, contract_code,

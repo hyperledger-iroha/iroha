@@ -102,7 +102,7 @@ get fun `test globalid is ton mainnet in the emulator`() {
     expect(sccpGlobalId()).toEqual(SCCP_TON_MAINNET_GLOBAL_ID);
 }
 
-get fun `test the TON profile table is the two rows of the specification and of the fixtures`() {
+get fun `test the TON profile table is the three rows of the specification and of the fixtures`() {
     // ton-mainnet: GLOBALID −239, tag 0x44, domain 4, route `taira_ton_xor`
     expect(SCCP_TON_MAINNET_GLOBAL_ID).toEqual(-239);
     expect(SCCP_TAG_TON_MAINNET).toEqual(0x44);
@@ -119,6 +119,13 @@ get fun `test the TON profile table is the two rows of the specification and of 
     expect(
         tagHash(SCCP_ROUTE_ID_TON_TESTNET, SCCP_ROUTE_ID_TON_TESTNET_LEN * 8),
     ).toEqual(textHash("taira_ton_testnet_xor".literalSlice()));
+    // ton-testnet-kusd: GLOBALID −3, tag 0x46, domain 7, route `taira_ton_testnet_kusd`
+    expect(SCCP_TAG_TON_TESTNET_KUSD).toEqual(0x46);
+    expect(SCCP_DOMAIN_TON_TESTNET_KUSD).toEqual(7);
+    expect(SCCP_ROUTE_ID_TON_TESTNET_KUSD_LEN).toEqual(22);
+    expect(
+        tagHash(SCCP_ROUTE_ID_TON_TESTNET_KUSD, SCCP_ROUTE_ID_TON_TESTNET_KUSD_LEN * 8),
+    ).toEqual(textHash("taira_ton_testnet_kusd".literalSlice()));
     // the rows of `networks` in `payload_v1.json`
     expect(SCCP_TAG_TON_MAINNET).toEqual(VEC_TON_MAINNET_TAG);
     expect(SCCP_DOMAIN_TON_MAINNET).toEqual(VEC_TON_MAINNET_DOMAIN);
@@ -128,25 +135,55 @@ get fun `test the TON profile table is the two rows of the specification and of 
     expect(SCCP_DOMAIN_TON_TESTNET).toEqual(VEC_TON_TESTNET_DOMAIN);
     expect(SCCP_ROUTE_ID_TON_TESTNET).toEqual(VEC_TON_TESTNET_ROUTE_ID);
     expect(SCCP_ROUTE_ID_TON_TESTNET_LEN).toEqual(VEC_TON_TESTNET_ROUTE_ID_LEN);
+    expect(SCCP_TAG_TON_TESTNET_KUSD).toEqual(VEC_TON_KUSD_TAG);
+    expect(SCCP_DOMAIN_TON_TESTNET_KUSD).toEqual(VEC_TON_KUSD_DOMAIN);
+    expect(SCCP_ROUTE_ID_TON_TESTNET_KUSD).toEqual(VEC_TON_KUSD_ROUTE_ID);
+    expect(SCCP_ROUTE_ID_TON_TESTNET_KUSD_LEN).toEqual(VEC_TON_KUSD_ROUTE_ID_LEN);
+    expect(SCCP_ASSET_ID_XOR).toEqual(VEC_TON_MAINNET_ASSET_ID);
+    expect(SCCP_ASSET_ID_XOR_LEN).toEqual(VEC_TON_MAINNET_ASSET_ID_LEN);
+    expect(SCCP_ASSET_ID_XOR).toEqual(VEC_TON_TESTNET_ASSET_ID);
+    expect(SCCP_ASSET_ID_XOR_LEN).toEqual(VEC_TON_TESTNET_ASSET_ID_LEN);
+    expect(SCCP_ASSET_ID_KUSD).toEqual(VEC_TON_KUSD_ASSET_ID);
+    expect(SCCP_ASSET_ID_KUSD_LEN).toEqual(VEC_TON_KUSD_ASSET_ID_LEN);
     // neither profile uses the tag or the domain of another profile or a retired one
     expect(SCCP_TAG_TAIRA).toEqual(0x40);
     expect(SCCP_DOMAIN_TAIRA).toEqual(0);
 
-    // the accessors select the row of the bound id
+    // the accessors select the row of the bound tag
     val mainnet = mainnetProfile();
     expect(mainnet.isMainnet()).toBeTrue();
-    expect(mainnet.tag()).toEqual(SCCP_TAG_TON_MAINNET);
+    expect(mainnet.isKusd()).toBeFalse();
+    expect(mainnet.globalId()).toEqual(SCCP_TON_MAINNET_GLOBAL_ID);
+    expect(mainnet.assetId()).toEqual(SCCP_ASSET_ID_XOR);
+    expect(mainnet.assetIdLen()).toEqual(SCCP_ASSET_ID_XOR_LEN);
     expect(mainnet.domain()).toEqual(SCCP_DOMAIN_TON_MAINNET);
     expect(mainnet.routeId()).toEqual(SCCP_ROUTE_ID_TON_MAINNET);
     expect(mainnet.routeIdLen()).toEqual(SCCP_ROUTE_ID_TON_MAINNET_LEN);
     val testnet = testnetProfile();
     expect(testnet.isMainnet()).toBeFalse();
-    expect(testnet.tag()).toEqual(SCCP_TAG_TON_TESTNET);
+    expect(testnet.isKusd()).toBeFalse();
+    expect(testnet.globalId()).toEqual(SCCP_TON_TESTNET_GLOBAL_ID);
+    expect(testnet.assetId()).toEqual(SCCP_ASSET_ID_XOR);
+    expect(testnet.assetIdLen()).toEqual(SCCP_ASSET_ID_XOR_LEN);
     expect(testnet.domain()).toEqual(SCCP_DOMAIN_TON_TESTNET);
     expect(testnet.routeId()).toEqual(SCCP_ROUTE_ID_TON_TESTNET);
     expect(testnet.routeIdLen()).toEqual(SCCP_ROUTE_ID_TON_TESTNET_LEN);
-    expect(sccpIsTonProfileId(mainnet.globalId) & sccpIsTonProfileId(testnet.globalId)).toBeTrue();
-    expect(sccpIsTonProfileId(-217) | sccpIsTonProfileId(0) | sccpIsTonProfileId(239)).toBeFalse();
+    val kusd = kusdProfile();
+    expect(kusd.isMainnet()).toBeFalse();
+    expect(kusd.isKusd()).toBeTrue();
+    expect(kusd.globalId()).toEqual(SCCP_TON_TESTNET_GLOBAL_ID);
+    expect(kusd.domain()).toEqual(SCCP_DOMAIN_TON_TESTNET_KUSD);
+    expect(kusd.assetId()).toEqual(SCCP_ASSET_ID_KUSD);
+    expect(kusd.assetIdLen()).toEqual(SCCP_ASSET_ID_KUSD_LEN);
+    expect(kusd.routeId()).toEqual(SCCP_ROUTE_ID_TON_TESTNET_KUSD);
+    expect(kusd.routeIdLen()).toEqual(SCCP_ROUTE_ID_TON_TESTNET_KUSD_LEN);
+    expect(
+        sccpIsTonProfileTag(mainnet.tag) & sccpIsTonProfileTag(testnet.tag) &
+            sccpIsTonProfileTag(kusd.tag),
+    ).toBeTrue();
+    expect(
+        sccpIsTonProfileTag(SCCP_TAG_TAIRA) | sccpIsTonProfileTag(0) | sccpIsTonProfileTag(0x47),
+    ).toBeFalse();
 
     // identity_word(profile) is the two's-complement int256 of the global id:
     // 2^256 − 239 and 2^256 − 3
@@ -154,11 +191,13 @@ get fun `test the TON profile table is the two rows of the specification and of 
     expect(VEC_TON_MAINNET_IDENTITY_WORD).toEqual(all - 238);
     expect(VEC_TON_TESTNET_IDENTITY_WORD).toEqual(all - 2);
     expect(
-        beginCell().storeInt(mainnet.globalId, 256).endCell().beginParse().loadUint(256),
+        beginCell().storeInt(mainnet.globalId(), 256).endCell().beginParse().loadUint(256),
     ).toEqual(VEC_TON_MAINNET_IDENTITY_WORD);
     expect(
-        beginCell().storeInt(testnet.globalId, 256).endCell().beginParse().loadUint(256),
+        beginCell().storeInt(testnet.globalId(), 256).endCell().beginParse().loadUint(256),
     ).toEqual(VEC_TON_TESTNET_IDENTITY_WORD);
+    // the two testnet routes share it: one chain
+    expect(VEC_TON_KUSD_IDENTITY_WORD).toEqual(VEC_TON_TESTNET_IDENTITY_WORD);
 }
 
 get fun `test constants are the values of the specification and of the fixtures`() {
@@ -213,6 +252,9 @@ get fun `test constants are the values of the specification and of the fixtures`
     expect(
         tagHash(SCCP_ASSET_ID_XOR, SCCP_ASSET_ID_XOR_LEN * 8),
     ).toEqual(textHash("xor".literalSlice()));
+    expect(
+        tagHash(SCCP_ASSET_ID_KUSD, SCCP_ASSET_ID_KUSD_LEN * 8),
+    ).toEqual(textHash("kusd".literalSlice()));
     // amounts below 2^96, u64 bounds (the TON profiles have a test of their own)
     expect(SCCP_TON_AMOUNT_LIMIT).toEqual(1 << 96);
     expect(SCCP_MAX_U64).toEqual((1 << 64) - 1);

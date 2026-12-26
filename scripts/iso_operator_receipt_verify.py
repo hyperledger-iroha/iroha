@@ -1424,7 +1424,7 @@ def _path_is_repository_iso_fixture(raw: str) -> bool:
 
 
 def _reject_repository_iso_fixture_path(raw: str | Path, label: str) -> None:
-    if _path_is_repository_iso_fixture(str(raw)):
+    if _path_is_repository_iso_fixture(raw.as_posix() if isinstance(raw, Path) else raw):
         raise ReceiptError(
             f"{label} must not point to checked-in ISO fixture artifacts"
         )
@@ -2191,7 +2191,7 @@ def _verify_anchor_source(
     if audit_index.get("record_count") != record_count:
         raise ReceiptError(f"{label} record_count does not match embedded audit index")
     store_dir = _record_store_dir(anchor, anchor_label)
-    if store_dir is not None and _path_is_repository_iso_fixture(str(store_dir)):
+    if store_dir is not None and _path_is_repository_iso_fixture(store_dir.as_posix()):
         raise ReceiptError(
             f"{anchor_label}.store_dir must not point to checked-in ISO fixture artifacts"
         )
@@ -2571,7 +2571,7 @@ def _reject_duplicate_paths(paths: list[Path]) -> None:
 
 def _receipt_metadata(path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
     metadata: dict[str, Any] = {
-        "path": str(path),
+        "path": path.as_posix(),
         "receipt_kind": receipt["receipt_kind"],
         "receipt_sha256": receipt[RECEIPT_DIGEST_FIELD],
         "ok": receipt.get("ok"),
@@ -2663,6 +2663,7 @@ def _required_cli_path_sequence(value: Any, label: str) -> list[Path]:
             raise ReceiptError(f"{label}[{offset}] must be a path")
         if isinstance(entry, str):
             entry = _plain_text(entry, f"{label}[{offset}]")
+            _reject_raw_cli_path_smuggling(entry, f"{label}[{offset}]")
             paths.append(Path(entry))
         elif type(entry) is type(Path()):
             paths.append(Path(entry))
@@ -2680,10 +2681,10 @@ def run(args: argparse.Namespace) -> int:
         "--receipt-dir",
     )
     for offset, path in enumerate(receipt_paths):
-        _reject_raw_cli_path_smuggling(str(path), f"receipt[{offset}]")
+        _reject_raw_cli_path_smuggling(path.as_posix(), f"receipt[{offset}]")
         _reject_repository_iso_fixture_path(path, f"receipt[{offset}]")
     for offset, receipt_dir in enumerate(receipt_dir_paths):
-        _reject_raw_cli_path_smuggling(str(receipt_dir), f"receipt_dir[{offset}]")
+        _reject_raw_cli_path_smuggling(receipt_dir.as_posix(), f"receipt_dir[{offset}]")
         _reject_repository_iso_fixture_path(receipt_dir, f"receipt_dir[{offset}]")
     paths = list(receipt_paths)
     for offset, receipt_dir in enumerate(receipt_dir_paths):

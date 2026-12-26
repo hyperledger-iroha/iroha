@@ -48,7 +48,7 @@ use thiserror::Error;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::privacy_engines::ivm_private_note::PRIVATE_NOTE_TREE_DEPTH_V1;
-use crate::privacy_engines::ivm_private_note::encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1;
+use crate::privacy_engines::ivm_private_note::encrypt_ivm_private_hybrid_note_with_opening_v1;
 use crate::privacy_engines::ivm_private_note::{
     PrivateNotePlaintextV1, PrivateNoteRelationProfileV1, derive_note_authority_v1,
     derive_note_nullifier_v1, derive_profiled_input_commitment_v1,
@@ -1285,7 +1285,7 @@ pub(super) mod tests {
                 PrivateNotePlaintextV1, PrivateNoteRelationProfileV1,
                 accumulator_leaf_digest_for_testing_v1, accumulator_node_digest_for_testing_v1,
                 derive_note_nullifier_v1, derive_profiled_output_commitment_v1,
-                encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1,
+                encrypt_ivm_private_hybrid_note_with_opening_v1,
             },
         },
     };
@@ -1293,7 +1293,7 @@ pub(super) mod tests {
     use iroha_data_model::nexus::{
         PrivateSettlementAuditAadV1, PrivateSettlementAuditPayerAuthorizationV1,
         PrivateSettlementAuditPayerSignatureV1, PrivateSettlementCapsulePaddingV1,
-        PrivateSettlementLegCommitmentV1,
+        PrivateSettlementLegCommitmentV1, PrivateSettlementQuorumSignatureV1,
     };
     use iroha_data_model::privacy::{PrivacyNullifierV1, PrivacyRootV1};
     use rand::SeedableRng as _;
@@ -1694,14 +1694,15 @@ pub(super) mod tests {
             output.note.commitment = derive_profiled_output_commitment_v1(&note, index, profile)
                 .expect("settlement output commitment");
             encrypted_outputs.push(
-                encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1(
+                encrypt_ivm_private_hybrid_note_with_opening_v1(
                     &mut output_rng,
                     statement.pool_id,
                     program_id,
                     &note,
                     output.note.commitment,
-                    output.recipient_view_key,
+                    &output.recipient_view_key,
                     &output.encryption_opening.ephemeral_secret,
+                    &output.encryption_opening.ml_kem_seed,
                 )
                 .expect("settlement output ciphertext"),
             );
@@ -2072,7 +2073,7 @@ pub(super) mod tests {
         // The selected policy can exceed the smallest class that fits the leg.
         let canonical_plaintext =
             Zeroizing::new(norito::encode_canonical(&plaintext).expect("canonical ML-DSA leg"));
-        assert_eq!(canonical_plaintext.len(), 45_500);
+        assert_eq!(canonical_plaintext.len(), 52_775);
         assert_eq!(
             smallest_capsule_padding_v1(canonical_plaintext.len()),
             Some(KiB64)
@@ -2180,7 +2181,7 @@ pub(super) mod tests {
             availability: PrivateSettlementSidecarAvailabilityV1 {
                 body: fixture.sidecar.payload.availability.body,
                 signers_bitmap: 0b0111,
-                aggregate_signature: Vec::new(),
+                quorum_signature: PrivateSettlementQuorumSignatureV1::BlsNormal([0; 96].into()),
             },
         };
         let payload_digest = payload.payload_digest().expect("payload digest");
@@ -2195,22 +2196,13 @@ pub(super) mod tests {
             .availability
             .signature_preimage()
             .expect("availability preimage");
-        let availability_signatures = fixture.validator_keys[..3]
-            .iter()
-            .map(|key| {
-                iroha_crypto::Signature::try_new(key.private_key(), &availability_preimage)
-                    .expect("availability signature")
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let signature_refs = availability_signatures
-            .iter()
-            .map(Vec::as_slice)
-            .collect::<Vec<_>>();
-        payload.availability.aggregate_signature =
-            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-                .expect("availability aggregate");
+        let keys = &fixture.validator_keys;
+        payload.availability.quorum_signature =
+            PrivateSettlementQuorumSignatureV1::sign_by_members(
+                [&keys[0], &keys[1], &keys[2]],
+                &availability_preimage,
+            )
+            .expect("availability quorum");
         let local = manifest
             .legs
             .iter()
@@ -2815,14 +2807,15 @@ fn prepare_outputs_from_bound_context_v1(
         output.note.commitment = derive_profiled_output_commitment_v1(&note, index, profile)
             .map_err(|_| AtomicPrivateSettlementWalletErrorV1::SecretMaterial)?;
         encrypted.push(
-            encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1(
+            encrypt_ivm_private_hybrid_note_with_opening_v1(
                 rng,
                 statement.pool_id,
                 program_id,
                 &note,
                 output.note.commitment,
-                output.recipient_view_key,
+                &output.recipient_view_key,
                 &output.encryption_opening.ephemeral_secret,
+                &output.encryption_opening.ml_kem_seed,
             )
             .map_err(|_| AtomicPrivateSettlementWalletErrorV1::SecretMaterial)?,
         );

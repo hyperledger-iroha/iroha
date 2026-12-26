@@ -1,6 +1,7 @@
 //! Both-curve verifier metadata rejects foreign stages and outlives proving buffers.
 
 use super::*;
+use crate::a_relation::native;
 use ff::Field;
 use iroha_pasta::{Ep, Eq, PastaField};
 use iroha_plonk::{
@@ -107,7 +108,7 @@ fn identity<C: PastaCurve>() {
                 ..ProverConfig::default()
             },
         ),
-        Err(proving::Error::Cancelled)
+        Err(native::Error::Cancelled)
     ));
     // Same D but changed fixed source cannot acquire authority from the live witness.
     assert!(matches!(
@@ -119,7 +120,7 @@ fn identity<C: PastaCurve>() {
             no_entropy(),
             ProverConfig::default(),
         ),
-        Err(proving::Error::Artifact)
+        Err(native::Error::Artifact)
     ));
     assert_eq!(early.entries(), 0);
     drop(early);
@@ -138,7 +139,7 @@ fn identity<C: PastaCurve>() {
                 ..ProverConfig::default()
             },
         ),
-        Err(proving::Error::Cancelled)
+        Err(native::Error::Cancelled)
     ));
     assert_eq!(late_entry.entries(), 1);
     drop(late_entry);

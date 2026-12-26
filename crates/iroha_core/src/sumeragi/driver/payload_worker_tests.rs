@@ -826,6 +826,184 @@ fn wrong_instance_never_enters_storage_or_acquisition() {
 }
 
 #[test]
+fn foreign_author_instance_is_rejected_before_any_signature() {
+    use iroha_sumeragi::{
+        crypto::SigningError,
+        types::{PublicKey, Signature},
+    };
+
+    struct CountSigner {
+        inner: Arc<dyn Signer>,
+        calls: AtomicUsize,
+    }
+    impl Signer for CountSigner {
+        fn public_key(&self) -> &PublicKey {
+            self.inner.public_key()
+        }
+        fn sign(&self, preimage: &[u8]) -> Result<Signature, SigningError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.sign(preimage)
+        }
+    }
+
+    let mut f = Fixture::new();
+    let signer = Arc::new(CountSigner {
+        inner: f.signers[0].clone(),
+        calls: AtomicUsize::new(0),
+    });
+    f.signers[0] = signer.clone();
+    let mut w = f.worker();
+    let request = |instance| {
+        let mut header = f.body.header().clone();
+        header.instance = instance;
+        header.availability_digest = Hash32::ZERO;
+        PayloadWork::Author {
+            req: 19,
+            config: f.source.config().clone(),
+            header,
+            payload: f.body.payload().clone(),
+        }
+    };
+    let mut foreign = f.source.instance();
+    foreign.0[0] ^= 1;
+    let result = w.step(request(foreign), &f.bodies, &f.blocks, &Capture::default());
+    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(
+        signer.calls.load(Ordering::SeqCst),
+        0,
+        "a foreign author request reached the original signer"
+    );
+
+    let p = f.poll(&mut w, request(f.source.instance()));
+    assert!(matches!(
+        p.events.as_slice(),
+        [Event::PayloadAuthored { req: 19, body }] if body == &f.body
+    ));
+    assert!(signer.calls.load(Ordering::SeqCst) > 1);
+}
+
+#[test]
+fn author_hashes_only_the_header_with_the_final_availability_digest() {
+    use iroha_sumeragi::{
+        crypto::{AggregationError, Crypto},
+        types::{AggregateSignature, PublicKey, Signature},
+    };
+
+    struct CountHashes {
+        inner: Arc<BlsCrypto>,
+        template: Hash32,
+        signed: Hash32,
+        template_calls: AtomicUsize,
+        signed_calls: AtomicUsize,
+    }
+    impl Crypto for CountHashes {
+        fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
+            let hash = self.inner.hash_chunks(chunks);
+            if hash == self.template {
+                self.template_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            if hash == self.signed {
+                self.signed_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            hash
+        }
+        fn verify(&self, key: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+            self.inner.verify(key, msg, sig)
+        }
+        fn aggregate(&self, sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
+            self.inner.aggregate(sigs)
+        }
+        fn verify_aggregate(
+            &self,
+            keys: &[&PublicKey],
+            msg: &[u8],
+            sig: &AggregateSignature,
+        ) -> bool {
+            self.inner.verify_aggregate(keys, msg, sig)
+        }
+        fn verify_aggregate_multi(
+            &self,
+            groups: &[(Vec<&PublicKey>, Vec<u8>)],
+            sig: &AggregateSignature,
+        ) -> bool {
+            self.inner.verify_aggregate_multi(groups, sig)
+        }
+    }
+
+    let f = Fixture::new();
+    let mut header = f.body.header().clone();
+    header.availability_digest = Hash32::ZERO;
+    let crypto = Arc::new(CountHashes {
+        inner: f.crypto.clone(),
+        template: header.hash(&*f.crypto),
+        signed: f.source.block_hash(),
+        template_calls: AtomicUsize::new(0),
+        signed_calls: AtomicUsize::new(0),
+    });
+    assert_ne!(crypto.template, crypto.signed);
+    let mut w = PayloadWorker::new(
+        f.source.instance(),
+        f.budget.clone(),
+        crypto.clone(),
+        vec![f.signers[0].clone()],
+        4,
+        0,
+    );
+    let p = f.poll(
+        &mut w,
+        PayloadWork::Author {
+            req: 19,
+            config: f.source.config().clone(),
+            header,
+            payload: f.body.payload().clone(),
+        },
+    );
+    assert!(matches!(
+        p.events.as_slice(),
+        [Event::PayloadAuthored { req: 19, body }] if body == &f.body
+    ));
+    assert!(crypto.signed_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(crypto.template_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn pending_author_keeps_its_original_epoch_and_cancels_at_application() {
+    let f = Fixture::new();
+    let mut w = f.worker();
+    let mut header = f.body.header().clone();
+    header.availability_digest = Hash32::ZERO;
+    let request = |req, config| PayloadWork::Author {
+        req,
+        config,
+        header: header.clone(),
+        payload: f.body.payload().clone(),
+    };
+    let hold = ChargedBuffer::<u8>::new((1 << 25) - f.budget.reserved_bytes(), &f.budget).unwrap();
+    let p = f.poll(&mut w, request(19, f.source.config().clone()));
+    assert!(p.retry && p.refused && p.events.is_empty());
+    let mut outside = f.source.config().clone();
+    outside.epoch.first_height = header.height + 1;
+    let mut foreign = f.source.config().clone();
+    foreign.epoch.id.context.0[0] ^= 1;
+    for config in [outside, foreign] {
+        let result = w.step(
+            request(20, config),
+            &f.bodies,
+            &f.blocks,
+            &Capture::default(),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(w.has_runnable(), "bad authority displaced the original job");
+    }
+    let p = f.poll(&mut w, PayloadWork::Applied(header.height - 1));
+    assert!(p.retry && p.refused && p.events.is_empty());
+    drop(hold);
+    let p = f.poll(&mut w, PayloadWork::Applied(header.height));
+    assert!(!p.retry && !p.refused && p.events.is_empty());
+    assert!(!w.has_runnable());
+}
+
+#[test]
 fn signing_refusal_retains_author_and_reports_local_fault_before_retry() {
     use iroha_sumeragi::{
         api::SigningKind,

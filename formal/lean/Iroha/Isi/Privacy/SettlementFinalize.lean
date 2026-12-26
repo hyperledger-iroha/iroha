@@ -24,7 +24,9 @@ def Receipt.shape (c : Material) (r : Receipt) : Bool :=
     let roster ← b.catalog.atLeg i
     let pb ← phaseBody c.toWire m roster l d false 1
     let cb ← phaseBody c.toWire m roster l d true b.prepared
-    return d.valid && p.shape i pb && q.shape i cb).getD false) &&
+    return d.valid && p.shape i pb && q.shape i cb &&
+      roster.suite c.toWire == some p.signature.suite &&
+      roster.suite c.toWire == some q.signature.suite).getD false) &&
   (c.receiptLength r).any (fun n => decide (n ≤ 4*1024*1024))
 
 def Receipt.verified (c : Material) (r : Receipt) : Bool :=
@@ -478,6 +480,11 @@ isi "iroha.private_settlement.finalize_atomic_bundle.v1" where
     "crates/iroha_core/src/private_settlement/global_state.rs::fn prepare_barrier_from_receipt_v1(",
     "crates/iroha_core/src/private_settlement/protocol.rs::pub fn verify_private_settlement_receipt_v1(",
     "crates/iroha_data_model/src/nexus/private_settlement.rs::impl PrivateSettlementReceiptV1",
+    "crates/iroha_data_model/src/nexus/private_settlement/committee_signature.rs::impl PrivateSettlementCommitteeSuiteV1 {",
+    "crates/iroha_data_model/src/nexus/private_settlement/committee_signature.rs::impl PrivateSettlementQuorumSignatureV1 {",
+    "crates/iroha_data_model/src/nexus/private_settlement/context/authority.rs::pub fn validate_private_settlement_authority_cryptography_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement/context/authority.rs::pub fn validate_private_settlement_committee_assignment_v1(",
+    "crates/iroha_data_model/src/nexus/private_settlement.rs::pub fn private_settlement_encrypted_output_has_codec_shape_v1(",
     "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1",
     "crates/iroha_data_model/src/isi/private_settlement.rs::fn private_settlement_account_authorization_v1<",
     "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::fn finalize_account_redemption_v1(",

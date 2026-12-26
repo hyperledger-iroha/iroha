@@ -4,8 +4,8 @@ use crate::execution_attempt::ExecutionAttemptError as Attempt;
 use std::io;
 
 use iroha_sumeragi::{
-    availability::AvailabilitySource,
-    types::{Hash32, HeightConfig},
+    availability::{AvailabilitySource, SourceConfig},
+    types::Hash32,
 };
 
 /// An independently authenticated historical schedule, permanently bound to one instance.
@@ -19,10 +19,11 @@ pub trait AvailabilitySchedule: Send + Sync {
     fn instance(&self) -> Hash32;
 
     /// Resolve the complete independently authenticated authority for `height`.
+    /// A schedule holding an originally funded configuration shares it instead of copying it.
     ///
     /// # Errors
     /// Historical state is corrupt, cannot be authenticated, or cannot be read.
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>>;
+    fn height_config(&self, height: u64) -> Result<Option<SourceConfig>, Attempt<io::Error>>;
 
     /// Authenticated checkpoint or archived startup headers without body custody.
     /// Ordinary schedules use the complete committed-entry source.
@@ -71,6 +72,7 @@ pub(super) fn resolve_source(
 mod tests {
     use super::*;
     use crate::sumeragi::body_record::tests::fixture;
+    use iroha_sumeragi::types::HeightConfig;
 
     struct Schedule {
         instance: Hash32,
@@ -81,7 +83,7 @@ mod tests {
         fn instance(&self) -> Hash32 {
             self.instance
         }
-        fn height_config(&self, _height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+        fn height_config(&self, _height: u64) -> Result<Option<SourceConfig>, Attempt<io::Error>> {
             if self.fail {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -89,7 +91,7 @@ mod tests {
                 )
                 .into());
             }
-            Ok(self.config.clone())
+            Ok(self.config.clone().map(Into::into))
         }
     }
     #[test]

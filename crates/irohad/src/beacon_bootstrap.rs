@@ -44,7 +44,11 @@ use iroha_data_model::{
             ThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleSignatureV1,
         },
     },
-    nexus::ValidatorCommitteePreparationV1,
+    nexus::{
+        PrepareValidatorCommitteeCredentialsV1, ValidatorCommitteeCredentialsV1,
+        ValidatorCommitteeOperationV1, ValidatorCommitteePreparationV1,
+    },
+    sumeragi::epoch::InstalledBeaconEpochBindingV1,
     sumeragi::finality::{
         NATIVE_FINALITY_MAX_BLOCK_BYTES, NATIVE_FINALITY_MAX_BLOCK_COUNT,
         NATIVE_FINALITY_MAX_JOURNAL_BYTES, NativeFinalityJournal, NativeFinalityLimits,
@@ -387,7 +391,7 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Verify the current exact quorum and emit only the native finalization instruction.
+    /// Verify the current exact quorum and emit the native finalization instruction.
     AssembleRotation {
         #[command(flatten)]
         proof: RotationProofArgs,
@@ -397,6 +401,9 @@ enum Command {
         signature: Vec<PathBuf>,
         #[arg(long)]
         output: PathBuf,
+        /// Separate public operation for a target owner to submit after finalization.
+        #[arg(long)]
+        credentials_output: Option<PathBuf>,
     },
 }
 
@@ -651,7 +658,15 @@ pub(crate) fn dispatch_if_requested() -> bool {
             bundle,
             signature,
             output,
-        } => assemble_rotation_command(&proof, &bundle, &signature, &output, budget),
+            credentials_output,
+        } => assemble_rotation_command(
+            &proof,
+            &bundle,
+            &signature,
+            &output,
+            credentials_output.as_deref(),
+            budget,
+        ),
     };
     if let Err(error) = result {
         eprintln!("{error}");
@@ -1465,8 +1480,12 @@ fn assemble_rotation_command(
     bundle_path: &Path,
     signatures: &[PathBuf],
     output: &Path,
+    credentials_output: Option<&Path>,
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<()> {
+    if credentials_output == Some(output) {
+        return Err(Error::InvalidInput);
+    }
     let RotationSelection {
         verifier, selected, ..
     } = read_verified_rotation_selection(proof, budget)?;
@@ -1482,6 +1501,28 @@ fn assemble_rotation_command(
     selected
         .verify_beacon_quorum(&certificate)
         .map_err(|_| Error::Crypto)?;
+    if let Some(path) = credentials_output {
+        // Only the independently verified selection and quorum-certified
+        // transcript may determine the next operation. It still needs its
+        // own target owner's transaction after finalization is committed.
+        let preparation = selected.preparation();
+        let session = &bundle.record.session;
+        let operation = ValidatorCommitteeOperationV1::PrepareCredentials(
+            PrepareValidatorCommitteeCredentialsV1 {
+                transition_id: preparation
+                    .transition_id()
+                    .map_err(|_| Error::InvalidInput)?,
+                target_epoch: preparation.target_epoch,
+                credentials: ValidatorCommitteeCredentialsV1 {
+                    beacon: InstalledBeaconEpochBindingV1 {
+                        session_id: session.session_id,
+                        transcript_hash: session.transcript_hash,
+                    },
+                },
+            },
+        );
+        write_ceremony_json(path, &operation)?;
+    }
     let instructions = vec![InstructionBox::from(
         ApplyThresholdKeyLifecycleCertificateV1 { certificate },
     )];

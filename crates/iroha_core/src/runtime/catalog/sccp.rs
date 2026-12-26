@@ -99,18 +99,17 @@ impl ReleaseCatalog {
                     .copied()
                     .collect(),
             ));
-            successor
-                .invokes
-                .extend(addition.interfaces.values().copied());
-            successor.invokes = sorted(core::mem::take(&mut successor.invokes));
+            declare(
+                &mut successor.invokes,
+                addition.interfaces.values().copied(),
+            );
             successor.code = code.clone();
             for touched in [
                 &mut successor.reads,
                 &mut successor.writes,
                 &mut successor.scans,
             ] {
-                touched.extend(addition.storage.values().copied());
-                *touched = sorted(core::mem::take(touched));
+                declare(touched, addition.storage.values().copied());
             }
             addition.implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(successor))?;
@@ -165,13 +164,13 @@ pub(crate) fn descriptor(
             reference_closure: addition_digest(&module, &[b"verifier", &profile.profile_hash]),
             module,
         },
-        reads: Vec::new(),
-        writes: Vec::new(),
-        scans: Vec::new(),
-        events: Vec::new(),
-        permissions: Vec::new(),
-        parameters: Vec::new(),
-        invokes: Vec::new(),
+        reads: DefinitionIds::default(),
+        writes: DefinitionIds::default(),
+        scans: DefinitionIds::default(),
+        events: DefinitionIds::default(),
+        permissions: DefinitionIds::default(),
+        parameters: DefinitionIds::default(),
+        invokes: DefinitionIds::default(),
         host_profile: None,
         services_profile,
         limits: ResourceLimitsV1 {

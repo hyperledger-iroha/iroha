@@ -15,6 +15,8 @@ mod manifest;
 pub(super) use manifest::Review;
 #[path = "contracts/privacy.rs"]
 mod privacy;
+#[path = "contracts/projection.rs"]
+mod projection;
 
 type Checked<T> = Result<T, u32>;
 type Addresses = BTreeMap<String, String>;
@@ -210,7 +212,12 @@ mod tests {
         assert_eq!(
             manifest::inspect_metadata(&signed_raw, key, row.abi_hash.unwrap(), &Addresses::new())
                 .unwrap(),
-            (signed_raw.clone(), false)
+            (
+                signed_raw.clone(),
+                false,
+                norito::encode_canonical(&row.signature_payload()).unwrap(),
+                pair.public_key().clone(),
+            )
         );
         assert_eq!(
             manifest::inspect_metadata(&signed_raw, key, Hash::new(b"wrong"), &Addresses::new()),

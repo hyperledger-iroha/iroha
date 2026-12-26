@@ -323,8 +323,11 @@ pub fn round<C: ConstraintSystem>(
         let (x, row) = (lane % 5, lane - lane % 5);
         let next = 64 * (row + (x + 1) % 5) + z;
         let after = 64 * (row + (x + 2) % 5) + z;
-        let product = cs.mul(cs.add_bit(theta[source[next]], true), theta[source[after]]);
-        let mut value = cs.add(theta[source[t]], product);
+        let mut value = cs.mul_add(
+            cs.add_bit(theta[source[next]], true),
+            theta[source[after]],
+            theta[source[t]],
+        );
         // iota: the round constant on lane (0, 0).
         if t < 64 && (constant >> t) & 1 == 1 {
             value = cs.add_bit(value, true);

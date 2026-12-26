@@ -160,6 +160,7 @@ pub(super) mod tests {
         let root = dir.path();
         let (_, time) = iroha_primitives::time::TimeSource::new_mock(std::time::Duration::ZERO);
         let inputs = LaneRunnerInputs {
+            role: iroha_config::parameters::actual::NodeRole::Validator,
             state: Arc::clone(replay.state()),
             queue: Arc::new(crate::queue::Queue::test(
                 iroha_config::parameters::actual::Queue::default(),
@@ -192,6 +193,9 @@ pub(super) mod tests {
     fn retired_merge_authority_survives_recreation_but_cannot_authorize_its_replacement() {
         crate::sumeragi::threads::sumeragi_thread_builder("retired-lane-authority")
             .spawn(|| {
+                // Pin before constructing State: the process-wide collector otherwise
+                // refunds generations the fixture retired while the pool must stay full.
+                let state_retirement = crossbeam_epoch::pin();
                 let (mut inputs, instance, _dir) = fixture();
                 let resolve = |inputs: &LaneRunnerInputs, instance| {
                     let mut resolver = Resolver::new(inputs, instance);
@@ -231,8 +235,10 @@ pub(super) mod tests {
                 let held = budget
                     .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
                     .unwrap();
+                crate::unit_test_support::exercise_fixture_reclamation();
                 assert!(matches!(pending.poll(&inputs), Err(Attempt::Deferred(_))));
                 drop(held);
+                drop(state_retirement);
                 let bound = loop {
                     if let Poll::Ready(resolved) = pending.poll(&inputs).unwrap() {
                         break resolved.unwrap();
@@ -242,7 +248,7 @@ pub(super) mod tests {
                 assert_eq!(bound.schedule.instance(), instance);
                 assert_eq!(
                     bound.schedule.height_config(1).unwrap(),
-                    Some(lane_height_config(&original).unwrap())
+                    Some(lane_height_config(&original).unwrap().into())
                 );
                 let mut frame = LaneFrameRead::open(
                     &LaneFrameRead::path(inputs.stores.root(), instance, 1),

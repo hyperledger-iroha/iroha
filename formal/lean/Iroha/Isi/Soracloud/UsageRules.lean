@@ -118,7 +118,7 @@ def finish (l : Lease) (height storage : Nat) : Option Lease := do
   let total ← l1.recomputed
   let l2 := { l1 with accounted := total }
   let st ← l2.statusAt height storage
-  checkShares { l2 with status := if st = .suspended then l2.status else st } storage
+  checkShares { l2 with status := st } storage
 
 theorem finish_allocated {l l' : Lease} {height storage : Nat}
     (h : finish l height storage = some l') : l'.allocated storage = true := by

@@ -984,11 +984,11 @@ async fn grant_release_wakes_streams_only_while_one_waits_for_capacity() {
         matches!(poll_once(&mut idle), Poll::Pending),
         "an idle pool release must not wake every peer task"
     );
-    // A registered waiter is woken by the next release.
+    // A release between the reservation attempt and the first poll must
+    // still wake the registered stream, without eagerly enabling its waker.
+    let registration = BlockedOnRelease::register(&p);
     let waiting = p.changed.notified();
     tokio::pin!(waiting);
-    let registration = BlockedOnRelease::register(&p);
-    waiting.as_mut().enable();
     drop(source.reserve(Class::Lane, 200).expect("free capacity"));
     assert!(
         matches!(poll_once(&mut waiting), Poll::Ready(())),
@@ -1046,16 +1046,20 @@ fn data_encoding_and_sealing_share_the_reserved_wire_buffer() {
         let encoded = header.bytes().unwrap();
         let body_start = 4 + encoded.len();
         let total = body_start + record::encrypted_len::<Cipher>(canonical.len()).unwrap();
-        let prepared =
-            record::PreparedRecord::new::<Cipher>(&header, canonical.len(), |out, prefix| {
+        let prepared = record::PreparedRecord::new::<Cipher>(
+            &header,
+            canonical.len(),
+            Vec::new(),
+            |out, prefix| {
                 assert!(out.capacity() >= total);
                 let allocation = out.as_ptr();
                 run::receive_credit_encode_with_prefix(&payload, out, prefix)?;
                 assert_eq!(out.as_ptr(), allocation);
                 assert_eq!(&out[prefix.len()..], canonical.as_slice());
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let allocation = prepared.bytes().as_ptr();
         let mut wire = prepared.seal(&cipher).unwrap();
         assert_eq!(wire.as_ptr(), allocation);
@@ -1074,11 +1078,12 @@ fn prepared_record_rejects_short_and_long_payloads_after_encoding() {
         .unwrap()
         .with_kind(Kind::Data);
     for actual in [2, 4] {
-        let result = record::PreparedRecord::new::<Cipher>(&header, 3, |out, prefix| {
-            out.extend_from_slice(prefix);
-            out.resize(prefix.len() + actual, 0);
-            Ok(())
-        });
+        let result =
+            record::PreparedRecord::new::<Cipher>(&header, 3, Vec::new(), |out, prefix| {
+                out.extend_from_slice(prefix);
+                out.resize(prefix.len() + actual, 0);
+                Ok(())
+            });
         assert!(matches!(result, Err(Error::Format)));
     }
 }

@@ -1,15 +1,37 @@
 //! Exact Archive nonproof witness proposals without Q originals or proving keys.
 
-use super::super::{Plan, RetainedPayment};
-use super::*;
+use std::sync::{Arc, Mutex};
+
+use ff::Field;
+use iroha_pasta::{Ep, Eq, Fp, Fq};
+use iroha_plonk::{
+    check::{CheckMode, check_circuit},
+    cs::ConstraintSystem,
+    frontend::{Circuit, Error, Layouter, SimpleFloorPlanner, Value},
+};
+use iroha_plonk_gadgets::bytes::tape::{BytesChip, BytesConfig};
+use iroha_plonk_recursion::{
+    AccumulatorT,
+    obligation::ledger::Variant,
+    verifier::{VerifierChip, VerifierConfig},
+};
+
 use crate::{
-    a_relation::archive::evidence::{EvidencePredicateInputs, evidence_predicate},
+    a_relation::{
+        IncomingLineageCells,
+        archive::{
+            evidence::{ArchiveEvidenceSource, EvidencePredicateInputs, evidence_predicate},
+            incoming::ArchiveIncomingObjects,
+        },
+        native::{
+            self,
+            archive::{Evidence, Plan, RetainedPayment, check_retained_sizes},
+            cells::Cells,
+        },
+    },
     admin_sigma::ArchiveWitness,
     q_signature::SignatureWitness,
 };
-use ff::Field;
-use iroha_plonk::check::{CheckMode, check_circuit};
-use std::sync::Mutex;
 
 /// Original Archive sources before Q production and obligation-mode selection.
 /// These values propose witnesses; the actual A owners independently bind them.
@@ -86,27 +108,17 @@ impl Circuit<Fp> for Proposal {
             |mut region| {
                 cells.state(&mut chip, &mut region, &source.state.predecessor)?;
                 cells.state(&mut chip, &mut region, &source.state.successor)?;
-                let fields = cells.words(&mut chip, &mut region, &source.state.statement)?;
-                let statement = StatementCells::constrain_with_verifier(
-                    &mut chip,
-                    &mut region,
-                    variant,
-                    &fields,
-                )?;
-                let incoming_statement =
-                    if let Evidence::Receive { statement, .. } = &source.evidence {
-                        let fields = cells.words(&mut chip, &mut region, statement)?;
-                        let lanes = chip.operation_lanes()?;
-                        Some(IncomingStatementCells::constrain(
-                            &mut UintChip::new(lanes.glue, lanes.range),
-                            lanes.hash,
-                            &mut region,
-                            Variant::Receive,
-                            &fields,
-                        )?)
-                    } else {
-                        None
-                    };
+                let statement =
+                    cells.statement(&mut chip, &mut region, variant, &source.state.statement)?;
+                let incoming_statement = match &source.evidence {
+                    Evidence::Receive { statement, .. } => Some(cells.incoming_statement(
+                        &mut chip,
+                        &mut region,
+                        Variant::Receive,
+                        statement,
+                    )?),
+                    Evidence::Status { .. } => None,
+                };
                 let commitments = self
                     .plan
                     .original_commitments_from_parts(
@@ -141,23 +153,14 @@ impl Circuit<Fp> for Proposal {
                 };
                 // Exact native signature instances only. No Q proof/capability is fabricated.
                 // The hard own slot must verify natively before the soft slot is read.
-                let schema = self
-                    .plan
-                    .stage()
-                    .signature_schema(self.plan.stage().signature_q())
+                let stages = &self.plan.relation.stages;
+                let schema = stages
+                    .signature_schema(stages.signature_q())
                     .ok_or(Error::Synthesis)?;
                 let signature = schema
                     .native_instances(&source.signatures)
                     .map_err(|_| Error::Synthesis)?;
-                let signature = signature
-                    .iter()
-                    .map(|column| {
-                        column
-                            .iter()
-                            .map(|v| cells.scalar(&mut chip, &mut region, *v))
-                            .collect()
-                    })
-                    .collect::<Result<Vec<Vec<_>>, _>>()?;
+                let signature = cells.instances(&mut chip, &mut region, &signature)?;
                 // The real installed incoming selector is bound directly to the
                 // held Request by the shared predicate, without a synthetic Q_sigma frame.
                 let incoming_selector = source
@@ -236,7 +239,7 @@ impl Circuit<Fp> for Proposal {
                                 objects: &context,
                                 incoming_selector: incoming_selector.as_ref(),
                             },
-                            self.plan.policy(),
+                            self.plan.relation.policy,
                             &objects,
                             evidence,
                         )?
@@ -259,26 +262,23 @@ impl Plan {
     /// # Errors
     /// Wrong variant/selector/source shape, substituted hard original, malformed
     /// retained identity, or failed bounded predicate assignment.
-    pub fn propose_nonproof(
-        &self,
-        input: PredicateInputs,
-    ) -> Result<[bool; 2], super::super::Error> {
+    pub fn propose_nonproof(&self, input: PredicateInputs) -> Result<[bool; 2], native::Error> {
         let receive = matches!(&input.evidence, Evidence::Receive { .. });
         if receive != (self.context().operation().frame().variant() == Variant::ArchiveReceive)
             || receive != input.incoming_selector.is_some()
         {
-            return Err(super::super::Error::Input);
+            return Err(native::Error::Input);
         }
-        super::super::check_retained_sizes(input.retained.omega.len(), input.retained.sigma.len())?;
+        check_retained_sizes(input.retained.omega.len(), input.retained.sigma.len())?;
         let mut results = Vec::with_capacity(2);
         let mut input = Some(input);
         for group in [Group::Evidence, Group::Signature] {
             let observed = Arc::new(Mutex::new(None));
             // Preserve owned witness intake and move its buffers into the last assignment.
             let input = if matches!(group, Group::Signature) {
-                input.take().ok_or(super::super::Error::Input)?
+                input.take().ok_or(native::Error::Input)?
             } else {
-                input.as_ref().ok_or(super::super::Error::Input)?.clone()
+                input.as_ref().ok_or(native::Error::Input)?.clone()
             };
             let circuit = Proposal {
                 plan: self.clone(),
@@ -287,17 +287,17 @@ impl Plan {
                 observed: observed.clone(),
             };
             let report = check_circuit(&circuit, 16, &[], CheckMode::Strict)
-                .map_err(|_| super::super::Error::Input)?;
+                .map_err(|_| native::Error::Input)?;
             if !report.is_satisfied() {
-                return Err(super::super::Error::Input);
+                return Err(native::Error::Input);
             }
             results.push(
                 observed
                     .lock()
-                    .map_err(|_| super::super::Error::Input)?
-                    .ok_or(super::super::Error::Input)?,
+                    .map_err(|_| native::Error::Input)?
+                    .ok_or(native::Error::Input)?,
             );
         }
-        results.try_into().map_err(|_| super::super::Error::Input)
+        results.try_into().map_err(|_| native::Error::Input)
     }
 }

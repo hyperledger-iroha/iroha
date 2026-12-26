@@ -2036,7 +2036,7 @@ impl TryFrom<IvmBytecodeEntryDto> for IvmBytecodeEntry {
 #[cfg_attr(test, derive(iroha_schema::IntoSchema))]
 #[norito_schema(name = "iroha_core::smartcontracts::isi::triggers::set::LoadedActionDto")]
 #[derive(Encode, Decode, Clone)]
-struct LoadedActionDto<F> {
+pub(crate) struct LoadedActionDto<F> {
     executable: ExecutableRefDto,
     repeats: Repeats,
     authority: AccountId,

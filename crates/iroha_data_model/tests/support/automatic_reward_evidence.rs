@@ -579,7 +579,18 @@ pub(super) fn prefix() -> NativeFinalityFixture {
 }
 
 pub(super) fn prefix_at(height: u64) -> NativeFinalityFixture {
-    let mut fixture = NativeFinalityFixture::start("automatic-reward-evidence");
+    let fixture = NativeFinalityFixture::start("automatic-reward-evidence");
+    certify_prefix(fixture, height)
+}
+
+/// The label selects the finality instance. Use a distinct signed genesis time
+/// to select a different network as well (the ordinary fixture starts at 1 ms).
+pub(super) fn foreign_prefix(height: u64) -> NativeFinalityFixture {
+    let fixture = NativeFinalityFixture::start_at("foreign-reward-evidence", 2);
+    certify_prefix(fixture, height)
+}
+
+fn certify_prefix(mut fixture: NativeFinalityFixture, height: u64) -> NativeFinalityFixture {
     while fixture.latest().height() < height {
         let block = fixture.block_with_submitted_work(fixture.next_header());
         fixture.certify(block);
@@ -700,6 +711,23 @@ pub(super) fn prove_history(
         closing_block_hash: fixture.latest().block_header.hash(),
     };
     (FeeEvidenceWindowProofV1 { version: 1, blocks }, anchor)
+}
+/// Split one window into consecutive windows that share the blocks at these inner indices.
+pub(super) fn split(
+    proof: &FeeEvidenceWindowProofV1,
+    boundaries: &[usize],
+) -> Vec<FeeEvidenceWindowProofV1> {
+    let mut opening = 0;
+    boundaries
+        .iter()
+        .copied()
+        .chain([proof.blocks.len() - 1])
+        .map(|closing| {
+            let blocks = proof.blocks[opening..=closing].to_vec();
+            opening = closing;
+            FeeEvidenceWindowProofV1 { version: 1, blocks }
+        })
+        .collect()
 }
 /// Advance the independent checkpoint by one certified block and repin the suffix.
 pub(super) fn advance_opening(

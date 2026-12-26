@@ -22,17 +22,32 @@
 //! the `lambda`-bit `x_0` is zero-extended.
 //!
 //! All three are evaluated with a fixed sequence of field operations, and the
-//! incremental states are erased on drop.
+//! incremental states are erased on drop. Long inputs are absorbed eight elements at
+//! a time: Horner's rule is applied to blocks, whose products with the powers of the
+//! evaluation point share one reduction.
 
 use core::fmt;
 
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::field::{BinaryField, FieldError, LambdaField};
 
 /// Bytes of the 64-bit evaluation point `t` at the end of both seeds.
 const POINT_BYTES: usize = 8;
+
+/// Elements the hashes absorb together. Their products with the powers of an
+/// evaluation point are summed before one reduction.
+pub(crate) const BLOCK: usize = 8;
+
+/// `s^BLOCK, ..., s^2, s`.
+fn block_powers<F: LambdaField>(s: F) -> [F; BLOCK] {
+    let mut powers = [s; BLOCK];
+    for index in (0..BLOCK - 1).rev() {
+        powers[index] = powers[index + 1] * s;
+    }
+    powers
+}
 
 /// Errors of the universal hashes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -98,7 +113,8 @@ fn parse_seed<F: LambdaField, const N: usize>(
 #[derive(Clone)]
 pub struct VoleHasher<F: LambdaField> {
     r: [F; 4],
-    s: [F; 4],
+    /// [`block_powers`] of `s_0 .. s_3`.
+    s: [[F; BLOCK]; 4],
     t: u64,
     y: [F; 5],
 }
@@ -127,7 +143,7 @@ impl<F: LambdaField> VoleHasher<F> {
         elements.zeroize();
         Ok(Self {
             r,
-            s,
+            s: s.map(block_powers),
             t,
             y: [F::ZERO; 5],
         })
@@ -136,10 +152,53 @@ impl<F: LambdaField> VoleHasher<F> {
     /// Absorb the next element of `x_0`.
     pub fn update(&mut self, x: F) {
         let [y0, y1, y2, y3, y4] = &mut self.y;
-        for (y, s) in [y0, y1, y2, y3].into_iter().zip(self.s) {
-            *y = *y * s + x;
+        for (y, [.., s]) in [y0, y1, y2, y3].into_iter().zip(&self.s) {
+            *y = *y * *s + x;
         }
         *y4 = y4.mul_u64(self.t) + x;
+    }
+
+    /// Absorb the elements of `x_0` serialised in `bytes`, the state of calling
+    /// [`Self::update`] on each in order.
+    ///
+    /// # Errors
+    /// Returns [`UniversalHashError::Field`] unless the length of `bytes` is a
+    /// multiple of the element length. Nothing is absorbed then.
+    pub fn update_bytes(&mut self, bytes: &[u8]) -> Result<(), UniversalHashError> {
+        if !bytes.len().is_multiple_of(F::BYTES) {
+            return Err(FieldError::InvalidLength {
+                expected: bytes.len().next_multiple_of(F::BYTES),
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        let mut blocks = bytes.chunks_exact(BLOCK * F::BYTES);
+        let mut terms = Zeroizing::new([F::ZERO; BLOCK]);
+        for block in &mut blocks {
+            let (head, last) = block.split_at((BLOCK - 1) * F::BYTES);
+            for (term, bytes) in terms[1..].iter_mut().zip(head.chunks_exact(F::BYTES)) {
+                *term = F::from_bytes(bytes)?;
+            }
+            self.update_block(&mut terms, F::from_bytes(last)?);
+        }
+        for bytes in blocks.remainder().chunks_exact(F::BYTES) {
+            self.update(F::from_bytes(bytes)?);
+        }
+        Ok(())
+    }
+
+    /// Absorb the [`BLOCK`] elements `x_0 .. x_{BLOCK - 2}` in `terms[1..]` and
+    /// `last`: `y_j = y_j * s_j^BLOCK + sum_i x_i * s_j^{BLOCK - 1 - i}`. The first
+    /// term is overwritten.
+    fn update_block(&mut self, terms: &mut [F; BLOCK], last: F) {
+        let [y0, y1, y2, y3, y4] = &mut self.y;
+        for (y, powers) in [y0, y1, y2, y3].into_iter().zip(&self.s) {
+            terms[0] = *y;
+            *y = F::dot(terms, powers) + last;
+        }
+        for x in terms[1..].iter().chain([&last]) {
+            *y4 = y4.mul_u64(self.t) + *x;
+        }
     }
 
     /// Absorb the next element of `x_0` when it is the bit `bit & 1` embedded in the
@@ -190,8 +249,11 @@ pub fn vole_hash<F: LambdaField>(
 #[derive(Clone)]
 pub struct ZkHasher<F: LambdaField> {
     r: [F; 2],
-    s: F,
+    /// [`block_powers`] of `s`.
+    s: [F; BLOCK],
     t: u64,
+    /// `t^BLOCK`.
+    t_block: F,
     h: [F; 2],
 }
 
@@ -212,18 +274,44 @@ impl<F: LambdaField> ZkHasher<F> {
     /// [`Self::SEED_BYTES`] long.
     pub fn new(seed: &[u8]) -> Result<Self, UniversalHashError> {
         let ([r0, r1, s], t) = parse_seed::<F, 3>(seed)?;
+        let [t_block, ..] = block_powers(F::from_u64(t));
         Ok(Self {
             r: [r0, r1],
-            s,
+            s: block_powers(s),
             t,
+            t_block,
             h: [F::ZERO; 2],
         })
     }
 
     /// Absorb the next element of `x_0`.
     pub fn update(&mut self, x: F) {
-        self.h[0] = self.h[0] * self.s + x;
+        let [.., s] = self.s;
+        self.h[0] = self.h[0] * s + x;
         self.h[1] = self.h[1].mul_u64(self.t) + x;
+    }
+
+    /// Absorb `factor * x_i` for every element of `x` in order: the state of calling
+    /// [`Self::update`] on each product. A whole block multiplies its two inner sums
+    /// by `factor` instead of its elements.
+    pub(crate) fn update_scaled(&mut self, x: &[F], factor: F) {
+        let (blocks, rest) = x.as_chunks::<BLOCK>();
+        for block in blocks {
+            let [head @ .., last] = block;
+            let [s_block, s @ ..] = &self.s;
+            // `sum_i x_i * s^{BLOCK - 1 - i}` and the same at `t`.
+            let at_s = F::dot::<{ BLOCK - 1 }>(head, s) + *last;
+            let at_t = block
+                .iter()
+                .fold(F::ZERO, |sum, x| sum.mul_u64(self.t) + *x);
+            self.h = [
+                F::dot(&[self.h[0], at_s], &[*s_block, factor]),
+                F::dot(&[self.h[1], at_t], &[self.t_block, factor]),
+            ];
+        }
+        for x in rest {
+            self.update(*x * factor);
+        }
     }
 
     /// Finish with the masking element `x_1` and return the hash.
@@ -237,6 +325,7 @@ impl<F: LambdaField> Drop for ZkHasher<F> {
         self.r.zeroize();
         self.s.zeroize();
         self.t.zeroize();
+        self.t_block.zeroize();
         self.h.zeroize();
     }
 }
@@ -313,6 +402,14 @@ mod tests {
         (0..exponent).fold(F::ONE, |acc, _| acc * base)
     }
 
+    #[test]
+    fn block_powers_fall_from_the_block_length_to_one() {
+        let s = Counter(9).element::<Gf256>();
+        for (index, power) in block_powers(s).into_iter().enumerate() {
+            assert_eq!(power, pow(s, BLOCK - index));
+        }
+    }
+
     fn check_parse_seed<F: LambdaField>() {
         let mut rng = Counter(1);
         let seed = rng.bytes(3 * F::BYTES + 8);
@@ -385,6 +482,32 @@ mod tests {
             assert_eq!(sum[j], h[j] + other[j]);
         }
 
+        // Whole blocks and what is left of them give the state of single updates.
+        for count in [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 3 * BLOCK, 3 * BLOCK + 5] {
+            let x: Vec<F> = (0..count).map(|_| rng.element()).collect();
+            let bytes: Vec<u8> = x
+                .iter()
+                .flat_map(|x| x.to_bytes().as_ref().to_vec())
+                .collect();
+            let mut by_bytes = VoleHasher::<F>::new(&seed).expect("valid seed");
+            by_bytes.update(x1[0]);
+            let mut by_element = by_bytes.clone();
+            by_bytes.update_bytes(&bytes).expect("whole elements");
+            for x in x {
+                by_element.update(x);
+            }
+            assert_eq!(by_bytes.y, by_element.y, "{count}");
+            let odd = by_bytes.update_bytes(&[&bytes[..], &[1]].concat());
+            assert_eq!(
+                odd,
+                Err(UniversalHashError::Field(FieldError::InvalidLength {
+                    expected: bytes.len() + F::BYTES,
+                    actual: bytes.len() + 1
+                }))
+            );
+            assert_eq!(by_bytes.y, by_element.y, "a refused string is not absorbed");
+        }
+
         // Bits are the embedded elements 0 and 1.
         let bits = [1u8, 0, 1, 1, 0];
         let mut by_bit = VoleHasher::<F>::new(&seed).expect("valid seed");
@@ -442,6 +565,19 @@ mod tests {
             hasher.update(*x);
         }
         assert_eq!(hasher.finalize(x1), expected);
+        // A common factor may be taken out of any run of elements.
+        for count in [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK + 3] {
+            for factor in [F::ZERO, F::ONE, rng.element()] {
+                let x: Vec<F> = (0..count).map(|_| rng.element()).collect();
+                let mut scaled = hasher.clone();
+                let mut single = hasher.clone();
+                scaled.update_scaled(&x, factor);
+                for x in x {
+                    single.update(factor * x);
+                }
+                assert_eq!(scaled.h, single.h, "{count}");
+            }
+        }
         // The mask enters additively.
         assert_eq!(hasher.finalize(F::ZERO) + x1, expected);
 

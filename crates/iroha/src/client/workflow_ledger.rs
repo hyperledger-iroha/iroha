@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use iroha_payment::client::workflow_ledger::{
-    binding_for, signed_hash, signed_step, verified_identity_of,
+    binding_for, signed_hash, signed_step, verified_account_identity, verified_dispatch_identity,
 };
 pub(super) use iroha_payment::client::workflow_ledger::{
     decode_signed, decode_unsigned, signing_failure,
@@ -32,8 +32,8 @@ use crate::workflow::{
 /// Account context and ledger of durable workflows, bound to one [`AccountClient`].
 ///
 /// The unsigned payload of a transaction step is the canonical Norito frame of
-/// [`TransactionPayload`]; the signed bytes are the canonical versioned
-/// [`SignedTransaction`].
+/// [`TransactionPayload`](iroha_data_model::transaction::TransactionPayload);
+/// the signed bytes are the canonical versioned [`SignedTransaction`].
 #[derive(Clone, Debug)]
 pub struct AccountWorkflowContext {
     pub(super) account: AccountClient,
@@ -44,7 +44,8 @@ impl AccountWorkflowContext {
     /// Bind the workflow context to an immutable account context.
     ///
     /// The binding is computed once, here. `network` is the canonical network
-    /// identity text. `authority` is [`authority_binding_text`] of the canonical
+    /// identity text. `authority` is
+    /// [`authority_binding_text`](crate::workflow::authority_binding_text) of the canonical
     /// account address payload: it does not depend on the chain discriminant that
     /// account literals are rendered with, nor on any other process state, so the
     /// same account always resumes the same workflows.
@@ -121,7 +122,12 @@ impl WorkflowAccount for AccountWorkflowContext {
     }
 
     fn identify(&self, signed_transaction: &[u8]) -> Result<TransactionIdentityV1, StepFailure> {
-        decode_signed(signed_transaction).and_then(|transaction| verified_identity_of(&transaction))
+        verified_account_identity(
+            signed_transaction,
+            self.account.network_id(),
+            self.account.authority(),
+        )
+        .map(Into::into)
     }
 }
 
@@ -145,26 +151,28 @@ impl WorkflowLedger for AccountWorkflowContext {
         identity: &'a TransactionIdentityV1,
     ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
         Box::pin(async move {
+            let expected = verified_dispatch_identity(
+                signed_transaction,
+                self.account.network_id(),
+                self.account.authority(),
+                identity,
+            )?;
             let payload = PreparedTransactionPayload {
                 bytes: Bytes::copy_from_slice(signed_transaction),
-                hash: signed_hash(identity),
+                hash: expected.signed_transaction_hash,
             };
             let request = self
                 .account
-                .dispatch_prepared_transaction_payload(&payload, Some(identity))
+                .dispatch_prepared_transaction_payload(&payload, expected)
                 .await
                 .map_err(|(cause, report)| {
                     StepFailure::new(
                         match cause {
-                            PreflightFailure::CompatibilityProbe
-                            | PreflightFailure::LocalResourceRefusal => {
+                            PreflightFailure::CompatibilityProbe => {
                                 WorkflowErrorCode::LocalResourceUnavailable
                             }
                             PreflightFailure::IncompatibleNode => {
                                 WorkflowErrorCode::UnsupportedOperation
-                            }
-                            PreflightFailure::NonCanonicalPayload => {
-                                WorkflowErrorCode::NonCanonicalEncoding
                             }
                             PreflightFailure::RequestBuild => WorkflowErrorCode::InvalidInput,
                         },

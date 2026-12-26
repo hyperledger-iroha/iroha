@@ -388,6 +388,8 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
     fixture.wait_for_real_clock();
     let state = Arc::clone(fixture.chain.state());
     let budget = state.ivm_execution_budget();
+    let original_limit = budget.limit_bytes();
+    assert_eq!(original_limit, IVM_EXECUTION_MAX_BYTES);
     let plans = fixture.prepared.provider_service_plans().unwrap().unwrap();
     let provider_listeners = plans.each_ref().map(|plan| {
         let url: reqwest::Url = plan.https_origin().parse().unwrap();
@@ -468,7 +470,7 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
     for (index, plan) in plans.iter().enumerate() {
         fixture.refresh_adverts(&cache);
         let current = discovery(plan.provider_id()).expect(
-            "stock current callback must fit the original execution pool and verify native authority",
+            "stock current callback must fit the original IVM pool and verify native authority",
         );
         originals[index].authenticate_current(&current).unwrap();
         assert_eq!(
@@ -476,7 +478,7 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
             &policies[index].binding.public_key
         );
         assert_eq!(current.token_key_revision(), 1);
-        assert_eq!(budget.limit_bytes(), IVM_EXECUTION_MAX_BYTES);
+        assert_eq!(budget.limit_bytes(), original_limit);
     }
     // The advert check sees the original transport used for the first provider request.
     // A refusal must perform no provider I/O or second native discovery.
@@ -667,5 +669,5 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
     let (retained_plan, retained_car) = seed.read_staged_car(&receipt, &commitment).unwrap();
     assert_eq!(retained_plan, plan);
     assert_eq!(retained_car, car);
-    assert_eq!(budget.limit_bytes(), IVM_EXECUTION_MAX_BYTES);
+    assert_eq!(budget.limit_bytes(), original_limit);
 }

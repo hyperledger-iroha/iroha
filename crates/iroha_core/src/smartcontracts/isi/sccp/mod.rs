@@ -61,6 +61,7 @@ mod rotation;
 pub mod self_claim;
 pub mod settle;
 pub mod store;
+pub mod verifier_budget;
 pub mod voids;
 pub mod witness;
 

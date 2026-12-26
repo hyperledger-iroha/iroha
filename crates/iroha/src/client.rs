@@ -3424,6 +3424,100 @@ fn validate_sccp_route_governance_draft_response(
     }
     Ok(())
 }
+/// Unsigned draft of the transaction that replaces the protected contract namespaces.
+///
+/// Drafting changes nothing on the chain. The policy changes only when an account holding
+/// `CanSetParameters` signs a transaction with this instruction and the transaction commits.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+pub struct ProtectedNamespacesDraftV1 {
+    /// Whether the node built the draft.
+    pub ok: bool,
+    /// Number of namespaces in the drafted policy.
+    pub namespace_count: u64,
+    /// Whether the node submitted a transaction. Always `false`.
+    pub submitted: bool,
+    /// The one `SetParameter` instruction to sign.
+    pub tx_instructions: Vec<GovernanceProposalInstructionDraftV1>,
+    /// Canonical unsigned transaction payload in padded base64, when the request named an authority.
+    #[norito(required)]
+    pub signable_transaction_b64: Option<String>,
+}
+
+/// Require a protected-namespace draft to carry exactly the requested change.
+///
+/// The instruction must be the one this client builds from the list. In the signable payload the
+/// network, authority, instructions, fee terms, metadata, and attachments must also be exactly the
+/// requested ones. Its creation time, time to live, and nonce are not checked.
+fn validate_protected_namespaces_draft(
+    draft: &ProtectedNamespacesDraftV1,
+    namespaces: &[String],
+    authority: Option<&AccountId>,
+    network_id: &NetworkId,
+) -> Result<()> {
+    use iroha_data_model::{
+        isi::SetParameter,
+        parameter::{CustomParameterId, Parameter, custom::CustomParameter},
+        transaction::{Executable, FeePaymentIntent, TransactionBuilder, TransactionDomain},
+    };
+
+    if !draft.ok || draft.submitted || usize::try_from(draft.namespace_count)? != namespaces.len() {
+        return Err(eyre!(
+            "protected-namespaces response is not an unsubmitted draft of the requested list"
+        ));
+    }
+    let [instruction] = draft.tx_instructions.as_slice() else {
+        return Err(eyre!(
+            "protected-namespaces draft must contain exactly one instruction, got {}",
+            draft.tx_instructions.len()
+        ));
+    };
+    let instruction =
+        decode_governance_proposal_instruction_draft(instruction, "protected-namespaces")?;
+    let expected: InstructionBox = SetParameter::new(Parameter::Custom(CustomParameter::new(
+        CustomParameterId::new("gov_protected_namespaces".parse()?),
+        iroha_primitives::json::Json::from(norito::json::to_value(namespaces)?),
+    )))
+    .into();
+    if instruction != expected {
+        return Err(eyre!(
+            "protected-namespaces draft instruction does not match the requested list"
+        ));
+    }
+    let (authority, payload) = match (authority, draft.signable_transaction_b64.as_deref()) {
+        (None, None) => return Ok(()),
+        (Some(authority), Some(payload)) => (authority, payload),
+        _ => {
+            return Err(eyre!(
+                "protected-namespaces draft must carry a signable transaction exactly when an authority is requested"
+            ));
+        }
+    };
+    let payload = decode_canonical_base64(
+        payload,
+        "protected-namespaces signable transaction",
+        GOVERNANCE_PROPOSAL_JSON_RESPONSE_MAX_BYTES,
+    )?;
+    let payload = TransactionBuilder::decode_payload(&payload)
+        .wrap_err("failed to decode the protected-namespaces signable transaction")?
+        .into_payload()?;
+    let instructions_match = matches!(
+        &payload.instructions,
+        Executable::Instructions(instructions) if instructions.as_ref() == std::slice::from_ref(&expected)
+    );
+    if payload.domain != TransactionDomain::Network(*network_id)
+        || &payload.authority != authority
+        || !instructions_match
+        || payload.fee_payment != FeePaymentIntent::authority(Vec::new(), None)
+        || payload.metadata != Metadata::default()
+        || payload.attachments.is_some()
+    {
+        return Err(eyre!(
+            "protected-namespaces signable transaction does not match the request in its network, authority, instructions, fee terms, metadata, or attachments"
+        ));
+    }
+    Ok(())
+}
 fn decode_canonical_base64(encoded: &str, field: &str, maximum: usize) -> Result<Vec<u8>> {
     if encoded.is_empty() || encoded.len() > maximum {
         return Err(eyre!(
@@ -6395,6 +6489,8 @@ pub struct SorafsPinAlias<'a> {
 pub struct SorafsPinRegisterArgs<'a> {
     /// Exact canonical Norito `ManifestV1` bytes to register.
     pub manifest_payload: &'a [u8],
+    /// Payer selected for the registration transaction. The quote supplies its limits.
+    pub fee_payment: &'a FeePaymentIntent,
     /// Optional alias binding to attach to the manifest entry.
     pub alias: Option<SorafsPinAlias<'a>>,
     /// Optional predecessor manifest hash when rotating registrations.
@@ -7044,10 +7140,6 @@ pub(crate) enum PreflightFailure {
     CompatibilityProbe,
     /// The node advertises an incompatible data model or transaction schema.
     IncompatibleNode,
-    /// The original payload read or canonical writer could not finish locally.
-    LocalResourceRefusal,
-    /// The payload bytes and hash are not one canonical signed transaction.
-    NonCanonicalPayload,
     /// The HTTP request could not be built.
     RequestBuild,
 }
@@ -11320,6 +11412,7 @@ mod evidence_http_tests {
         let manifest_payload = manifest.encode().expect("canonical manifest encoding");
         let instruction = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: Some(alias),
             successor_of: Some(successor),
         })
@@ -11354,6 +11447,7 @@ mod evidence_http_tests {
         let explicit_manifest_payload = manifest.encode().expect("canonical manifest encoding");
         let instruction = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &explicit_manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11367,6 +11461,7 @@ mod evidence_http_tests {
         let mismatched_manifest_bytes = b"not this manifest";
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: mismatched_manifest_bytes,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11386,6 +11481,7 @@ mod evidence_http_tests {
         };
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &legacy_manifest_bytes,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11401,6 +11497,7 @@ mod evidence_http_tests {
         let oversized = vec![0_u8; sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES + 1];
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &oversized,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11441,6 +11538,7 @@ mod evidence_http_tests {
         for alias in cases {
             let _ = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
                 manifest_payload: &manifest_payload,
+                fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
                 alias: Some(alias),
                 successor_of: None,
             })
@@ -11453,6 +11551,7 @@ mod evidence_http_tests {
         let manifest_payload = manifest.encode().expect("canonical manifest encoding");
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: Some([0; 32]),
         })
@@ -15158,6 +15257,44 @@ impl AccountClient {
         })
     }
 
+    /// Select the observed active revision of a caller-pinned program for a new draft.
+    ///
+    /// This signs one lookup request using this account's configured Torii endpoint.
+    /// Private roots limit lookup to the sponsor, its managers and enrolled beneficiaries.
+    /// The observation is not a finality proof. Use the result in a new draft, then
+    /// call [`Self::quote_fees`] and review its exact limits before signing. A revision
+    /// change requires a new selection. This helper never signs a transaction, retries
+    /// another payer or changes an existing draft.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable direct signer, failed lookup, mismatched
+    /// program, inactive lifecycle or missing active revision.
+    pub async fn active_fee_sponsor_intent(
+        &self,
+        program_id: &FeeSponsorProgramId,
+        gas_limit: Option<NonZeroU64>,
+    ) -> Result<FeePaymentIntent> {
+        self.ensure_direct_signing_capability()?;
+        let client = self.client();
+        let request = client.fee_sponsor_program_request(program_id)?.build()?;
+        let response = client.dispatch_request(request).await?;
+        Client::check_fee_sponsor_program_response_size(&response)?;
+        let program = Client::decode_fee_sponsor_program(program_id, &response)?
+            .ok_or_else(|| eyre!("selected fee sponsor program was not found"))?;
+        if program.lifecycle != iroha_data_model::nexus::FeeSponsorProgramLifecycle::Active {
+            return Err(eyre!("selected fee sponsor program is not active"));
+        }
+        let revision = program
+            .active_revision
+            .ok_or_else(|| eyre!("selected fee sponsor program has no active revision"))?;
+        Ok(FeePaymentIntent::sponsor(
+            program.id,
+            revision,
+            Vec::new(),
+            gas_limit,
+        ))
+    }
+
     /// Quote the exact fee intent for one unsigned transaction payload.
     ///
     /// The request variant explicitly selects direct account authentication or
@@ -15496,6 +15633,11 @@ impl AccountClient {
 
     /// Register one `SoraFS` pin manifest through the bound account authority.
     ///
+    /// The transaction is sent once. If nothing proves whether Torii admitted it, the error is a
+    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities. That
+    /// includes a success answer whose `tx_hash_hex` is not the hash of the signed transaction, so
+    /// a caller can follow the returned hash.
+    ///
     /// # Errors
     /// Returns an error for invalid Norito, fee quoting, local signing,
     /// transport failure, or Torii rejection.
@@ -15508,7 +15650,7 @@ impl AccountClient {
         let instruction = Client::build_sorafs_pin_register_instruction(params)?;
         let mut payload = self.prepare_transaction(AccountTransactionDraft::new(
             [InstructionBox::from(instruction)],
-            FeePaymentIntent::authority(Vec::new(), None),
+            params.fee_payment.clone(),
             Metadata::default(),
         ))?;
         let quote = self
@@ -15523,13 +15665,35 @@ impl AccountClient {
             .header("Accept", APPLICATION_JSON)
             .body(transaction.encode_versioned())
             .build()?;
-        let response = client.dispatch_request(request).await?;
-        Client::decode_json_response(
+        let sent = TransactionDispatchOutcomeUnknownIdentity::for_transaction(&transaction);
+        let unconfirmed = |error: eyre::Report| {
+            transaction_dispatch_outcome_unknown_ambiguity_report(&sent.into(), error)
+        };
+        let response = client
+            .dispatch_request(request)
+            .await
+            .map_err(unconfirmed)?;
+        // A success status that cannot be read admitted the transaction, and a server error proves
+        // nothing unless Torii names a definite result.
+        let refused = match transaction_dispatch_error::classify_definite(&response) {
+            Some(transaction_dispatch_error::DefiniteDispatchResult::AlreadyKnown) => false,
+            Some(_) => true,
+            None => response.status().is_client_error(),
+        };
+        let answer: norito::json::Value = Client::decode_json_response(
             response,
             StatusCode::ACCEPTED,
             "Failed to register pin manifest",
             " ",
         )
+        .map_err(|error| if refused { error } else { unconfirmed(error) })?;
+        let signed = hex::encode(transaction.hash().as_ref());
+        if answer.get("tx_hash_hex").and_then(JsonValue::as_str) != Some(signed.as_str()) {
+            return Err(unconfirmed(eyre!(
+                "Torii accepted the pin registration but did not name the signed transaction"
+            )));
+        }
+        Ok(answer)
     }
 
     /// Submit a prebuilt transaction with the asynchronous HTTP transport.
@@ -15550,8 +15714,9 @@ impl AccountClient {
     }
     /// Submit one signed transaction and wait for state-resolved `Applied` finality.
     ///
-    /// Queue-plan ambiguity is retained while finality is reconciled and attached
-    /// to an unresolved confirmation error without replaying the transaction.
+    /// The transaction is never sent twice. If its result stays unknown, the error is a
+    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities, also
+    /// when the node had accepted the transaction: it may still commit.
     /// Automatic polling uses the shorter configured timeout or remaining context deadline;
     /// preparation and submission never renew that inherited deadline.
     ///
@@ -15582,11 +15747,15 @@ impl AccountClient {
                 error.wrap_err(format!("Failed to send transaction with hash {hash:?}")),
             ),
         }?;
+        // An accepted transaction can still commit after this wait gives up on it.
         let outcome_unknown = match disposition {
-            TransactionSubmissionDisposition::Accepted => None,
-            TransactionSubmissionDisposition::TransactionDispatchOutcomeUnknown(context) => {
-                Some(context)
+            TransactionSubmissionDisposition::Accepted => {
+                TransactionDispatchOutcomeUnknownContext::with_diagnostic(
+                    expected,
+                    "the node accepted the transaction, but its result was not confirmed",
+                )
             }
+            TransactionSubmissionDisposition::TransactionDispatchOutcomeUnknown(context) => context,
         };
         let timeout = if client.transaction_status_timeout == Duration::ZERO {
             DEFAULT_MAX_QUEUED_DURATION
@@ -15612,9 +15781,7 @@ impl AccountClient {
             )
             .await
             .map(|_| hash)
-            .map_err(|error| {
-                finalize_transaction_confirmation_error(error, outcome_unknown.as_ref())
-            })
+            .map_err(|error| finalize_transaction_confirmation_error(error, Some(&outcome_unknown)))
     }
     /// Submit an already encoded transaction payload with the asynchronous HTTP transport.
     ///
@@ -15629,8 +15796,12 @@ impl AccountClient {
         &self,
         payload: &PreparedTransactionPayload,
     ) -> Result<HashOf<SignedTransaction>> {
+        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(
+            payload.as_bytes(),
+            payload.hash(),
+        )?;
         let send = self
-            .dispatch_prepared_transaction_payload(payload, None)
+            .dispatch_prepared_transaction_payload(payload, expected)
             .await
             .map_err(|(_, report)| report)?;
         match send.await {
@@ -15649,11 +15820,12 @@ impl AccountClient {
     /// classification is typed: it is established from the dispatch stage, the
     /// outcome-unknown evidence and the closed non-admission table, never from
     /// report text.
-    /// Complete preflight first. Poll the returned future to send once.
-    pub(crate) async fn dispatch_prepared_transaction_payload(
+    /// The caller derives both identities from these bytes, verifying the original
+    /// authorization and account binding for a workflow. Poll the returned future to send once.
+    async fn dispatch_prepared_transaction_payload(
         &self,
         payload: &PreparedTransactionPayload,
-        journal: Option<&crate::workflow::TransactionIdentityV1>,
+        expected: TransactionDispatchOutcomeUnknownIdentity,
     ) -> Result<
         impl std::future::Future<Output = PreparedDispatch> + Send + use<>,
         (PreflightFailure, eyre::Report),
@@ -15678,38 +15850,6 @@ impl AccountClient {
                     PreflightFailure::CompatibilityProbe
                 },
                 report,
-            ));
-        }
-        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(
-            payload.as_bytes(),
-            payload.hash(),
-        )
-        .map_err(|report| {
-            let local = report.chain().any(|cause| {
-                cause
-                    .downcast_ref::<iroha_version::error::Error>()
-                    .is_some_and(iroha_version::error::Error::is_local_resource_refusal)
-                    || cause
-                        .downcast_ref::<iroha_data_model::transaction::signed::EncodeRefusal>()
-                        .is_some_and(|refusal| refusal.is_local())
-            });
-            let cause = if local {
-                PreflightFailure::LocalResourceRefusal
-            } else {
-                PreflightFailure::NonCanonicalPayload
-            };
-            (cause, report)
-        })?;
-        // Compare both original byte arrays. Converting a journal digest to a typed
-        // hash alone can normalize its marker bit and hide a changed identity.
-        if let Some(identity) = journal
-            && (identity.signed_transaction_hash
-                != *Hash::from(expected.signed_transaction_hash).as_ref()
-                || identity.entrypoint_hash != *Hash::from(expected.entrypoint_hash).as_ref())
-        {
-            return Err((
-                PreflightFailure::NonCanonicalPayload,
-                eyre!("workflow identity differs from the signed transaction"),
             ));
         }
         let alias_policy = client.alias_cache_policy.clone();
@@ -17738,6 +17878,22 @@ impl Client {
             "effective permissions did not reach exhaustion within the fixed traversal bound"
         ))
     }
+    fn fee_sponsor_program_request(
+        &self,
+        program_id: &FeeSponsorProgramId,
+    ) -> Result<DefaultRequestBuilder> {
+        let url = join_torii_url(
+            &self.torii_url,
+            torii_routes::fees::SPONSOR_PROGRAM_BY_ID_PATH.trim_start_matches('/'),
+        );
+        let body = norito::json::to_vec(&FeeSponsorProgramByIdRequest::new(program_id))?;
+        Ok(self
+            .account_signed_request(HttpMethod::POST, url, body)?
+            .header("Content-Type", APPLICATION_JSON)
+            .header("Accept", APPLICATION_JSON)
+            .max_response_bytes(FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES))
+    }
+
     /// Account-signed POST `/v1/fee-sponsor-programs/by-id` retaining the exact response.
     ///
     /// # Errors
@@ -17747,24 +17903,18 @@ impl Client {
         &self,
         program_id: &FeeSponsorProgramId,
     ) -> Result<Response<Vec<u8>>> {
-        let url = join_torii_url(
-            &self.torii_url,
-            torii_routes::fees::SPONSOR_PROGRAM_BY_ID_PATH.trim_start_matches('/'),
-        );
-        let body = norito::json::to_vec(&FeeSponsorProgramByIdRequest::new(program_id))?;
-        let response = self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES),
-        )?;
+        let response = self.send_builder(self.fee_sponsor_program_request(program_id)?)?;
+        Self::check_fee_sponsor_program_response_size(&response)?;
+        Ok(response)
+    }
+    fn check_fee_sponsor_program_response_size(response: &Response<Vec<u8>>) -> Result<()> {
         if response.body().len() > FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES {
             return Err(eyre!(
                 "fee sponsor program response exceeds the {} byte limit",
                 FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES
             ));
         }
-        Ok(response)
+        Ok(())
     }
     /// Fetch one exact on-chain sponsor-program lifecycle record.
     ///
@@ -17780,10 +17930,17 @@ impl Client {
         program_id: &FeeSponsorProgramId,
     ) -> Result<Option<FeeSponsorProgram>> {
         let response = self.post_fee_sponsor_program_by_id(program_id)?;
+        Self::decode_fee_sponsor_program(program_id, &response)
+    }
+
+    fn decode_fee_sponsor_program(
+        program_id: &FeeSponsorProgramId,
+        response: &Response<Vec<u8>>,
+    ) -> Result<Option<FeeSponsorProgram>> {
         match response.status() {
             StatusCode::NOT_FOUND => Ok(None),
             StatusCode::OK => {
-                let content_type = exact_single_response_header_bytes(&response, "content-type")
+                let content_type = exact_single_response_header_bytes(response, "content-type")
                     .wrap_err("fee sponsor program response has ambiguous content-type")?;
                 if !Self::is_exact_json_content_type_bytes(content_type) {
                     return Err(eyre!(
@@ -17814,7 +17971,7 @@ impl Client {
                 Ok(Some(program))
             }
             _ => Err(
-                ResponseReport::with_msg("failed to fetch fee sponsor program", &response)
+                ResponseReport::with_msg("failed to fetch fee sponsor program", response)
                     .unwrap_or_else(core::convert::identity)
                     .into(),
             ),
@@ -18532,6 +18689,7 @@ impl Client {
     ) -> Result<iroha_data_model::isi::sorafs::RegisterPinManifest> {
         let SorafsPinRegisterArgs {
             manifest_payload,
+            fee_payment: _,
             alias,
             successor_of,
         } = params;
@@ -20122,26 +20280,6 @@ impl Client {
         )?;
         Self::decode_json_ok(resp, "Failed to draft plain ballot")
     }
-    /// POST `/v1/gov/protected-namespaces` with a JSON body `{ namespaces: [..] }` to apply directly.
-    /// # Errors
-    /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
-    pub fn post_gov_protected_set_json(
-        &self,
-        namespaces: &[String],
-    ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/protected-namespaces");
-        let mut payload = norito::json::Map::new();
-        let ns = namespaces.to_owned();
-        payload.insert("namespaces".into(), norito::json::to_value(&ns)?);
-        let body = norito::json::to_vec(&norito::json::Value::from(payload))?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send_blocking()?;
-        Self::decode_json_ok(resp, "Failed to apply protected namespaces")
-    }
     /// GET `/v1/gov/proposals/{id}`
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
@@ -21597,6 +21735,50 @@ impl OperatorClient {
             StatusCode::OK,
             "Failed to fetch proof retention status with HTTP status",
         )
+    }
+
+    /// Draft the transaction that replaces the protected contract namespaces.
+    ///
+    /// `namespaces` is the complete new list. `POST /v1/gov/protected-namespaces` never changes
+    /// chain state: sign and submit the returned instruction, or the returned payload when
+    /// `authority` is given, with an account that holds `CanSetParameters`. The draft is checked
+    /// against the request before it is returned.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP request fails, the response is non-OK or not the exact draft
+    /// shape, or the draft differs from the request.
+    pub async fn draft_protected_namespaces(
+        &self,
+        namespaces: &[String],
+        authority: Option<&AccountId>,
+    ) -> Result<ProtectedNamespacesDraftV1> {
+        let client = &self.context;
+        let url = join_torii_url(
+            &client.torii_url,
+            torii_routes::runtime_governance::GOV_PROTECTED_POST.path(),
+        );
+        let mut request = norito::json::Map::new();
+        request.insert("namespaces".into(), norito::json::to_value(namespaces)?);
+        if let Some(authority) = authority {
+            request.insert(
+                "authority".into(),
+                authority
+                    .to_i105_for_discriminant(client.account_chain_discriminant)?
+                    .into(),
+            );
+        }
+        let body = norito::json::to_vec(&norito::json::Value::from(request))?;
+        let request = client
+            .identity_signed_request(&self.operator_key_pair, HttpMethod::POST, url, body)?
+            .header("Content-Type", APPLICATION_JSON)
+            .header("Accept", APPLICATION_JSON)
+            .max_response_bytes(GOVERNANCE_PROPOSAL_JSON_RESPONSE_MAX_BYTES)
+            .build()?;
+        let response = client.dispatch_request(request).await?;
+        let draft: ProtectedNamespacesDraftV1 =
+            Client::decode_json_ok(response, "Failed to draft protected namespaces")?;
+        validate_protected_namespaces_draft(&draft, namespaces, authority, &client.network_id)?;
+        Ok(draft)
     }
 }
 
@@ -28151,6 +28333,77 @@ mod tests {
         assert_canonical_account_signed_json_request(&client, snapshot);
     }
     #[test]
+    fn active_fee_sponsor_intent_pins_only_the_active_revision_without_submission() {
+        let client = client_with_base_url(base_url());
+        let program_id = FeeSponsorProgramId::new(client.account.clone(), "bank".parse().unwrap());
+        let mut program = FeeSponsorProgram::new(program_id.clone(), client.account.clone());
+        program.lifecycle = iroha_data_model::nexus::FeeSponsorProgramLifecycle::Active;
+        program.active_revision = Some(3);
+        program.staged_revision = Some(4);
+        program.scheduled_activation = Some(iroha_data_model::nexus::FeeSponsorProgramActivation {
+            revision: 4,
+            activate_at_height: 77,
+        });
+        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let response = json_response(StatusCode::OK, &norito::json::to_json(&program).unwrap());
+        let transport = DefaultHttpTransport::mock(Arc::new(respond_with(&store, response)));
+        let blocking = crate::blocking::Client::from_client(
+            client.clone().with_test_http_transport(transport),
+        )
+        .unwrap();
+        let gas_limit = NonZeroU64::new(100);
+        let intent = blocking
+            .active_fee_sponsor_intent(&program_id, gas_limit)
+            .unwrap();
+        assert_eq!(
+            intent,
+            FeePaymentIntent::sponsor(program_id, 3, vec![], gas_limit)
+        );
+        let snapshots = store.lock().unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].url.path(), "/v1/fee-sponsor-programs/by-id");
+        assert_canonical_account_signed_json_request(&client, &snapshots[0]);
+    }
+
+    #[tokio::test]
+    async fn active_fee_sponsor_intent_never_falls_back_on_missing_or_inactive_programs() {
+        use iroha_data_model::nexus::FeeSponsorProgramLifecycle;
+
+        let client = client_with_base_url(base_url());
+        let program_id = FeeSponsorProgramId::new(client.account.clone(), "bank".parse().unwrap());
+        for (status, lifecycle, revision) in [
+            (
+                StatusCode::FORBIDDEN,
+                FeeSponsorProgramLifecycle::Active,
+                Some(1),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                FeeSponsorProgramLifecycle::Active,
+                Some(1),
+            ),
+            (StatusCode::OK, FeeSponsorProgramLifecycle::Paused, Some(1)),
+            (StatusCode::OK, FeeSponsorProgramLifecycle::Active, None),
+            (StatusCode::OK, FeeSponsorProgramLifecycle::Active, Some(0)),
+        ] {
+            let mut program = FeeSponsorProgram::new(program_id.clone(), client.account.clone());
+            program.lifecycle = lifecycle;
+            program.active_revision = revision;
+            let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let response = json_response(status, &norito::json::to_json(&program).unwrap());
+            let transport = DefaultHttpTransport::mock(Arc::new(respond_with(&store, response)));
+            let account = account_context(&client.clone().with_test_http_transport(transport));
+            assert!(
+                account
+                    .active_fee_sponsor_intent(&program_id, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(store.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn fee_sponsor_program_lookup_rejects_a_substituted_record_id() {
         let client = client_with_base_url(base_url());
         let requested_id = FeeSponsorProgramId::new(
@@ -32571,7 +32824,7 @@ mod tests {
                         if carries_account_auth {
                             json_response(
                                 StatusCode::FORBIDDEN,
-                                r#"{"code":"query_validation_failed","message":"canonical request account is not registered"}"#,
+                                r#"{"code":"canonical_account_not_registered","message":"Operation is not permitted: canonical request account is not registered"}"#,
                             )
                         } else {
                             json_response(StatusCode::OK, &compatible_capabilities_body())
@@ -33974,6 +34227,62 @@ mod tests {
                     .query()
                     .is_some_and(|query| query.contains("scope=global"))
         }));
+    }
+    #[test]
+    fn an_accepted_transaction_without_a_result_keeps_its_identity() {
+        // The queue of one node cannot tell that nobody else applies the transaction.
+        for (kind, source, may_commit) in [
+            ("Queued", "queue", true),
+            ("Expired", "queue", true),
+            ("Expired", "state", false),
+        ] {
+            let mut client = client_with_base_url(
+                Url::parse("http://127.0.0.1:1/").expect("unreachable loopback URL"),
+            );
+            client.transaction_status_timeout = Duration::from_millis(200);
+            let transaction = empty_native_transaction(&client);
+            let status = PipelineTransactionStatusResponse::new(
+                transaction.hash().to_string(),
+                iroha_torii_shared::PipelineTransactionStatus {
+                    kind: kind.to_owned(),
+                    block_height: None,
+                },
+                "global".to_owned(),
+                source.to_owned(),
+            );
+            let status_body = norito::json::to_string(&status).expect("encode status");
+            let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let responder = {
+                let submissions = Arc::clone(&submissions);
+                move |snapshot: RequestSnapshot| {
+                    if snapshot.url.path() == torii_routes::pipeline::TRANSACTION.path() {
+                        submissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(empty_response(StatusCode::ACCEPTED))
+                    } else {
+                        Ok(json_response(StatusCode::OK, &status_body))
+                    }
+                }
+            };
+            let error = with_mock_http(responder, |mock_transport| {
+                let client = client
+                    .clone()
+                    .with_test_http_transport(mock_transport.clone());
+                mark_data_model_compatible(&client);
+                crate::blocking::Client::from_client(client)
+                    .expect("blocking client runtime should initialize")
+                    .submit_transaction_and_wait(&transaction)
+            })
+            .expect_err("the transaction was never applied");
+            let unknown = error
+                .downcast_ref::<TransactionDispatchOutcomeUnknownError>()
+                .map(|error| *error.signed_transaction_hash());
+            assert_eq!(
+                unknown,
+                may_commit.then(|| transaction.hash()),
+                "{kind} from the {source}: {error:#}"
+            );
+            assert_eq!(submissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
     #[test]
     fn nonblocking_native_definite_http_rejection_stays_terminal() {

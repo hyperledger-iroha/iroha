@@ -2,7 +2,7 @@
 
 use super::{
     fixture::{self, account, keypair},
-    tests::pinned_inputs,
+    tests::{pinned_chain, pinned_inputs},
     *,
 };
 use iroha_data_model::{
@@ -13,6 +13,7 @@ use iroha_data_model::{
         builder::BlockBuilder,
         consensus::{NexusFeeReceipt, NexusFeeScheduleInputs, NexusFeeSettlementV1},
     },
+    fee_evidence::FeeEvidencePayloadV1,
     isi::{error::InstructionExecutionError, staking::ClaimPublicLaneRewards},
     nexus::{
         FeeDebitSource, PublicLaneFeeRewardClaimV1, PublicLaneMonetaryScopeV1,
@@ -23,6 +24,7 @@ use iroha_data_model::{
         FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction, TransactionBuilder,
         TransactionResult, error::TransactionRejectionReason, fee_metered_bytes,
     },
+    validation_fee::ValidationFeeTreasuryPayoutBindingV1,
 };
 use iroha_model_base::topology::{DataSpaceId, LaneId};
 use iroha_primitives::numeric::Quantity;

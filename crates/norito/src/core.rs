@@ -6,9 +6,12 @@
 //! The format begins with a small metadata header followed by a byte buffer
 //! containing archived values. Every value has a corresponding [`Archived`] type
 //! which represents the layout in the buffer.
-use crate::guarded_try_deserialize;
 #[cfg(feature = "schema-structural")]
 use crate::json;
+use crate::{
+    guarded_try_deserialize,
+    telemetry::{self, Timer},
+};
 use core::convert::TryFrom;
 pub use norito_derive::{DeserializePayload, NoritoDeserialize, NoritoSerialize};
 use sha2::{Digest, Sha256};
@@ -99,6 +102,9 @@ pub use payload_ref::PayloadRef;
 #[cfg(test)]
 #[path = "core/byte_element_tests.rs"]
 mod byte_element_tests;
+#[cfg(test)]
+#[path = "core/byte_record_tests.rs"]
+mod byte_record_tests;
 #[cfg(test)]
 #[path = "core/compare_tests.rs"]
 mod compare_tests;
@@ -274,7 +280,7 @@ fn payload_without_leading_padding(
 const TYPE_NAME_SCHEMA_HASH_DOMAIN: &[u8] = b"norito:v1:type-name\0";
 #[cfg(feature = "schema-structural")]
 const STRUCTURAL_SCHEMA_HASH_DOMAIN: &[u8] = b"norito:v1:structural-schema\0";
-/// Header flags stored in the final padding byte.
+/// Layout flags stored in the last byte of the 40-byte header.
 pub mod header_flags {
     /// Compact varint lengths are used for per-field/element length prefixes (including string/blob
     /// lengths). Does not affect the fixed u64 sequence count header.
@@ -551,14 +557,14 @@ pub fn varint_len_prefix_len(value: usize) -> usize {
 #[inline]
 /// Return the set of Norito header layout flags supported by this build.
 ///
-/// Only [`header_flags::COMPACT_LEN`] may be set in a v1 header. A flag byte of
-/// `0x00` selects fixed-width (8-byte) per-value length prefixes; every other
-/// bit is reserved, rejected by decoders and never emitted.
+/// Minor 0 allows [`header_flags::COMPACT_LEN`] or zero (fixed-width lengths).
+/// Minor 1 requires zero flags. Use [`WireLayout::from_header`] to validate
+/// the complete minor version and flags combination.
 pub const fn supported_header_flags() -> u8 {
     header_flags::COMPACT_LEN
 }
 #[inline]
-/// Validate that a Norito header flag byte uses only supported v1 layout bits.
+/// Validate the flags of a minor-0 Norito header.
 pub fn validate_header_flags(flags: u8) -> Result<(), Error> {
     if flags & !supported_header_flags() != 0 {
         return Err(Error::UnsupportedFeature("layout flag"));
@@ -567,9 +573,8 @@ pub fn validate_header_flags(flags: u8) -> Result<(), Error> {
 }
 /// Return the default v1 encode layout flags.
 ///
-/// The v1 minor byte remains fixed at [`VERSION_MINOR`]; payloads advertise layout selections
-/// through header flags. Compact per-value lengths are the default because they reduce wire size
-/// without changing collection offsets or sequence length headers.
+/// The default layout uses compact per-value lengths and fixed-width sequence
+/// counts. Dense frames select [`VERSION_MINOR_DENSE`] separately.
 #[inline]
 pub const fn default_encode_flags() -> u8 {
     header_flags::COMPACT_LEN
@@ -1841,11 +1846,11 @@ pub fn with_payload_ctx_schema_and_flags<R>(
 /// ```
 #[inline]
 pub fn payload_slice<T: ?Sized>(archived: &Archived<T>) -> Result<&[u8], Error> {
-    payload_slice_at(archived.cast())
+    erased_payload(archived.cast())
 }
 // Bounds, access tracking and TLS lookup depend on the borrowed marker address,
 // never on its phantom type. Share them between all generated decoders.
-fn payload_slice_at(archived: &Archived<()>) -> Result<&[u8], Error> {
+fn erased_payload(archived: &Archived<()>) -> Result<&[u8], Error> {
     DECODE.with(|tls| tls.payload_from(archived))
 }
 /// Borrow exactly `len` bytes of the active payload at `archived` and record
@@ -2048,8 +2053,9 @@ fn current_decode_flags_effective() -> Option<u8> {
 }
 /// Return the currently effective decode flags, if any.
 ///
-/// When a Norito header is being decoded this reflects the stored flag set.
-/// Otherwise it falls back to any explicitly configured `DecodeFlagsGuard`.
+/// An explicit [`DecodeFlagsGuard`] takes precedence over the payload context.
+/// Dense frames use [`WireLayout::Dense`]'s context code, even though their
+/// header flag byte is zero.
 pub fn effective_decode_flags() -> Option<u8> {
     current_decode_flags_effective()
 }
@@ -2324,7 +2330,7 @@ pub fn read_enum_tag<T: ?Sized>(archived: &Archived<T>) -> Result<(u32, usize), 
 }
 fn read_enum_tag_at(archived: &Archived<()>) -> Result<(u32, usize), Error> {
     if dense_layout_active() {
-        let remaining = payload_slice_at(archived)?;
+        let remaining = erased_payload(archived)?;
         let (value, used) = decode_varint_from_slice(remaining)?;
         let tag = u32::try_from(value).map_err(|_| invalid_enum_tag())?;
         payload_range_at(archived, used)?;
@@ -2679,6 +2685,50 @@ fn write_byte_slice(
     Ok(())
 }
 
+/// Longest record field whose length and enclosing length are one-byte varints.
+const BYTE_RECORD_MAX_LEN: usize = 126;
+/// Bytes of framed records gathered before each write.
+const BYTE_RECORD_BLOCK: usize = 2048;
+
+/// Emit `[len = N + 1][len = N][N raw bytes]` elements in blocks.
+///
+/// The bytes and errors are those of framing each record on its own. The caller keeps bounded
+/// work and count scopes on that path, because they charge every element.
+fn write_byte_records<T, I>(
+    writer: &mut Encoder<'_>,
+    record: &ByteRecord<T>,
+    mut count: EntryCount,
+    items: I,
+) -> Result<(), Error>
+where
+    I: Iterator,
+    I::Item: std::borrow::Borrow<T>,
+{
+    let mut block = [0_u8; BYTE_RECORD_BLOCK];
+    let mut used = 0;
+    for item in items {
+        count.accept()?;
+        let bytes = (record.bytes)(std::borrow::Borrow::borrow(&item));
+        if bytes.len() != record.len {
+            return Err(Error::LengthMismatch);
+        }
+        if block.len() - used < bytes.len() + 2 {
+            writer.write_all(&block[..used])?;
+            used = 0;
+        }
+        let framed = &mut block[used..used + bytes.len() + 2];
+        framed[0] = bytes.len() as u8 + 1;
+        framed[1] = bytes.len() as u8;
+        framed[2..].copy_from_slice(bytes);
+        used += framed.len();
+    }
+    if used != 0 {
+        writer.write_all(&block[..used])?;
+        note_compact_len_emitted();
+    }
+    count.finish()
+}
+
 /// Write an element sequence in the active layout.
 ///
 /// Minor 0 uses a fixed-width count and a length prefix on every element.
@@ -2704,6 +2754,17 @@ where
     let mut count = EntryCount::write(writer, iter.len())?;
     let flags = effective_layout_flags();
     if !bytes {
+        if let Some(record) = T::__norito_byte_record()
+            && record.len <= BYTE_RECORD_MAX_LEN
+            && compact_len_enabled_for_flags(flags)
+            && validate_layout_code(flags).is_ok()
+            && !encode_work::thread_accounting_active()
+            // Each record needs one more level. At the limit, let the normal framer
+            // compare the prefix before reporting a nesting error.
+            && ENCODE_VALUE_NESTING_DEPTH.get() < MAX_VALUE_NESTING_DEPTH
+        {
+            return write_byte_records::<T, _>(writer, &record, count, iter);
+        }
         for item in iter {
             count.accept()?;
             let value: &T = std::borrow::Borrow::borrow(&item);
@@ -3112,25 +3173,6 @@ impl<'a> DecodeFromSlice<'a> for () {
 impl<'a> DecodeFromSlice<'a> for u8 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
         byte_sequence::read_byte_value(bytes).map(|byte| (byte, 1))
-    }
-}
-impl<'a> DecodeFromSlice<'a> for bool {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let (tag, used) = u8::decode_from_slice(bytes)?;
-        Ok((bool_from_tag(tag)?, used))
-    }
-}
-impl<'a> DecodeFromSlice<'a> for usize {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let (value, used) = u64::decode_from_slice(bytes)?;
-        Ok((len_u64_to_usize(value)?, used))
-    }
-}
-impl<'a> DecodeFromSlice<'a> for isize {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        let (value, used) = i64::decode_from_slice(bytes)?;
-        let value = isize::try_from(value).map_err(|_| Error::LengthMismatch)?;
-        Ok((value, used))
     }
 }
 impl<'a> DecodeFromSlice<'a> for char {
@@ -3631,10 +3673,8 @@ pub const VERSION_MAJOR: u8 = 0;
 /// Empty V1 layout-flag set, used by fixtures that intentionally disable all
 /// optional layouts.
 pub const V1_LAYOUT_FLAGS: u8 = 0;
-/// Current minor version of the format.
-///
-/// This stays `0` for v1. Header flags carry all active layout selections for a
-/// payload, including the compact-length default.
+/// Minor version used by the fixed and compact layouts.
+/// The header flags distinguish these two encodings.
 pub const VERSION_MINOR: u8 = 0;
 /// Minor version that declares the dense layout ([`WireLayout::Dense`]).
 ///
@@ -4068,7 +4108,7 @@ pub struct Header {
     pub length: u64,
     /// CRC64 checksum of the payload.
     pub checksum: u64,
-    /// Feature flags (stored in the final padding byte).
+    /// Layout flags in the final header byte, before any alignment padding.
     pub flags: u8,
 }
 impl Header {
@@ -4185,7 +4225,7 @@ impl Header {
         w.write_all(&[self.compression as u8])?;
         w.write_all(&self.length.to_le_bytes())?;
         w.write_all(&self.checksum.to_le_bytes())?;
-        w.write_all(&[self.flags])?; // flags in padding byte
+        w.write_all(&[self.flags])?;
         Ok(())
     }
     /// Emit the finalized header and the exact padding of its typed payload.
@@ -4338,6 +4378,27 @@ pub trait SerializePayload {
         let _ = values;
         None
     }
+    /// Codec-internal view of a record whose only encoded field is a `[u8; N]`.
+    ///
+    /// Generated implementations return it for exactly those records, whose complete payload is
+    /// `[len = N][N raw bytes]`. Element sequences use it to emit many records in one write; the
+    /// emitted bytes are identical. Other implementations must keep this default.
+    #[doc(hidden)]
+    #[inline]
+    fn __norito_byte_record() -> Option<ByteRecord<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+/// The only encoded field of a record, a `[u8; N]`.
+#[doc(hidden)]
+pub struct ByteRecord<T> {
+    /// The length `N` of the field.
+    pub len: usize,
+    /// The bytes of the field.
+    pub bytes: fn(&T) -> &[u8],
 }
 /// Serialize a value into an arbitrary writer after erasing its concrete type.
 ///
@@ -4677,7 +4738,7 @@ impl<'a, T> ArchivedFrame<'a, T> {
     pub fn bytes(&self) -> &'a [u8] {
         self.payload
     }
-    /// The header's layout flags.
+    /// The frame's [`WireLayout::code`], including the dense layout distinction.
     #[inline]
     pub fn flags(&self) -> u8 {
         self.flags
@@ -4749,7 +4810,7 @@ impl<T> ArchivedBox<T> {
     pub fn bytes(&self) -> &[u8] {
         &self.buffer
     }
-    /// The header's layout flags.
+    /// The frame's [`WireLayout::code`], including the dense layout distinction.
     #[inline]
     pub fn flags(&self) -> u8 {
         self.flags
@@ -4969,77 +5030,67 @@ impl_le_scalar!(i128);
 impl_le_scalar!(f32);
 impl_le_scalar!(f64);
 
-macro_rules! impl_nonzero_scalar {
-    ($ty:ty, $unsigned:ty) => {
+// These types travel as the wire scalar `$wire` and accept only some of its values. The one
+// check after `|$scalar|` guards every decoder. `char` is separate because its slice decoder
+// reports a different error.
+macro_rules! impl_checked_scalar {
+    ($ty:ty as $wire:ty, |$value:ident| $to_wire:expr, |$scalar:ident| $from_wire:expr) => {
         impl SerializePayload for $ty {
             fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-                self.get().serialize(writer)
+                let $value = *self;
+                <$wire as SerializePayload>::serialize(&$to_wire, writer)
             }
             fn encoded_len_hint(&self) -> Option<usize> {
-                self.get().encoded_len_hint()
+                Some(core::mem::size_of::<$wire>())
             }
             fn encoded_len_exact(&self) -> Option<usize> {
-                self.get().encoded_len_exact()
+                Some(core::mem::size_of::<$wire>())
             }
         }
 
         impl<'a> DeserializePayload<'a> for $ty {
             fn deserialize(archived: &'a Archived<Self>) -> Self {
-                let value = <$unsigned>::deserialize(archived.cast());
-                Self::new(value).expect("non-zero")
+                Self::try_deserialize(archived).expect(concat!("invalid ", stringify!($ty)))
             }
             fn try_deserialize(archived: &'a Archived<Self>) -> Result<Self, Error> {
-                let value = <$unsigned>::try_deserialize(archived.cast())?;
-                Self::new(value).ok_or_else(|| Error::InvalidNonZero)
+                let $scalar = <$wire>::try_deserialize(archived.cast())?;
+                $from_wire
             }
-            const __NORITO_SCALAR_WIDTH: Option<usize> = <$unsigned>::__NORITO_SCALAR_WIDTH;
+            const __NORITO_SCALAR_WIDTH: Option<usize> = <$wire>::__NORITO_SCALAR_WIDTH;
             #[inline]
             fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
-                let value = <$unsigned>::__norito_scalar(payload)?;
-                Self::new(value).ok_or_else(|| Error::InvalidNonZero)
+                let $scalar = <$wire>::__norito_scalar(payload)?;
+                $from_wire
             }
         }
 
         impl<'a> DecodeFromSlice<'a> for $ty {
             fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-                let (value, used) = <$unsigned>::decode_from_slice(bytes)?;
-                Ok((Self::new(value).ok_or_else(|| Error::InvalidNonZero)?, used))
+                let ($scalar, used) = <$wire>::decode_from_slice(bytes)?;
+                $from_wire.map(|value| (value, used))
             }
         }
     };
 }
-impl_nonzero_scalar!(NonZeroU16, u16);
-impl_nonzero_scalar!(NonZeroU32, u32);
-impl_nonzero_scalar!(NonZeroU64, u64);
-
-impl SerializePayload for bool {
-    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_array(&[*self as u8])?;
-        Ok(())
-    }
-    fn encoded_len_hint(&self) -> Option<usize> {
-        Some(1)
-    }
-    fn encoded_len_exact(&self) -> Option<usize> {
-        Some(1)
-    }
-}
-
-impl<'a> DeserializePayload<'a> for bool {
-    fn deserialize(archived: &'a Archived<bool>) -> Self {
-        Self::try_deserialize(archived).expect("invalid bool")
-    }
-    fn try_deserialize(archived: &'a Archived<bool>) -> Result<Self, Error> {
-        bool_from_tag(<u8 as DeserializePayload>::try_deserialize(
-            archived.cast(),
-        )?)
-    }
-    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(1);
-    #[inline]
-    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
-        bool_from_tag(<u8 as DeserializePayload>::__norito_scalar(payload)?)
-    }
-}
+impl_checked_scalar!(bool as u8, |value| u8::from(value), |tag| {
+    bool_from_tag(tag)
+});
+// Pointer-sized integers take 64 bits on the wire whatever the target's width.
+impl_checked_scalar!(usize as u64, |value| value as u64, |scalar| {
+    len_u64_to_usize(scalar)
+});
+impl_checked_scalar!(isize as i64, |value| value as i64, |scalar| {
+    isize::try_from(scalar).map_err(|_| Error::LengthMismatch)
+});
+impl_checked_scalar!(NonZeroU16 as u16, |value| value.get(), |scalar| {
+    NonZeroU16::new(scalar).ok_or_else(|| Error::InvalidNonZero)
+});
+impl_checked_scalar!(NonZeroU32 as u32, |value| value.get(), |scalar| {
+    NonZeroU32::new(scalar).ok_or_else(|| Error::InvalidNonZero)
+});
+impl_checked_scalar!(NonZeroU64 as u64, |value| value.get(), |scalar| {
+    NonZeroU64::new(scalar).ok_or_else(|| Error::InvalidNonZero)
+});
 /// The canonical boolean for a wire tag; only `0` and `1` are values.
 #[inline]
 fn bool_from_tag(tag: u8) -> Result<bool, Error> {
@@ -5121,64 +5172,6 @@ impl<'a, T> DeserializePayload<'a> for PhantomData<T> {
 impl<'a, T> DecodeFromSlice<'a> for PhantomData<T> {
     fn decode_from_slice(_bytes: &'a [u8]) -> Result<(Self, usize), Error> {
         Ok((PhantomData, 0))
-    }
-}
-
-impl SerializePayload for usize {
-    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_array(&(*self as u64).to_le_bytes())?;
-        Ok(())
-    }
-    fn encoded_len_hint(&self) -> Option<usize> {
-        Some(8)
-    }
-    fn encoded_len_exact(&self) -> Option<usize> {
-        Some(8)
-    }
-}
-
-impl<'a> DeserializePayload<'a> for usize {
-    fn deserialize(archived: &'a Archived<usize>) -> Self {
-        Self::try_deserialize(archived).expect("archived usize does not fit this target")
-    }
-    fn try_deserialize(archived: &'a Archived<usize>) -> Result<Self, Error> {
-        let value = u64::from_le_bytes(try_read_archived_bytes(archived)?);
-        usize::try_from(value).map_err(|_| Error::LengthMismatch)
-    }
-    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(8);
-    #[inline]
-    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
-        let value = u64::from_le_bytes(scalar_payload(payload)?);
-        usize::try_from(value).map_err(|_| Error::LengthMismatch)
-    }
-}
-
-impl SerializePayload for isize {
-    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        writer.write_array(&(*self as i64).to_le_bytes())?;
-        Ok(())
-    }
-    fn encoded_len_hint(&self) -> Option<usize> {
-        Some(8)
-    }
-    fn encoded_len_exact(&self) -> Option<usize> {
-        Some(8)
-    }
-}
-
-impl<'a> DeserializePayload<'a> for isize {
-    fn deserialize(archived: &'a Archived<isize>) -> Self {
-        Self::try_deserialize(archived).expect("archived isize does not fit this target")
-    }
-    fn try_deserialize(archived: &'a Archived<isize>) -> Result<Self, Error> {
-        let value = i64::from_le_bytes(try_read_archived_bytes(archived)?);
-        isize::try_from(value).map_err(|_| Error::LengthMismatch)
-    }
-    const __NORITO_SCALAR_WIDTH: Option<usize> = Some(8);
-    #[inline]
-    fn __norito_scalar(payload: &[u8]) -> Result<Self, Error> {
-        let value = i64::from_le_bytes(scalar_payload(payload)?);
-        isize::try_from(value).map_err(|_| Error::LengthMismatch)
     }
 }
 
@@ -6330,10 +6323,11 @@ impl Write for FixedCapacityVecWriter<'_> {
         Ok(())
     }
 }
-/// Frame a bare payload with a Norito header and explicitly supplied layout flags.
+/// Frame a bare payload using its explicitly supplied [`WireLayout::code`].
 ///
-/// The caller supplies the flags of the payload's one declared encoding. This
-/// helper does not infer them from ambient state or validate the payload's fields.
+/// Pass the layout code returned by [`crate::codec::encode_with_header_flags`].
+/// A dense code writes minor 1 and zero flags. This helper does not infer the
+/// layout from ambient state or validate the payload's fields.
 pub fn frame_bare_with_header_flags<T: NoritoSerialize>(
     payload: &[u8],
     flags: u8,
@@ -6517,140 +6511,6 @@ pub struct CompressionConfig {
     /// Compression level for zstd.
     pub level: i32,
 }
-// Lightweight telemetry for compression decisions and cost.
-// Always counts calls and bytes; timing is gated behind `adaptive-telemetry`.
-mod telemetry_compress {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    static NONE_SELECTED: AtomicU64 = AtomicU64::new(0);
-    static ZSTD_SELECTED: AtomicU64 = AtomicU64::new(0);
-    static BYTES_IN_TOTAL: AtomicU64 = AtomicU64::new(0);
-    static BYTES_OUT_TOTAL: AtomicU64 = AtomicU64::new(0);
-    #[cfg(feature = "adaptive-telemetry")]
-    static COMPRESS_TIME_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
-    #[derive(Clone, Copy, Debug)]
-    pub struct Snapshot {
-        pub calls: u64,
-        pub none_selected: u64,
-        pub zstd_selected: u64,
-        pub bytes_in_total: u64,
-        pub bytes_out_total: u64,
-        #[cfg(feature = "adaptive-telemetry")]
-        pub compress_time_ns_total: u64,
-    }
-    #[inline]
-    pub fn record(is_zstd: bool, bytes_in: usize, bytes_out: usize, _time_ns: u64) {
-        CALLS.fetch_add(1, Ordering::Relaxed);
-        if is_zstd {
-            ZSTD_SELECTED.fetch_add(1, Ordering::Relaxed);
-        } else {
-            NONE_SELECTED.fetch_add(1, Ordering::Relaxed);
-        }
-        BYTES_IN_TOTAL.fetch_add(bytes_in as u64, Ordering::Relaxed);
-        BYTES_OUT_TOTAL.fetch_add(bytes_out as u64, Ordering::Relaxed);
-        #[cfg(feature = "adaptive-telemetry")]
-        {
-            COMPRESS_TIME_NS_TOTAL.fetch_add(_time_ns, Ordering::Relaxed);
-        }
-    }
-    pub fn snapshot() -> Snapshot {
-        Snapshot {
-            calls: CALLS.load(Ordering::Relaxed),
-            none_selected: NONE_SELECTED.load(Ordering::Relaxed),
-            zstd_selected: ZSTD_SELECTED.load(Ordering::Relaxed),
-            bytes_in_total: BYTES_IN_TOTAL.load(Ordering::Relaxed),
-            bytes_out_total: BYTES_OUT_TOTAL.load(Ordering::Relaxed),
-            #[cfg(feature = "adaptive-telemetry")]
-            compress_time_ns_total: COMPRESS_TIME_NS_TOTAL.load(Ordering::Relaxed),
-        }
-    }
-    pub fn reset() {
-        CALLS.store(0, Ordering::Relaxed);
-        NONE_SELECTED.store(0, Ordering::Relaxed);
-        ZSTD_SELECTED.store(0, Ordering::Relaxed);
-        BYTES_IN_TOTAL.store(0, Ordering::Relaxed);
-        BYTES_OUT_TOTAL.store(0, Ordering::Relaxed);
-        #[cfg(feature = "adaptive-telemetry")]
-        {
-            COMPRESS_TIME_NS_TOTAL.store(0, Ordering::Relaxed);
-        }
-    }
-    pub(crate) use Snapshot as CompressSnapshot;
-}
-/// Return a snapshot of compression telemetry metrics.
-pub fn compression_metrics_snapshot() -> telemetry_compress::CompressSnapshot {
-    telemetry_compress::snapshot()
-}
-/// Reset compression telemetry metrics.
-#[allow(dead_code)]
-pub fn compression_metrics_reset() {
-    telemetry_compress::reset()
-}
-/// JSON: export compression telemetry metrics as a compact JSON value.
-#[cfg(feature = "json")]
-pub fn compression_metrics_json_value() -> crate::json::Value {
-    let s = compression_metrics_snapshot();
-    let mut map = crate::json::Map::new();
-    map.insert("calls".into(), crate::json::Value::from(s.calls));
-    map.insert(
-        "none_selected".into(),
-        crate::json::Value::from(s.none_selected),
-    );
-    map.insert(
-        "zstd_selected".into(),
-        crate::json::Value::from(s.zstd_selected),
-    );
-    map.insert(
-        "bytes_in_total".into(),
-        crate::json::Value::from(s.bytes_in_total),
-    );
-    map.insert(
-        "bytes_out_total".into(),
-        crate::json::Value::from(s.bytes_out_total),
-    );
-    #[cfg(feature = "adaptive-telemetry")]
-    {
-        map.insert(
-            "compress_time_ns_total".into(),
-            crate::json::Value::from(s.compress_time_ns_total),
-        );
-    }
-    crate::json::Value::Object(map)
-}
-/// JSON: export compression telemetry metrics as a compact JSON string.
-#[cfg(feature = "json")]
-pub fn compression_metrics_json_string() -> String {
-    let v = compression_metrics_json_value();
-    crate::json::to_string(&v).unwrap_or_else(|_| String::from("{}"))
-}
-/// JSON: compute fieldwise delta between two compression telemetry JSON maps.
-#[cfg(feature = "json")]
-pub fn compression_metrics_delta_json(
-    prev: &crate::json::Value,
-    curr: &crate::json::Value,
-) -> crate::json::Value {
-    use crate::json::Value;
-    let mut out = crate::json::Map::new();
-    let empty = crate::json::Map::new();
-    let p = prev.as_object().unwrap_or(&empty);
-    let c = curr.as_object().unwrap_or(&empty);
-    for k in [
-        "calls",
-        "none_selected",
-        "zstd_selected",
-        "bytes_in_total",
-        "bytes_out_total",
-        #[cfg(feature = "adaptive-telemetry")]
-        "compress_time_ns_total",
-    ] {
-        if let (Some(Value::Number(a)), Some(Value::Number(b))) = (p.get(k), c.get(k)) {
-            let av = a.as_u64().unwrap_or(0);
-            let bv = b.as_u64().unwrap_or(0);
-            out.insert(k.to_string(), Value::from(bv.saturating_sub(av)));
-        }
-    }
-    Value::Object(out)
-}
 /// Serialize an object and adaptively choose compression based on payload size
 /// and hardware availability.
 ///
@@ -6681,19 +6541,14 @@ fn encode_frame_with<T: NoritoSerialize>(
     let (payload, flags) = encode_bare_with_flags(value)?;
     let checksum = crc64(&payload);
     let len = payload.len() as u64;
-    #[cfg(feature = "adaptive-telemetry")]
-    let __t0 = std::time::Instant::now();
+    let timer = Timer::start();
     let plain_padding = payload_padding_for::<T>(flags);
     let (algorithm, body) = compress(payload, plain_padding)?;
-    #[cfg(feature = "adaptive-telemetry")]
-    let __ns = __t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-    #[cfg(not(feature = "adaptive-telemetry"))]
-    let __ns: u64 = 0;
-    telemetry_compress::record(
+    telemetry::compression::record(
         matches!(algorithm, Compression::Zstd),
         len as usize,
         body.len(),
-        __ns,
+        timer.elapsed_ns(),
     );
     let padding = if matches!(algorithm, Compression::None) {
         plain_padding
@@ -6922,7 +6777,7 @@ impl<'a> ArchiveView<'a> {
     pub fn as_bytes(&self) -> &'a [u8] {
         self.bytes
     }
-    /// Expose header layout flags.
+    /// Return the frame's [`WireLayout::code`], including the dense layout distinction.
     pub fn flags(&self) -> u8 {
         self.flags
     }

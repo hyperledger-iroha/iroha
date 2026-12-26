@@ -45,7 +45,7 @@ export class ConnectQueueJournal {
       receivedAtMs: options.receivedAtMs,
     });
     const nowMs = normalizeNonNegative(
-      options.nowMs ?? record.receivedAtMs ?? currentTimestamp(),
+      options.nowMs ?? record.receivedAtMs ?? Date.now(),
       "nowMs",
     );
     if (record.encodedLength > this.#config.maxBytesPerQueue) {
@@ -60,28 +60,21 @@ export class ConnectQueueJournal {
   }
 
   async records(direction, options = {}) {
-    const canonical = normalizeDirection(direction);
-    const nowMs = options.nowMs;
-    return this.#runLocked((store) =>
-      store.records(
-        canonical,
-        normalizeNonNegative(nowMs ?? currentTimestamp(), "nowMs"),
-      ),
-    );
+    return this.#read(direction, options);
   }
 
   async popOldest(direction, count = 1, options = {}) {
     if (!Number.isSafeInteger(count) || count <= 0) {
       throw new ConnectJournalError("pop count must be a positive integer");
     }
+    return this.#read(direction, options, count);
+  }
+
+  #read(direction, options, popCount) {
     const canonical = normalizeDirection(direction);
     const nowMs = options.nowMs;
     return this.#runLocked((store) =>
-      store.popOldest(
-        canonical,
-        count,
-        normalizeNonNegative(nowMs ?? currentTimestamp(), "nowMs"),
-      ),
+      store.read(canonical, normalizeNonNegative(nowMs ?? Date.now(), "nowMs"), popCount),
     );
   }
 
@@ -107,6 +100,17 @@ export class ConnectQueueJournal {
   #mutex;
 }
 
+// Keep the newest contiguous suffix within both limits, in insertion order.
+function evictionCount(entries, { maxRecordsPerQueue, maxBytesPerQueue }) {
+  const start = Math.max(0, entries.length - maxRecordsPerQueue);
+  let remaining = maxBytesPerQueue;
+  for (let i = entries.length - 1; i >= start; i--) {
+    remaining -= entries[i].encoded.byteLength;
+    if (remaining < 0) return i + 1;
+  }
+  return start;
+}
+
 class MemoryJournalStore {
   constructor(config) {
     this.config = config;
@@ -121,43 +125,25 @@ class MemoryJournalStore {
     this.#prune(entry.direction, nowMs);
   }
 
-  async records(direction, nowMs) {
+  async read(direction, nowMs, popCount) {
     this.#prune(direction, nowMs);
-    this.#compactCorrupted(direction);
-    return this.queues[direction].map((entry) => decodeEntry(entry));
-  }
-
-  async popOldest(direction, count, nowMs) {
-    this.#prune(direction, nowMs);
-    this.#compactCorrupted(direction);
-    const queue = this.queues[direction];
-    const removed = queue.splice(0, Math.min(count, queue.length));
-    return removed.map((entry) => decodeEntry(entry));
+    const valid = [];
+    const records = [];
+    for (const entry of this.queues[direction]) {
+      const record = decodeEntrySafe(entry);
+      if (!record) continue;
+      valid.push(entry);
+      records.push(record);
+    }
+    this.queues[direction] = popCount === undefined ? valid : valid.slice(popCount);
+    return popCount === undefined ? records : records.slice(0, popCount);
   }
 
   #prune(direction, nowMs) {
     // Per-entry TTLs can expire out of insertion order.
-    const queue = this.queues[direction].filter((entry) => entry.expiresAtMs > nowMs);
-    this.queues[direction] = queue;
-    while (queue.length > this.config.maxRecordsPerQueue) {
-      queue.shift();
-    }
-    let totalBytes = queue.reduce((sum, entry) => sum + entry.encoded.length, 0);
-    while (totalBytes > this.config.maxBytesPerQueue && queue.length > 0) {
-      const removed = queue.shift();
-      totalBytes -= removed.encoded.length;
-    }
-  }
-
-  #compactCorrupted(direction) {
-    const queue = this.queues[direction];
-    const compacted = [];
-    for (const entry of queue) {
-      if (decodeEntrySafe(entry) !== null) {
-        compacted.push(entry);
-      }
-    }
-    this.queues[direction] = compacted;
+    const live = this.queues[direction].filter((entry) => entry.expiresAtMs > nowMs);
+    live.splice(0, evictionCount(live, this.config));
+    this.queues[direction] = live;
   }
 }
 
@@ -194,46 +180,35 @@ class IndexedDbJournalStore {
     });
   }
 
-  async records(direction, nowMs) {
+  async read(direction, nowMs, popCount) {
     return this.#withStore(async (store) => {
-      const entries = await this.#collectAndPrune(store, direction, nowMs);
-      return entries.map((entry) => entry.record);
-    });
-  }
-
-  async popOldest(direction, count, nowMs) {
-    return this.#withStore(async (store) => {
-      const entries = await this.#collectAndPrune(store, direction, nowMs);
-      const removed = entries.slice(0, count);
-      for (const entry of removed) {
-        await requestToPromise(store.delete(entry.id));
+      const live = await this.#collectAndPrune(store, direction, nowMs);
+      const entries = popCount === undefined ? live : live.slice(0, popCount);
+      if (popCount !== undefined) {
+        for (const entry of entries) {
+          await requestToPromise(store.delete(entry.id));
+        }
       }
-      return removed.map((entry) => entry.record);
+      return entries.map((entry) => entry.record);
     });
   }
 
   async #collectAndPrune(store, direction, nowMs, { appending = false } = {}) {
     const entries = await this.#collectEntries(store, direction, nowMs);
-    const { maxRecordsPerQueue, maxBytesPerQueue } = this.config;
-    let totalBytes = entries.reduce((sum, entry) => sum + entry.encodedLength, 0);
     // Avoid decoding the entire queue on an append that needs no eviction.
-    if (appending && entries.length <= maxRecordsPerQueue && totalBytes <= maxBytesPerQueue) {
-      return;
-    }
+    if (appending && evictionCount(entries, this.config) === 0) return;
+
     const valid = [];
     for (const entry of entries) {
       const record = decodeEntrySafe(entry);
       if (!record || record.direction !== direction || record.expiresAtMs !== entry.expiresAtMs) {
-        totalBytes -= entry.encodedLength;
         await requestToPromise(store.delete(entry.id));
         continue;
       }
-      valid.push({ id: entry.id, encodedLength: entry.encodedLength, record });
+      valid.push({ ...entry, record });
     }
     // Corrupt records must never displace live ciphertext at capacity.
-    while (valid.length > maxRecordsPerQueue || totalBytes > maxBytesPerQueue) {
-      const removed = valid.shift();
-      totalBytes -= removed.encodedLength;
+    for (const removed of valid.splice(0, evictionCount(valid, this.config))) {
       await requestToPromise(store.delete(removed.id));
     }
     return valid;
@@ -253,7 +228,7 @@ class IndexedDbJournalStore {
         await requestToPromise(cursor.delete());
         return;
       }
-      entries.push({ id: cursor.primaryKey, encoded, encodedLength: encoded.byteLength, expiresAtMs });
+      entries.push({ id: cursor.primaryKey, encoded, expiresAtMs });
     });
     return entries;
   }
@@ -445,26 +420,14 @@ function normalizeDirection(direction) {
 }
 
 function normalizePositive(value, name) {
-  if (
-    typeof value !== "number" ||
-    !Number.isFinite(value) ||
-    !Number.isInteger(value) ||
-    !Number.isSafeInteger(value) ||
-    value <= 0
-  ) {
+  if (!Number.isSafeInteger(value) || value <= 0) {
     throw new ConnectJournalError(`${name} must be a positive integer`);
   }
   return value;
 }
 
 function normalizeNonNegative(value, name) {
-  if (
-    typeof value !== "number" ||
-    !Number.isFinite(value) ||
-    !Number.isInteger(value) ||
-    !Number.isSafeInteger(value) ||
-    value < 0
-  ) {
+  if (!Number.isSafeInteger(value) || value < 0) {
     throw new ConnectJournalError(`${name} must be a non-negative integer`);
   }
   return value;
@@ -504,24 +467,13 @@ async function iterateCursor(request, callback) {
   });
 }
 
-function decodeEntry(entry) {
-  const { record, bytesConsumed } = ConnectJournalRecord.decode(entry.encoded);
-  if (bytesConsumed !== entry.encoded.byteLength) {
-    throw new ConnectJournalError("expected exactly one journal record per entry");
-  }
-  return record;
-}
-
-function decodeEntrySafe(entry) {
+function decodeEntrySafe({ encoded }) {
   try {
-    return decodeEntry(entry);
+    const { record, bytesConsumed } = ConnectJournalRecord.decode(encoded);
+    return bytesConsumed === encoded.byteLength ? record : null;
   } catch {
     return null;
   }
-}
-
-function currentTimestamp() {
-  return Date.now();
 }
 
 function toHex(bytes) {

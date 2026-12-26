@@ -3911,6 +3911,7 @@ pub mod isi {
                 &self.payout_binding.xor_asset_id,
             )
             .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
+            ensure_payout_lane_has_staking_owner(&self.payout_binding, state_transaction)?;
             for account_id in [
                 &self.payout_binding.treasury_account_id,
                 &self.payout_binding.pool_vault_account_id,
@@ -5264,12 +5265,7 @@ pub mod isi {
         let new_expiry = now_h
             .checked_add(ballot.duration_blocks)
             .ok_or_else(|| Error::from(MathError::Overflow))?;
-        let custody = crate::state::GovernanceLockCustody {
-            escrowed: true,
-            asset_definition_id: policy.asset_definition_id.clone(),
-            bond_escrow_account: policy.bond_escrow_account.clone(),
-            slash_receiver_account: policy.slash_receiver_account.clone(),
-        };
+        let custody = crate::state::GovernanceLockCustody::of_plain_ballots(policy);
         state_transaction
             .validate_fastpq_governance_lock(&rid, authority, &custody)
             .map_err(|error| state_transaction.mandatory_source_instruction_error(error))?;
@@ -5343,19 +5339,42 @@ pub mod isi {
             ),
         ));
     }
+    /// What lets an account vote in one public referendum.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::smartcontracts::isi) enum PlainBallotRight {
+        /// A permission that names the selector exactly.
+        ExactPermission,
+        /// A citizenship record at the configured bond
+        /// (`crate::smartcontracts::isi::citizen_referendum`).
+        Citizenship,
+    }
     fn execute_plain_ballot_position(
         ballot: &PlainBallotPosition,
         action: PlainBallotAction,
+        right: PlainBallotRight,
         signed_instruction: InstructionBox,
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         consume_signed_standalone_governance_ballot_v1(signed_instruction, state_transaction)?;
-        ensure_exact_governance_ballot_permission(
-            authority,
-            &ballot.referendum_id,
-            state_transaction,
-        )?;
+        match right {
+            PlainBallotRight::ExactPermission => ensure_exact_governance_ballot_permission(
+                authority,
+                &ballot.referendum_id,
+                state_transaction,
+            )?,
+            PlainBallotRight::Citizenship => {
+                if !crate::smartcontracts::isi::citizen_referendum::is_citizen(
+                    &state_transaction.world,
+                    &state_transaction.gov,
+                    authority,
+                ) {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        "citizenship bond required".into(),
+                    ));
+                }
+            }
+        }
         if !state_transaction.gov.plain_voting_enabled {
             return Err(invalid_smart_contract_parameter(
                 "plain voting mode disabled by policy",
@@ -5394,6 +5413,14 @@ pub mod isi {
             &policy,
             state_transaction,
         )?;
+        if right == PlainBallotRight::Citizenship {
+            crate::smartcontracts::isi::citizen_referendum::ensure_lock_is_not_too_long(
+                &ballot.referendum_id,
+                ballot.duration_blocks,
+                authority,
+                state_transaction,
+            )?;
+        }
         // Validate all economic arithmetic before opening the referendum,
         // sweeping locks, moving the bond, or emitting acceptance events.
         let weight = plain_ballot_weight(&ballot.amount, ballot.duration_blocks, &policy)?;
@@ -5410,24 +5437,79 @@ pub mod isi {
         apply_plain_ballot_lock(ballot, authority, weight, &policy, state_transaction)?;
         Ok(())
     }
+    /// Cast a public ballot under `right`.
+    pub(in crate::smartcontracts::isi) fn cast_plain_ballot(
+        cast: gov::CastPlainBallot,
+        right: PlainBallotRight,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        let signed_instruction = InstructionBox::from(cast.clone());
+        let ballot = PlainBallotPosition {
+            referendum_id: cast.referendum_id,
+            owner: cast.owner,
+            amount: cast.amount,
+            duration_blocks: cast.duration_blocks,
+            direction: cast.direction,
+        };
+        execute_plain_ballot_position(
+            &(ballot),
+            PlainBallotAction::Cast,
+            right,
+            signed_instruction,
+            authority,
+            state_transaction,
+        )
+    }
+    /// Raise an existing public ballot under `right`. The choice is read from the retained lock.
+    pub(in crate::smartcontracts::isi) fn update_plain_conviction(
+        update: gov::UpdatePlainConviction,
+        right: PlainBallotRight,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        if update.owner != *authority {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "owner must equal authority".into(),
+            ));
+        }
+        let direction = state_transaction
+            .world
+            .governance_locks
+            .get(&update.referendum_id)
+            .and_then(|locks| locks.locks.get(authority))
+            .ok_or_else(|| {
+                InstructionExecutionError::InvariantViolation(
+                    "conviction update requires an existing plain ballot".into(),
+                )
+            })?
+            .direction;
+        let signed_instruction = InstructionBox::from(update.clone());
+        let ballot = PlainBallotPosition {
+            referendum_id: update.referendum_id,
+            owner: update.owner,
+            amount: update.amount,
+            duration_blocks: update.duration_blocks,
+            direction,
+        };
+        execute_plain_ballot_position(
+            &(ballot),
+            PlainBallotAction::UpdateConviction,
+            right,
+            signed_instruction,
+            authority,
+            state_transaction,
+        )
+    }
     impl Execute for gov::CastPlainBallot {
         fn execute(
             self,
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
-            let signed_instruction = InstructionBox::from(self.clone());
-            let ballot = PlainBallotPosition {
-                referendum_id: self.referendum_id,
-                owner: self.owner,
-                amount: self.amount,
-                duration_blocks: self.duration_blocks,
-                direction: self.direction,
-            };
-            execute_plain_ballot_position(
-                &(ballot),
-                PlainBallotAction::Cast,
-                signed_instruction,
+            cast_plain_ballot(
+                self,
+                PlainBallotRight::ExactPermission,
                 authority,
                 state_transaction,
             )
@@ -5439,34 +5521,9 @@ pub mod isi {
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
-            if self.owner != *authority {
-                return Err(InstructionExecutionError::InvariantViolation(
-                    "owner must equal authority".into(),
-                ));
-            }
-            let direction = state_transaction
-                .world
-                .governance_locks
-                .get(&self.referendum_id)
-                .and_then(|locks| locks.locks.get(authority))
-                .ok_or_else(|| {
-                    InstructionExecutionError::InvariantViolation(
-                        "conviction update requires an existing plain ballot".into(),
-                    )
-                })?
-                .direction;
-            let signed_instruction = InstructionBox::from(self.clone());
-            let ballot = PlainBallotPosition {
-                referendum_id: self.referendum_id,
-                owner: self.owner,
-                amount: self.amount,
-                duration_blocks: self.duration_blocks,
-                direction,
-            };
-            execute_plain_ballot_position(
-                &(ballot),
-                PlainBallotAction::UpdateConviction,
-                signed_instruction,
+            update_plain_conviction(
+                self,
+                PlainBallotRight::ExactPermission,
                 authority,
                 state_transaction,
             )
@@ -6725,12 +6782,31 @@ pub mod isi {
             false,
         )
     }
+    /// Refuse a reward lane that no stake-elected committee owns.
+    ///
+    /// Every block after enactment records that lane's validator service before it executes
+    /// any transaction. Without a staking owner that phase refuses all following blocks.
+    fn ensure_payout_lane_has_staking_owner(
+        binding: &iroha_data_model::validation_fee::ValidationFeeTreasuryPayoutBindingV1,
+        state_transaction: &StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        if state_transaction
+            .staking_authority_lane(binding.validator_lane_id)
+            .is_none()
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "validation-fee payout lifecycle requires a lane with a staking owner".into(),
+            ));
+        }
+        Ok(())
+    }
     fn validate_validation_fee_payout_lifecycle_runtime_with_effect(
         binding: &iroha_data_model::validation_fee::ValidationFeeTreasuryPayoutBindingV1,
         state_transaction: &StateTransaction<'_, '_>,
         require_derived_permissions: bool,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
         crate::state::validate_network_xor_asset(&state_transaction.world, &binding.xor_asset_id)?;
+        ensure_payout_lane_has_staking_owner(binding, state_transaction)?;
         let record = fetch_bound_contract_record(state_transaction, &binding.contract_address)
             .map_err(|error| {
                 error.map_rejection(|error| invalid_smart_contract_parameter(error.to_string()))
@@ -7419,26 +7495,20 @@ pub mod isi {
                 state_transaction.world.parameters.get(),
             )
             .map_err(|error| {
-                InstructionExecutionError::InvariantViolation(
-                    format!("invalid protected-contract namespace policy: {error}").into(),
-                )
+                state_transaction
+                    .world
+                    .attempt_error_to_instruction_error(error.map_rejection(|error| {
+                        InstructionExecutionError::InvariantViolation(
+                            format!("invalid protected-contract namespace policy: {error}").into(),
+                        )
+                    }))
             })?
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-            if protected.contains("*")
-                || protected.contains(contract_address.as_str())
-                || contract_address.dataspace_id().is_ok_and(|dataspace_id| {
-                    protected.contains(&format!("dataspace:{}", dataspace_id.as_u64()))
-                        || protected.iter().any(|namespace| {
-                            state_transaction
-                                .nexus
-                                .dataspace_catalog
-                                .by_alias(namespace)
-                                .is_some_and(|entry| entry.id == dataspace_id)
-                        })
-                })
-            {
+            .unwrap_or_default();
+            if crate::smartcontracts::code::protected_contract_namespaces_cover(
+                &protected,
+                &contract_address,
+                &state_transaction.nexus.dataspace_catalog,
+            ) {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "protected contract namespaces require Parliament deployment".into(),
                 ));
@@ -10830,6 +10900,20 @@ pub mod isi {
         if has_active_ballot {
             return Err(InstructionExecutionError::InvariantViolation(
                 "citizenship bond cannot be released while a governance ballot is active".into(),
+            ));
+        }
+        // One bond backs one open citizen referendum. A released bond could make another account
+        // a citizen, which could then create a second one.
+        if let Some(referendum_id) = super::super::citizen_referendum::open_referendum_of(
+            &state_transaction.world,
+            owner,
+            state_transaction._curr_block.height().get(),
+        ) {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!(
+                    "citizenship bond cannot be released while the citizen's referendum `{referendum_id}` has not closed"
+                )
+                .into(),
             ));
         }
         Ok(())
@@ -14926,28 +15010,16 @@ pub mod isi {
                     )),
                 ));
             }
-            world.peers.remove(index);
             let key_label = peer_id.public_key().to_string();
             let mut ids = consensus_key_ids_for_public_key(world, &key_label);
             if ids.is_empty() {
-                // Preserve deterministic lifecycle history for legacy fixture
-                // peers that predate proof-bound registration. Never synthesize
-                // this Validator role when a Committee record already exists.
-                let candidate_id = derive_validator_key_id(peer_id.public_key());
-                let lifecycle_record = ConsensusKeyRecord {
-                    id: candidate_id.clone(),
-                    public_key: peer_id.public_key().clone(),
-                    pop: None,
-                    activation_height: block_height,
-                    expiry_height: Some(block_height),
-                    replaces: None,
-                    status: ConsensusKeyStatus::Disabled,
-                };
-                world
-                    .consensus_keys
-                    .insert(candidate_id.clone(), lifecycle_record);
-                ids.push(candidate_id);
+                // Registration writes a peer together with its indexed key record, and no
+                // instruction removes that index row.
+                return Err(InstructionExecutionError::InvariantViolation(
+                    "registered peer has no consensus key record".into(),
+                ));
             }
+            world.peers.remove(index);
             ids.sort();
             ids.dedup();
             world.consensus_keys_by_pk.insert(key_label, ids.clone());
@@ -15539,6 +15611,11 @@ pub mod isi {
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
+            if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world) {
+                return Err(invalid_fee_sponsor_program(
+                    "private fee sponsor vaults cannot issue relay allocations",
+                ));
+            }
             if *self.program_revision() == 0 {
                 return Err(invalid_fee_sponsor_program(
                     "verified fee sponsor vault allocation revision must be non-zero",
@@ -16079,22 +16156,81 @@ pub mod isi {
         if definition.balance_scope_policy() == AssetBalancePolicy::Global {
             return Ok(());
         }
-        // TODO: Carry balance scope through sponsor vault keys, queue reservations, relay leases,
-        // and settlement accounting before permitting DataspaceRestricted sponsorship.
         Err(invalid_fee_sponsor_program(format!(
             "{operation} requires global-balance fee assets; `{}` is DataspaceRestricted",
             definition.id()
         )))
     }
-    fn ensure_fee_sponsor_program_owner(
+    // One signed private World owns exactly one fee currency and balance bucket.
+    // A catalog entry or an ambient route on Global cannot grant this authority.
+    fn private_fee_sponsor_scope(
+        tx: &StateTransaction<'_, '_>,
+    ) -> Result<Option<DataSpaceId>, Error> {
+        use iroha_data_model::block::consensus::SumeragiRootScope;
+
+        if !crate::executor::root_fees::private_sponsorship_enabled(&tx.world) {
+            return Ok(None);
+        }
+        let scope = crate::sumeragi::lanes::routing::read_routing_root_scope(&tx.world).map_err(
+            |reason| {
+                tx.world.attempt_error_to_instruction_error(
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(reason),
+                )
+            },
+        )?;
+        let Some(SumeragiRootScope::Dataspace { dataspace_id, .. }) = scope else {
+            return Err(invalid_fee_sponsor_program(
+                "private sponsorship requires a signed data space root",
+            ));
+        };
+        if tx.current_dataspace_id != Some(dataspace_id)
+            || tx.world.current_dataspace_id != Some(dataspace_id)
+        {
+            return Err(invalid_fee_sponsor_program(
+                "private sponsorship requires the exact signed root data space",
+            ));
+        }
+        Ok(Some(dataspace_id))
+    }
+
+    fn fee_sponsor_asset_scope(
+        tx: &StateTransaction<'_, '_>,
+        definition: &AssetDefinition,
+        operation: &str,
+    ) -> Result<AssetBalanceScope, Error> {
+        let Some(dataspace) = private_fee_sponsor_scope(tx)? else {
+            ensure_global_fee_sponsor_asset(definition, operation)?;
+            return Ok(AssetBalanceScope::Global);
+        };
+        let policy = crate::executor::root_fees::execution_custody_policy(tx)?;
+        if definition.id() != &policy.fee_asset_id
+            || definition.balance_scope_policy() != AssetBalancePolicy::DataspaceRestricted
+        {
+            return Err(invalid_fee_sponsor_program(format!(
+                "{operation} requires the private root's restricted fee currency"
+            )));
+        }
+        // The current policy cannot replace the captured currency or its custody.
+        // Recheck its live definition and owning domain using the fee admission reader.
+        crate::executor::root_fees::validate_committed(&tx.world).map_err(|error| {
+            tx.world.attempt_error_to_instruction_error(
+                error.map_rejection(|error| invalid_fee_sponsor_program(error.to_string())),
+            )
+        })?;
+        Ok(AssetBalanceScope::Dataspace(dataspace))
+    }
+
+    fn manages_fee_sponsor_program(
         authority: &AccountId,
         program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
         state_transaction: &StateTransaction<'_, '_>,
-    ) -> Result<(), Error> {
-        if crate::executor::is_initial_genesis_context(state_transaction) {
-            return Ok(());
+    ) -> bool {
+        if authority == &program_id.sponsor
+            || crate::executor::is_initial_genesis_context(state_transaction)
+        {
+            return true;
         }
-        let delegated = state_transaction
+        state_transaction
             .world
             .account_permissions
             .get(authority)
@@ -16115,8 +16251,15 @@ pub mod isi {
                             token.sponsor.subject_id() == program_id.sponsor.subject_id()
                         })
                     })
-                });
-        if authority != &program_id.sponsor && !delegated {
+                })
+    }
+    fn ensure_fee_sponsor_program_owner(
+        authority: &AccountId,
+        program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
+        state_transaction: &StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        private_fee_sponsor_scope(state_transaction)?;
+        if !manages_fee_sponsor_program(authority, program_id, state_transaction) {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!("authority `{authority}` cannot manage fee sponsor program `{program_id}`")
                     .into(),
@@ -16129,7 +16272,9 @@ pub mod isi {
         program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        if ensure_fee_sponsor_program_owner(authority, program_id, state_transaction).is_ok() {
+        // A registrar permission can replace owner authority, never the root check.
+        private_fee_sponsor_scope(state_transaction)?;
+        if manages_fee_sponsor_program(authority, program_id, state_transaction) {
             return Ok(());
         }
         let allowed = state_transaction
@@ -16186,6 +16331,45 @@ pub mod isi {
         revision
             .validate()
             .map_err(|error| invalid_fee_sponsor_program(error.to_string()))?;
+        let private_scope = private_fee_sponsor_scope(state_transaction)?;
+        if private_scope.is_some() {
+            if revision.eligibility != iroha_data_model::nexus::FeeSponsorEligibility::EnrolledOnly
+            {
+                return Err(invalid_fee_sponsor_program(
+                    "private sponsorship requires explicit beneficiary enrollment",
+                ));
+            }
+            let [budget] = revision.asset_budgets.as_slice() else {
+                return Err(invalid_fee_sponsor_program(
+                    "private sponsorship requires exactly one root currency budget",
+                ));
+            };
+            // Counters belong to the program across revisions. A new denominator
+            // could otherwise reset a live window or reopen a spent one.
+            if let Some(active) = state_transaction
+                .world
+                .fee_sponsor_programs
+                .get(&revision.program_id)
+                .and_then(|program| program.active_revision)
+            {
+                let key = FeeSponsorProgramRevisionKey::new(revision.program_id.clone(), active);
+                let previous = state_transaction
+                    .world
+                    .fee_sponsor_program_revisions
+                    .get(&key)
+                    .ok_or_else(|| {
+                        invalid_fee_sponsor_program("active fee sponsor revision is missing")
+                    })?;
+                if !matches!(previous.asset_budgets.as_slice(), [old]
+                    if old.asset_definition_id == budget.asset_definition_id
+                        && old.epoch_length_blocks == budget.epoch_length_blocks)
+                {
+                    return Err(invalid_fee_sponsor_program(
+                        "private fee sponsor currency and budget epoch length are immutable",
+                    ));
+                }
+            }
+        }
         if revision.revision == 0 {
             return Err(invalid_fee_sponsor_program(
                 "fee sponsor program revision must be non-zero",
@@ -16218,6 +16402,26 @@ pub mod isi {
             for selector in &rule.selectors {
                 match selector {
                     FeeSponsorRuleSelector::NativeInstruction(selector) => {
+                        // Only individual transfers and single direct atomic
+                        // payments expose an exact asset in the private matcher.
+                        // A generic container can hide unrelated operations.
+                        let allow_scope =
+                            private_scope.filter(|_| rule.effect == FeeSponsorRuleEffect::Allow);
+                        if allow_scope.is_some()
+                            && !matches!(
+                                (
+                                    selector.wire_id.as_str(),
+                                    selector.asset_definition_id.is_some()
+                                ),
+                                (iroha_data_model::isi::TransferBox::WIRE_ID, true)
+                                    | (iroha_data_model::isi::settlement::SettlementInstructionBox::WIRE_ID, true)
+                                    | (iroha_data_model::isi::Log::WIRE_ID, false)
+                            )
+                        {
+                            return Err(invalid_fee_sponsor_program(
+                                "private native sponsorship requires Log or an exact asset for an individual transfer or direct atomic payment",
+                            ));
+                        }
                         // The root's selection decides which instructions exist, never the
                         // release's registry: releases that differ in what they register must
                         // validate a revision alike (`specs/live_runtime_upgrades.md` §5.2).
@@ -16237,21 +16441,40 @@ pub mod isi {
                                 rule.id, selector.wire_id
                             )));
                         }
-                        if let Some(asset_definition_id) = &selector.asset_definition_id
-                            && state_transaction
+                        if let Some(asset_definition_id) = &selector.asset_definition_id {
+                            if let Some(scope) = allow_scope {
+                                if !crate::runtime::catalog::private_sponsorship::local_asset(
+                                    &*state_transaction.world,
+                                    asset_definition_id,
+                                    scope,
+                                ) {
+                                    return Err(invalid_fee_sponsor_program(
+                                        "private sponsorship requires a registered restricted payment asset on the signed root",
+                                    ));
+                                }
+                            } else if state_transaction
                                 .world
                                 .asset_definitions
                                 .get(asset_definition_id)
                                 .is_none()
-                        {
-                            return Err(invalid_fee_sponsor_program(format!(
-                                "fee sponsor rule `{}` references unknown asset definition `{asset_definition_id}`",
-                                rule.id
-                            )));
+                            {
+                                return Err(invalid_fee_sponsor_program(format!(
+                                    "fee sponsor rule `{}` references unknown asset definition `{asset_definition_id}`",
+                                    rule.id
+                                )));
+                            }
                         }
                     }
                     FeeSponsorRuleSelector::ContractCall(selector)
                     | FeeSponsorRuleSelector::EnrolledMultisigContractCall(selector) => {
+                        if let Some(scope) = private_scope
+                            && (selector.entrypoints.is_empty()
+                                || selector.contract_address.dataspace_id().ok() != Some(scope))
+                        {
+                            return Err(invalid_fee_sponsor_program(
+                                "private sponsorship requires exact local contract entrypoints",
+                            ));
+                        }
                         if state_transaction
                             .world
                             .contract_instances
@@ -16273,6 +16496,21 @@ pub mod isi {
                                 rule.id
                             )));
                         }
+                    }
+                    FeeSponsorRuleSelector::Ivm(_) | FeeSponsorRuleSelector::IvmProved(_)
+                        if private_scope.is_some() =>
+                    {
+                        return Err(invalid_fee_sponsor_program(
+                            "private sponsorship requires address-bound contracts",
+                        ));
+                    }
+                    FeeSponsorRuleSelector::Multisig(_)
+                        if private_scope.is_some()
+                            && rule.effect == FeeSponsorRuleEffect::Allow =>
+                    {
+                        return Err(invalid_fee_sponsor_program(
+                            "private multisig sponsorship requires an enrolled exact contract call",
+                        ));
                     }
                     FeeSponsorRuleSelector::Multisig(_)
                     | FeeSponsorRuleSelector::Ivm(_)
@@ -16306,7 +16544,11 @@ pub mod isi {
                         budget.asset_definition_id
                     ))
                 })?;
-            ensure_global_fee_sponsor_asset(definition, "fee sponsor program revision")?;
+            fee_sponsor_asset_scope(
+                state_transaction,
+                definition,
+                "fee sponsor program revision",
+            )?;
             if budget.per_transaction.is_zero()
                 || budget.per_block.is_zero()
                 || budget.per_program_epoch.is_zero()
@@ -16330,15 +16572,6 @@ pub mod isi {
         }
         Ok(())
     }
-    fn fee_sponsor_asset_scope(
-        definition: &AssetDefinition,
-        dataspace: iroha_model_base::topology::DataSpaceId,
-    ) -> AssetBalanceScope {
-        match definition.balance_scope_policy() {
-            AssetBalancePolicy::Global => AssetBalanceScope::Global,
-            AssetBalancePolicy::DataspaceRestricted => AssetBalanceScope::Dataspace(dataspace),
-        }
-    }
     impl Execute for nexus::CreateFeeSponsorProgram {
         #[metrics(+"create_fee_sponsor_program")]
         fn execute(
@@ -16349,6 +16582,16 @@ pub mod isi {
             use iroha_data_model::nexus::FeeSponsorProgramLifecycle;
             let program = self.program().clone();
             ensure_fee_sponsor_program_owner(authority, &program.id, state_transaction)?;
+            if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world) {
+                let custody = crate::executor::root_fees::sponsor_vault_custody(state_transaction)?;
+                // The payout stays reachable until closure. Naming a third party
+                // here would let an unfunded program block that party's rekey.
+                if &program.id.sponsor == custody || program.payout_account != program.id.sponsor {
+                    return Err(invalid_fee_sponsor_program(
+                        "private payouts must return to the sponsor, distinct from fee custody",
+                    ));
+                }
+            }
             if state_transaction
                 .world
                 .accounts
@@ -16506,6 +16749,9 @@ pub mod isi {
                 ))
                 .cloned()
                 .ok_or_else(|| invalid_fee_sponsor_program("staged revision record is missing"))?;
+            if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world) {
+                validate_fee_sponsor_revision(&revision, state_transaction)?;
+            }
             for budget in &revision.asset_budgets {
                 let vault_key = iroha_data_model::nexus::FeeSponsorVaultKey {
                     program_id: program_id.clone(),
@@ -16619,7 +16865,13 @@ pub mod isi {
                 .get(&program_id)
                 .cloned()
                 .ok_or_else(|| invalid_fee_sponsor_program("fee sponsor program not found"))?;
-            if program.lifecycle != FeeSponsorProgramLifecycle::Paused {
+            // A prefunded private program must retain an exit even when its
+            // first revision can never meet the activation reserve.
+            let cancel_staging = program.lifecycle == FeeSponsorProgramLifecycle::Staged
+                && crate::executor::root_fees::private_sponsorship_enabled(
+                    &state_transaction.world,
+                );
+            if program.lifecycle != FeeSponsorProgramLifecycle::Paused && !cancel_staging {
                 return Err(invalid_fee_sponsor_program(
                     "fee sponsor program must be paused before closing",
                 ));
@@ -16710,6 +16962,13 @@ pub mod isi {
                     "closed fee sponsor program cannot enroll beneficiaries",
                 ));
             }
+            if program.lifecycle == FeeSponsorProgramLifecycle::Closing
+                && crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world)
+            {
+                return Err(invalid_fee_sponsor_program(
+                    "closing private fee sponsor program cannot enroll beneficiaries",
+                ));
+            }
             // Eligibility binds an exact account identity, not account existence. An
             // authorized sponsor may fund that identity's first self-registration
             // transaction; enrollment itself creates no account or execution authority.
@@ -16797,7 +17056,11 @@ pub mod isi {
                 .get(self.asset_definition_id())
                 .cloned()
                 .ok_or_else(|| invalid_fee_sponsor_program("fee sponsor vault asset not found"))?;
-            ensure_global_fee_sponsor_asset(&definition, "fee sponsor vault funding")?;
+            let scope = fee_sponsor_asset_scope(
+                state_transaction,
+                &definition,
+                "fee sponsor vault funding",
+            )?;
             if state_transaction
                 .world
                 .accounts
@@ -16810,15 +17073,20 @@ pub mod isi {
                     "configured sponsor vault custody account is not registered",
                 ));
             }
-            let dataspace = state_transaction
-                .current_dataspace_id
-                .unwrap_or(iroha_model_base::topology::DataSpaceId::UNIVERSAL);
             let source = AssetId::with_scope(
                 self.asset_definition_id().clone(),
                 program_id.sponsor.clone(),
-                fee_sponsor_asset_scope(&definition, dataspace),
+                scope,
             );
-            if crate::executor::is_initial_genesis_context(state_transaction) {
+            if matches!(scope, AssetBalanceScope::Dataspace(_)) {
+                crate::smartcontracts::isi::asset::isi::execute_private_fee_sponsor_funding(
+                    state_transaction,
+                    authority,
+                    &program_id,
+                    source,
+                    self.amount().clone(),
+                )?;
+            } else if crate::executor::is_initial_genesis_context(state_transaction) {
                 crate::smartcontracts::isi::asset::isi::execute_initial_genesis_fee_sponsor_funding_transfer(
                     state_transaction,
                     authority,
@@ -16873,6 +17141,13 @@ pub mod isi {
                 .get(&program_id)
                 .ok_or_else(|| invalid_fee_sponsor_program("fee sponsor program not found"))?;
             let payout_account = program.payout_account.clone();
+            if payout_account != program_id.sponsor
+                && crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world)
+            {
+                return Err(invalid_fee_sponsor_program(
+                    "private fee withdrawals must return to the sponsor",
+                ));
+            }
             if !matches!(
                 program.lifecycle,
                 FeeSponsorProgramLifecycle::Paused | FeeSponsorProgramLifecycle::Closing
@@ -16929,13 +17204,10 @@ pub mod isi {
                 )));
             }
             vault.balance = remaining;
-            let dataspace = state_transaction
-                .current_dataspace_id
-                .unwrap_or(iroha_model_base::topology::DataSpaceId::UNIVERSAL);
             let source = AssetId::with_scope(
                 self.asset_definition_id().clone(),
                 crate::executor::root_fees::sponsor_vault_custody(state_transaction)?.clone(),
-                fee_sponsor_asset_scope(&definition, dataspace),
+                fee_sponsor_asset_scope(state_transaction, &definition, "fee sponsor withdrawal")?,
             );
             let withdrawal = VerifiedFeeSponsorVaultWithdrawal::new(
                 authority.clone(),
@@ -17777,7 +18049,8 @@ pub mod isi {
                             .map_err(|err| {
                                 InstructionExecutionError::InvariantViolation(
                                     format!(
-                                        "account alias `{label:?}` could not resolve its qualified domain: {err}"
+                                        "account alias `{label:?}` could not resolve its qualified domain: {err}",
+                                        label = crate::stable_debug::Ascii(&label),
                                     )
                                     .into(),
                                 )
@@ -18102,6 +18375,14 @@ pub mod isi {
                         .world
                         .attempt_error_to_instruction_error(error)
                 })?;
+            super::parameter_validation::validate_protected_contract_namespaces_parameter(
+                parameter,
+            )
+            .map_err(|error| {
+                state_transaction
+                    .world
+                    .attempt_error_to_instruction_error(error)
+            })?;
             state_transaction.validate_execution_output_parameter(parameter)?;
             if let Parameter::Sumeragi(change) = parameter {
                 if let iroha_data_model::parameter::system::SumeragiParameter::MaxClockDriftMs(
@@ -18206,8 +18487,10 @@ pub mod isi {
                 }
                 // A root commits only runtime policies its lifecycle can read (§6, §7.1): the
                 // change-set notice, the change-set provenance and the emergency panel.
-                if (custom.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
-                    && crate::runtime::lifecycle_activation::private_swap_founded(&state_transaction.world))
+                if crate::runtime::lifecycle_activation::owns_global_foundation(
+                    &state_transaction.world,
+                    custom.id(),
+                )
                     || (custom.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id()
                     && state_transaction.world.runtime_child_admin_state.get().is_some())
                 {
@@ -18622,6 +18905,20 @@ pub mod isi {
             Ok(())
         }
     }
+    /// The committed text of a rejected executor migration: `Migration failed`,
+    /// then `: ` and the message of each error in the VM error's source chain.
+    /// It carries no source location and no backtrace, so it depends neither on
+    /// where the node was built nor on its environment.
+    fn migration_failure_text(error: &(dyn std::error::Error + 'static)) -> String {
+        let mut text = String::from("Migration failed");
+        let mut next = Some(error);
+        while let Some(cause) = next {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            next = cause.source();
+        }
+        text
+    }
     impl Execute for Upgrade {
         #[metrics(+"upgrade_executor")]
         fn execute(
@@ -18655,10 +18952,7 @@ pub mod isi {
                     }
                     crate::executor::ExecutorMigrationError::Rejected(error) => {
                         InstructionExecutionError::InvalidParameter(
-                            InvalidParameterError::SmartContract(format!(
-                                "{:?}",
-                                eyre::eyre!(error).wrap_err("Migration failed"),
-                            )),
+                            InvalidParameterError::SmartContract(migration_failure_text(&error)),
                         )
                     }
                 })?;
@@ -24306,8 +24600,10 @@ AccountEvent::PermissionRemoved(change))
             )
         }
         include!("world_validation_fee_tests.rs");
+        include!("world_private_sponsor_tests.rs");
         include!("world_fee_sponsor_ledger_effect_tests.rs");
         include!("world_parliament_due_effect_tests.rs");
+        include!("world_certified_activation_tests.rs");
         include!("world_sorafs_authority_tests.rs");
         include!("world_parliament_initial_sortition_tests.rs");
         include!("world_parliament_sortition_retry_tests.rs");
@@ -30897,6 +31193,23 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             // World should not contain the peer
             assert!(stx.world.peers().iter().all(|p| p != &peer_id));
         });
+        /// Blank state whose pipeline admits BLS peers.
+        fn peer_registration_state() -> State {
+            let mut state = blank_state();
+            let mut pipeline = state.view().pipeline().clone();
+            pipeline.signature_batch_max_bls = 4;
+            state.set_pipeline(pipeline);
+            state
+        }
+        /// Register a fresh global voter with its proof of possession.
+        fn register_fresh_peer(stx: &mut StateTransaction<'_, '_>) -> PeerId {
+            let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
+            let peer_id = PeerId::new(keypair.public_key().clone());
+            let pop = iroha_crypto::bls_normal_pop_prove(keypair.private_key()).expect("peer pop");
+            iroha_data_model::isi::register::RegisterPeerWithPop::new(peer_id.clone(), pop)
+                .expect_execute(&ALICE_ID, stx, "register peer");
+            peer_id
+        }
         world_test!(unregister_peer_rejects_live_validator_and_preserves_stake_custody {
             blank_state_transaction!(state, block, state_block, stx);
             let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
@@ -31017,13 +31330,12 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             assert!(stx.world.peers().iter().any(|peer| peer == &peer_id));
         });
         world_test!(unregister_peer_allows_a_completed_validator_tenure {
-            blank_state_transaction!(state, block, state_block, stx);
-            let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let peer_id = PeerId::new(keypair.public_key().clone());
-            let validator = AccountId::new(keypair.public_key().clone());
+            let state = peer_registration_state();
+            state_transaction!(state, block, state_block, stx);
+            let peer_id = register_fresh_peer(&mut stx);
+            let validator = AccountId::new(peer_id.public_key().clone());
             let current_height = stx.block_height();
             assert!(current_height > 0);
-            let _ = stx.world.peers.push(peer_id.clone());
             stx.world.public_lane_validators.insert(
                 (LaneId::SINGLE, validator.clone()),
                 iroha_data_model::nexus::PublicLaneValidatorRecord {
@@ -31054,18 +31366,55 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 .get(&(LaneId::SINGLE, validator))
                 .expect("historical validator tenure remains retained");
             assert_eq!(record.deactivation_height, Some(current_height));
+            let key = stx
+                .world
+                .consensus_keys
+                .get(&derive_validator_key_id(peer_id.public_key()))
+                .expect("removal retains the registered key record");
+            assert_eq!(key.status, ConsensusKeyStatus::Disabled);
+            assert_eq!(key.expiry_height, Some(current_height));
+            assert!(key.pop.is_some(), "removal keeps the registered proof");
         });
-        world_test!(unregister_peer_uses_authoritative_validator_peer_binding {
+        world_test!(unregister_peer_refuses_a_peer_without_its_registered_key {
             blank_state_transaction!(state, block, state_block, stx);
             let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
             let peer_id = PeerId::new(keypair.public_key().clone());
-            let validator = AccountId::new(keypair.public_key().clone());
+            // No instruction can produce this State.
+            let _ = stx.world.peers.push(peer_id.clone());
+
+            let error = Unregister::<Peer>::peer(peer_id.clone())
+                .execute(&ALICE_ID, &mut stx)
+                .expect_err("a peer without a key record must not be given one");
+
+            assert!(
+                matches!(&error, Error::InvariantViolation(message)
+                    if &**message == "registered peer has no consensus key record"),
+                "unexpected rejection: {error}"
+            );
+            assert!(stx.world.peers().iter().any(|peer| peer == &peer_id));
+            assert!(
+                stx.world
+                    .consensus_keys
+                    .get(&derive_validator_key_id(peer_id.public_key()))
+                    .is_none()
+            );
+            assert!(
+                stx.world
+                    .consensus_keys_by_pk
+                    .get(&peer_id.public_key().to_string())
+                    .is_none()
+            );
+        });
+        world_test!(unregister_peer_uses_authoritative_validator_peer_binding {
+            let state = peer_registration_state();
+            state_transaction!(state, block, state_block, stx);
+            let peer_id = register_fresh_peer(&mut stx);
+            let validator = AccountId::new(peer_id.public_key().clone());
             let other_peer = PeerId::new(
                 checked_keypair_with_algorithm(Algorithm::BlsNormal)
                     .public_key()
                     .clone(),
             );
-            let _ = stx.world.peers.push(peer_id.clone());
             stx.world.public_lane_validators.insert(
                 (LaneId::SINGLE, validator.clone()),
                 iroha_data_model::nexus::PublicLaneValidatorRecord {
@@ -31097,11 +31446,10 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             ));
         });
         world_test!(unregister_peer_ignores_mismatched_public_lane_validator_rows {
-            blank_state_transaction!(state, block, state_block, stx);
-            let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let peer_id = PeerId::new(keypair.public_key().clone());
-            let validator = AccountId::new(keypair.public_key().clone());
-            let _ = stx.world.peers.push(peer_id.clone());
+            let state = peer_registration_state();
+            state_transaction!(state, block, state_block, stx);
+            let peer_id = register_fresh_peer(&mut stx);
+            let validator = AccountId::new(peer_id.public_key().clone());
             stx.world.public_lane_validators.insert(
                 (LaneId::SINGLE, validator.clone()),
                 iroha_data_model::nexus::PublicLaneValidatorRecord {
@@ -33877,6 +34225,25 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 Some(&custom),
             );
         });
+        world_test!(set_parameter_defers_an_unfinished_protected_namespace_read {
+            use iroha_data_model::parameter::CustomParameter;
+            blank_state_transaction!(state, block, state_block, stx);
+            let instruction = SetParameter(Parameter::Custom(CustomParameter::new(
+                crate::smartcontracts::code::PROTECTED_CONTRACT_NAMESPACES_PARAMETER
+                    .parse()
+                    .expect("parameter id"),
+                Json::new(vec!["apps".to_owned()]),
+            )));
+            let before = stx.world.parameters.get().clone();
+            let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+            let error = norito::with_decode_limits_scope(limits, || {
+                instruction.execute(&ALICE_ID, &mut stx)
+            }).expect_err("local decoder refusal must leave the parameter uncommitted");
+            assert!(!matches!(error, InstructionExecutionError::InvalidParameter(_)));
+            assert!(stx.is_execution_deferred());
+            assert!(stx.borrow_execution_deferral().unwrap().decode_refusal().is_some());
+            assert_eq!(*stx.world.parameters.get(), before);
+        });
         world_test!(set_parameter_private_settlement_preserves_current_and_pending_authority {
             use iroha_data_model::privacy::{PrivateSettlementPolicyV1, PrivateSettlementPolicyUpdateV1};
             blank_state_transaction!(state, block, state_block, stx);
@@ -36056,7 +36423,55 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             );
             assert!(stx.world.contract_instances.get(&contract_address).is_none());
         });
-        world_test!(activate_contract_instance_requires_governance_for_protected_namespace {
+        world_test!(commit_contract_deployment_defers_an_unfinished_protected_namespace_read {
+            component_test_state_transaction!(state, block, stx);
+            Register::account(Account::new(ALICE_ID.clone()))
+                .expect_execute(&ALICE_ID, &mut stx, "seed authority");
+            grant_contract_lifecycle_authority(&mut stx, &ALICE_ID);
+            let deployment = scode::CommitContractDeployment {
+                // Refused directly after the policy check, so nothing later can defer.
+                expected_deploy_nonce: 1,
+                contract_address: ContractAddress::derive(
+                    stx.network_id(),
+                    &ALICE_ID,
+                    1,
+                    DataSpaceId::UNIVERSAL,
+                )
+                .expect("contract address"),
+                code_hash: Hash::new(b"unfinished protected namespace read"),
+                contract_alias: "apps::universal".parse().expect("contract alias"),
+                lease_expiry_ms: None,
+                expected_previous_contract_address: None,
+            };
+            let no_allocation =
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+            let error = norito::with_decode_limits_scope(no_allocation, || {
+                deployment.clone().execute(&ALICE_ID, &mut stx)
+            })
+            .expect_err("the nonce is stale");
+            let message = smart_contract_error_message(
+                iroha_data_model::ValidationFail::InstructionFailed(error),
+            );
+            assert_contains!(message, "stale contract deployment nonce", "{message}");
+            assert!(!stx.is_execution_deferred(), "without a policy nothing is deferred");
+
+            let parameter = iroha_data_model::parameter::custom::CustomParameter::new(
+                iroha_data_model::parameter::custom::CustomParameterId(
+                    crate::smartcontracts::code::PROTECTED_CONTRACT_NAMESPACES_PARAMETER
+                        .parse()
+                        .expect("parameter id"),
+                ),
+                Json::new(vec!["apps".to_owned()]),
+            );
+            stx.world.set_parameter_for_testing(Parameter::Custom(parameter)).expect("valid fixture parameters");
+            norito::with_decode_limits_scope(no_allocation, || {
+                deployment.execute(&ALICE_ID, &mut stx)
+            })
+            .expect_err("the instruction did not complete");
+            assert!(stx.is_execution_deferred());
+            assert!(stx.borrow_execution_deferral().unwrap().decode_refusal().is_some());
+        });
+        world_test!(activate_contract_instance_refuses_an_account_for_a_parliament_owned_contract {
             component_test_state_transaction!(state, block, stx);
             Register::account(Account::new(ALICE_ID.clone()))
                 .expect_execute(&ALICE_ID, &mut stx, "seed authority");
@@ -36115,11 +36530,11 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 expected_revision: 1,
                 code_hash,
             }
-            .expect_execute_err(&ALICE_ID, &mut stx, "protected namespace must remain governance-gated");
+            .expect_execute_err(&ALICE_ID, &mut stx, "an account cannot activate a Parliament-owned contract");
             let msg = smart_contract_error_message(
                 iroha_data_model::ValidationFail::InstructionFailed(err),
             );
-            assert_contains!(msg, "current account owner", "unexpected protected-namespace error: {msg}");
+            assert_contains!(msg, "current account owner", "unexpected ownership error: {msg}");
         });
         world_test!(contract_lifecycle_ownership_is_two_step_revocable_and_revision_guarded {
             component_test_state_transaction!(state, block, stx);

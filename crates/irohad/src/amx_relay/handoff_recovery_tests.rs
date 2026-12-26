@@ -747,6 +747,7 @@ fn paid_decision() -> (CertifiedTestChain, [CertifiedTestChain; 2]) {
                 payload: norito::encode_canonical(&AmxTransferLegV1 {
                     source: asset(dataspace),
                     destination: account(&receiver()),
+                    retail_assessment: None,
                     amount: 100_u32.into(),
                 })
                 .unwrap(),
@@ -1056,6 +1057,7 @@ async fn one_read_growing_handoff_recovers_exact_rejected_carrier_across_restart
     global.commit(Vec::new());
     let intent = delivery(&global, 20, &target);
     let second = intent.instruction();
+    assert!(crate::amx_relay::recovery_instruction(second));
     let digest = instruction_digest(second).unwrap();
     let plan = ScanPosition::from_descriptor(intent.descriptor(), digest)
         .unwrap()
@@ -1204,6 +1206,132 @@ fn assert_payment(bank: &CertifiedTestChain, dataspace: DataSpaceId, settled: bo
         expected = expected.checked_sub(&charge).unwrap();
     }
     assert_eq!(balance(fee_asset(), account(&receiver())), expected);
+}
+
+#[test]
+fn private_relay_uses_the_destination_address_profile_for_signed_genesis_only() {
+    use crate::amx_relay::trust;
+    use iroha_config::parameters::actual::AmxRelayRoute;
+    use iroha_data_model::{
+        account::address::{ChainDiscriminantGuard, chain_discriminant},
+        transaction::{FeeChargeKind, FeeChargeLimit},
+    };
+    use sha2::{Digest as _, Sha256};
+
+    let destination = chain_discriminant();
+    let (_, bank) = roots();
+    let bundle = bank.validated_genesis();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("genesis.signed.nrt");
+    std::fs::write(&path, bundle.canonical_wire()).unwrap();
+    let route = AmxRelayRoute {
+        network_id: bank.network_id(),
+        chain_id: bank.state().chain_id_ref().clone(),
+        scope: bank.root_scope(),
+        authority: account(&receiver()),
+        account_config: root.path().join("primary.toml"),
+        recovery_account: None,
+        signed_genesis: path,
+        signed_genesis_sha256: Sha256::digest(bundle.canonical_wire()).into(),
+        genesis_public_key: bundle.public_key().clone(),
+        fee_payment: FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                fee_asset(),
+                500u32.into(),
+            )],
+            None,
+        ),
+    };
+    let source = if destination == 369 { 753 } else { 369 };
+    let _source = ChainDiscriminantGuard::enter(source);
+    assert!(trust(&route, source).is_err());
+    assert_eq!(
+        trust(&route, destination).unwrap().instance(),
+        bank.instance()
+    );
+    assert_eq!(chain_discriminant(), source);
+    let mut wrong = route;
+    wrong.genesis_public_key = receiver().public_key().clone();
+    assert!(trust(&wrong, destination).is_err());
+    assert_eq!(chain_discriminant(), source);
+}
+
+#[tokio::test]
+async fn private_recovery_account_funds_settlement_while_prepare_custody_is_full() {
+    use crate::amx_relay::{debit_approval, plan, recovery_instruction};
+    use iroha_core::state::StorageReadOnly;
+    use iroha_data_model::nexus::FeeDebitSource;
+
+    let (global, [mut bank, _]) = paid_decision();
+    let prepare = delivery(&global, 4, &bank);
+    let settle = delivery(&global, 5, &bank);
+    assert!(!recovery_instruction(prepare.instruction()));
+    assert!(recovery_instruction(settle.instruction()));
+    let mut ordinary = recovery_ledger(&bank, 1);
+    ordinary.custody =
+        PendingCustody::for_test_with_capacity(&ordinary.original, ordinary.authority.clone(), 1);
+    // This independent funded fixture account has no Prepare grant.
+    let recovery_key = KeyPair::from_seed(vec![0xCC; 32], Algorithm::Ed25519);
+    let mut recovery = recovery_ledger(&bank, 1);
+    recovery.authority = account(&recovery_key);
+    recovery.custody =
+        PendingCustody::for_test_with_capacity(&recovery.original, recovery.authority.clone(), 1);
+    let admit =
+        |ledger: &RelayLedger,
+         intent: &iroha_core::query::native_receipts::NativeAmxRelayIntentV1| {
+            let instruction = instruction_digest(intent.instruction()).unwrap();
+            let id = plan(intent.descriptor(), instruction)
+                .unwrap()
+                .request_context_digest;
+            let approval = debit_approval(intent.descriptor(), intent.instruction()).unwrap();
+            ledger.begin_observation(id, instruction, approval, None, Observation::Admit)
+        };
+    drop(admit(&ordinary, &prepare).unwrap());
+    let refused = admit(&ordinary, &settle).unwrap_err();
+    assert!(matches!(
+        refused.downcast_ref::<crate::amx_relay::CustodyError>(),
+        Some(crate::amx_relay::CustodyError::Capacity)
+    ));
+    let _lease = admit(&recovery, &settle).unwrap();
+    let balance = |bank: &CertifiedTestChain, id: &AccountId| {
+        let asset =
+            AssetId::with_scope(fee_asset(), id.clone(), AssetBalanceScope::Dataspace(FIRST));
+        bank.state()
+            .view()
+            .world()
+            .assets()
+            .get(&asset)
+            .unwrap()
+            .as_ref()
+            .clone()
+    };
+    let before = balance(&bank, &recovery.authority);
+    let ordinary_before = balance(&bank, &ordinary.authority);
+    let signed = bank.sign(&recovery_key, [settle.into_parts().1], 5_999);
+    recovery.fee_payment = signed.fee_payment_intent().clone();
+    let identity = TransactionIdentityV1 {
+        signed_transaction_hash: *Hash::from(signed.hash()).as_ref(),
+        entrypoint_hash: *Hash::from(signed.hash_as_entrypoint()).as_ref(),
+    };
+    recovery
+        .check_signed(&signed.encode_wire_v1().unwrap(), &identity)
+        .unwrap();
+    recovery.select_carrier_identity(&identity).await.unwrap();
+    assert_eq!(bank.commit_at(6_000, vec![signed]), vec![true]);
+    let block = bank.committed(4);
+    let (_, output) = block.block().network_output_at(0).unwrap();
+    let fee = output.result.nexus_fee_receipt().unwrap();
+    assert_eq!(
+        fee.debit_source,
+        FeeDebitSource::Account(recovery.authority.clone())
+    );
+    assert!(!fee.fee_amount.is_zero());
+    assert_eq!(
+        balance(&bank, &recovery.authority),
+        before.checked_sub(&fee.fee_amount).unwrap()
+    );
+    assert_eq!(balance(&bank, &ordinary.authority), ordinary_before);
 }
 
 #[tokio::test]

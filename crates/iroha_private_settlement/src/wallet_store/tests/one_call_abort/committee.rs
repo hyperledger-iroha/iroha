@@ -8,7 +8,7 @@ use iroha::client::{
     PrivateSettlementPhaseCertificateResponseV1, PrivateSettlementPhaseCertificatesResponseV1,
     PrivateSettlementPhaseVoteResponseV1, PrivateSettlementPrepareVoteRequestV1,
 };
-use iroha_crypto::Signature;
+use iroha_data_model::nexus::PrivateSettlementMemberSignatureV1;
 
 #[derive(Default)]
 pub(super) struct Committees {
@@ -40,17 +40,14 @@ fn sign(
     authority: &PrivateSettlementCommitteeAuthorityV1,
     index: usize,
     preimage: &[u8],
-) -> Vec<u8> {
+) -> PrivateSettlementMemberSignatureV1 {
     // context_fixture assigns this same deterministic roster to both lanes.
     let (_, keys) = finalization_authority_v1(authority.route, 0);
     let key = keys
         .iter()
         .find(|key| key.public_key() == authority.validators[index].public_key())
         .unwrap();
-    Signature::try_new(key.private_key(), preimage)
-        .unwrap()
-        .payload()
-        .to_vec()
+    PrivateSettlementMemberSignatureV1::sign(key, preimage).unwrap()
 }
 fn rejected() -> eyre::Result<http::Response<Vec<u8>>> {
     Ok(http::Response::builder()

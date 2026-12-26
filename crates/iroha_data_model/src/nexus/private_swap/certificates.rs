@@ -5,7 +5,7 @@
 //! `"iroha:nexus:priced-private-settlement:phase-signature:v1\0" || le64(n) ||
 //! canonical(body)`. The prepared-bundle digest `D` covers the manifest, the
 //! authority catalog, both deltas and both certified Prepare bodies with their
-//! catalog indices; signer bitmaps and aggregate signatures are excluded, so
+//! catalog indices; signer bitmaps and quorum signatures are excluded, so
 //! two valid three-of-four subsets certify the same registration.
 
 use super::{
@@ -19,8 +19,10 @@ use super::{
 use crate::{
     NetworkId,
     nexus::{
-        PrivateSettlementAuthorityCatalogV1, PrivateSettlementDeltaV1,
-        PrivateSettlementLegCommitmentV1, PrivateSettlementPhaseV1, PrivateSettlementRouteV1,
+        PrivateSettlementAuthorityCatalogV1, PrivateSettlementCommitteeSuiteV1,
+        PrivateSettlementDeltaV1, PrivateSettlementLegCommitmentV1,
+        PrivateSettlementMemberSignatureV1, PrivateSettlementPhaseV1,
+        PrivateSettlementQuorumSignatureV1, PrivateSettlementRouteV1,
     },
     privacy::PrivacyCommitmentV1,
 };
@@ -325,9 +327,8 @@ pub struct PricedPhaseVoteV1 {
     pub body: PricedPhaseBodyV1,
     /// The committee validator that signed.
     pub signer: PeerId,
-    /// Compressed BLS-normal signature over the body's signature preimage.
-    #[norito(json = "crate::json_helpers::base64_vec")]
-    pub signature: Vec<u8>,
+    /// Signature over the body's signature preimage in the committee's suite.
+    pub signature: PrivateSettlementMemberSignatureV1,
 }
 
 impl PricedPhaseVoteV1 {
@@ -337,7 +338,8 @@ impl PricedPhaseVoteV1 {
     ///
     /// Returns [`PrivateSwapValidationErrorV1::InvalidPhaseVote`].
     pub fn validate_shape(&self) -> Result<(), PrivateSwapValidationErrorV1> {
-        if self.signature.len() != crate::nexus::PRIVATE_SETTLEMENT_BLS_BYTES_V1
+        if PrivateSettlementCommitteeSuiteV1::of_key(self.signer.public_key())
+            != Some(self.signature.suite())
             || !self.body.shape_is_valid()
         {
             return Err(PrivateSwapValidationErrorV1::InvalidPhaseVote);
@@ -370,15 +372,14 @@ pub struct PricedPhaseCertificateV1 {
     pub authority_catalog_index: u8,
     /// Four-bit LSB-first signer bitmap with exactly three bits set.
     pub signers_bitmap: u8,
-    /// Compressed aggregate BLS-normal signature.
-    #[norito(json = "crate::json_helpers::base64_vec")]
-    pub aggregate_signature: Vec<u8>,
+    /// Quorum signature in the committee's suite.
+    pub quorum_signature: PrivateSettlementQuorumSignatureV1,
 }
 
 impl PricedPhaseCertificateV1 {
-    /// Validate bitmap, aggregate width and body shape.
+    /// Validate bitmap and body shape.
     ///
-    /// The aggregate itself is verified by core against the pinned authority.
+    /// The quorum signature is verified by core against the pinned authority.
     ///
     /// # Errors
     ///
@@ -387,7 +388,6 @@ impl PricedPhaseCertificateV1 {
         if self.signers_bitmap & !0x0f != 0
             || self.signers_bitmap.count_ones()
                 != u32::from(crate::nexus::PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
-            || self.aggregate_signature.len() != crate::nexus::PRIVATE_SETTLEMENT_BLS_BYTES_V1
             || self.authority_catalog_index != self.body.leg_ordinal
             || !self.body.shape_is_valid()
         {
@@ -458,7 +458,7 @@ impl PricedPrepareBarrierV1 {
     ///
     /// `H("iroha:nexus:priced-private-settlement:prepared:v1\0", { manifest,
     /// authorities, deltas, prepares: [{ body, authority_catalog_index }; 2]
-    /// })`. Signer bitmaps and aggregate signatures are excluded.
+    /// })`. Signer bitmaps and quorum signatures are excluded.
     ///
     /// # Errors
     ///
@@ -481,7 +481,7 @@ impl PricedPrepareBarrierV1 {
 
     /// Whether two barriers carry the same certified statements.
     ///
-    /// Bitmaps and aggregates may differ. The comparison is structural: the
+    /// Bitmaps and quorum signatures may differ. The comparison is structural: the
     /// caller verifies every presented signature independently before it
     /// treats two barriers as equivalent.
     #[must_use]

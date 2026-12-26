@@ -33,7 +33,7 @@ fn stored_manifest_and_index_frames_advertise_explicit_schema_identity() {
         ),
         metadata_bytes
     );
-    let index_bytes = fs::read(&backend.index_path).unwrap();
+    let index_bytes = fs::read(only_index_file(&backend)).unwrap();
     let index: ManifestIndex = norito::decode_canonical(&index_bytes).unwrap();
     assert_eq!(
         crate::schema_identity_test_support::assert_canonical_frame(

@@ -6,6 +6,8 @@
 mod doc_builtins;
 #[path = "koto/explain.rs"]
 mod explain;
+#[path = "koto/gas.rs"]
+mod gas;
 #[path = "koto/verify.rs"]
 mod verify;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -31,8 +33,8 @@ use kotodama_lang::{
     source::TextRange,
 };
 use kotodama_toolchain::diagnostics::{
-    leveled_lint, remap_locked_project_diagnostic_sources, remap_project_diagnostic_sources,
-    remap_rooted_diagnostic_sources,
+    display_path, leveled_lint, remap_locked_project_diagnostic_sources,
+    remap_project_diagnostic_sources, remap_rooted_diagnostic_sources,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -105,6 +107,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[derive(Parser, Debug)]
 #[command(
     name = "koto",
+    bin_name = "koto",
     version = KOTO_VERSION,
     about = "Kotodama V1 toolchain: check, build, test, format, and document seiyaku compiled to IVM bytecode",
     after_help = EXIT_STATUS_HELP,
@@ -262,10 +265,12 @@ struct BuildArgs {
     zk_trace_cycles: Option<std::num::NonZeroU64>,
     #[command(flatten)]
     target: HostProfileArgs,
-    /// Check durable-state compatibility with the previous complete `.to` artifact before
-    /// publishing one replacement. Runtime migration must still initialize newly added scalars.
+    /// Check the previous complete `.to` artifact's storage layout and prove the replacement's
+    /// invariants for retained state. Migration must still initialize newly added scalars.
     #[arg(long, value_name = "PREVIOUS.to")]
     upgrade_from: Option<PathBuf>,
+    #[command(flatten)]
+    proof: verify::ProofArgs,
     /// Verify that existing outputs match a fresh build without writing anything.
     #[arg(long)]
     verify: bool,
@@ -794,19 +799,6 @@ fn check(args: CheckArgs) -> Result<(), KotoError> {
         Ok(())
     }
 }
-/// Display a path relative to the working directory when it lies inside it.
-fn display_path(path: &Path) -> String {
-    let relative = std::env::current_dir().ok().and_then(|cwd| {
-        let cwd = cwd.canonicalize().unwrap_or(cwd);
-        let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        absolute.strip_prefix(&cwd).ok().map(Path::to_path_buf)
-    });
-    relative
-        .filter(|relative| !relative.as_os_str().is_empty())
-        .unwrap_or_else(|| path.to_path_buf())
-        .display()
-        .to_string()
-}
 /// Whether `path` parses as a standalone test module (`module` with `koto_test { target: ... }`).
 ///
 /// Unreadable or unparsable files are not test modules here; the ordinary check path reports
@@ -1074,6 +1066,61 @@ fn verify_build_contract_artifact(
     ivm::verify_contract_artifact_with_declared_profile(bytes)
 }
 
+/// Admit the exact predecessor once for either verification or publication.
+fn read_upgrade_base(
+    path: &Path,
+    format: DiagnosticFormat,
+) -> Result<ivm::VerifiedContractArtifact, KotoError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        KotoError::Io(format!(
+            "read previous artifact `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    verify_build_contract_artifact(&bytes).map_err(|error| {
+        build_error(
+            format,
+            artifact_error(
+                "E_UPGRADE_BASE_INVALID",
+                format!(
+                    "previous artifact `{}` failed canonical admission: {error}",
+                    path.display()
+                ),
+            ),
+        )
+    })
+}
+
+/// The layout check is independent of the proof about values in retained storage.
+fn check_upgrade_layout(
+    previous: &ivm::VerifiedContractArtifact,
+    replacement: &[u8],
+) -> Result<Vec<String>, BuildError> {
+    let replacement = verify_build_contract_artifact(replacement).map_err(|error| {
+        BuildError::Internal(format!(
+            "fresh replacement artifact failed canonical admission: {error}"
+        ))
+    })?;
+    // Reactivating identical code does not run its migration hook. Two sources
+    // can compile to the same image even when their invariants differ.
+    if replacement.code_hash == previous.code_hash {
+        return Err(artifact_error(
+            "E_UPGRADE_INCOMPATIBLE",
+            "identical code does not stage an upgrade or run kaizen".to_owned(),
+        ));
+    }
+    let plan = ivm_abi::upgrade::validate_contract_upgrade(
+        &previous.contract_interface,
+        &replacement.contract_interface,
+    )
+    .map_err(|error| artifact_error("E_UPGRADE_INCOMPATIBLE", error.to_string()))?;
+    Ok(plan
+        .added_scalars
+        .iter()
+        .map(|state| state.name.clone())
+        .collect())
+}
+
 fn build(args: BuildArgs) -> Result<(), KotoError> {
     let BuildArgs {
         format: diagnostic_format,
@@ -1084,6 +1131,7 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
         zk_trace_cycles,
         target,
         upgrade_from,
+        mut proof,
         verify,
         capabilities,
         selection,
@@ -1114,24 +1162,7 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
     }
     let previous_artifact = upgrade_from
         .as_ref()
-        .map(|path| {
-            let bytes = std::fs::read(path).map_err(|error| {
-                KotoError::Io(format!(
-                    "read previous artifact `{}`: {error}",
-                    path.display()
-                ))
-            })?;
-            verify_build_contract_artifact(&bytes).map_err(|error| {
-                upgrade_diagnostic(
-                    diagnostic_format,
-                    "E_UPGRADE_BASE_INVALID",
-                    format!(
-                        "previous artifact `{}` failed canonical admission: {error}",
-                        path.display()
-                    ),
-                )
-            })
-        })
+        .map(|path| read_upgrade_base(path, diagnostic_format))
         .transpose()?;
     let mut compiler_options = CompilerOptions::default();
     compiler_options.host_policy = target.policy();
@@ -1143,6 +1174,10 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
     let session = CompilerSession::new(compiler_options);
     let driver = BuildDriver::for_current_executable(session)
         .map_err(|error| build_error(diagnostic_format, error))?;
+    proof.bytecode |= previous_artifact.is_some();
+    let mut options = proof.resolve(&driver, source_root.as_deref(), diagnostic_format)?;
+    options.upgrade = previous_artifact.is_some();
+    let driver = driver.with_verification(options);
     let manifest_stdout = explicit_manifest_output.as_deref() == Some(Path::new("-"));
     let mut diagnostic_sources = BTreeMap::<ProjectSourceKey, BTreeSet<PathBuf>>::new();
     let mut remember_sources = |loaded: &LoadedSourceProject| {
@@ -1176,37 +1211,6 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
         }
         projects
     };
-    let migration_obligations = if let Some(previous) = previous_artifact.as_ref() {
-        let (_, source_name, graph) = &projects[0];
-        let replacement = driver
-            .compile_project(graph.clone(), source_name)
-            .map_err(|error| located_build_error(diagnostic_format, error, &diagnostic_sources))?;
-        let replacement =
-            verify_build_contract_artifact(&replacement.artifact).map_err(|error| {
-                KotoError::Internal(format!(
-                    "fresh replacement artifact failed canonical admission: {error}"
-                ))
-            })?;
-        let plan = ivm_abi::upgrade::validate_contract_upgrade(
-            &previous.contract_interface,
-            &replacement.contract_interface,
-        )
-        .map_err(|error| {
-            upgrade_diagnostic(
-                diagnostic_format,
-                "E_UPGRADE_INCOMPATIBLE",
-                error.to_string(),
-            )
-        })?;
-        Some(
-            plan.added_scalars
-                .iter()
-                .map(|state| state.name.clone())
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        None
-    };
     let mut requests = Vec::with_capacity(projects.len());
     for (stem, source_name, graph) in projects {
         let mut layout = explicit_output
@@ -1233,9 +1237,21 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
             mode: publish_mode,
         });
     }
-    let outcomes = driver
-        .build_project_batch(requests)
-        .map_err(|error| located_build_error(diagnostic_format, error, &diagnostic_sources))?;
+    let mut migration_obligations = None;
+    let outcomes = if previous_artifact.is_some() || proof.has_gas_limit() {
+        driver.build_project_batch_checked(requests, |source, image| {
+            if let Some(previous) = previous_artifact.as_ref() {
+                migration_obligations = Some(check_upgrade_layout(previous, image)?);
+            }
+            if let Some(check) = proof.gas_check(Some(image)) {
+                check.check_build(source)?;
+            }
+            Ok(())
+        })
+    } else {
+        driver.build_project_batch(requests)
+    }
+    .map_err(|error| located_build_error(diagnostic_format, error, &diagnostic_sources))?;
     if let Some(scalars) = migration_obligations {
         eprintln!(
             "upgrade check: all existing durable state names and complete types are preserved"
@@ -1277,17 +1293,14 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
     }
     Ok(())
 }
-/// Render upgrade preflight failures through the compiler's human, JSON and SARIF channels.
-fn upgrade_diagnostic(format: DiagnosticFormat, code: &str, message: String) -> KotoError {
-    KotoError::Diagnostics {
-        format,
-        diagnostics: DiagnosticBundle::single(Diagnostic::error(
-            code,
-            DiagnosticPhase::Artifact,
-            message,
-            None,
-        )),
-    }
+/// Render artifact preflight failures through the compiler's human, JSON and SARIF channels.
+fn artifact_error(code: &str, message: String) -> BuildError {
+    BuildError::Compile(DiagnosticBundle::single(Diagnostic::error(
+        code,
+        DiagnosticPhase::Artifact,
+        message,
+        None,
+    )))
 }
 fn format_sources(args: FmtArgs) -> Result<(), KotoError> {
     let FmtArgs { check, paths } = args;
@@ -1311,7 +1324,7 @@ fn format_sources(args: FmtArgs) -> Result<(), KotoError> {
     let mut invalid = false;
     for path in inputs {
         let source = read_source_file(&path).map_err(|error| KotoError::Io(error.to_string()))?;
-        let formatted = match format_source_text(&source, path.to_str()) {
+        let formatted = match format_source_text(&source, Some(&path)) {
             Ok(formatted) => formatted,
             Err(diagnostics) => {
                 // Keep formatting the remaining files; one invalid file must not hide drift in
@@ -1384,8 +1397,13 @@ fn collect_ko_sources(directory: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(
     }
     Ok(())
 }
-fn format_source_text(source: &str, source_name: Option<&str>) -> Result<String, String> {
-    let file = SourceFile::new(SourceId(0), source_name.unwrap_or("<source>"), source);
+fn format_source_text(source: &str, path: Option<&Path>) -> Result<String, String> {
+    let source_name = path.map(display_path);
+    let file = SourceFile::new(
+        SourceId(0),
+        source_name.as_deref().unwrap_or("<source>"),
+        source,
+    );
     format_source(&file, FrontendBudget::v1())
         .map_err(|diagnostics| DiagnosticFormat::Human.render(&diagnostics))
 }
@@ -2592,12 +2610,12 @@ mod tests {
     fn formatter_validation_uses_lossless_v1_syntax() {
         format_source_text(
             "seiyaku Demo { view fn value() authorize(anyone) -> int { return 1; } }",
-            Some("valid.ko"),
+            Some(Path::new("valid.ko")),
         )
         .expect("valid syntax");
         let branded = format_source_text(
             "誓約 Demo { permission Run;  言挙げ fn run() authorize(Run) {} }",
-            Some("branded.ko"),
+            Some(Path::new("branded.ko")),
         )
         .expect("branded Japanese keywords are valid V1 syntax");
         assert_eq!(
@@ -2606,7 +2624,7 @@ mod tests {
         );
         let error = format_source_text(
             "seiyaku Démo { view fn value() authorize(anyone) -> int { return ; } }",
-            Some("invalid.ko"),
+            Some(Path::new("invalid.ko")),
         )
         .expect_err("invalid source must not be formatted");
         assert!(error.contains("K0100"));
@@ -2984,7 +3002,7 @@ mod tests {
         }
         let path = root.join("invalid.ko");
         let error =
-            format_source_text("seiyaku Invalid {", path.to_str()).expect_err("missing delimiter");
+            format_source_text("seiyaku Invalid {", Some(&path)).expect_err("missing delimiter");
         assert!(
             error.contains(&format!("--> {}:", display_path(&path))),
             "{error}"
@@ -3085,7 +3103,7 @@ mod tests {
                 .primary_span
                 .as_ref()
                 .and_then(|span| span.source.as_deref()),
-            canonical_module.to_str()
+            Some(display_path(&canonical_module).as_str())
         );
         assert_eq!(
             warning
@@ -3120,7 +3138,7 @@ mod tests {
                 .primary_span
                 .as_ref()
                 .and_then(|span| span.source.as_deref()),
-            canonical_app.to_str()
+            Some(display_path(&canonical_app).as_str())
         );
         std::fs::remove_dir_all(root).expect("remove project check root");
     }
@@ -3349,7 +3367,29 @@ mod tests {
                 "json",
             ])
         };
+        let guarded = "seiyaku Counter {
+            state int total;
+            invariant positive(total > 0);
+            hajimari() { total = 1; }
+            view fn read() authorize(anyone) -> int ensures(result > 0) { total }
+        }";
+        std::fs::write(&source_path, guarded).unwrap();
+        let fresh = root.join("fresh.to");
+        build(build_args(&[
+            source_path.to_str().unwrap(),
+            "--out",
+            fresh.to_str().unwrap(),
+        ]))
+        .expect("fresh proof and cache entry");
+        assert!(fresh.is_file());
+        let error = build(args()).expect_err("retained total may be zero");
+        assert!(error.to_string().contains("E_VERIFY_REFUTED"), "{error}");
+        assert!(
+            !output.exists(),
+            "fresh proof must not authorize replacement"
+        );
         for source in [
+            "seiyaku Counter { state int total; hajimari() { total = 0; } view fn read() authorize(anyone) -> int { total } }",
             "seiyaku Counter { view fn read() authorize(anyone) -> int { 0 } }",
             "seiyaku Counter { state bool total; hajimari() { total = false; } kaizen() {} view fn read() authorize(anyone) -> bool { total } }",
             "seiyaku Counter { state int total; state int added; hajimari() { total = 0; added = 0; } view fn read() authorize(anyone) -> int { total } }",

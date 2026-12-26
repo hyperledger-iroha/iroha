@@ -1,6 +1,6 @@
 //! Genuine finalized H4 aggregate publication, original-owner reload and closed export controls.
 
-use super::later_restore_tests::through_original_later_phase;
+use super::later_restore_tests::{through_original_later_phase, through_original_later_phase_with};
 use super::tests::{prepare_with_sources, root};
 use super::*;
 
@@ -277,6 +277,81 @@ fn original_complete_aggregate_and_four_output_heads_restore_genuine_h3_h4_ances
         assert_eq!(budget.reserved_bytes(), 0);
         drop(writers);
     }
+}
+
+/// The seat restarts after its acceptances and again after its aggregate head.
+#[test]
+fn aggregate_head_written_after_a_restart_reloads_under_the_original_expiry() {
+    let (_temporary, path) = root();
+    let budget = AllocationBudget::new(128 * 1024 * 1024);
+    let mut original_expiry = None;
+    let (mut attempt, writers, inherited, chain, _admitted_deadline) =
+        through_original_later_phase_with(&path, &budget, 4, |original, inherited| {
+            assert_eq!(original.phase, Phase::AcceptancesDurable);
+            original_expiry = Some(
+                norito::decode_canonical::<durable::Intent>(
+                    original.durable.intent_bytes(1).unwrap(),
+                )
+                .unwrap()
+                .expiry,
+            );
+            let next = inherited.each_ref().map(|file| file.try_clone().unwrap());
+            drop(original);
+            let mut restored = prepare_with_sources(&path, &budget, inherited, HANDLE, 7).unwrap();
+            for _ in 1..=3 {
+                restored.step().unwrap();
+            }
+            assert_eq!(restored.phase, Phase::AcceptancesDurable);
+            (restored, next)
+        });
+    for expected in [
+        Phase::AggregateIntentDurable,
+        Phase::AggregateProduced,
+        Phase::AggregateDurable,
+        Phase::ShareExtracted,
+    ] {
+        attempt.step().unwrap();
+        assert_eq!(attempt.phase, expected);
+    }
+    let directory = attempt.claim.directory().unwrap().path.clone();
+    assert_eq!(
+        Some(
+            norito::decode_canonical::<aggregate_durable::AggregateIntent>(
+                &fs::read(directory.join("producer-extraction-intent.norito")).unwrap(),
+            )
+            .unwrap()
+            .expiry
+        ),
+        original_expiry
+    );
+    let ciphertext = attempt
+        .export
+        .as_ref()
+        .unwrap()
+        .source_checkpoint()
+        .unwrap()
+        .to_vec();
+    drop(attempt);
+    let mut restored = prepare_with_sources(&path, &budget, inherited, HANDLE, 7).unwrap();
+    assert_eq!(restored.restore_target, Some(4));
+    restored.step().unwrap();
+    assert_eq!(restored.phase, Phase::ShareExtracted);
+    assert_eq!(
+        restored
+            .export
+            .as_ref()
+            .unwrap()
+            .source_checkpoint()
+            .unwrap(),
+        ciphertext
+    );
+    assert_eq!(
+        restored.finality.clock().tip().unwrap().result(),
+        chain.committed(4).result()
+    );
+    restored.step().unwrap();
+    assert_eq!(restored.phase, Phase::Complete);
+    drop(writers);
 }
 
 #[test]

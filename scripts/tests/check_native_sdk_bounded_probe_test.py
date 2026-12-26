@@ -232,12 +232,14 @@ def test_actual_outer_owner_stops_nested_probe_without_session_escape(tmp_path, 
     ready, late = tmp_path / "nested-ready", tmp_path / "late-side-effect"
     nested = ("import os,time; from pathlib import Path; "
               + ("import signal; signal.signal(signal.SIGTERM,signal.SIG_IGN); " if ignore_term else "")
-              + f"Path({str(ready)!r}).write_text(str(os.getpid())+' '+str(os.getpgrp())+' '+str(os.getsid(0))); "
+              + f"part=Path({str(ready) + '.part'!r}); "
+              + "part.write_text(str(os.getpid())+' '+str(os.getpgrp())+' '+str(os.getsid(0))); "
+              + f"part.replace({str(ready)!r}); "
               + f"time.sleep(1.5); Path({str(late)!r}).write_text('escaped')")
     checker = ("import importlib.util,sys; "
                + f"spec=importlib.util.spec_from_file_location('nested_checker',{str(ROOT / 'scripts/check_native_sdk_artifact.py')!r}); "
                + "module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module); "
-               + f"module._run_bounded_probe((sys.executable,'-I','-B','-c',{nested!r}),stdout_limit=1024,stderr_limit=1024,timeout_seconds=3)")
+               + f"module._run_bounded_probe((sys.executable,'-I','-B','-c',{nested!r}),stdout_limit=1024,stderr_limit=1024,timeout_seconds=30)")
     children = track_children(monkeypatch)
     if reason == "cancel":
         original_selector = outer.selectors.DefaultSelector
@@ -248,13 +250,18 @@ def test_actual_outer_owner_stops_nested_probe_without_session_escape(tmp_path, 
                 if ready.exists(): raise KeyboardInterrupt("actual nested cancellation")
                 return self.delegate.select(timeout)
         monkeypatch.setattr(outer.selectors, "DefaultSelector", CancelWhenNestedStarts)
-    expected = outer.ProcessError if reason == "timeout" else KeyboardInterrupt
-    started = time.monotonic()
-    with pytest.raises(expected):
+    else:
+        # The outer wall limit expires once the nested probe runs, however long two interpreters take to start.
+        clock = time.monotonic
+        monkeypatch.setattr(outer, "time", types.SimpleNamespace(
+            monotonic=lambda: clock() + (60 if ready.exists() else 0), sleep=time.sleep))
+    expected, message = ((outer.ProcessError, "wall-clock limit") if reason == "timeout"
+                         else (KeyboardInterrupt, "actual nested cancellation"))
+    with pytest.raises(expected, match=message):
         outer.run_python_process(command(checker), cwd=tmp_path,
             stdout_path=tmp_path / "stdout", stderr_path=tmp_path / "stderr",
             home=tmp_path / "home", temporary=tmp_path / "temporary",
-            stdout_limit=8192, stderr_limit=8192, timeout_seconds=0.35 if reason == "timeout" else 3)
+            stdout_limit=8192, stderr_limit=8192, timeout_seconds=60)
     assert ready.exists(), "nested process never started; timeout control is not meaningful"
     nested_pid, nested_group, nested_session = map(int, ready.read_text().split())
     assert len(children) == 1 and children[0].poll() is not None
@@ -266,6 +273,6 @@ def test_actual_outer_owner_stops_nested_probe_without_session_escape(tmp_path, 
         except ProcessLookupError: break
         time.sleep(0.01)
     else: raise AssertionError("owned outer group left the observed nested PID alive")
-    time.sleep(max(0, started + 1.7 - time.monotonic()))
+    time.sleep(max(0, ready.stat().st_mtime + 1.7 - time.time()))
     assert not late.exists(), "nested process continued after outer timeout/cancel"
     assert children[0].stdout.closed and children[0].stderr.closed

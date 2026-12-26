@@ -2959,6 +2959,12 @@ include!("parliament/reducer_ballot.rs");
 include!("parliament/reducer_validation.rs");
 include!("parliament/fixture_helpers.rs");
 
+#[path = "parliament/member.rs"]
+mod member;
+pub use member::{
+    ParliamentMemberActionKindV1, ParliamentMemberActionV1, ParliamentMemberInvitationV1,
+    ParliamentMemberSeatV1, ParliamentMemberViewV1,
+};
 #[path = "parliament/planner.rs"]
 mod planner;
 pub use planner::{
@@ -3037,4 +3043,5 @@ pub(crate) mod tests {
     include!("parliament/tests/ballot.rs");
     include!("parliament/tests/certificate.rs");
     include!("parliament/tests/planner.rs");
+    include!("parliament/tests/member.rs");
 }

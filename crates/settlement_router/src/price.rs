@@ -21,12 +21,12 @@ use norito::{
 )]
 #[norito_schema(name = "settlement_router::price::ShadowPrice")]
 pub struct ShadowPrice {
-    /// Exact XOR amount that must be debited immediately.
+    /// Quoted XOR amount including the safety margin, rounded up to nine decimal places.
     pub xor_due: XorQuantity,
-    /// Exact XOR expected after applying the configured haircut.
+    /// XOR after applying the haircut to `xor_due` and rounding up again.
     pub xor_with_haircut: XorQuantity,
 }
-/// Consensus-visible shadow-price failures.
+/// Errors computing a shadow price.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ShadowPriceError {
     /// The local-token-per-XOR TWAP must be strictly positive.
@@ -64,9 +64,8 @@ impl ShadowPriceCalculator {
     /// Compute the XOR due from an exact local-token amount and a positive
     /// local-token-per-XOR TWAP.
     ///
-    /// Both margin and haircut stages round toward positive infinity at XOR's
-    /// nine-digit precision boundary. This guarantees that conversion never
-    /// under-collects while avoiding any host floating-point behavior.
+    /// Round the margin-adjusted conversion up to nine decimal places.
+    /// Apply the haircut to that rounded amount and round up again at the same scale.
     ///
     /// # Errors
     /// Rejects non-positive TWAPs, haircuts above 100%, and arithmetic results
@@ -108,7 +107,7 @@ impl ShadowPriceCalculator {
             xor_with_haircut,
         })
     }
-    /// Effective epsilon (base margin + volatility bucket) in basis points.
+    /// Base margin plus the volatility adjustment, capped at 75 basis points.
     #[must_use]
     pub const fn effective_epsilon_bps(&self, volatility: VolatilityBucket) -> u16 {
         let base = self.config.epsilon.as_u16();

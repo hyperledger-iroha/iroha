@@ -246,12 +246,11 @@ impl Committees {
                     version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                     body: material.availability_body,
                     signer: material.committee_authority.validators[member].clone(),
-                    signature: Signature::try_new(
-                        keys[member].private_key(),
+                    signature: PrivateSettlementMemberSignatureV1::sign(
+                        &keys[member],
                         &material.availability_body.signature_preimage()?,
-                    )?
-                    .payload()
-                    .to_vec(),
+                    )
+                    .map_err(|_| eyre!("fixture availability signature"))?,
                 };
                 json(&PrivateSettlementAvailabilityShareResponseV1 {
                     bundle_id: share.body.bundle_id,

@@ -11,7 +11,9 @@ use super::{
     AccountId, AllocationBudget, Files, Generation, PrivateDirectory, Value, hash, identities, json,
 };
 use iroha_core::state::taira_successor::{cold, encoding};
-use iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
+use iroha_data_model::{
+    runtime::lifecycle::ChangeSetV1, sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+};
 
 pub(super) const USAGE: &str = "native-state GENERATION SHA256 SOURCE RECEIPTS CATALOG CATALOG_SHA256 CUSTODY ALIASES CURRENCY DONOR DONOR_SHA256 [--rehearse-custody | --rehearse-runtime | [--archive-terminal-support] [--prepare-manifests | --manifest-approvals DIRECTORY]] NEW_DIR";
 
@@ -100,17 +102,32 @@ fn join(table: &Parts<'_>, order: &[&str]) -> Checked<String> {
     Ok(out)
 }
 
+#[path = "reconstruct/authorization.rs"]
+mod authorization;
+pub(in crate::migration) use authorization::{author_review, review_cut, runtime_draft};
+
 // Verify the storage delta for a separately commissioned encoding boundary.
 // This does not admit a lifecycle event. The authenticated donor has no
 // pending change and therefore no sixth Scheduled row to restore on undo.
 pub(in crate::migration) fn verify_transition(
     source: &str,
+    target_sccp: &str,
     target_world: &Parts<'_>,
     source_height: u64,
+    request: &iroha_core::runtime::lifecycle_activation::taira_migration::Request,
+    approvals: &str,
     committee: &[iroha_crypto::PublicKey],
 ) -> Checked<()> {
     let state = parts(source)?;
+    super::sccp::verify_transfers(state.get("sccp").ok_or(654u32)?, target_sccp)?;
     let original = parts(state.get("world").ok_or(1286u32)?)?;
+    super::policy::verify_staking_transition(
+        original.get("parameters").ok_or(1300u32)?,
+        target_world.get("parameters").ok_or(1300u32)?,
+    )?;
+    super::asset_state::verify_reservations(
+        target_world.get("smart_contract_state").ok_or(1320u32)?,
+    )?;
     let root = original.get("runtime_selection").ok_or(1286u32)?;
     let retained = super::runtime::historical::retained_journal(
         original.get("runtime_change_sets").ok_or(1286u32)?,
@@ -119,7 +136,14 @@ pub(in crate::migration) fn verify_transition(
         committee,
     )?;
     let previous = parts(root)?;
-    let projection = projected_runtime(&original, source_height)?;
+    let (projection, draft) = projected_runtime(&original, source_height)?;
+    super::runtime::boundary::review(&retained, &draft, source_height)?;
+    super::asset_state::check_runtime_receipt(
+        original.get("smart_contract_state").ok_or(1334u32)?,
+        target_world.get("smart_contract_state").ok_or(1335u32)?,
+        request,
+    )?;
+    author_review(source, Some(approvals), Some(target_world))?;
     check_runtime_images(
         target_world,
         &retained,
@@ -217,12 +241,10 @@ struct Census {
     addresses: BTreeMap<String, String>,
 }
 
-fn owners(
-    world: &mut Parts<'_>,
-    expected: &Parts<'_>,
+fn account_projection(
+    world: &Parts<'_>,
     escrow: &AccountId,
-    status: &mut Status,
-) -> Checked<Census> {
+) -> Checked<(Value, BTreeMap<String, String>)> {
     if world.contains_key("account_controllers") {
         return Err(17);
     }
@@ -242,6 +264,21 @@ fn owners(
     }
     let mut data = Value::Object(original);
     let mapping = identities::convert(&mut data, escrow)?;
+    let mut addresses = BTreeMap::new();
+    for (old, id) in mapping {
+        let address = json::to_value(&id).map_err(|_| 30u32)?;
+        addresses.insert(old, address.as_str().ok_or(31u32)?.to_owned());
+    }
+    Ok((data, addresses))
+}
+
+fn owners(
+    world: &mut Parts<'_>,
+    expected: &Parts<'_>,
+    escrow: &AccountId,
+    status: &mut Status,
+) -> Checked<Census> {
+    let (data, addresses) = account_projection(world, escrow)?;
     let converted = data.as_object().ok_or(19u32)?;
     let get = |k: &str| converted.get(k).ok_or(20u32);
     let accounts = blocks(get("accounts")?)?.len();
@@ -286,11 +323,6 @@ fn owners(
                 "converted"
             },
         );
-    }
-    let mut addresses = BTreeMap::new();
-    for (old, id) in mapping {
-        let address = json::to_value(&id).map_err(|_| 30u32)?;
-        addresses.insert(old, address.as_str().ok_or(31u32)?.to_owned());
     }
     Ok(Census {
         accounts,
@@ -363,6 +395,18 @@ struct Refusals {
 #[derive(norito::derive::JsonSerialize)]
 struct Custody {
     archived_changes: usize,
+    proposed_height: u64,
+    proposed_change_sha256: String,
+    projected_code: usize,
+    projected_manifests: usize,
+    distinct_images: usize,
+    projected_bindings: usize,
+    bound_images: usize,
+    unbound_images: usize,
+    retained_caps: usize,
+    unmapped_literals: usize,
+    projection_sha256: String,
+    bound_sha256: String,
     historical_sha256: String,
     journal_sha256: String,
     multisig_sha256: String,
@@ -388,19 +432,19 @@ fn require_blockers(report: &Refusals) -> Checked<()> {
 }
 
 impl Refusals {
-    // A split read leaves the runtime, code, manifests, multisig archive and
-    // bridge sender blocked. A second refusal on any of them is a failed read.
+    // A split read leaves the runtime, code, manifests and multisig archive
+    // blocked. A second refusal on any of them, or any refusal of the verified
+    // bridge transfers, is a failed read.
     fn split_read_matches(&self, keyed: bool) -> bool {
         keyed
             && require_blockers(self).is_ok()
-            && self.fields.len() == 5
+            && self.fields.len() == 4
             && self.fields.values().all(|codes| codes.len() == 1)
             && self
                 .fields
                 .get("world.smart_contract_state")
                 .map(Vec::as_slice)
                 == Some(&[1287][..])
-            && self.fields.get("state.sccp").map(Vec::as_slice) == Some(&[654][..])
     }
 
     fn reject(&mut self, status: &mut Status, key: String, code: u32) {
@@ -621,7 +665,7 @@ fn historical_ballots(world: &Parts<'_>, sccp: &str, height: u64) -> Checked<[St
 // Check the complete publication map before installing anything in the
 // disposable World. Both cells have empty undo at these two cuts. Preserve
 // their donor undo exactly. Never add an activation to the source journal.
-fn projected_runtime(world: &Parts<'_>, height: u64) -> Checked<Projection> {
+fn projected_runtime(world: &Parts<'_>, height: u64) -> Checked<(Projection, ChangeSetV1)> {
     use super::runtime_plan::Draft;
     use norito::json::JsonKeyCodec;
     const ROOT: &str = "runtime_selection";
@@ -660,22 +704,28 @@ fn projected_runtime(world: &Parts<'_>, height: u64) -> Checked<Projection> {
     }
     let root = json::to_json_bounded(&draft.selection, 4 << 20).map_err(|_| 1249u32)?;
     let defs = json::to_json_bounded(&keyed, 64 << 20).map_err(|_| 1250u32)?;
-    Ok(Projection {
-        root,
-        definitions: defs,
-        additions,
-    })
+    Ok((
+        Projection {
+            root,
+            definitions: defs,
+            additions,
+        },
+        change,
+    ))
 }
 
-fn review_runtime(world: &mut Parts<'_>, status: &mut Status, height: u64) -> Checked<()> {
+fn review_runtime(world: &mut Parts<'_>, status: &mut Status, height: u64) -> Checked<ChangeSetV1> {
     const ROOT: &str = "runtime_selection";
     const DEFS: &str = "runtime_definitions";
     const NEW: &str = "parliament_anonymous_runtime_enactments";
-    let Projection {
-        root,
-        definitions: defs,
-        ..
-    } = projected_runtime(world, height)?;
+    let (
+        Projection {
+            root,
+            definitions: defs,
+            ..
+        },
+        change,
+    ) = projected_runtime(world, height)?;
     world.insert(
         ROOT,
         Cow::Owned(format!(r#"{{"revert":null,"blocks":{root}}}"#)),
@@ -688,14 +738,14 @@ fn review_runtime(world: &mut Parts<'_>, status: &mut Status, height: u64) -> Ch
     for k in [ROOT, DEFS, NEW] {
         status.insert(format!("world.{k}"), "converted");
     }
-    Ok(())
+    Ok(change)
 }
 
 fn materialize(
     input: &str,
     g: &Generation,
     files: &Files,
-    escrow: &AccountId,
+    escrow: &super::AssetId,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,
@@ -707,12 +757,13 @@ fn materialize(
     let mut state = checked_source(input, "state", state_names, &mut status)?;
     let donor_world = state.remove("world").ok_or(44u32)?;
     let mut world = checked_source(&donor_world, "world", world_names, &mut status)?;
-    let ballots = historical_ballots(&world, state.get("sccp").ok_or(82u32)?, g.height);
+    let original_sccp = state.get("sccp").ok_or(82u32)?.clone();
+    let ballots = historical_ballots(&world, &original_sccp, g.height);
     let component = |name: &str| -> Checked<&str> {
         std::str::from_utf8(files.get(name).ok_or(45u32)?).map_err(|_| 46)
     };
     let staged = parts(component("world.json")?)?;
-    let census = owners(&mut world, &staged, escrow, &mut status)?;
+    let census = owners(&mut world, &staged, escrow.account(), &mut status)?;
     // Keep every unsuccessful conversion visible even when a later independent
     // diagnostic fails. A linked set of privacy stores is replaced atomically.
     for (scope, fields, name) in [
@@ -776,6 +827,7 @@ fn materialize(
         }
         Err(code) => diagnostic.reject(&mut status, format!("world.{CHANGES}"), code),
     }
+    let mut change_digest = None;
     if matches!(mode, Mode::Runtime | Mode::Custody) {
         if let Err(code) = support
             && code != 1239
@@ -785,12 +837,13 @@ fn materialize(
         if support.is_ok() {
             return Err(1240);
         }
-        // Same non-live comparison point as the independently constructed
-        // release review for the 22,451 predecessor. Never build a block here.
-        if let Err(code) = review_runtime(&mut world, &mut status, 22_451) {
-            if mode == Mode::Custody {
-                return Err(code);
-            }
+        if let Some((_, _, journal)) = &closed {
+            // Rehearse the actual donor boundary, never the fixed comparison cut.
+            let change = review_runtime(&mut world, &mut status, g.height)?;
+            change_digest = Some(super::runtime::boundary::review(
+                journal, &change, g.height,
+            )?);
+        } else if let Err(code) = review_runtime(&mut world, &mut status, 22_451) {
             diagnostic.reject(&mut status, "world.runtime_selection".into(), code);
         }
     }
@@ -815,6 +868,14 @@ fn materialize(
     let mut multisig_archive = None;
     if let Some((count, commitment, journal)) = closed {
         require_blockers(&diagnostic)?;
+        // Only the independently authenticated closed donor may project the
+        // genesis-bound staking terms. Reopening them grants no authority.
+        if status.get("world.parameters") != Some(&"converted") {
+            return Err(1300);
+        }
+        let recovered =
+            super::policy::review_staking(world.get("parameters").ok_or(1300u32)?, escrow)?;
+        world.insert("parameters", Cow::Owned(recovered));
         let inspection = super::contracts::custody::inspect(
             world.get("contract_code").ok_or(1270u32)?,
             world.get(MANIFESTS).ok_or(1270u32)?,
@@ -844,12 +905,26 @@ fn materialize(
         )?;
         let multisig_sha256 = hex::encode(evidence.recheck()?);
         multisig_archive = Some(evidence);
+        super::asset_state::verify_reservations(&converted)?;
         world.insert(SMART, Cow::Owned(converted));
-        // Isolated paired read only. An approved archive and non-reuse rule
-        // are still missing. This must never satisfy ordinary storage admission.
+        // Replay protection is checked above. Archive publication still needs
+        // an approved transition over the matching immutable evidence.
         diagnostic.reject(&mut status, format!("world.{SMART}"), 1287);
+        let projected = inspection.projection?;
         diagnostic.custody = Some(Custody {
             archived_changes: count,
+            proposed_height: g.height.checked_add(1).ok_or(1245u32)?,
+            proposed_change_sha256: change_digest.ok_or(1331u32)?,
+            projected_code: projected.code,
+            projected_manifests: projected.manifests,
+            distinct_images: projected.distinct,
+            projected_bindings: projected.bindings,
+            bound_images: projected.bound,
+            unbound_images: projected.unbound,
+            retained_caps: projected.caps,
+            unmapped_literals: projected.unmapped_literals,
+            projection_sha256: hex::encode(projected.commitment),
+            bound_sha256: hex::encode(projected.bound_commitment),
             historical_sha256: hex::encode(commitment),
             journal_sha256,
             multisig_sha256,
@@ -910,7 +985,7 @@ fn materialize(
     }
     // Preserve immutable bridge messages and commitments. Rebind the
     // enclosing storage owners independently of the Core restore checks.
-    match super::sccp::convert(state.get("sccp").ok_or(82u32)?, &census.addresses) {
+    match super::sccp::convert(&original_sccp, &census.addresses) {
         Ok(rows) => {
             state.insert("sccp", Cow::Owned(rows));
             status.insert("state.sccp".into(), "converted");
@@ -1013,14 +1088,17 @@ fn materialize(
         Ok(projected) if !owner_rejected => {
             // Only the independently checked closed decisions can explain
             // the redundant genesis entry. Keep the ordinary importer strict.
-            // Even a successful projection still needs the historical bridge
-            // sender to be bound to its mapped owner at a certified boundary.
+            // Verify the original message, its owner and every refund status
+            // before Core binds the projected sender to the historical leaf.
             if mode == Mode::Custody && status.get("state.sccp") == Some(&"converted") {
                 let raw = state.get("sccp").ok_or(82u32)?;
-                match super::sccp::project_profiles(raw) {
+                let projection = super::sccp::project_profiles(raw).and_then(|view| {
+                    super::sccp::verify_transfers(&original_sccp, &view)?;
+                    Ok(view)
+                });
+                match projection {
                     Ok(view) => {
                         state.insert("sccp", Cow::Owned(view));
-                        diagnostic.reject(&mut status, "state.sccp".into(), 654);
                     }
                     Err(code) => diagnostic.reject(&mut status, "state.sccp".into(), code),
                 }
@@ -1187,7 +1265,7 @@ pub(super) fn check(
     pin: [u8; 32],
     catalog: [u8; 32],
     files: &Files,
-    escrow: &AccountId,
+    escrow: &super::AssetId,
     originals: &Wallet,
     committee: &[iroha_crypto::PublicKey],
     review: &mut super::contracts::Review,

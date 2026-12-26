@@ -21,6 +21,7 @@ pub(crate) mod execution;
 pub(crate) mod generic_carriers;
 pub mod ironwood;
 pub mod keyed_state;
+pub mod layout_upgrade;
 pub mod lifecycle_activation;
 pub mod lifecycle_preflight;
 pub(crate) mod lifecycle_support;
@@ -53,9 +54,26 @@ use iroha_data_model::runtime::{
 };
 use mv::storage::Storage;
 
+pub use catalog::citizen_referenda::citizen_referenda_enabled;
+pub use catalog::kaigi_sessions::kaigi_sessions_enabled;
 pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
-pub use catalog::{CatalogError, ReleaseCatalog, release_catalog};
+pub(crate) use catalog::single_rebind::{
+    commission_only_registration, inrou_watermarks_enabled, nomination_weighted_election,
+};
+pub use catalog::{
+    CatalogError, ReleaseCatalog, commission_only_genesis_parameter, release_catalog,
+};
 pub use retirement::source_ownership;
+
+/// Selection to sign in an original child foundation recipe. This grants no
+/// authority to install the recipe on an already running root.
+///
+/// # Errors
+/// The release cannot construct or identify its exact child foundation.
+pub fn child_foundation_selection_id()
+-> Result<iroha_data_model::runtime::definition::SelectionId, CatalogError> {
+    Ok(release_catalog()?.child_foundation()?.0.id()?)
+}
 
 /// The definitions a new World is founded with: the baseline's.
 ///
@@ -119,6 +137,12 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::CHILD_ADMIN.module
         || through == catalog::additions::MULTISIG_REGISTRATION.module
         || through == catalog::additions::SCCP_RISK.module
+        || through == catalog::additions::KAIGI_SESSIONS.module
+        || through == catalog::additions::NPOS_ELECTION.module
+        || through == catalog::additions::INROU_WATERMARKS.module
+        || through == catalog::additions::STAKING_COMMISSION.module
+        || through == catalog::additions::PRIVATE_SPONSORSHIP.module
+        || through == catalog::additions::CITIZEN_REFERENDA.module
         || through == catalog::additions::PRIVATE_SWAP.module
         || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
         || through == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
@@ -142,6 +166,12 @@ pub fn activate_additions_for_testing(
                 && catalog::ivm_c10::selected(&current))
             || ((addition.module == catalog::additions::RESTRICTED_DATASPACE_READ.module
                 || addition.module == catalog::additions::SCCP_RISK.module
+                || addition.module == catalog::additions::KAIGI_SESSIONS.module
+                || addition.module == catalog::additions::NPOS_ELECTION.module
+                || addition.module == catalog::additions::INROU_WATERMARKS.module
+                || addition.module == catalog::additions::STAKING_COMMISSION.module
+                || addition.module == catalog::additions::PRIVATE_SPONSORSHIP.module
+                || addition.module == catalog::additions::CITIZEN_REFERENDA.module
                 || addition.module == catalog::additions::MULTISIG_REGISTRATION.module
                 || addition.module == catalog::additions::SORAFS_RELIABILITY.module)
                 && addition.rebinds.keys().all(|wire| {
@@ -162,6 +192,8 @@ pub fn activate_additions_for_testing(
             .map_err(|error| error.to_string())?;
         let applied = change
             .apply(&current, &published)
+            .map_err(|error| error.to_string())?;
+        catalog::private_sponsorship::check_transition(&block, &current, &applied.selection)
             .map_err(|error| error.to_string())?;
         catalog::private_settlement_padding::check_transition(&block, &current, &applied.selection)
             .map_err(|error| error.to_string())?;
@@ -380,16 +412,6 @@ fn draft_addition_for_selection(
             reason,
         });
     }
-    if module.starts_with(catalog::sccp::PREFIX) {
-        return release_catalog()?.sccp_activation(
-            module,
-            world.runtime_selection(),
-            &published,
-            network,
-            effective_height,
-            qualification,
-        );
-    }
     if module == catalog::parameters::MODULE {
         return release_catalog()?.parameter_activation(
             world.runtime_selection(),
@@ -441,6 +463,11 @@ fn draft_addition_for_selection(
             module: module.into(),
             reason: error.to_string(),
         })?;
+    catalog::private_sponsorship::check_transition(
+        world,
+        world.runtime_selection(),
+        &successor.selection,
+    )?;
     catalog::private_settlement_padding::check_transition(
         world,
         world.runtime_selection(),

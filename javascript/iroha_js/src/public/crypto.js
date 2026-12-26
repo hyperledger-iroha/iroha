@@ -11,6 +11,8 @@ export {
   buildKaigiAuthorizationProofV1,
   buildKaigiUsageProofV1,
   generateKaigiBlindingV1,
+  kaigiStaleStateV1,
+  verifyKaigiProofV1,
   deriveConfidentialDiversifierV2,
   deriveConfidentialKeyset,
   deriveConfidentialKeysetFromHex,

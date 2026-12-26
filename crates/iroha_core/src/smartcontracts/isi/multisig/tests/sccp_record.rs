@@ -86,7 +86,7 @@ fn assert_recorded_from(tx: &StateTransaction<'_, '_>, multisig: &AccountId) {
                 multisig.clone()
             ))
             .map(|value| value.as_ref().clone()),
-        Some(escrow::xor_quantity(8 * ONE_XOR).unwrap())
+        Some(escrow::unit_quantity(8 * ONE_XOR).unwrap())
     );
 }
 

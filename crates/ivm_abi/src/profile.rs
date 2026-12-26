@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 pub struct HeaderLayout {
     /// Length of the fixed header in artifact bytes.
     pub size: usize,
-    /// Offset of the little-endian `u64` budget field.
+    /// Offset of the little-endian `u64` ZK trace bound (`max_cycles`).
     pub budget_offset: usize,
     /// Offset of the ABI version byte.
     pub abi_version_offset: usize,

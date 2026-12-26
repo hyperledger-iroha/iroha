@@ -116,7 +116,7 @@ impl ReleaseCatalog {
                             .chain([ledger])
                             .collect(),
                     ));
-                    let storage: Vec<_> = composed.storage.values().copied().collect();
+                    let storage: DefinitionIds = composed.storage.values().copied().collect();
                     successor.reads.clone_from(&storage);
                     successor.writes.clone_from(&storage);
                     successor.scans = storage;
@@ -125,7 +125,7 @@ impl ReleaseCatalog {
                     successor.parameters.clear();
                     successor.invokes = composed.interfaces.values().copied().collect();
                 }
-                fn include(target: &mut Vec<DefinitionId>, source: Vec<DefinitionId>) {
+                fn include(target: &mut DefinitionIds, source: DefinitionIds) {
                     target.extend(source);
                     target.sort_unstable();
                     target.dedup();

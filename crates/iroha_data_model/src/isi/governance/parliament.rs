@@ -271,6 +271,7 @@ pub struct ParliamentEndorsePublicFindingV1 {
     /// Body instance contributing the finding.
     pub body_instance_id: BodyInstanceId,
     /// Root of the complete evidence, deliberation, and dissent record.
+    #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub result_root: [u8; 32],
 }
 

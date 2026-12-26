@@ -174,13 +174,14 @@ def _check_shared_prefix(rows: list[dict], journal: str, *, live: bool) -> None:
 
 
 def capture(output: Path, deployment: dict, decision: dict) -> dict:
-    """Persist a private prefix receipt after the host authenticates an incompatible replay."""
+    """Persist a private prefix receipt of the predecessor the host has authenticated."""
     network = canonical_network_id(deployment["network_id"])
     genesis = network[5:69].lower()
     journal = deployment.get("kura_hash_journal", JOURNALS[1])
     commit = deployment["config_release"]
     previous_commit = deployment["current"]["commit"]
-    require(decision["schema"] == "taira.replay-decision.v1" and decision["decision"] == "incompatible"
+    require((decision["schema"], decision["decision"]) in (
+                ("taira.replay-decision.v1", "incompatible"), ("taira.owner-replacement.v1", "approved"))
             and decision["network_id"] == network and journal in JOURNALS
             and deployment["state_root"] == str(STATE) and deployment["config_root"] == str(SERVICE)
             and re.fullmatch("[0-9a-f]{40}", commit) and re.fullmatch("[0-9a-f]{40}", previous_commit)

@@ -478,17 +478,68 @@ function u64BigInt(value) {
   return typeof value === "bigint" ? value : BigInt(value);
 }
 
-function validateBlsNormalSignatureLiteral(value, context) {
-  // This is only the allocation-bounded syntax preflight. Every restricted
-  // response is subsequently passed to the mandatory native verifier, which
-  // reconstructs the typed Norito preimage and verifies the roster PoP and
-  // BLS-Normal response signature before this client returns it.
-  if (typeof value !== "string" || !/^[A-Za-z0-9+/]{128}$/u.test(value)) {
-    throw new TypeError(`${context} must be exact standard base64 for 96 bytes`);
+// Committee signature suites of PrivateSettlementMemberSignatureV1. A responder
+// signs in its committee's suite, so the responder PeerId must be a canonical
+// public-key literal of the same suite: BLS-Normal is multicodec 0xea with a
+// 48-byte payload, ML-DSA-65 is multicodec 0xee with a 1952-byte payload, each
+// as lowercase varint hex then an uppercase payload, optionally behind the
+// algorithm prefix (crates/iroha_crypto/src/multihash.rs).
+const MEMBER_SIGNATURE_SUITES = new Map([
+  [
+    "bls_normal",
+    Object.freeze({
+      signatureBytes: 96,
+      responder: /^(?:bls_normal:)?ea0130([0-9A-F]{96})$/u,
+    }),
+  ],
+  [
+    "ml_dsa65",
+    Object.freeze({
+      signatureBytes: 3309,
+      responder: /^(?:ml-dsa:)?ee01a00f([0-9A-F]{3904})$/u,
+    }),
+  ],
+]);
+
+function isResponderOfSuite(responder, suite) {
+  const match = typeof responder === "string" ? suite.responder.exec(responder) : null;
+  // Public keys are never all-zero material.
+  return match !== null && /[1-9A-F]/u.test(match[1]);
+}
+
+function validateMemberSignature(value, responder, context) {
+  // This is only the allocation-bounded syntax preflight of the suite-tagged
+  // PrivateSettlementMemberSignatureV1. Every restricted response is
+  // subsequently passed to the mandatory native verifier, which reconstructs
+  // the typed Norito preimage and verifies the responder's BLS-Normal (with
+  // its roster PoP) or ML-DSA-65 signature before this client returns it.
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError(`${context} must be a suite-tagged signature object`);
   }
-  const decoded = Buffer.from(value, "base64");
-  if (decoded.byteLength !== 96 || decoded.toString("base64") !== value) {
-    throw new TypeError(`${context} must be exact standard base64 for 96 bytes`);
+  exactFields(value, ["suite", "signature"], context);
+  const suite = typeof value.suite === "string"
+    ? MEMBER_SIGNATURE_SUITES.get(value.suite)
+    : undefined;
+  if (suite === undefined) {
+    throw new TypeError(`${context} names an unknown committee signature suite`);
+  }
+  const inner = value.signature;
+  if (inner === null || typeof inner !== "object" || Array.isArray(inner)) {
+    throw new TypeError(`${context} must carry one signature bytes object`);
+  }
+  exactFields(inner, ["bytes"], context);
+  const encodedLength = 4 * Math.ceil(suite.signatureBytes / 3);
+  if (
+    typeof inner.bytes !== "string"
+    || inner.bytes.length !== encodedLength
+    || canonicalBase64DecodedLength(inner.bytes, context) !== suite.signatureBytes
+  ) {
+    throw new TypeError(
+      `${context} must be exact standard base64 for ${suite.signatureBytes} bytes`,
+    );
+  }
+  if (!isResponderOfSuite(responder, suite)) {
+    throw new TypeError(`${context} suite differs from the responder key`);
   }
 }
 
@@ -698,8 +749,9 @@ function validateAuditorCapsuleAttestation(value, identity) {
   ) {
     throw new TypeError("settlement auditor capsule network binding is invalid");
   }
-  validateBlsNormalSignatureLiteral(
+  validateMemberSignature(
     attestation.signature,
+    body.responder,
     "settlement auditor capsule responder signature",
   );
 }
@@ -802,8 +854,9 @@ function validateAuditApprovalAcknowledgementAttestation(value, identity) {
   ) {
     throw new TypeError("settlement approval acknowledgement authority is invalid");
   }
-  validateBlsNormalSignatureLiteral(
+  validateMemberSignature(
     attestation.signature,
+    body.responder,
     "settlement approval acknowledgement responder signature",
   );
 }

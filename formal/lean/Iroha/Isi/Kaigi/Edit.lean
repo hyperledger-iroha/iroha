@@ -16,11 +16,12 @@ structure Edit where
 
 abbrev Body := State → Ledger → Record → Option Edit
 
-/-- Association of the signer with the call before the action. -/
+/-- Association of the signer with the call before the action. The handler reads only the signer's own
+rekey graph here. -/
 def association (f : State) (l : Ledger) (r : Record) (who : AccountId) (open_ : Bool) : Option Bool :=
   if open_ then some false
-  else (shares f.lineage l who r.host).bind fun h =>
-    if h then some true else associated f.lineage l r who
+  else (shares (f.lineage.seeded who) l who r.host).bind fun h =>
+    if h then some true else associated (f.lineage.seeded who) l r who
 
 def finish (ctx : Ctx) (old : Record) : Option Record → Prog State Unit
   | none => pure ()

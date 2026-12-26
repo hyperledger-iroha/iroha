@@ -23,9 +23,11 @@ initial setup, `~/.ssh/known_hosts` against the provisioning fingerprint.
 Each validator has an 8 GiB memory limit to accommodate startup and Inrou.
 Fresh OVH controllers use the `taira-edge` account, Torii ports 28880–28883
 and P2P ports 21337–21340. Installation checks all eight listeners before startup.
-The existing public TLS ports for peers 0 through 3 are 9442, 9444, 9443 and 9441,
-respectively. The native client rebasing command projects these routes without
-changing account or network identity. Existing profiles keep their selected ports.
+Public Taira (`2536F596…FAEE5B`) uses `https://taira.sora.org` on port 443.
+The original network (`4978D0BD…886D91`) has separate stores and uses ports
+9441–9444. Check the signed genesis hash before selecting a deployment.
+The native client rebasing command projects these routes without changing account
+or network identity. Existing profiles keep their selected ports.
 To update an existing profile, pass `--base-api-port 28880 --edge-user taira-edge`
 once to `scripts/deploy_taira.py`. For different paths or accounts, run
 `python3 scripts/deploy_taira.py --help` and supply the overrides once.
@@ -35,7 +37,8 @@ without contacting hosts or validating the installation.
 
 The BPNG installation uses `taira-public-catalog8-validator-*` units with
 separate state and storage roots. While any of these units are installed or
-loaded, the controller refuses to initialize or replace a ledger. All four
+loaded, the controller refuses to initialize or replace a ledger, except in the
+[approved replacement](#replace-the-one-approved-network). All four
 native `current` selectors allow the controller to verify a separately
 commissioned native network on its own ports under the deployment locks.
 First commissioning requires an owner-authorized transition to the native
@@ -60,6 +63,125 @@ reset guards.
   the release owner's approved `native-edge-capability.json` and `taira.conf`.
   The command cannot grant itself edge authority or create the owner's keys.
 
+### Replace the one approved network
+
+The owner approved [one exception](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+for the public network founded on 2026-12-22. It gives the bridge an operator:
+
+```sh
+python3 scripts/deploy_taira.py --replace-network NETWORK_ID \
+  --sccp-operator-public-key ed0120…
+```
+
+The command refuses any other network, vacant seats and the release that is
+already running. The owner creates the operator key and keeps the private half.
+Genesis registers that account without funds, so claim its fees from the faucet.
+The operator can approve, pause and change every SCCP route of the new network.
+Genesis also signs the [SCCP founding selection](../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations).
+Without it the operator could register routes but not activate them.
+Create the key with `kagami keys --algorithm ed25519`, because other algorithms are refused.
+
+Before anything stops, the host proves both live networks from its own records,
+including the four original BPNG validators, which keep running. The signed
+inventory names the state directory of every validator by device and inode. The
+native coordinator then archives the four state directories and starts the new
+network. If a step up to the edge check fails, it rolls back: first the edge, if
+it was touched, then every validator to its old unit, release and state directory,
+and it starts the validator again. It never stops a validator whose original state
+directory it cannot identify. Once the edge check has passed, the new network
+stays: a later failure leaves only bookkeeping unfinished. A rolled back attempt
+can leave its release directories on the host, so the next attempt needs a new
+signed commit. While another attempt still holds the host, preflight refuses the
+next one before it changes anything. The command checks every archived block and
+reports a changed BPNG validator.
+
+A rollback can also stop half way, for example when a connection drops. Nothing
+resumes it automatically, and until you do, validators can stay stopped and every
+deployment is refused. See [Resume a rollback](#resume-a-rollback).
+
+The dispatcher that is installed on the host performs these steps, not the new
+release. A dispatcher from before the inventory named the state directories
+refuses the inventory at preflight, before anything stops. Replace it first:
+
+1. Stop the four `iroha3d-taira-validator-*` units.
+2. Capture the current runtime and run the
+   [dispatcher transition](../../crates/iroha_cli/DISPATCHER_TRANSITION.md). It
+   needs the four validators stopped.
+3. Start the four units again and wait until all four validators are ready. The
+   replacement refuses a stopped validator.
+4. Capture the host pair and `native-edge-capability.json` again. The transition
+   changed the dispatcher and the four guards, and both records contain their
+   hashes.
+5. Run the replacement.
+
+Move `https://taira.sora.org` back to the original network before a replacement.
+Every deployment publishes `taira.conf` from the authority directory over the live
+file. It therefore stops before touching a validator unless the live file has the
+captured digest, sends traffic only to the original ports 18880–18883 and equals
+the authority copy byte for byte. The same check guards a fresh installation.
+
+Prepare the host first:
+
+- After that move, copy the live `taira.conf` into the authority directory. If the
+  file was replaced by hand, the publisher's journal no longer matches it. The
+  [signed owner adoption](../../crates/iroha_cli/DISPATCHER_TRANSITION.md) archives
+  the old journals unread and takes over the current file. No test covers a file
+  replaced by hand, so rehearse the adoption before relying on it.
+- Refresh `native-edge-capability.json` so that its incumbent is the running
+  network and its publication is the moved file. The capability from the first
+  installation names the original network. Do this again after every rollback that
+  touched the edge. The edge refuses an old capability only after the validators
+  have been replaced.
+- Serve the five new names from the host's system nginx: a certificate that covers
+  them, a route from `reset` to ports 28880–28883 and one from each `reset-N` to
+  port 28879 + N. `/etc/nginx/nginx.conf` includes each site file by name, so add
+  an include line for a new file. The deployment neither creates nor checks these
+  routes. The connect relay (`/v1/connect/ml-kem-768/v1/`) and the wallet failover
+  paths need their own locations there.
+- Remove unit drop-ins from the four `iroha3d-taira-validator-*` units, such as
+  a runtime `CPUQuota`. Every deployment refuses them.
+- Keep the unit files of the four BPNG validators installed. The command refuses
+  a host without them.
+- Start `taira.conf` from the published nginx file. Keep every route of the BPNG
+  network, all servers in their order with their listeners and host names, every
+  setting outside the `server` and `upstream` blocks, and every `include`. A
+  server that shares a port with the BPNG network also keeps its settings outside
+  the `location` blocks. The command refuses any other candidate, so publish such
+  a change separately. It does not read other nginx files. If the BPNG network has
+  routes there, check them through the public address after the replacement.
+
+#### Resume a rollback
+
+The attempt is unfinished while
+`/private/runtime/taira-public-reset/journal-v1/DEPLOYMENT.journal.json` exists on
+the host. Resume the rollback only if its `status` is `rolling_back`. Its
+`deployment_id` also stands in the `assembly/inventory.json` of the attempt, which
+is one of the `cutover-*` directories next to `journal-v1`. The inventory names the
+release commit. As root on the host, repeat the native apply with the retained
+inputs of that attempt:
+
+```sh
+cd /private/runtime/taira-public-reset
+release-import-COMMIT-RESULT/artifacts/bin/iroha taira public-reset apply \
+  --inventory "$PWD/cutover-OPERATION/assembly/inventory.json" \
+  --authorization "$PWD/cutover-OPERATION/assembly/authorization.json" \
+  --trusted-public-key "$PWD/authority/trusted-public-key.json" \
+  --ssh-identity "$PWD/authority/id_ed25519" \
+  --known-hosts "$PWD/authority/known_hosts"
+```
+
+A journal in this state can only roll back, also after the signed window has
+ended. The command continues where the rollback stopped. It ends with an error
+that says `resumed public-reset rollback completed`, and the journal moves to
+`journal-v1/rolled-back/`. Check that the four validators run, then prepare the
+next attempt.
+
+If it stops again, correct the reported cause and repeat it. The edge comes first:
+while its rollback fails, no validator is rolled back and the four new validators
+keep running. Do not start a unit, change a `current` link or move a state
+directory by hand. The rollback compares them with the signed inventory and
+refuses what it did not leave there.
+
 Missing inputs, a failed configuration check, unreadable history, a timeout
 or disagreement between validators stop deployment. None authorizes a reset.
 Preserve an independent backup of the original ledger and custody evidence.
@@ -72,6 +194,18 @@ AppArmor template](../../configs/soranexus/taira/inrou-ovh.apparmor.in), and
 loads the release profile. Fresh installs bind the four native validator
 paths. Updates bind the exact executable path for that update. A mismatch
 with an existing profile stops deployment before the service switch.
+An update makes the same checks first, before it records an attempt, prepares
+configuration or replays history. After loading the profile and before stopping
+any validator, an update runs the candidate once with `--version` and requires
+that process to carry the release profile. The approved replacement makes no such
+test run. After start, each validator must run under its own release profile in
+enforce mode. An update that finds another label stops the new validators like
+any other failed start; a fresh installation or the approved replacement reports
+the failure and leaves them running. The replacement checks the label after
+`network.json` names the new network. Repeating the deployment of an installed
+release checks the label again. After such a failure of the replacement, repeat
+plain `make deploy-taira`: the network that `--replace-network` names is no longer
+installed, so the command refuses the option.
 
 During commissioning the initial processes defer automatic Inrou host
 adverts until restart with the seated beacon provider. This reserves the
@@ -87,8 +221,18 @@ An interrupted apply retains its journal. Reconcile the reported attempt before
 retrying. If the local `network.json` is missing, a rerun can recover it from
 the completed native deployment after checking its retained proof, genesis,
 validator units, running binaries and the network identity on all four ports.
-An existing pin remains authoritative. Separate service credentials and
-governance decisions still apply.
+An existing pin remains authoritative, with one exception. If the connection ends
+during the [approved replacement](#replace-the-one-approved-network), the host
+can finish without the controller. Run the same command again, or a routine
+deployment. The controller recorded the operation that it started, and the host
+must prove that exactly this operation completed: the native receipt, the owner's
+decision, the four running validators and the four archived ledgers. Only then
+does the controller replace the pin, and it says so. An operation that did not
+complete leaves the pin unchanged. While the first operation still runs on the
+host, the command says so and starts no second one. Another controller, or one
+that lost its attempt directories, keeps refusing the new network. Compare the
+network identity with the controller that ran the replacement before you change
+that pin. Separate service credentials and governance decisions still apply.
 
 ## Local Taira release preparation
 
@@ -677,23 +821,30 @@ match the explicit validator unit input and digest. Reset execution durably
 retains the prior unit, records publication intent, atomically installs the
 candidate unit and records the exact service-manager reload. Interrupted forward
 and rollback publication resume only from that durable evidence. An occupied
-validator additionally signs its required prior `service_state`: `running`, or
-`stopped` with the independently selected state-root device/inode. There is no
-implicit state or fallback from a failed running-process check. Both modes retain
-all exact prior artifact, loaded-unit, selector and custody checks. Stopped mode
-also proves no service job, PID, populated cgroup or escaped state reference.
+validator additionally signs its required prior `service_state`: `running` or
+`stopped`, each with the independently selected state-root device/inode. There is
+no implicit state or fallback from a failed running-process check. Both modes
+retain all exact prior artifact, loaded-unit, selector, state identity and custody
+checks. Stopped mode also proves no service job, PID, populated cgroup or escaped
+state reference.
 
 Reset retains the original state inode at
 `<reset_guard>/rollback/<authorization_nonce>/state` by same-filesystem rename;
 it does not copy old ledger contents into the newly initialized chain or create
 an off-host backup. Approval must identify the old/new genesis and resulting
 active-state loss. Rollback before deployment proof restores the old unit,
-selector and retained state. Running mode proves the restored old process;
+selector and retained state. Before it stops a validator, it proves that the state
+root or the retained directory is the signed original. A marker of an earlier reset
+in that directory is accepted as history and never replaces this proof; a marker of
+the failed reset is refused. A validator that the reset did not change stays
+running. Running mode proves the restored old process;
 stopped mode stays stopped and proves absence, without claiming recovery or
 health. Cached and conservative rollback use the same signed state. Cleanup
 protects the selected prior configuration release and every admitted runtime
 artifact root using authenticated occupied-target records. Malformed or
-inconsistent prior state cannot authorize cleanup. Proven deployments cannot roll backthrough this workflow, and ambiguous writes require their retained recovery path.
+inconsistent prior state cannot authorize cleanup. Proven deployments cannot roll
+back through this workflow, and ambiguous writes require their retained recovery
+path.
 
 These preparation operations do not authorize replacement of shared network
 state. The reviewed inventory, explicit reset authorization, and independently
@@ -749,17 +900,33 @@ command takes no private key and changes no services. Its
 signed source and release admission remain required. The implementation is
 `crates/iroha_cli/src/taira_public_reset_native_custody.rs`.
 
+## Local FASTPQ storage on Taira
+
+With `--sora`, the canonical Taira chain ID and discriminant 369 select the same
+default storage limits for validators and observers. Kura allows 32 MiB per
+stored record, 16,384 stable records and 4 GiB in total per node. The aggregate
+includes the temporary file used during publication. Both the replay copy and
+the live store need capacity for retained source and producer records. On
+2026-12-26 each validator already held over 3,600 records and 900 MB, with
+individual records above 15 MB.
+
+Setting any of `max_artifact_bytes`, `max_artifacts` or `max_total_bytes` under
+`[kura.fastpq_artifacts]` in the node file or an inherited file keeps the entire
+parsed policy, including the generic defaults for omitted fields. An empty
+table leaves the Taira defaults in effect. Set all three limits together when
+sizing storage. Check capacity before a rollout and monitor growth. Reaching
+a limit can prevent new records from being written or block a restart.
+Never remove records to fit a quota. Storage limits do not change proof
+verification, network admission or the separate Kura disk budget.
+
 ## Updating an initialized testnet
 
-Use this procedure only for a candidate that can restart the retained ledger.
-The [current candidate](../../status.md) cannot restart commissioned Taira.
-Keep the deployed binaries in service. Its World-only root requires genesis
-replay, which the configured upgrade checkpoint forbids. Preserve the original
-genesis, ledger, elections and historical signatures through the
-[governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
-Qualification requires matching replay from a positive-height snapshot on all
-four validators. Artifact preparation, a local plan and configuration checks
-cannot establish that result.
+Require matching native replay through the retained tip on all four stores.
+Public Taira permits full replay from the installed signed genesis at height
+zero. This re-executes existing blocks and retains the ledger. The original
+network instead requires commissioned history and a positive-height checkpoint
+under the [governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+Artifact preparation, a local plan and configuration checks cannot prove replay.
 
 A binary update changes the executable path while retaining the installed
 validator launcher. If the checked-out renderer differs, add
@@ -859,6 +1026,10 @@ it. The second requires all nine binaries and rechecks their x86_64 ELF headers,
 digests, sizes, source and root-owned mode 0755 custody. Neither phase builds
 code or overwrites an existing release.
 
+The updater executes the candidate daemon and `iroha` itself. Each must be larger
+than 1 MB and must report its own name for `--version`. A failure ends the update
+before any validator stops.
+
 The updater preserves validator signing custody, committed configuration and
 ledger state. It submits no transactions. Scheduling epochs retain the incumbent
 authenticated authority. Helpers that run as separate services still need their
@@ -916,7 +1087,8 @@ an application transaction as state-resolved Applied after installation.
 A v2 failure after startup requires explicit reconciliation. Preserve the
 last completed deployment and all attempts. The native maintenance command
 requires a v2 plan without a failed start. The updater rejects incompatible
-live requests before transfer or shutdown.
+live requests before transfer. The guest refuses a v1 plan before it creates an
+attempt or stops a validator.
 
 To inspect historical v1 attempts offline use `--plan-only` with
 `--failed-start-chain /absolute/owner-private/taira/failed-chain.json`.
@@ -932,8 +1104,19 @@ The chain admits 1–16 distinct operations, with an 8 MiB bound per public reco
 and a 32 MiB aggregate read budget. Each intent must authenticate the exact earlier
 prefix. Installed unit bytes follow the immediately preceding attempt; accepted
 health remains the unchanged completed baseline. Every ancestor must have all
-four units installed and a recorded startup failure, with no completion or
-rollback marker. Partial observations remain diagnostic. A historical
+four units installed and a recorded startup failure.
+
+The review does not detect an attempt that also has a `result.json` or
+`rollback.json`. It reads only the five named records, never the attempt
+directory, and it refuses a chain whose `records` name any other file. No other
+updater step checks a v1 attempt for those two files. The review does require
+`failure.json` to record a started candidate, which excludes an attempt that
+rolled back before the start. An attempt that failed after it wrote
+`result.json` passes as a failed start. Look for both files in each attempt
+directory before you capture its records, and reconcile an attempt that has
+either one by hand.
+
+Partial observations remain diagnostic. A historical
 review cannot promote a failed attempt to completed health. After a transfer
 failure before installation, reuse the same retained preparation with a fresh
 operation. Preserve the original executable digests and all attempt records.

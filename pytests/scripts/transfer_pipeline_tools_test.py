@@ -237,6 +237,48 @@ def test_transfer_budgets_compare_elapsed_time_and_keep_cpu_separate(tmp_path):
     assert "n/a" in ab.render_budgets([left, right])
 
 
+def test_full_block_budgets_count_joint_successes_on_settled_blocks_only(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    blocks = [
+        budget_block(2, 9000, 9500, measured=False),
+        budget_block(3, 500, 1000),
+        budget_block(4, 490, 1001),
+        budget_block(5, 501, 990),
+        {**budget_block(6, 480, 900), "settled": False},
+        {**budget_block(7, 1500, 1600), "settled": False},
+    ]
+    a.write_text("\n".join(map(json.dumps, blocks)))
+    b.write_text("\n".join(json.dumps({**block, "settled": False}) for block in blocks))
+    left, right = ab.transfer_budgets([(a, b)])
+    assert (left["within_50us"], left["within_cadence"], left["unsettled"]) == (4, 3, 2)
+    assert left["full_block"] == {
+        "settled": 3, "proposal_hint_ms": 500, "max_execute_ms": 501,
+        "max_block_path_ms": 1001, "within_hint": 2, "within_hint_and_cadence": 1,
+    }
+    assert right["full_block"] == {
+        "settled": 0, "proposal_hint_ms": 500, "max_execute_ms": None,
+        "max_block_path_ms": None, "within_hint": 0, "within_hint_and_cadence": 0,
+    }
+    report = ab.render_budgets([left, right])
+    assert "Settled 20,000-transfer blocks (in-process only" in report
+    assert "shared A 3 501.00 1001.00 500 2 1" in " ".join(report.split())
+    assert "no settled blocks" in report
+
+
+@pytest.mark.parametrize("overrides", [
+    {"n": 19_999},
+    {"max_inputs": 20_001},
+    {"cadence_ms": 100},
+    {"n": 2048, "max_inputs": 2048, "cadence_ms": 100},
+])
+def test_full_block_budgets_require_the_full_one_second_profile(tmp_path, overrides):
+    path = tmp_path / "run.jsonl"
+    path.write_text(json.dumps({**budget_block(2, 100, 200), **overrides}))
+    rows = ab.transfer_budgets([(path, path)])
+    assert all("full_block" not in row for row in rows)
+    assert "fresh hint" not in ab.render_budgets(rows)
+
+
 def test_transfer_budgets_require_paired_blocks_including_warmup(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     warm = budget_block(2, 1000, 2000, measured=False)

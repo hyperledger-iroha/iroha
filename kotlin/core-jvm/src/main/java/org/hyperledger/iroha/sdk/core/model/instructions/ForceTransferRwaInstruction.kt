@@ -17,9 +17,9 @@ class ForceTransferRwaInstruction private constructor(
         quantity: String,
         destinationAccountId: String,
     ) : this(
-        rwaId = validated(rwaId, "rwaId"),
-        quantity = validatedQuantity(quantity),
-        destinationAccountId = validated(destinationAccountId, "destinationAccountId"),
+        rwaId = requireNonBlankInstructionValue(rwaId, "rwaId"),
+        quantity = requireCanonicalQuantity(quantity),
+        destinationAccountId = requireNonBlankInstructionValue(destinationAccountId, "destinationAccountId"),
         arguments = linkedMapOf(
             "action" to ACTION,
             "rwa" to rwaId,
@@ -49,30 +49,15 @@ class ForceTransferRwaInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): ForceTransferRwaInstruction {
-            val rwaId = require(arguments, "rwa")
-            val quantity = require(arguments, "quantity")
-            val destinationAccountId = require(arguments, "destination")
+            val rwaId = arguments.requiredArgument("rwa")
+            val quantity = arguments.requiredArgument("quantity")
+            val destinationAccountId = arguments.requiredArgument("destination")
             return ForceTransferRwaInstruction(
                 rwaId = rwaId,
-                quantity = validatedQuantity(quantity),
+                quantity = requireCanonicalQuantity(quantity),
                 destinationAccountId = destinationAccountId,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
-        private fun validated(value: String, name: String): String {
-            require(value.isNotBlank()) { "$name must not be blank" }
-            return value
-        }
-
-        private fun validatedQuantity(value: String): String {
-            return requireCanonicalQuantity(value)
         }
     }
 }

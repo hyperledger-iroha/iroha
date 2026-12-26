@@ -90,6 +90,16 @@ impl Prefix {
             .flatten()
     }
 
+    // With one transaction per block a full window can spend nearly the
+    // entire confirmation budget queued behind earlier admissions. Drain
+    // before signing more work when the oldest has used half its budget.
+    // Never restart a clock or resubmit an accepted transaction.
+    fn can_prefetch(&self, now: Instant, budget: Duration) -> bool {
+        self.pending
+            .front()
+            .is_none_or(|oldest| oldest.deadline.saturating_duration_since(now) > budget / 2)
+    }
+
     fn admit(&mut self, pending: Pending) -> Result<()> {
         ensure!(
             self.next_sequence() == Some(pending.sequence),
@@ -221,6 +231,9 @@ pub(super) fn drive(
     let key: Name = METADATA_KEY.parse()?;
     while !prefix.complete() {
         while let Some(sequence) = prefix.next_sequence() {
+            if !prefix.can_prefetch(Instant::now(), confirmation_budget) {
+                break;
+            }
             let account = client.account_client();
             let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
                 [SetKeyValue::account(
@@ -296,6 +309,27 @@ mod tests {
             deadline,
             ambiguity: None,
         }
+    }
+
+    #[test]
+    fn slow_anchor_prefix_drains_before_refilling_without_extending_deadlines() {
+        let mut prefix = Prefix::new(4, 4097, WINDOW).unwrap();
+        let budget = Duration::from_secs(600);
+        let start = Instant::now();
+        let first = start + budget;
+        let second = first + Duration::from_secs(70);
+        assert!(prefix.can_prefetch(start, budget));
+        prefix.admit(pending(1, first)).unwrap();
+        prefix.admit(pending(2, second)).unwrap();
+        let now = start + budget / 2;
+        assert!(!prefix.can_prefetch(now, budget));
+        assert_eq!(prefix.pending[0].deadline, first);
+        prefix.applied(hash(1), Some(5)).unwrap();
+        assert!(prefix.can_prefetch(now, budget));
+        assert_eq!(prefix.next_sequence(), Some(3));
+        assert_eq!(prefix.pending[0].deadline, second);
+        assert!(!prefix.can_prefetch(second, budget));
+        assert!(remaining_budget(prefix.pending[0].deadline, second).is_err());
     }
 
     #[test]

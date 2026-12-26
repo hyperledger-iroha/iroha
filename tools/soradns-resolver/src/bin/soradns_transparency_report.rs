@@ -88,13 +88,7 @@ fn ingest_log(
 }
 fn write_report_output(path: Option<&PathBuf>, contents: &str) -> Result<()> {
     match path {
-        Some(path) => {
-            let mut writer =
-                BufWriter::new(File::create(path).wrap_err("failed to create report output file")?);
-            writer
-                .write_all(contents.as_bytes())
-                .wrap_err("failed to write report output")?
-        }
+        Some(path) => std::fs::write(path, contents).wrap_err("failed to write report output")?,
         None => {
             let mut writer = BufWriter::new(io::stdout());
             writer
@@ -478,6 +472,19 @@ mod tests {
     use super::*;
     use norito::json::{self, Value};
     use soradns_resolver::transparency::{BundleSnapshot, TransparencyTailer};
+    #[test]
+    fn a_report_reaches_its_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("report.md");
+        write_report_output(Some(&path), "report").expect("write report");
+        assert_eq!(std::fs::read(&path).expect("read report"), b"report");
+    }
+    /// `/dev/full` accepts the open and refuses the write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_is_an_error() {
+        assert!(write_report_output(Some(&PathBuf::from("/dev/full")), "report").is_err());
+    }
     fn sample_snapshot(zone_version: u64, cid: &str) -> BundleSnapshot {
         BundleSnapshot {
             zone_version,

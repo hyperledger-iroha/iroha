@@ -33,6 +33,11 @@ impl AuthorJob {
         }
     }
 
+    /// Borrow the original selection even after the signed stream leaves this job.
+    pub(super) fn config(&self) -> &HeightConfig {
+        &self.config
+    }
+
     /// Complete only with the exact configured proposer signer and original pool.
     ///
     /// # Errors
@@ -536,13 +541,12 @@ mod indexed_tests {
         let crypto = VerifyCount(BlsCrypto::new(), Cell::new(0));
         let mut header = f.body.header().clone();
         header.availability_digest = Hash32::ZERO;
-        let mut job = AuthorJob::new(
-            1,
-            f.source.config().clone(),
-            header,
-            f.body.payload().clone(),
-        );
+        let config = f.source.config().clone();
+        let original_epoch = std::ptr::from_ref(config.epoch.as_ref());
+        let mut job = AuthorJob::new(1, config, header, f.body.payload().clone());
         let mut stream = job.poll_stream(&f.budget, &crypto, &*f.signers[0]).unwrap();
+        assert!(std::ptr::eq(original_epoch, job.config().epoch.as_ref()));
+        assert_eq!(job.config(), stream.body().source().config());
         let released = stream.body().clone();
         assert!(stream.owns_body(&released));
         assert_eq!(released, f.body);

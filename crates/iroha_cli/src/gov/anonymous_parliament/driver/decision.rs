@@ -21,6 +21,7 @@ use iroha_data_model::{
         ParliamentRecordInvitationResponseV1,
     },
 };
+use rand::seq::SliceRandom as _;
 
 use super::closing_time;
 
@@ -180,8 +181,25 @@ pub(super) fn next_actions<'a>(
     Ok(actions)
 }
 
+/// Cast this round's ballots in an order drawn from `random`; every signed action stays
+/// where it is.
+///
+/// One driver casts seat after seat and mines each stamp in between, so the public corpus
+/// keeps the order it casts in. In the public seat order that corpus would name the voter
+/// of every choice.
+pub(super) fn draw_ballot_order(actions: &mut [Action<'_>], random: &mut impl rand::Rng) {
+    let ballots = |a: &Action<'_>, b: &Action<'_>| {
+        matches!((a, b), (Action::Ballot { .. }, Action::Ballot { .. }))
+    };
+    for run in actions.chunk_by_mut(ballots) {
+        run.shuffle(random);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use rand::SeedableRng as _;
+
     use super::*;
     use iroha_core::governance::parliament_anonymous::{
         AnonymousAttemptOriginV1, AnonymousGenerationStatusV1, AnonymousSortitionPulseV1,
@@ -434,5 +452,51 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_cast_order_is_drawn_and_never_the_public_seat_order() {
+        let (state, mut record) = opening();
+        let role = record.context.body_context.body_role;
+        let opening = record.opening.unwrap();
+        let now = opening.timestamp_ms + 1000;
+        record.casting_clock = Some(BallotCastingClockV1 {
+            height: opening.height + 1,
+            timestamp_ms: now,
+        });
+        let board = (role, record);
+        let seats = state.body(role).unwrap().seats();
+        let assignment = |action: &Action<'_>| match action {
+            Action::Ballot { seat, .. } => Some(seat.assignment_id),
+            _ => None,
+        };
+        let signed = || Action::Transition {
+            account: None,
+            intent: Intent::RegisterSortitionRetry,
+        };
+        let mut orders = std::collections::BTreeSet::new();
+        for seed in 0..64 {
+            // Signed actions before and after the ballots keep their places.
+            let mut actions = vec![signed()];
+            actions.extend(next_actions(&state, Some(&board), now, [1; 32]).unwrap());
+            actions.push(signed());
+            draw_ballot_order(&mut actions, &mut rand::rngs::StdRng::seed_from_u64(seed));
+            assert!(assignment(&actions[0]).is_none());
+            assert!(assignment(actions.last().unwrap()).is_none());
+            let cast: Vec<_> = actions.iter().filter_map(assignment).collect();
+            assert_eq!(cast.len(), actions.len() - 2);
+            // Every seat still casts exactly once.
+            assert_eq!(
+                cast.iter().collect::<std::collections::BTreeSet<_>>(),
+                seats
+                    .iter()
+                    .map(|seat| &seat.assignment_id)
+                    .collect::<std::collections::BTreeSet<_>>()
+            );
+            assert_eq!(cast.len(), seats.len());
+            orders.insert(cast);
+        }
+        // Three seats already have six orders; a fixed order would leave exactly one.
+        assert!(orders.len() >= 6, "{} cast orders", orders.len());
     }
 }

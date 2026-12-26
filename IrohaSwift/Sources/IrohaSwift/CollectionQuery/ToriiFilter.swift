@@ -68,13 +68,24 @@ public struct ToriiFieldPath: Hashable, Sendable, CustomStringConvertible, Expre
     static let keywords: Set<String> = ["and", "or", "not", "in", "is", "null", "true", "false", "exists"]
 
     static func isBareSegment(_ segment: Substring, first: Bool) -> Bool {
-        guard let head = segment.utf8.first,
-              isASCIILetter(head) || head == UInt8(ascii: "_"),
-              segment.utf8.dropFirst().allSatisfy({ isASCIILetter($0) || isASCIIDigit($0) || $0 == UInt8(ascii: "_") })
-        else {
+        guard let head = segment.utf8.first, isWordStart(head),
+              segment.utf8.dropFirst().allSatisfy(isWordContinue) else {
             return false
         }
         return !(first && keywords.contains(segment.lowercased()))
+    }
+
+    @inline(__always)
+    static func isASCIILetter(_ byte: UInt8) -> Bool {
+        (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte) || (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte)
+    }
+
+    static func isWordStart(_ byte: UInt8) -> Bool {
+        isASCIILetter(byte) || byte == UInt8(ascii: "_")
+    }
+
+    static func isWordContinue(_ byte: UInt8) -> Bool {
+        isWordStart(byte) || isASCIIDigit(byte)
     }
 
     /// Check the path syntax: non-empty segments, bounded length, no
@@ -103,11 +114,6 @@ public struct ToriiFieldPath: Hashable, Sendable, CustomStringConvertible, Expre
             throw invalid("field paths must not contain backticks")
         }
     }
-}
-
-@inline(__always)
-private func isASCIILetter(_ byte: UInt8) -> Bool {
-    (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte) || (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte)
 }
 
 @inline(__always)
@@ -510,24 +516,25 @@ public indirect enum ToriiFilter: Hashable, Sendable, CustomStringConvertible {
         }
     }
 
+    // Flatten just the outer junction. Nested groups carry explicit parentheses.
+    private var conjuncts: [ToriiFilter] {
+        if case let .and(operands) = self { return operands }
+        return [self]
+    }
+
+    private var disjuncts: [ToriiFilter] {
+        if case let .or(operands) = self { return operands }
+        return [self]
+    }
+
     /// `self and other`, flattening chains of `and`.
     public func and(_ other: ToriiFilter) -> ToriiFilter {
-        switch (self, other) {
-        case let (.and(left), .and(right)): return .and(left + right)
-        case let (.and(left), right): return .and(left + [right])
-        case let (left, .and(right)): return .and([left] + right)
-        case let (left, right): return .and([left, right])
-        }
+        .and(conjuncts + other.conjuncts)
     }
 
     /// `self or other`, flattening chains of `or`.
     public func or(_ other: ToriiFilter) -> ToriiFilter {
-        switch (self, other) {
-        case let (.or(left), .or(right)): return .or(left + right)
-        case let (.or(left), right): return .or(left + [right])
-        case let (left, .or(right)): return .or([left] + right)
-        case let (left, right): return .or([left, right])
-        }
+        .or(disjuncts + other.disjuncts)
     }
 
     /// `not self`
@@ -537,14 +544,14 @@ public indirect enum ToriiFilter: Hashable, Sendable, CustomStringConvertible {
 
     /// Conjunction of `filters`, or `nil` when there are none.
     public static func all(_ filters: [ToriiFilter]) -> ToriiFilter? {
-        guard let first = filters.first else { return nil }
-        return filters.dropFirst().reduce(first) { $0.and($1) }
+        guard filters.count > 1 else { return filters.first }
+        return .and(filters.flatMap(\.conjuncts))
     }
 
     /// Disjunction of `filters`, or `nil` when there are none.
     public static func any(_ filters: [ToriiFilter]) -> ToriiFilter? {
-        guard let first = filters.first else { return nil }
-        return filters.dropFirst().reduce(first) { $0.or($1) }
+        guard filters.count > 1 else { return filters.first }
+        return .or(filters.flatMap(\.disjuncts))
     }
 
     /// Conjunction of the filters listed in the builder, or `nil` when none.
@@ -803,8 +810,7 @@ public indirect enum ToriiFilter: Hashable, Sendable, CustomStringConvertible {
     ///
     /// - Throws: `ToriiListQueryError` with code `invalid_filter`.
     public func validate() throws {
-        var budget = ValidationBudget(parameter: "filter")
-        try validate(depth: 0, budget: &budget)
+        try validate(parameter: "filter")
     }
 
     func validate(parameter: String) throws {
@@ -1178,6 +1184,16 @@ public struct ToriiField: Sendable, CustomStringConvertible {
 /// `\u00xx` for other control characters, everything else verbatim), object
 /// members are ordered by UTF-8 bytes, and numbers are exact digits.
 enum ToriiCanonicalJSON {
+    static func writeArray<Element>(_ elements: [Element], into out: inout String,
+                                    _ writeElement: (Element, inout String) -> Void) {
+        out.append("[")
+        for (index, element) in elements.enumerated() {
+            if index > 0 { out.append(",") }
+            writeElement(element, &out)
+        }
+        out.append("]")
+    }
+
     static func writeString(_ value: String, into out: inout String) {
         out.append("\"")
         for scalar in value.unicodeScalars {
@@ -1212,14 +1228,7 @@ enum ToriiCanonicalJSON {
         case let .string(text):
             writeString(text, into: &out)
         case let .array(values):
-            out.append("[")
-            for (index, element) in values.enumerated() {
-                if index > 0 {
-                    out.append(",")
-                }
-                write(element, into: &out)
-            }
-            out.append("]")
+            writeArray(values, into: &out, write)
         case let .object(members):
             out.append("{")
             let keys = members.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }

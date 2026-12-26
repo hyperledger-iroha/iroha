@@ -219,6 +219,29 @@ for (const storage of ["memory", "indexeddb"]) {
     assert.deepEqual(popped.map((record) => record.sequence), [3n]);
   });
 
+  test(`${storage} journal retains the newest entries that fit both limits`, async () => {
+    const small = Uint8Array.of(1);
+    const size = ConnectJournalRecord.fromCiphertext({
+      direction, sequence: 1, ciphertext: small, receivedAtMs: 1,
+    }).encodedLength;
+    const journal = new ConnectQueueJournal("AQIDBA", {
+      storage, maxRecordsPerQueue: 2, maxBytesPerQueue: 2 * size,
+      indexedDbFactory: new FakeIndexedDbFactory(),
+    });
+    const clock = { nowMs: 10 };
+    for (let sequence = 1; sequence <= 3; sequence++) {
+      await journal.append(direction, sequence, small, { receivedAtMs: sequence });
+    }
+    const live = await journal.records(direction, clock);
+    assert.deepEqual(live.map((record) => record.sequence), [2n, 3n]);
+
+    // One extra byte forces both older entries out, even though two entries fit by count.
+    await journal.append(direction, 4, Uint8Array.of(1, 2), { receivedAtMs: 4 });
+    const removed = await journal.popOldest(direction, 5, clock);
+    assert.deepEqual(removed.map((record) => record.sequence), [4n]);
+    assert.deepEqual(await journal.records(direction, clock), []);
+  });
+
   test(`${storage} journal snapshots bytes and options when the operation starts`, async () => {
     const journal = createJournal();
     const ciphertext = Buffer.from([0, 1, 2, 0]).subarray(1, 3);

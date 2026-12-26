@@ -1,7 +1,7 @@
 //! Exact pinned staking custody and aggregate reserve validation at both snapshot cuts.
 
 use super::*;
-use iroha_data_model::nexus::DelegationTerms;
+use iroha_data_model::nexus::DelegationContract;
 
 /// A global request stops new elections before a certified replacement ends
 /// the tenure. Participant registrations record both boundaries together.
@@ -141,7 +141,7 @@ pub fn validate_public_lane_stake_reserves(
         }
         let (bonded, self_bonded, pending, nominated) = by_validator
             .entry(validator_key)
-            .or_insert_with(|| (Quantity::zero(), Quantity::zero(), Quantity::zero(), Quantity::zero()));
+            .or_default();
         *bonded = bonded
             .checked_add(&share.bonded)
             .map_err(|_| "staking bonded total overflowed".to_owned())?;
@@ -150,8 +150,8 @@ pub fn validate_public_lane_stake_reserves(
                 .checked_add(&share.bonded)
                 .map_err(|_| "staking self-bonded total overflowed".to_owned())?;
         } else {
-            let signed = DelegationTerms::read(&share.metadata).map_err(str::to_owned)?;
-            if signed.is_none() || signed != DelegationTerms::read(&validator.metadata).map_err(str::to_owned)? {
+            let signed = DelegationContract::read(&share.metadata).map_err(str::to_owned)?;
+            if signed.is_none() || signed != DelegationContract::read(&validator.metadata).map_err(str::to_owned)? {
                 return Err("staking nomination does not match signed delegation terms".to_owned());
             }
             *nominated = nominated.checked_add(&share.bonded)
@@ -197,10 +197,10 @@ pub fn validate_public_lane_stake_reserves(
             return Err("staking custody source contains a noncanonical validator".to_owned());
         }
         validate_validator_tenure(validator).map_err(str::to_owned)?;
-        let terms = DelegationTerms::read(&validator.metadata).map_err(str::to_owned)?;
+        let terms = DelegationContract::read(&validator.metadata).map_err(str::to_owned)?;
         let (bonded, self_bonded, pending, nominated) = by_validator
             .remove(key)
-            .unwrap_or_else(|| (Quantity::zero(), Quantity::zero(), Quantity::zero(), Quantity::zero()));
+            .unwrap_or_default();
         if !nominated.is_zero() && !terms.is_some_and(|terms| terms.covers(&nominated)) {
             return Err("staking nominations exceed validator capacity".to_owned());
         }
@@ -520,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn restored_nominations_require_matching_terms_bounded_pending_principal_and_exact_lots() {
+    fn restored_nominations_require_matching_commission_and_exact_lots() {
         let (world, _) = fixture();
         let key = (LaneId::SINGLE, ALICE_ID.clone(), BOB_ID.clone());
         let mut block = world.block();
@@ -536,7 +536,23 @@ mod tests {
                 .contains("signed delegation terms")
         );
         let mut terms = crate::smartcontracts::isi::staking::tests::delegation_fixture_terms();
-        terms.insert(DelegationTerms::LIMIT.parse().unwrap(), 24_999_999_999_u64);
+        terms.insert(DelegationContract::COMMISSION.parse().unwrap(), 10_u32);
+        block
+            .public_lane_stake_shares
+            .get_mut(&key)
+            .unwrap()
+            .metadata = terms.clone();
+        assert!(
+            validate_public_lane_stake_reserves(&block)
+                .unwrap_err()
+                .to_string()
+                .contains("signed delegation terms")
+        );
+        // Only the pending 25 XOR is delegated. The operator's 100 XOR is exempt.
+        terms.insert(
+            DelegationContract::LIMIT.parse().unwrap(),
+            24_999_999_999_u64,
+        );
         let operator = (key.0, key.1.clone());
         block
             .public_lane_validators
@@ -554,12 +570,21 @@ mod tests {
                 .to_string()
                 .contains("exceed validator capacity")
         );
-        terms.insert(DelegationTerms::LIMIT.parse().unwrap(), 25_000_000_000_u64);
+        terms.insert(
+            DelegationContract::LIMIT.parse().unwrap(),
+            25_000_000_000_u64,
+        );
         block
             .public_lane_validators
             .get_mut(&operator)
             .unwrap()
             .metadata = terms.clone();
+        assert!(
+            validate_public_lane_stake_reserves(&block)
+                .unwrap_err()
+                .to_string()
+                .contains("signed delegation terms")
+        );
         block
             .public_lane_stake_shares
             .get_mut(&key)

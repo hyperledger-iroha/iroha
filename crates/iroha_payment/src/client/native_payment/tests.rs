@@ -584,6 +584,65 @@ fn native_payment_request_validates_fees_before_workflow_binding() {
 }
 
 #[test]
+fn native_payment_driver_preserves_unsigned_carrier_writer_exhaustion() {
+    use iroha_crypto::{Algorithm, KeyPair};
+    use norito::core::{
+        BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+    };
+    use std::task::{Context, Poll, Waker};
+
+    let (_, request, _, _) = fixture(false);
+    let mut client = crate::mobile::test_config();
+    client.network_id = request.intent.network_id;
+    client.key_pair = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
+    client.account = request.intent.settlement_id.owner().clone();
+    let account = client.bind().unwrap().0;
+    let plan = request.plan().unwrap();
+    let journal = crate::workflow::WorkflowJournalV1::new(&plan, &account.binding(), 7).unwrap();
+    let driver = NativePaymentDriver { account, request };
+    let build = || {
+        let mut future = driver.build_transaction(StepContext {
+            workflow_id: journal.id(),
+            step_index: 0,
+            descriptor: &plan.steps[0],
+            identity_ordinal: 1,
+            journal: &journal,
+        });
+        let Poll::Ready(result) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("preparing a native payment must stay local");
+        };
+        result
+    };
+    let limits = EncodeWorkLimits {
+        max_operations: 0,
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_depth: usize::MAX,
+    };
+    let refused = with_bounded_encode_work(limits, || {
+        assert_eq!(
+            build().unwrap_err().code,
+            WorkflowErrorCode::LocalResourceUnavailable
+        );
+        Ok(())
+    });
+    assert!(matches!(
+        refused,
+        Err(BoundedEncodeWorkError::Refused(
+            EncodeWorkRefusal::Operations
+        ))
+    ));
+    let retried = build().unwrap();
+    assert_eq!(retried.intent_digest, driver.request.digest);
+    let payload =
+        super::super::workflow_ledger::decode_unsigned(&retried.unsigned_payload).unwrap();
+    driver.request.validate_payload(&payload).unwrap();
+}
+
+#[test]
 fn native_payment_workflow_id_matches_operation_without_opening_storage() {
     use iroha_crypto::{Algorithm, KeyPair};
 

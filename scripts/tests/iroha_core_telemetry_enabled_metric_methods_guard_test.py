@@ -553,7 +553,7 @@ EXPECTED_ROWS = (('StateTelemetry',
   'atomic_if',
   'explicit',
   '694f24a9b84a4db0604675decfce44ccbfce39b6f49b0a43831bfdb57a556c87'))
-EXPECTED_PUBLIC_METHODS = {'StateTelemetry': (119, '3e8e29fe21bdca8311b53d8ace74f88f2e847c8238935f602a4e9f4556a81024'),
+EXPECTED_PUBLIC_METHODS = {'StateTelemetry': (117, 'd9e6d91dcd824f0591dde1695c3b9cd281724f95e8550bcc2b2f6dfb44e06afd'),
  'StreamingTelemetry': (16, 'e3c87c4656bea8817ad977df0211c5505d70dd214e8b1c34527a80cfd09dad46'),
  'Telemetry': (121, '05c53ec2f50720bb11611b8c4524028b2f58a0571291842616fee832aa4a00f7')}
 
@@ -568,11 +568,13 @@ RETIRED_CONSENSUS_VRF_METHODS = (
     "inc_vrf_reject_by_reason",
 )
 # Retired with their features: the Halo2 verifier backend, public-lane reward
-# accounting and the runtime-upgrade provenance error type.
+# accounting, the runtime-upgrade provenance error type and the unused pipeline gauges.
 RETIRED_FEATURE_METHODS = (
     "set_halo2_runtime_config",
     "record_public_lane_reward",
     "record_runtime_upgrade_provenance_rejection",
+    "set_pipeline_dag",
+    "set_pipeline_conflict_rate_bps",
 )
 RETIRED_METHODS = RETIRED_CONSENSUS_VRF_METHODS + RETIRED_FEATURE_METHODS
 

@@ -521,13 +521,11 @@ class AtomicPrivateSettlementToriiClientV1Test {
         fun changedAttestation(
             source: Map<String, Any?>,
             updateBody: MutableMap<String, Any?>.() -> Unit = {},
-            signature: String? = null,
         ): Map<String, Any?> {
             val changed = LinkedHashMap(source)
             val attestation = LinkedHashMap(source.objectField("responder_attestation"))
             val body = LinkedHashMap(attestation.objectField("body")).apply(updateBody)
             attestation["body"] = body
-            if (signature != null) attestation["signature"] = signature
             changed["responder_attestation"] = attestation
             return changed
         }
@@ -537,8 +535,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
             changedAttestation(capsule, { this["network_id"] = identifiers.stringField("payload_json") }),
             changedAttestation(capsule, { this["payload_digest"] = identifiers.stringField("bundle_json") }),
             changedAttestation(capsule, { this["responder"] = "" }),
-            changedAttestation(capsule, signature = "AQ=="),
-        )
+        ) + malformedMemberSignatureCandidates(capsule)
         invalidCapsules.forEachIndexed { index, candidate ->
             val error = assertFailsWith<java.util.concurrent.CompletionException>("capsule $index") {
                 client(CapturingSettlementExecutor(jsonResponse(candidate)))
@@ -560,8 +557,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
                 this["lifecycle"] = mapOf("status" to "collecting", "value" to null)
             },
             changedAttestation(approval, { this["responder"] = "" }),
-            changedAttestation(approval, signature = "AQ=="),
-        )
+        ) + malformedMemberSignatureCandidates(approval)
         fun routeSubstitution(field: String, replacement: Any): Map<String, Any?> {
             val substitution = LinkedHashMap(approval)
             val authority = LinkedHashMap(substitution.objectField("committee_authority"))
@@ -632,6 +628,36 @@ class AtomicPrivateSettlementToriiClientV1Test {
             AtomicPrivateSettlementPreparedRequestV1.fromNativePreparedJson(
                 AtomicPrivateSettlementOperationV1.AUDIT_APPROVAL,
                 """{"approval":{"fractional":1e0}}""".toByteArray(StandardCharsets.UTF_8),
+            )
+        }
+    }
+
+    @Test
+    fun restrictedAttestationsAdmitAnMlDsa65MemberSignatureFromAnMlDsa65Responder() {
+        val responses = fixture.objectField("responses")
+        val roleContext = OperatorSigningContext(
+            TestNetworkIds.canonical(),
+            "ed0120${"32".repeat(32)}",
+        ) { ByteArray(64) { 8 } }
+        val signature = memberSignature("ml_dsa65", 3_309)
+        assertEquals(4_412, signature.objectField("signature").stringField("bytes").length)
+        for (responder in listOf(mlDsa65Responder(), mlDsa65Responder(prefix = ""))) {
+            val verifier = RecordingSettlementResponseVerifier()
+            val capsule = withResponder(responses.objectField("auditor_capsule"), responder, signature)
+            client(CapturingSettlementExecutor(jsonResponse(capsule)), verifier)
+                .getAuditorCapsule(payload, auditorCapsuleRequest(), roleContext)
+                .join()
+            assertContentEquals(
+                JsonEncoder.encode(capsule).toByteArray(StandardCharsets.UTF_8),
+                verifier.capsuleResponse,
+            )
+            val approval = withResponder(responses.objectField("audit_approval"), responder, signature)
+            client(CapturingSettlementExecutor(jsonResponse(approval)), verifier)
+                .submitAuditApproval(payload, auditApprovalRequest(), roleContext)
+                .join()
+            assertContentEquals(
+                JsonEncoder.encode(approval).toByteArray(StandardCharsets.UTF_8),
+                verifier.approvalResponse,
             )
         }
     }
@@ -1002,6 +1028,107 @@ class AtomicPrivateSettlementToriiClientV1Test {
             AtomicPrivateSettlementOperationV1.AUDIT_APPROVAL,
             JsonEncoder.encode(request).toByteArray(StandardCharsets.UTF_8),
         )
+    }
+
+    private fun leb128Hex(value: Int): String {
+        val out = StringBuilder()
+        var remaining = value
+        do {
+            val low = remaining and 0x7f
+            remaining = remaining ushr 7
+            out.append("%02x".format(if (remaining == 0) low else low or 0x80))
+        } while (remaining != 0)
+        return out.toString()
+    }
+
+    /**
+     * Canonical ML-DSA-65 PeerId: multicodec `0xee` and the payload length as lowercase LEB128
+     * hex, then the 1952-byte key in uppercase hex.
+     */
+    private fun mlDsa65Responder(prefix: String = "ml-dsa:", fill: Int = 0x5a): String =
+        prefix + leb128Hex(0xee) + leb128Hex(1_952) + "%02X".format(fill).repeat(1_952)
+
+    private fun taggedSignature(suite: Any?, signature: Any?): Map<String, Any?> =
+        linkedMapOf("suite" to suite, "signature" to signature)
+
+    private fun memberSignature(suite: String, length: Int): Map<String, Any?> =
+        taggedSignature(
+            suite,
+            linkedMapOf("bytes" to Base64.getEncoder().encodeToString(ByteArray(length) { 1 })),
+        )
+
+    private fun withResponder(
+        source: Map<String, Any?>,
+        responder: String,
+        signature: Any?,
+    ): Map<String, Any?> {
+        val changed = LinkedHashMap(source)
+        val attestation = LinkedHashMap(source.objectField("responder_attestation"))
+        val body = LinkedHashMap(attestation.objectField("body"))
+        body["responder"] = responder
+        attestation["body"] = body
+        attestation["signature"] = signature
+        changed["responder_attestation"] = attestation
+        return changed
+    }
+
+    /** Suite-tagged signatures the syntax preflight refuses before native verification. */
+    private fun malformedMemberSignatureCandidates(
+        valid: Map<String, Any?>,
+    ): List<Map<String, Any?>> {
+        val attestation = valid.objectField("responder_attestation")
+        val blsResponder = attestation.objectField("body").stringField("responder")
+        val blsBytes = attestation.objectField("signature").objectField("signature").stringField("bytes")
+        val mlDsa = memberSignature("ml_dsa65", 3_309)
+        val mlDsaBytes = mlDsa.objectField("signature").stringField("bytes")
+        val blsSignatures = listOf<Any?>(
+            // The bare base64 string used before suite tags.
+            blsBytes,
+            "AQ==",
+            null,
+            emptyList<Any?>(),
+            taggedSignature("ml_dsa87", mapOf("bytes" to blsBytes)),
+            taggedSignature("BLS_NORMAL", mapOf("bytes" to blsBytes)),
+            taggedSignature(1L, mapOf("bytes" to blsBytes)),
+            linkedMapOf("suite" to "bls_normal", "signature" to mapOf("bytes" to blsBytes), "extra" to 1L),
+            mapOf("suite" to "bls_normal"),
+            mapOf("signature" to mapOf("bytes" to blsBytes)),
+            taggedSignature("bls_normal", mapOf("bytes" to blsBytes, "extra" to 1L)),
+            taggedSignature("bls_normal", emptyMap<String, Any?>()),
+            taggedSignature("bls_normal", blsBytes),
+            memberSignature("bls_normal", 95),
+            memberSignature("bls_normal", 97),
+            memberSignature("bls_normal", 3_309),
+            // Non-canonical alphabets and spellings of 96 bytes.
+            taggedSignature("bls_normal", mapOf("bytes" to blsBytes.dropLast(1) + "-")),
+            taggedSignature("bls_normal", mapOf("bytes" to blsBytes.dropLast(1) + "_")),
+            taggedSignature("bls_normal", mapOf("bytes" to " " + blsBytes.drop(1))),
+            taggedSignature("bls_normal", mapOf("bytes" to blsBytes.dropLast(4) + "AQE=")),
+        )
+        val mlDsaSignatures = listOf<Any?>(
+            memberSignature("ml_dsa65", 3_308),
+            memberSignature("ml_dsa65", 3_310),
+            memberSignature("ml_dsa65", 96),
+            taggedSignature("ml_dsa65", mapOf("bytes" to mlDsaBytes.dropLast(1) + "_")),
+            taggedSignature("ml_dsa65", mapOf("bytes" to mlDsaBytes.dropLast(4) + "AQE=")),
+        )
+        // The responder key must be in the signature's suite.
+        val suiteMismatches = listOf(
+            withResponder(valid, blsResponder, mlDsa),
+            withResponder(valid, mlDsa65Responder(), memberSignature("bls_normal", 96)),
+        )
+        val malformedResponders = listOf(
+            mlDsa65Responder(prefix = "ml-dsa-87:"),
+            mlDsa65Responder(prefix = "bls_normal:"),
+            mlDsa65Responder(fill = 0),
+            mlDsa65Responder().lowercase(),
+            mlDsa65Responder().dropLast(2),
+            " " + mlDsa65Responder(),
+        )
+        return blsSignatures.map { withResponder(valid, blsResponder, it) } +
+            mlDsaSignatures.map { withResponder(valid, mlDsa65Responder(), it) } +
+            suiteMismatches +
+            malformedResponders.map { withResponder(valid, it, mlDsa) }
     }
 
     private fun sponsorAuth(): ToriiCanonicalRequestAuth =

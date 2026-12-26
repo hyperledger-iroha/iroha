@@ -17,7 +17,7 @@ final class KagemushaWalletLoadOriginalV1Tests: XCTestCase {
   }
   func testRetainedReopeningAppliesBoundsBeforeAccessingNative() throws {
     let network = try NetworkId(literal: "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0")
-    for (receipt, finality) in [(Data(), Data([1])), (Data([1]), Data(repeating: 0, count: 256 * 1024 + 1))] {
+    for (receipt, finality) in [(Data(), Data([1])), (Data([1]), Data(repeating: 0, count: 1_064_961))] {
       XCTAssertThrowsError(try KagemushaWalletLoadOriginalV1.decodeRetained(selection: selection(),
         payerAccountID: "payer", networkID: network, receiptOriginal: receipt, finalityOriginal: finality)) {
         XCTAssertEqual($0 as? KagemushaWalletErrorV1, .invalidInput)
@@ -28,7 +28,7 @@ final class KagemushaWalletLoadOriginalV1Tests: XCTestCase {
     for bad in [Data(), Data(repeating: 0, count: 513)] {
       XCTAssertThrowsError(try KagemushaWalletLoadOriginalInputV1(selection: selection(), payer: "x", receipt: bad, finality: Data([1])))
     }
-    for bad in [Data(), Data(repeating: 0, count: 256 * 1024 + 1)] {
+    for bad in [Data(), Data(repeating: 0, count: 1_064_961)] {
       XCTAssertThrowsError(try KagemushaWalletLoadOriginalInputV1(selection: selection(), payer: "x", receipt: Data([1]), finality: bad))
     }
   }
@@ -55,8 +55,8 @@ final class KagemushaWalletLoadOriginalV1Tests: XCTestCase {
     }
   }
   func testIndependentRouteSelectorsAndMaximumFramesRemainExactData() throws {
-    let input = try KagemushaWalletLoadOriginalInputV1(selection: selection(), payer: "x", receipt: Data(repeating: 7, count: 512), finality: Data(repeating: 8, count: 256 * 1024))
+    let input = try KagemushaWalletLoadOriginalInputV1(selection: selection(), payer: "x", receipt: Data(repeating: 7, count: 512), finality: Data(repeating: 8, count: 1_064_960))
     XCTAssertEqual(input.schemeID, Data(repeating: 1, count: 32)); XCTAssertEqual(input.walletID, Data(repeating: 2, count: 32))
-    XCTAssertEqual(input.requestID, Data(repeating: 3, count: 32)); XCTAssertEqual(input.receipt.count, 512); XCTAssertEqual(input.finality.count, 256 * 1024)
+    XCTAssertEqual(input.requestID, Data(repeating: 3, count: 32)); XCTAssertEqual(input.receipt.count, 512); XCTAssertEqual(input.finality.count, 1_064_960)
   }
 }

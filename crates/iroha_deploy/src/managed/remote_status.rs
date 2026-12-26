@@ -16,6 +16,10 @@ pub struct DataspaceRequest {
     pub alias: String,
     /// Exact canonical owner label, leased as `label@alias` in the same paid request.
     pub account_alias: String,
+    /// Optional public policy signed at genesis. An existing data space keeps
+    /// its original policy, and an explicit different policy is refused.
+    pub child_admin_policy:
+        Option<iroha_data_model::runtime::child_admin::ChildRuntimeAdminPolicyV1>,
     /// Total bootstrap, private startup and attachment budget.
     pub timeout: Duration,
 }

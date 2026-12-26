@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ToriiClient } from "../src/toriiClient.js";
 import { TORII_TEST_HOOKS } from "../src/toriiTestHooks.js";
+
+const admission = JSON.parse(readFileSync(
+  new URL("../../../fixtures/sdk/sorafs_transport_admission_v1.json", import.meta.url), "utf8",
+));
 
 test("strict DA gateway requests refuse before disclosing the storage ticket", async (t) => {
   const fetchImpl = t.mock.fn();
@@ -14,14 +18,28 @@ test("strict DA gateway requests refuse before disclosing the storage ticket", a
     fetchImpl,
     [TORII_TEST_HOOKS]: { sorafsGatewayFetch: gateway },
   });
-  for (const fetchOptions of [
-    { transportPolicy: "soranet-strict" },
-    { policyOverride: { transportPolicy: "soranet-strict" } },
-    { writeMode: "upload-pq-only" },
-  ]) {
+  const refused = admission.cases.filter((entry) => !entry.admitted);
+  assert.ok(refused.length > 0 && refused.length < admission.cases.length);
+  for (const entry of refused) {
+    const fetchOptions = {
+      ...(entry.transport_policy && { transportPolicy: entry.transport_policy }),
+      ...(entry.transport_policy_override
+        && { policyOverride: { transportPolicy: entry.transport_policy_override } }),
+      ...(entry.write_mode && { writeMode: entry.write_mode }),
+    };
     const request = { storageTicketHex: "ab".repeat(32), fetchOptions };
-    await assert.rejects(client.fetchDaPayloadViaGateway(request), /requires an established SoraNet route/);
-    await assert.rejects(client.proveDaAvailabilityToDir(request), /requires an established SoraNet route/);
+    const expected = { message: admission.refusal };
+    await assert.rejects(client.fetchDaPayloadViaGateway(request), expected, entry.name);
+    await assert.rejects(client.proveDaAvailabilityToDir(request), expected, entry.name);
+  }
+  for (const [field, labels] of [
+    ["transportPolicy", admission.invalid_transport_policies],
+    ["writeMode", admission.invalid_write_modes],
+  ]) {
+    for (const label of labels) {
+      const request = { storageTicketHex: "ab".repeat(32), fetchOptions: { [field]: label } };
+      await assert.rejects(client.fetchDaPayloadViaGateway(request), undefined, `${field} ${label}`);
+    }
   }
   assert.equal(fetchImpl.mock.callCount(), 0);
   assert.equal(gateway.mock.callCount(), 0);

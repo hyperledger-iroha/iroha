@@ -81,7 +81,46 @@ fn bench_bounded_strings(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(all(feature = "json", feature = "bench-internal"))]
-criterion_group!(benches, bench_json, bench_bounded_strings);
+fn bench_parse_value(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_value");
+    for (name, input) in [("number", "273"), ("string", r#""hello world""#)] {
+        group.throughput(Throughput::Bytes(input.len() as u64));
+        group.bench_function(name, |b| {
+            b.iter(|| norito::json::parse_value(std::hint::black_box(input)).unwrap())
+        });
+    }
+    // Hold the leaf workload constant to isolate repeated scans of nested input.
+    let numbers = norito::json::to_json(&(0..1024_u32).collect::<Vec<_>>()).unwrap();
+    for depth in [1, 8, 32] {
+        let input = format!(
+            "{}{}{}",
+            "[".repeat(depth - 1),
+            numbers,
+            "]".repeat(depth - 1)
+        );
+        group.throughput(Throughput::Bytes(input.len() as u64));
+        group.bench_with_input(
+            BenchmarkId::new("array_depth", depth),
+            &input,
+            |b, input| b.iter(|| norito::json::parse_value(std::hint::black_box(input)).unwrap()),
+        );
+    }
+    for rows in [1, 512] {
+        let input = norito::json::to_json(&make_samples(rows, 4)).unwrap();
+        group.throughput(Throughput::Bytes(input.len() as u64));
+        group.bench_with_input(BenchmarkId::new("rows", rows), &input, |b, input| {
+            b.iter(|| norito::json::parse_value(std::hint::black_box(input)).unwrap())
+        });
+    }
+    group.finish();
+}
+#[cfg(all(feature = "json", feature = "bench-internal"))]
+criterion_group!(
+    benches,
+    bench_json,
+    bench_bounded_strings,
+    bench_parse_value
+);
 #[cfg(all(feature = "json", feature = "bench-internal"))]
 criterion_main!(benches);
 #[cfg(not(all(feature = "json", feature = "bench-internal")))]

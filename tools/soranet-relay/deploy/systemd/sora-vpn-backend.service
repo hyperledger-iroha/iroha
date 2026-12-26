@@ -1,0 +1,53 @@
+[Unit]
+Description=SoraNet VPN exit backend
+# The backend serves the interfaces of the host's default routes. Without one it ends, and systemd
+# starts it again until the route exists.
+Wants=network-online.target
+After=network-online.target
+Before=soranet-relay.service
+# For iptables-legacy, which would need more rights to load them. Missing modules do no harm.
+Wants=modprobe@ip_tables.service modprobe@ip6_tables.service
+After=modprobe@ip_tables.service modprobe@ip6_tables.service
+
+[Service]
+# It runs as root. The group lets the relay open the socket.
+Group=soranet
+EnvironmentFile=/etc/soranet/vpn-backend/backend.env
+ExecStart=/usr/local/bin/sora-vpn-backend
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+# Every session ends with commands that remove its rules and connections.
+TimeoutStopSec=120s
+# Room for 128 sessions that all start again after a restart of the relay.
+LimitNOFILE=8192
+NoNewPrivileges=true
+# Interfaces, routes, firewall and forwarding. CAP_NET_RAW is for iptables-legacy.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+# The socket, the replay directory and the lock of iptables.
+ReadWritePaths=/run
+ProtectHome=true
+PrivateTmp=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectProc=invisible
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+# Do not add ProtectKernelTunables=, which blocks the forwarding settings, or PrivateNetwork=,
+# PrivateDevices= and PrivateUsers=, which cut the backend off from the host's network.
+
+[Install]
+WantedBy=multi-user.target

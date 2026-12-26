@@ -1,4 +1,4 @@
-//! Interop matrix covering SM2/SM3/SM4 against OpenSSL and Tongsuo CLIs.
+//! Interop matrix covering SM2 and SM3 against OpenSSL and Tongsuo CLIs.
 #![cfg(feature = "sm")]
 use iroha_crypto::{Sm2PrivateKey, Sm3Digest};
 use std::{
@@ -77,6 +77,13 @@ fn should_skip(stderr: &str) -> bool {
         || lowered.contains("public key decode error")
         || lowered.contains("bad decrypt")
         || lowered.contains("tag verify failed")
+}
+/// Record one successful comparison; `scripts/sm_interop_matrix.sh` requires these lines.
+fn report_compared(algorithm: &str, cli: &CliTool) {
+    println!(
+        "sm-interop-compared: {algorithm} {} ({})",
+        cli.display, cli.bin
+    );
 }
 fn write_bytes(path: &Path, bytes: &[u8]) -> TestResult {
     fs::write(path, bytes)?;
@@ -183,6 +190,7 @@ fn sm3_cli_digest_matches_rustcrypto() -> TestResult {
             "{} SM3 digest mismatch",
             cli.display
         );
+        report_compared("SM3", &cli);
         drop(tmpdir);
     }
     Ok(())
@@ -242,6 +250,7 @@ fn sm2_rust_signature_verifies_in_cli() -> TestResult {
             }
             return Err(format!("{} SM2 verify failed: {stderr}", cli.display).into());
         }
+        report_compared("SM2", &cli);
         drop(tmpdir);
     }
     Ok(())

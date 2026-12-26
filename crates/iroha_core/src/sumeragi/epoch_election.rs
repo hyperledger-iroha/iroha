@@ -6,6 +6,7 @@
 //! may publish that preparation.
 
 mod owned;
+mod phragmen;
 mod upgrade_rehearsal;
 pub use upgrade_rehearsal::{
     UpgradeElectionRehearsal, UpgradeRotation, UpgradeSeatSupport, assess_upgrade_rotation,
@@ -135,6 +136,17 @@ pub(super) struct CheckedElectionView<'a> {
     policy: &'a ValidatorElectionPolicyV1,
     primary: ChargedBuffer<CheckedSeat<'a>>,
     keys: ChargedBuffer<&'a ConsensusKeyRecord>,
+    rule: ElectionRule<'a>,
+}
+
+// The authenticated eligibility cut chooses the rule even when there are no nominations.
+// Only the weighted implementation retains a nomination index and needs solver scratch.
+enum ElectionRule<'a> {
+    SeedRank,
+    NominationWeighted {
+        nominations: ChargedBuffer<&'a PublicLaneStakeShare>,
+        budget: AllocationBudget,
+    },
 }
 #[derive(Clone, Copy)]
 struct CheckedSeat<'a> {
@@ -250,7 +262,31 @@ impl<'a> CheckedElectionView<'a> {
         }
         keys.as_mut_slice()
             .sort_unstable_by(|a, b| a.public_key.cmp(&b.public_key));
+        let rule = if crate::runtime::nomination_weighted_election(world.runtime_selection())
+            .map_err(|error| BoundaryCaptureError::Invalid(error.to_string()))?
+        {
+            let third_party = || {
+                world
+                    .public_lane_stake_shares()
+                    .iter()
+                    .filter(|(key, _)| key.0 == LaneId::SINGLE && key.1 != key.2)
+            };
+            let mut nominations = ChargedBuffer::new(third_party().count(), budget)
+                .map_err(BoundaryCaptureError::from)?;
+            for (_, share) in third_party() {
+                nominations
+                    .try_push(share)
+                    .map_err(|_| "nomination source changed during capture")?;
+            }
+            ElectionRule::NominationWeighted {
+                nominations,
+                budget: budget.clone(),
+            }
+        } else {
+            ElectionRule::SeedRank
+        };
         Ok(Self {
+            rule,
             policy,
             primary,
             keys,
@@ -371,7 +407,7 @@ impl<'a> CheckedElectionView<'a> {
         !backing.cmp_quantity(&policy.min_self_bond).is_lt()
     }
 
-    /// Rank every custody-eligible candidate without allocating a pool-sized ranking buffer.
+    /// Elect a bounded equal-vote committee from the charged, reconciled prestate.
     /// E+1 prepares the target beacon transcript after this E election; selection requires
     /// the exact consented validator identity and real `PoP`, never future beacon-share readiness.
     pub(super) fn select(
@@ -383,7 +419,7 @@ impl<'a> CheckedElectionView<'a> {
         first: u64,
         last: u64,
         cancelled: Option<CancelledPreparation<'_>>,
-    ) -> Result<SelectedCommittee<'a>, String> {
+    ) -> Result<SelectedCommittee<'a>, Attempt<BoundaryCaptureError>> {
         self.select_excluding(
             validator_algorithm,
             network,
@@ -408,7 +444,7 @@ impl<'a> CheckedElectionView<'a> {
         last: u64,
         cancelled: Option<CancelledPreparation<'_>>,
         excluded: &[iroha_crypto::PublicKey],
-    ) -> Result<SelectedCommittee<'a>, String> {
+    ) -> Result<SelectedCommittee<'a>, Attempt<BoundaryCaptureError>> {
         if last
             .checked_sub(first)
             .and_then(|distance| distance.checked_add(1))
@@ -424,7 +460,18 @@ impl<'a> CheckedElectionView<'a> {
         let target_epoch = selection_epoch
             .checked_add(preparation_delay)
             .ok_or("target epoch overflows")?;
-        let mut selected = SelectedCommittee::empty();
+        let mut ranked = SelectedCommittee::empty();
+        let mut weighted = match &self.rule {
+            ElectionRule::SeedRank => None,
+            ElectionRule::NominationWeighted {
+                nominations,
+                budget,
+            } => {
+                let candidates = ChargedBuffer::new(self.primary.as_slice().len(), budget)
+                    .map_err(BoundaryCaptureError::from)?;
+                Some((candidates, nominations, budget))
+            }
+        };
         for seat in self.primary.as_slice() {
             let record = seat.record;
             // Filter before ranking and truncation. Foreign seats must never displace a
@@ -458,18 +505,41 @@ impl<'a> CheckedElectionView<'a> {
                 election_seed,
                 &record.peer_id,
             )?;
-            selected.insert(
-                RankedSeat {
-                    record,
-                    proof,
-                    rank,
-                },
-                self.policy.max_validators as usize,
+            let candidate = RankedSeat {
+                record,
+                proof,
+                rank,
+            };
+            if let Some((candidates, _, _)) = &mut weighted {
+                let share = seat
+                    .self_share
+                    .ok_or("eligible candidate lacks self custody")?;
+                candidates
+                    .try_push(phragmen::Candidate::new(candidate, share, first)?)
+                    .map_err(|_| "candidate source changed during selection")?;
+            } else {
+                ranked.insert_ranked(candidate, self.policy.max_validators as usize);
+            }
+        }
+        if let Some((mut candidates, nominations, budget)) = weighted {
+            return phragmen::elect(
+                candidates.as_mut_slice(),
+                nominations.as_slice(),
+                self.policy,
+                first,
+                budget,
             );
         }
-        selected.finish();
-        Ok(selected)
+        ranked.count = committee_size(ranked.count);
+        ranked.seats[ranked.count..].fill(None);
+        ranked.finish();
+        Ok(ranked)
     }
+}
+
+/// Largest valid 3f+1 committee within the eligible pool and the signed ceiling.
+fn committee_size(cap: usize) -> usize {
+    if cap < 4 { 0 } else { 1 + 3 * ((cap - 1) / 3) }
 }
 
 /// An ordered borrowed target seat. The original prestate owns its identities and real proof.
@@ -480,7 +550,7 @@ pub(super) struct RankedSeat<'a> {
     rank: [u8; 32],
 }
 
-/// At most31 seats, all equal votes; no selected peer or proof is cloned here.
+/// At most 31 seats, all equal votes; no selected peer or proof is cloned here.
 pub(super) struct SelectedCommittee<'a> {
     seats: [Option<RankedSeat<'a>>; MAX_VALIDATORS],
     count: usize,
@@ -492,33 +562,22 @@ impl<'a> SelectedCommittee<'a> {
             count: 0,
         }
     }
-    fn insert(&mut self, seat: RankedSeat<'a>, cap: usize) {
-        let position = (0..self.count)
-            .find(|index| {
-                let current = self.seats[*index]
-                    .as_ref()
-                    .expect("initialized rank prefix");
-                (seat.rank, &seat.record.peer_id) < (current.rank, &current.record.peer_id)
-            })
-            .unwrap_or(self.count);
+    // The baseline retains only the best `cap` candidates while scanning the full pool.
+    fn insert_ranked(&mut self, seat: RankedSeat<'a>, cap: usize) {
+        let position = self.seats[..self.count].partition_point(|entry| {
+            let current = entry.as_ref().expect("initialized rank prefix");
+            (current.rank, &current.record.peer_id) < (seat.rank, &seat.record.peer_id)
+        });
         if position >= cap {
             return;
         }
-        let count = (self.count + 1).min(cap);
-        for index in (position + 1..count).rev() {
-            self.seats[index] = self.seats[index - 1];
-        }
+        self.count = (self.count + 1).min(cap);
+        self.seats
+            .copy_within(position..self.count - 1, position + 1);
         self.seats[position] = Some(seat);
-        self.count = count;
     }
     fn finish(&mut self) {
-        let count = if self.count < 4 {
-            0
-        } else {
-            1 + 3 * ((self.count - 1) / 3)
-        };
-        self.seats[count..].fill(None);
-        self.count = count;
+        let count = self.count;
         self.seats[..count].sort_unstable_by(|left, right| {
             left.as_ref()
                 .expect("initialized selected prefix")
@@ -542,6 +601,9 @@ impl<'a> SelectedCommittee<'a> {
 
 /// Read only a complete, unbounded Validator-role key, with an actual proof of possession.
 /// Invalid matching stored proofs refuse the source rather than silently altering the pool.
+/// A randomized suite admits many valid proofs for one key, and separate records may retain
+/// different ones. Every record is still verified, and the smallest proof is canonical, so
+/// one key owner cannot stop the epoch boundary.
 fn selection_pop<'a>(
     keys: &[&'a ConsensusKeyRecord],
     peer: &PeerId,
@@ -573,10 +635,7 @@ fn selection_pop<'a>(
             .ok_or("candidate consensus key lacks its original PoP")?;
         iroha_crypto::consensus_pop_verify(peer.public_key(), pop)
             .map_err(|error| error.to_string())?;
-        if found.is_some_and(|previous| previous != pop) {
-            return Err("candidate key has conflicting original proofs".into());
-        }
-        found = Some(pop);
+        found = Some(found.map_or(pop, |previous| previous.min(pop)));
     }
     Ok(found)
 }

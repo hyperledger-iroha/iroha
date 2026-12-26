@@ -333,6 +333,7 @@ fn fixture_to_height(terminal_height: u64, capacity: usize) -> ApprovalFixture {
                         AssetBalanceScope::Dataspace(dataspace),
                     ),
                     destination: relay.clone(),
+                    retail_assessment: None,
                     amount: 7_u32.into(),
                 })
                 .unwrap(),

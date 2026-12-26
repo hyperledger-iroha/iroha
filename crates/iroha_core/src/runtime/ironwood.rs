@@ -16,9 +16,9 @@ use iroha_data_model::{
     },
     runtime::{
         definition::{
-            BindingV1, DefinitionDescriptorV1 as Descriptor, DefinitionId, EntrypointV1,
-            ImplementationCodeV1, InterfaceDescriptorV1, MigrationDescriptorV1, ResourceLimitsV1,
-            RootSelectionV1, SchemaV1, StorageShapeV1,
+            BindingV1, DefinitionDescriptorV1 as Descriptor, DefinitionId, DefinitionIds,
+            EntrypointV1, ImplementationCodeV1, InterfaceDescriptorV1, MigrationDescriptorV1,
+            ResourceLimitsV1, RootSelectionV1, SchemaV1, StorageShapeV1,
         },
         lifecycle::{ChangeSetV1, RestrictionKindV1, RootScopeV1, SelectionTransitionV1},
     },
@@ -163,7 +163,7 @@ pub(super) fn build_catalog(catalog: &mut ReleaseCatalog) -> Result<IronwoodCata
         }))?;
         interfaces.insert(wire_id.into(), interface);
     }
-    let mut interface_ids: Vec<_> = interfaces.values().copied().collect();
+    let mut interface_ids: DefinitionIds = interfaces.values().copied().collect();
     interface_ids.sort_unstable();
     for ids in [&mut bundle.reads, &mut bundle.writes, &mut bundle.scans] {
         for id in ids.iter_mut() {
@@ -208,8 +208,8 @@ pub(super) fn build_catalog(catalog: &mut ReleaseCatalog) -> Result<IronwoodCata
         })
         .collect();
     selection.check_closure(&catalog.definitions)?;
-    let mut from: Vec<_> = replacements.keys().copied().collect();
-    let mut to: Vec<_> = replacements.values().copied().collect();
+    let mut from: DefinitionIds = replacements.keys().copied().collect();
+    let mut to: DefinitionIds = replacements.values().copied().collect();
     from.sort_unstable();
     to.sort_unstable();
     let migration = catalog.publish(Descriptor::Migration(MigrationDescriptorV1 {

@@ -415,6 +415,19 @@ def test_privacy_action_context_reserves_the_complete_signed_x509_frame() -> Non
         assert CHECKER["evaluate_relation"](rule["expr"], probe, rule["id"]) is fits, (cap, signers)
 
 
+def test_privacy_proof_attachment_fits_the_expansion_cap() -> None:
+    """An expansion cap one byte below the proof cap would refuse a permitted attachment."""
+    values = {item["id"]: item["value"] for item in CONTRACT["bounds"]}
+    rule = relation(CONTRACT, "privacy_proof_attachment_fits_expansion")
+    assert rule["expect"] == {"today": "holds", "x2_target": "holds"}
+    proof = values["proof.privacy_max_proof_bytes_per_action"]
+    assert proof == 9_437_184
+    assert values["proof.privacy_max_pgc_bootstrap_proof_bytes"] < proof
+    for cap, fits in ((proof - 1, False), (proof, True)):
+        probe = {**values, "transaction.max_decompressed_bytes": cap}
+        assert CHECKER["evaluate_relation"](rule["expr"], probe, rule["id"]) is fits, cap
+
+
 def test_node_local_validity_bounds_are_defects_owned_by_a_task() -> None:
     defects = {
         item["id"]: item["defect"]["owner"]
@@ -605,7 +618,14 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
         encoding="utf-8")
     # The budget is the parent-committed value: one whole reservation and the copied
     # verifier-input bytes per ballot, and a ballot that does not fit charges nothing.
-    assert "let ballot = committed_ballot_parameters(parameters).map_err(|_| {" in budget
+    assert "let ballot = committed_ballot_parameters(parameters).map_err(|error| match &error {" in budget
+    # A committed value that does not decode is a verdict; a read that this node could not
+    # finish is local unavailability, never a verdict on the block.
+    selected = CHECKER["normalize"](budget)
+    assert 'PassError::Policy(_) => BallotBudgetErrorV1::Policy(' in selected
+    assert ("PassError::Execution(original) if let Some(refusal) = original.decode_refusal() => { "
+            "BallotBudgetErrorV1::Unavailable(AnonymousBallotCodecErrorV1::DecodeUnavailable(") in selected
+    assert "other => BallotBudgetErrorV1::Unavailable(" in selected
     assert ("            reservations: ballot.max_verification_reservations_per_block,\n"
             "            bytes: ballot.max_verifier_input_bytes_per_block,\n") in budget
     assert re.search(
@@ -641,7 +661,13 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
                    for record in CONTRACT["completeness"]["excluded"])
     queue_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in queue_source
-    assert "self.ballot_bounds.verifier_concurrency.get()" in queue_source
+    # Proof work shares one pool, which starts nothing above the configured concurrency.
+    assert "self.ballot_verifiers" in queue_source
+    assert ".verify(admitted, envelope, &self.ballot_bounds, now_ms)" in queue_source
+    pool_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs").read_text(encoding="utf-8")
+    assert "const ANONYMOUS_BALLOT" not in pool_source
+    assert "if self.active.len() >= bounds.verifier_concurrency.get()" in pool_source
+    assert "if !pool.reserve(bounds, priority, now) {" in pool_source
     relation_ids = {item["id"] for item in CONTRACT["relations"]}
     for item in CONTRACT["declared"]:
         assert item["status"] == "not_implemented"
@@ -3261,8 +3287,16 @@ def test_lane_route_statements_state_that_there_is_no_rescue_above_the_global_bu
     assert "global_rescue_carries_a_stalled_lane_transaction_only_within_the_global_budget" in {
         test["name"] for test in proposer["tests"]
     }
-    assert "if next > max_bytes {" in {site["contains"] for site in proposer["enforcement"]}
-    assert "let next = bytes.saturating_add(transaction.encoded_len());\n        if next > max_bytes {" in payload
+    fits = "wire_reserved.checked_add(cost).filter(|n| *n <= max_bytes)"
+    assert fits in {site["contains"] for site in proposer["enforcement"]}
+    selector = CHECKER["normalize"](payload)
+    # A ballot reserves its whole wire ceiling, every other input its exact length.
+    assert (
+        "ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 .max(transaction.encoded_len()) "
+        "} else { transaction.encoded_len() };"
+    ) in selector
+    assert f"let Some(next) = {fits} else {{ selection.byte_skips += 1; continue; }};" in selector
+    assert selector.count("wire_reserved = next;") == 1
 
 
 def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> None:
@@ -3294,6 +3328,7 @@ def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> Non
         bound(CONTRACT, "transaction.max_signer_bytes"),
         bound(CONTRACT, "transaction.maximal_action_framing_bytes"),
         relation(CONTRACT, "privacy_action_context_fits_transaction"),
+        relation(CONTRACT, "privacy_proof_attachment_fits_expansion"),
     ):
         cases.extend((record["id"], site) for site in record["enforcement"])
     assert len(
@@ -3798,7 +3833,7 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
         if "features" in test
     }
     assert gated[("crates/iroha_core/tests/zk_roots_get_cap.rs", "zk_roots_get_respects_cap_and_max")] == [
-        "zk-tests",
+        "iroha-core-tests",
     ]
     assert gated[("crates/iroha_core/tests/zk_proof_retention.rs", "manual_prune_instruction_applies_new_cap")] == [
         "zk-tests"
@@ -3879,8 +3914,9 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
     assert not any("zk-stark" in command or "proofs-stark" in command for command in commands)
     assert any(
         command.startswith(
-            "cargo test --locked -p iroha_core --features zk-tests --test iroha_core_group_05 -- "
+            "cargo test --locked -p iroha_core --features iroha-core-tests --test iroha_core_group_05 -- "
         )
+        and "zk_roots_get_respects_cap_and_max" in command
         for command in commands
     )
     assert any(

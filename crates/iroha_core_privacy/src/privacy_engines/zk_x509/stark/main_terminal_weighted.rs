@@ -1146,9 +1146,10 @@ mod tests {
                 // the actual single-staging Metal forecast on every host until
                 // the signature-scalar family selector took one more 4 MiB
                 // log19 public fixed column: four now need 102,318,204 bytes
-                // against 102,142,158 remaining. The device batch is the widest
-                // that fits, so it admits three; the larger synthetic assembly
-                // may deterministically use the CPU.
+                // against 102,142,158 remaining. Three fit arithmetically.
+                // The inverse policy chooses a power of two, so the four
+                // lanes use two batches of two on Metal. The larger synthetic
+                // assembly may deterministically use the CPU.
                 let rows = 1 << 19;
                 let staging = |columns: usize| {
                     fastpq_prover::goldilocks_transform::metal_goldilocks_transform_extra_payload_v1(rows, columns).unwrap()
@@ -1160,6 +1161,10 @@ mod tests {
                     .rev()
                     .find(|&columns| adjusted.reserve_additional_v1(staging(columns)).is_ok());
                 assert_eq!(admitted, Some(3));
+                // A staging-only budget cannot stand in for the full plan.
+                // Reserving the private owners first leaves no dispatch here.
+                let staging_only = policy_v1().reserve_additional_v1(payload).unwrap();
+                assert_eq!(staging_only.columns_v1(rows), 0);
             }
         }
     }
@@ -1171,6 +1176,15 @@ mod tests {
             fastpq_prover::goldilocks_transform::available_goldilocks_transform_backend_v1(),
             Some(Backend::Metal)
         );
+        // Charge the measured assembly and all public owners. The accumulator
+        // reserves its private owners before selecting each inverse batch.
+        let layout = AggregateProofLayoutV1::for_full_profile_v1().unwrap();
+        let policy = main_bounded_transform::MainBoundedTransformPolicyV1::for_assembly_v1(
+            &layout,
+            215_244_730,
+        )
+        .unwrap();
+        let mut rng = ChaCha12Rng::from_seed([101; 32]);
         for (log, endpoint_row) in [
             (5, 0),
             (8, 170),
@@ -1194,22 +1208,34 @@ mod tests {
                     point,
                 }; LINK_COUNT_V1],
             };
-            let masks = masks_v1();
+            let masks = [
+                sample_trace_mask_v1(MASK_DEGREE, &mut rng).unwrap(),
+                sample_trace_mask_v1(MASK_DEGREE, &mut rng).unwrap(),
+            ];
+            let mut untouched = rng.clone();
             let rows = 1_usize << log;
             let alphas = [E::canonical([3, 5, 7, 11]).unwrap(); 1];
             let mut expected = vec![E::ZERO; rows + MASK_DEGREE];
             let mut actual = expected.clone();
-            let mut device_columns = 0;
+            let batch = if log == 19 { 2 } else { 4 };
+            let adjusted = policy
+                .reserve_additional_v1(payload_v1(rows, MASK_DEGREE + 1, 1).unwrap())
+                .unwrap();
+            assert_eq!(adjusted.columns_v1(rows).min(4), batch, "native log {log}");
             for device in [false, true] {
+                let mut transformed = 0;
                 accumulate_with_v1(
                     &plan.links[..1],
                     &alphas,
                     MASK_DEGREE + 1,
-                    main_bounded_transform::MainBoundedTransformPolicyV1::for_test_v1(1 << 19, 8),
+                    policy,
                     if device { &mut actual } else { &mut expected },
                     |column| Ok(native_v1(&plan, column)),
-                    |column| Ok(&masks[column.column]),
+                    |column| Ok(masks[column.column].coefficients()),
                     |words, root, direction| {
+                        assert_eq!(direction, Direction::Inverse);
+                        assert_eq!(words.len(), batch, "native log {log}");
+                        assert!(words.iter().all(|column| column.len() == rows));
                         let backend = transform_goldilocks_columns_v1(
                             words,
                             root,
@@ -1220,24 +1246,32 @@ mod tests {
                                 fastpq_prover::ExecutionMode::Cpu
                             },
                         )?;
-                        if device {
-                            assert_eq!(backend, Backend::Metal);
-                            device_columns += words.len();
-                        }
+                        assert_eq!(backend, if device { Backend::Metal } else { Backend::Cpu });
+                        transformed += words.len();
                         Ok(backend)
                     },
                     goldilocks_transform_completion_uncertain_v1,
                 )
                 .unwrap();
+                assert_eq!(transformed, 4, "native log {log}, device {device}");
+                assert_eq!(
+                    rng.try_next_u64().unwrap(),
+                    untouched.try_next_u64().unwrap()
+                );
             }
-            assert_eq!(device_columns, 4);
             assert_eq!(actual, expected, "native log {log}");
-            let mut difference =
-                masked_trace_coefficients_with_mask_v1(&native_v1(&plan, left)[0], log, &masks[0])
-                    .unwrap();
-            let other =
-                masked_trace_coefficients_with_mask_v1(&native_v1(&plan, right)[0], log, &masks[1])
-                    .unwrap();
+            let mut difference = masked_trace_coefficients_with_mask_v1(
+                &native_v1(&plan, left)[0],
+                log,
+                masks[0].coefficients(),
+            )
+            .unwrap();
+            let other = masked_trace_coefficients_with_mask_v1(
+                &native_v1(&plan, right)[0],
+                log,
+                masks[1].coefficients(),
+            )
+            .unwrap();
             for (left, right) in difference.iter_mut().zip(other) {
                 *left = left.sub(right);
             }

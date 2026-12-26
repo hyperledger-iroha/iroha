@@ -1,5 +1,7 @@
 # Makoto interoperability checks
 
+Paths starting with `../iroha-makoto/` refer to the sibling checkout relative to the Iroha repository root.
+
 ## Live sync through height 9
 
 The test starts four stock `iroha3d` validators. The `taira_beacon_bootstrap` conductor invokes
@@ -8,7 +10,7 @@ at height 5 it restarts the stock validators with their original credentials. Fr
 the Makoto observer verifies the last block of epoch 0 at height 8, then the first of epoch 1 at height 9.
 This network retains its four validator keys across the boundary.
 
-Build the [native Makoto peer](../../../../iroha-makoto/bins/iroha3_peer/README.md#build) first. From the Iroha
+Build the native Makoto peer (`../iroha-makoto/bins/iroha3_peer/README.md`) first. From the Iroha
 checkout root, build the Rust binaries and both bootstrap exporters from the same working tree.
 
 ```sh
@@ -51,7 +53,7 @@ successful offline restart before it writes the capture. Add `--continuous` to s
 more independently signed full-size proposals. The same native follower must persist both
 new heights, and the capture includes all three consecutive 16 MiB proposals.
 
-For block histories, [build the Makoto follower](../../../../iroha-makoto/bins/iroha3_shadow/README.md) and run
+For block histories, build the Makoto follower (`../iroha-makoto/bins/iroha3_shadow/README.md`) and run
 `check_shadow.py` with the Rust Kura writer. Use `check_validators.py --rust-test`
 with the compiled `iroha_core` library test executable to follow a new chain
 while four in-process Rust validators commit blocks.
@@ -205,7 +207,7 @@ Instructions, fee payment, metadata and attachments remain opaque. Supporting
 other authority types, reconstructing typed instructions, executing transactions and
 certifying the dependency closure remain open.
 
-The [nonvoting peer](../../../../iroha-makoto/bins/iroha3_peer/README.md) has a separate
+The nonvoting peer (`../iroha-makoto/bins/iroha3_peer/README.md`) has a separate
 network conformance test. Run `python3 -B tests/interop/makoto/check_peer.py`
 after building the peer and socket fixture. It compares Makoto's outgoing
 requests byte for byte with Rust, verifies the captured certified tip, reopens
@@ -226,7 +228,7 @@ while its Sumeragi header links to the trusted checkpoint. Makoto rejects both b
 emitting a receipt.
 
 ```sh
-cargo iroha-fast -- build -p iroha_core --example makoto_full_payload
+scripts/cargo_fast.sh -- build -p iroha_core --example makoto_full_payload
 kamotsu --package ../iroha-makoto/bins/iroha3_peer build
 python3 -B tests/interop/makoto/check_full_payload.py
 ```
@@ -268,8 +270,8 @@ the cohort in one Torii batch and prints each transaction hash. The harness alig
 heights and actual proposal bytes in Kura to see how the proposer grouped the batch.
 
 ```sh
-cargo iroha-fast -- run -p iroha --example makoto_block_workload -- measure defaults/client.toml
-cargo iroha-fast -- run -p iroha --example makoto_block_workload -- submit /path/to/localnet/client.toml 16711680 2
+scripts/cargo_fast.sh -- run -p iroha --example makoto_block_workload -- measure defaults/client.toml
+scripts/cargo_fast.sh -- run -p iroha --example makoto_block_workload -- submit /path/to/localnet/client.toml 16711680 2
 ```
 
 ## Committee handoff
@@ -324,9 +326,11 @@ scripts/cargo_fast.sh --stable-local-metadata --incremental -- test --locked \
 
 ### Four-validator governance rehearsal
 
-The integration example proposes the adoption kernel on four disposable Global validators. The founded selection requires a binding Policy Jury decision that the baseline producer cannot supply. In this case the fixture records all four support refusals for the exact proposed change set, verifies that the selection stays unchanged past the effective height and checks cold replay from signed genesis. The positive keyed-row HTTP test above uses a separate chain with the profile already installed.
+The integration example takes keyed State on four disposable Global validators through one of two authorities. By default it proposes the adoption kernel to Parliament. The founded selection requires a binding Policy Jury decision that the baseline producer cannot supply. In this case the fixture records all four support refusals for the exact proposed change set, verifies that the selection stays unchanged past the effective height and checks cold replay from signed genesis. The positive keyed-row HTTP test above uses a separate chain with the profile already installed.
 
 Only a Parliament schedule permits the fixture to collect support attestations, activate the kernel and propose the keyed profile through the same process. After a governed cutover the fixture saves each validator’s five signed generation artifacts and canonical pointer in `keyed-seat-N/` before submitting a successor transaction. The stopped validator checks that exact copy with its own verification key and resource limits. For each seat, `storage-seat-N.json` must match the independently verified certified tip height and hash. Each `cold-seat-N.json` must reproduce that tip from genesis. The additional `snapshot-seat-N.json` reports must start at a positive keyed height below the tip with `source = snapshot`, `outcome = matched` and `replayed_to` equal to the tip. A successful refusal rehearsal provides no accelerated restoration evidence.
+
+With the third argument `signed-genesis` the fixture founds a new root instead. Its ML-DSA founding key signs [both future change sets](../../../specs/runtime_upgrades.md#founding-a-global-root-with-scheduled-keyed-state) into genesis, which keeps the World baseline at height one and records the two schedules without support. Each of the four fixed ML-DSA validators must report the same two schedules and then sign support for each step. The fixture retains every validator’s runtime view before and after each activation and the same snapshot evidence as above. This establishes snapshot restart of a founded root. It is no Parliament decision and authorizes nothing on an existing network, and `receipt.json` records both facts.
 
 If the exercise cannot establish a common certified tip, the fixture retains available stopped-store diagnostics with an `unverified-` prefix. These files cannot qualify a replay.
 
@@ -338,12 +342,14 @@ scripts/cargo_fast.sh --stable-local-metadata --incremental -- run --locked \
     dist/makoto-governed-rehearsal qualification-evidence.bin
 ```
 
+Append `signed-genesis` to found the keyed root from its own genesis.
+
 
 The offline rotation comparison also derives later checkpoints with the Makoto peer. It starts with the original genesis trust anchor, verifies archived successor evidence and compares every exported field with the Rust Kura exporter at heights 127, 128, 191 and 192. It checks the original BLS proofs after both committee changes and refuses a mismatched chain label, a missing boundary handoff and an existing destination file. Run `check_late_rotation.py` with the native peer executable, the Rust checkpoint example and the retained four-to-seven-to-four network capture.
 
 ## Native confidential proof verification
 
-Run `check_confidential_proofs.py --peer <checked-native-node> --stock-dir <stock-exports> --parameters <vesta-k13.params>` against the public proof material from the Rust PIPA-R exporter. The stock directory contains the original transfer, full-unshield and change-unshield envelopes, compiled keys, public columns and raw proofs. Add `--kaigi-dir <kaigi-exports>` to check authorization and usage against the original degree-12 setup. The driver exercises the normal node command with an empty executable search path. It also alters each proof and repairs both nested Norito checksums before checking cryptographic refusal. [Makoto node command](../../../../iroha-makoto/bins/iroha3_peer/README.md#verify-a-retained-confidential-proof)
+Run `check_confidential_proofs.py --peer <checked-native-node> --stock-dir <stock-exports> --parameters <vesta-k13.params>` against the public proof material from the Rust PIPA-R exporter. The stock directory contains the original transfer, full-unshield and change-unshield envelopes, compiled keys, public columns and raw proofs. Add `--kaigi-dir <kaigi-exports>` to check authorization and usage against the original degree-12 setup. The driver exercises the normal node command with an empty executable search path. It also alters each proof and repairs both nested Norito checksums before checking cryptographic refusal. Makoto node command (`../iroha-makoto/bins/iroha3_peer/README.md`)
 
 ## Retained generic proof records
 

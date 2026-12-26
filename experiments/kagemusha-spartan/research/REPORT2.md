@@ -1,3 +1,5 @@
+> The [historical output index](../LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 **I would prototype a 4,992-byte Omega built from a small-field zero-knowledge proof, a rectangular IPA compressor, and one accumulated claim that every verifier decides natively.** Private proofs over the relevant large fields handle the expensive curve computations.
 
 Historical research record. See [the experiment README](../README.md) for current implementation status and production gaps.
@@ -147,7 +149,7 @@ T_{\rm commit}(2^{17})\approx0.34\text{ s},\qquad
 T_{\rm IPA}(2^{13})\approx0.20\text{ s}.
 \]
 
-That leaves only **0.26 seconds** of the 0.8-second allocation for the final hash layer, witness construction, sumchecks, transcript work and verification. Linear scaling and cross-machine instruction calibration are uncertain. [Measurement source.](../../../output/kagemusha-nova-folding-20261106/RESULTS.md)
+That leaves only **0.26 seconds** of the 0.8-second allocation for the final hash layer, witness construction, sumchecks, transcript work and verification. Linear scaling and cross-machine instruction calibration are uncertain. [Measurement source.](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md)
 
 The circuit-size limit is equally severe. Roughly 500 Poseidon permutations with 80 fifth-power S-boxes each already imply around **120,000 multiplication intermediates**, before small-field reductions, canonical parsing and statement binding. “A few hundred hashes” is not sufficient evidence that the wrapper fits.
 

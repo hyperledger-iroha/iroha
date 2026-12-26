@@ -54,14 +54,12 @@ pub struct ConstantRateProfileSummary {
     pub tick_millis: f64,
     pub cell_payload_bytes: u32,
     pub lane_cap: u16,
-    pub dummy_lane_floor: u16,
     pub per_lane_payload_mbps: f64,
     pub max_payload_mbps: f64,
     pub ceiling_payload_mbps: f64,
     pub ceiling_percent: f64,
     pub recommended_uplink_mbps: f64,
     pub neighbor_cap: u16,
-    pub auto_disable_threshold_percent: f64,
 }
 #[derive(Debug, Clone, JsonSerialize, PartialEq)]
 pub struct TickBandwidthEntry {
@@ -95,14 +93,12 @@ pub fn build_constant_rate_report(
             tick_millis: spec.tick_millis,
             cell_payload_bytes: CONSTANT_RATE_CELL_BYTES,
             lane_cap: spec.lane_cap,
-            dummy_lane_floor: spec.dummy_lane_floor,
             per_lane_payload_mbps: per_lane_payload_mbps(spec.tick_millis),
             max_payload_mbps: per_lane_payload_mbps(spec.tick_millis) * f64::from(spec.lane_cap),
             ceiling_payload_mbps: spec.recommended_uplink_mbps * spec.ceiling_fraction,
             ceiling_percent: spec.ceiling_fraction * 100.0,
             recommended_uplink_mbps: spec.recommended_uplink_mbps,
             neighbor_cap: spec.neighbor_cap,
-            auto_disable_threshold_percent: spec.auto_disable_threshold_percent,
         })
         .collect();
     let tick_bandwidth = if options.include_tick_table {
@@ -151,13 +147,11 @@ pub fn format_profile_table(profiles: &[ConstantRateProfileSummary]) -> String {
         "Tick (ms)".to_string(),
         "Cell (B)".to_string(),
         "Lanes".to_string(),
-        "Dummy floor".to_string(),
         "Per-lane Mbps".to_string(),
         "Ceiling Mbps".to_string(),
         "Ceiling % uplink".to_string(),
         "Recommended uplink (Mbps)".to_string(),
         "Neighbor cap".to_string(),
-        "Auto-disable %".to_string(),
     ]);
     for profile in profiles {
         rows.push(vec![
@@ -165,13 +159,11 @@ pub fn format_profile_table(profiles: &[ConstantRateProfileSummary]) -> String {
             format!("{:.1}", profile.tick_millis),
             profile.cell_payload_bytes.to_string(),
             profile.lane_cap.to_string(),
-            profile.dummy_lane_floor.to_string(),
             format!("{:.2}", profile.per_lane_payload_mbps),
             format!("{:.2}", profile.ceiling_payload_mbps),
             format!("{:.0}", profile.ceiling_percent),
             format!("{:.1}", profile.recommended_uplink_mbps),
             profile.neighbor_cap.to_string(),
-            format!("{:.0}", profile.auto_disable_threshold_percent),
         ]);
     }
     render_table(&rows)
@@ -234,22 +226,20 @@ impl fmt::Display for ConstantRateOutputFormat {
 }
 pub fn format_profile_markdown_table(profiles: &[ConstantRateProfileSummary]) -> String {
     let mut output = String::new();
-    output.push_str("| Profile | Tick (ms) | Cell (B) | Lanes | Dummy floor | Per-lane Mbps | Ceiling Mbps | Ceiling % | Recommended uplink (Mbps) | Neighbor cap | Auto-disable % |\n");
-    output.push_str("|---------|-----------|----------|-------|-------------|----------------|--------------|-----------|---------------------------|--------------|----------------|\n");
+    output.push_str("| Profile | Tick (ms) | Cell (B) | Lanes | Per-lane Mbps | Ceiling Mbps | Ceiling % | Recommended uplink (Mbps) | Neighbor cap |\n");
+    output.push_str("|---------|-----------|----------|-------|----------------|--------------|-----------|---------------------------|--------------|\n");
     for profile in profiles {
         output.push_str(&format!(
-            "| {} | {:.1} | {} | {} | {} | {:.2} | {:.2} | {:.0} | {:.1} | {} | {:.0} |\n",
+            "| {} | {:.1} | {} | {} | {:.2} | {:.2} | {:.0} | {:.1} | {} |\n",
             profile.name,
             profile.tick_millis,
             profile.cell_payload_bytes,
             profile.lane_cap,
-            profile.dummy_lane_floor,
             profile.per_lane_payload_mbps,
             profile.ceiling_payload_mbps,
             profile.ceiling_percent,
             profile.recommended_uplink_mbps,
             profile.neighbor_cap,
-            profile.auto_disable_threshold_percent,
         ));
     }
     output

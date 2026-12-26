@@ -285,6 +285,21 @@ fn diagnostic_reader_refuses_truncation_oversize_and_extra_documents() {
 }
 
 #[test]
+fn publication_requires_the_shipped_default_execution_budget() {
+    let default = iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES;
+    require_default_execution_budget(default).expect("generated validators inherit the default");
+    for changed in [default - 1, default + 1, default / 2, 0] {
+        let error = require_default_execution_budget(changed)
+            .expect_err("a changed budget must stop the publication smoke")
+            .to_string();
+        assert!(
+            error.contains(&default.to_string()) && error.contains(&format!("got {changed}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn elapsed_publication_deadline_refuses_before_any_owned_subprocess_or_log() {
     let mut harness = Harness::new(&std::env::current_exe().unwrap()).unwrap();
     let result = harness.command_document(&["never-executed"], Instant::now(), true);

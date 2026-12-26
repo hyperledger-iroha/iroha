@@ -32,13 +32,11 @@ pub use norito_derive::{
     FastJson as DeriveFastJson, FastJsonWrite as DeriveFastJsonWrite,
     JsonDeserialize as DeriveJsonDeserialize, JsonSerialize as DeriveJsonSerialize,
 };
-/// Data model compatibility version for SDK and node handshakes.
+/// Data model version advertised by Torii and required by SDKs before submission.
 ///
-/// Version 2 makes the signature-bound fee payment intent mandatory and replaces account/policy fee
-/// sponsorship with on-chain sponsor programs. Version 3 adds the flat ordered transaction/trigger
-/// executable batch that atomically interleaves native instructions and deployed-contract calls.
-/// Version 4 requires validation-fee policy and payout-lifecycle proposals to use the canonical
-/// certificate-only Parliament lifecycle and its retained proposal records.
+/// Version 5 uses a 50-byte account commitment and carries the authority witness
+/// separately in the signed transaction. The Norito frame name alone cannot
+/// identify this layout.
 pub const DATA_MODEL_VERSION: u32 = 5;
 #[macro_use]
 mod id_macros;

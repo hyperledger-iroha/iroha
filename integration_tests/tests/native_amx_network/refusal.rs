@@ -16,6 +16,9 @@ use iroha_data_model::{
 use iroha_version::codec::DecodeVersioned as _;
 use std::{fs, time::Duration};
 
+#[path = "delayed.rs"]
+mod delayed;
+
 // Inspect one bounded record at a time. The service publishes records atomically.
 fn visit_journals(
     exchange: &Exchange,
@@ -37,6 +40,36 @@ fn visit_journals(
         visit(WorkflowJournalV1::decode_record(&fs::read(path)?)?)?;
     }
     Ok(())
+}
+
+fn verify_refusal(
+    exchange: &Exchange,
+    tx: [u8; 32],
+    bytes: &[u8],
+    attempt: &iroha::workflow::TransactionAttemptV1,
+) -> Result<SignedTransaction> {
+    let signed = SignedTransaction::decode_all_versioned(bytes)?;
+    signed.verify_signature()?;
+    let identity = attempt
+        .identity
+        .ok_or_else(|| eyre!("missing carrier identity"))?;
+    ensure!(identity.signed_transaction_hash == *Hash::from(signed.hash()).as_ref());
+    ensure!(identity.entrypoint_hash == *Hash::from(signed.hash_as_entrypoint()).as_ref());
+    ensure!(signed.network_id() == Some(&exchange.roots[0].network.network_id()));
+    ensure!(signed.authority() == &account(&relay(0)));
+    ensure!(signed.fee_payment_intent() == &fee_intent());
+    let Executable::Instructions(instructions) = signed.instructions() else {
+        return Err(eyre!("expected native bank refusal"));
+    };
+    ensure!(instructions.len() == 1);
+    let vote = instructions[0]
+        .as_any()
+        .downcast_ref::<RelayAmxPreparedV1>()
+        .ok_or_else(|| eyre!("expected a Prepared proof"))?;
+    ensure!(matches!(&vote.proof.record, AmxRecordV1::Prepared(prepared)
+        if prepared.tx == tx && prepared.participant == DATASPACES[1]
+            && prepared.vote == AmxVoteV1::No));
+    Ok(signed)
 }
 
 // Bank B has exactly one outbound obligation. Its journal identifies the
@@ -66,27 +99,7 @@ fn pending_refusal(
             if attempt.possible_admissions == 0 {
                 continue;
             }
-            let signed = SignedTransaction::decode_all_versioned(bytes)?;
-            signed.verify_signature()?;
-            let identity = attempt
-                .identity
-                .ok_or_else(|| eyre!("missing carrier identity"))?;
-            ensure!(identity.signed_transaction_hash == *Hash::from(signed.hash()).as_ref());
-            ensure!(identity.entrypoint_hash == *Hash::from(signed.hash_as_entrypoint()).as_ref());
-            ensure!(signed.network_id() == Some(&exchange.roots[0].network.network_id()));
-            ensure!(signed.authority() == &account(&relay(0)));
-            ensure!(signed.fee_payment_intent() == &fee_intent());
-            let Executable::Instructions(instructions) = signed.instructions() else {
-                return Err(eyre!("expected native bank refusal"));
-            };
-            ensure!(instructions.len() == 1);
-            let vote = instructions[0]
-                .as_any()
-                .downcast_ref::<RelayAmxPreparedV1>()
-                .ok_or_else(|| eyre!("expected a Prepared proof"))?;
-            ensure!(matches!(&vote.proof.record, AmxRecordV1::Prepared(prepared)
-                if prepared.tx == tx && prepared.participant == DATASPACES[1]
-                    && prepared.vote == AmxVoteV1::No));
+            let signed = verify_refusal(exchange, tx, bytes, attempt)?;
             ensure!(retained.is_none(), "duplicate bank refusal journal");
             retained = Some((bytes.clone(), signed.hash()));
         }
@@ -284,12 +297,12 @@ fn interrupt_refusal(exchange: &Exchange, tx: [u8; 32], yes_height: u64) -> Resu
 #[ignore = "12 validators across 3 roots; needs three isolated network permits and --test-threads=1"]
 fn bank_refusal_survives_quorum_loss_and_delayed_abort_after_owner_revocation() -> Result<()> {
     let exchange = Exchange::start(InitialRelays::Deferred)?;
-    run_refusal(&exchange)
+    run_refusal(&exchange, false)
 }
 
 // Keep proof temporaries off the ordinary stack during native root construction.
 #[inline(never)]
-fn run_refusal(exchange: &Exchange) -> Result<()> {
+fn run_refusal(exchange: &Exchange, queue_pressure: bool) -> Result<()> {
     let [global, first, second] = exchange.roots.as_slice() else {
         return Err(eyre!("expected Global and two independent bank roots"));
     };
@@ -311,7 +324,13 @@ fn run_refusal(exchange: &Exchange) -> Result<()> {
     exchange.runtime.block_on(global.pause_service())?;
     exchange.runtime.block_on(first.restart_all())?;
     let yes = exchange.global_progress(&transaction, GlobalProgress::FirstYes)?;
-    let original = interrupt_refusal(exchange, tx, yes.height())?;
+    let delayed = queue_pressure
+        .then(|| delayed::interrupt(exchange, tx, yes.height()))
+        .transpose()?;
+    let original = match &delayed {
+        Some(carrier) => &carrier.bytes,
+        None => &interrupt_refusal(exchange, tx, yes.height())?,
+    };
 
     // A continues to finalize independently. Replace consent with different
     // terms while Global cannot decide. The new permission's only use below is
@@ -337,10 +356,20 @@ fn run_refusal(exchange: &Exchange) -> Result<()> {
     // Restart all Global peers without the service. Whether the original was
     // retained by a voter or retransmitted by B, the very same bytes must win.
     exchange.runtime.block_on(global.network.shutdown());
-    exchange.runtime.block_on(global.network.start_all())?;
+    exchange
+        .runtime
+        .block_on(global.restart_stopped_from(yes.height(), &toml::Table::new()))?;
     exchange.runtime.block_on(second.restart_service())?;
-    let refusal = exchange.global_progress(&transaction, GlobalProgress::Refusal(&original))?;
+    let refusal = exchange.global_progress(&transaction, GlobalProgress::Refusal(original))?;
     ensure!(refusal.height() == yes.height() + 1);
+    if let Some(carrier) = &delayed {
+        ensure!(refusal.block().network_entrypoints().count() == 1);
+        carrier.verify_closure(
+            exchange,
+            refusal.height(),
+            refusal.header().creation_time_ms,
+        )?;
+    }
     let certificate = refusal
         .block()
         .commit_certificate()

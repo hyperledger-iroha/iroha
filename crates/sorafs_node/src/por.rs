@@ -1436,7 +1436,7 @@ impl PorMutationFailureV1 {
     pub const fn disposition(&self) -> PorMutationDispositionV1 {
         self.disposition
     }
-    /// Recover the original tracker error for compatibility-only callers.
+    /// Consume the failure and return its tracker error after checking the disposition.
     #[must_use]
     pub fn into_tracker_error(self) -> PorTrackerError {
         self.error

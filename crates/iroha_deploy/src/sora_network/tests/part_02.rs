@@ -1350,9 +1350,7 @@ fn generated_nexus_localnet_serves_xor_faucet_from_client_signer() {
             .and_then(toml::Value::as_str)
             .map(PathBuf::from),
         Some(
-            temp.path()
-                .canonicalize()
-                .expect("canonical localnet root")
+            generated_root(temp.path())
                 .join(LOCALNET_RUNTIME_DIRECTORY)
                 .join(LOCALNET_LEDGER_SIGNER_KEY_FILE)
         )

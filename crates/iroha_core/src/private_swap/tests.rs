@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iroha_crypto::{Algorithm, Hash, KeyPair};
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId,
     account::AccountId,
@@ -17,7 +17,7 @@ use iroha_data_model::{
         PRICED_PRIVATE_SETTLEMENT_VERSION_V1, PRICED_SETTLEMENT_RESOURCE_LOCKS_V1,
         PRIVATE_SWAP_DEPTH_V1, PRIVATE_SWAP_MAX_VISITS_V1, PRIVATE_SWAP_PROFILE_APX1,
         PRIVATE_SWAP_PROTOCOL_V1, PricedBundleIdV1, PricedBundleStateV1, PricedCommitRecordV1,
-        PricedPhaseBodyV1, PricedPhaseCertificateV1, PricedPrepareBarrierV1,
+        PricedPhaseBodyV1, PricedPhaseCertificateV1, PricedPhaseVoteV1, PricedPrepareBarrierV1,
         PricedPrivateSettlementV1, PricedSettlementIntentV1, PrivateSettlementAbortReasonV1,
         PrivateSettlementAbortReceiptV1, PrivateSettlementAuditPolicyV1,
         PrivateSettlementBundleLegMaterialV1, PrivateSettlementCommitteeAuthorityV1,
@@ -38,6 +38,7 @@ use iroha_data_model::{
         PrivateSettlementValidityLimitsV1,
     },
 };
+use iroha_model_base::peer::PeerId;
 use mv::storage::{Storage, StorageReadOnly as _};
 
 use super::{
@@ -56,8 +57,8 @@ use super::{
         check_private_swap_statement_digest_v1,
         probe::{PROBE_PROOF_V1, PrivateSwapProofProbeForTestV1, probe_statement_digest_v1},
         sign_priced_phase_vote_v1, verify_priced_commit_certificate_v1,
-        verify_priced_phase_certificate_v1, verify_priced_prepare_barrier_v1,
-        verify_private_swap_proof_v1,
+        verify_priced_phase_certificate_v1, verify_priced_phase_vote_v1,
+        verify_priced_prepare_barrier_v1, verify_private_swap_proof_v1,
     },
     recovery::{
         PrivateSwapRecoveryErrorV1, ResolvedFinalizationV1, private_swap_tables_are_empty_v1,
@@ -1287,6 +1288,319 @@ fn phase_votes_aggregate_into_a_verifying_exact_quorum_certificate() {
     );
 }
 
+/// An ML-DSA-65 committee for `route`: its keys in roster order and its authority.
+/// The members sign individually, and the roster carries no proofs of possession.
+pub(crate) fn ml_dsa_committee(
+    route: PrivateSettlementRouteV1,
+) -> (Vec<KeyPair>, PrivateSettlementCommitteeAuthorityV1) {
+    let keys: Vec<_> = (0xB1_u8..=0xB4)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa))
+        .collect();
+    let validators: Vec<_> = keys
+        .iter()
+        .map(|key| PeerId::from(key.public_key().clone()))
+        .collect();
+    let authority = PrivateSettlementCommitteeAuthorityV1 {
+        route,
+        validator_set_hash: HashOf::new(&validators),
+        validators,
+        validator_pops: Vec::new(),
+    };
+    (keys, authority)
+}
+
+/// The keys of `authority`'s members, in roster order.
+pub(crate) fn in_roster_order<'a>(
+    authority: &PrivateSettlementCommitteeAuthorityV1,
+    keys: &'a [KeyPair],
+) -> [&'a KeyPair; 4] {
+    std::array::from_fn(|member| {
+        keys.iter()
+            .find(|key| PeerId::from(key.public_key().clone()) == authority.validators[member])
+            .expect("the member's key")
+    })
+}
+
+/// Give a sponsor's tally one member's reply after another, as they arrive, and return the
+/// quorum. `verify` is the sponsor's check of one reply. It returns the certified body.
+pub(crate) fn collect_replies<B: PartialEq, T>(
+    arrivals: impl IntoIterator<Item = (usize, T)>,
+    verify: impl Fn(usize, &T) -> Option<B>,
+) -> Option<Vec<(usize, T)>> {
+    let mut tally = iroha_torii_shared::private_swap::PrivateSwapTallyV1::default();
+    for (member, reply) in arrivals {
+        match verify(member, &reply) {
+            Some(body) => {
+                let quorum = tally.count(member, body, reply);
+                if quorum.is_some() {
+                    return quorum;
+                }
+            }
+            None => tally.exclude(member),
+        }
+        if !tally.can_complete() {
+            return None;
+        }
+    }
+    None
+}
+
+/// One member of the committee answers first with its genuine vote for another bundle. The
+/// sponsor refuses it, and the other three votes still form the certificate.
+fn a_vote_for_another_bundle_does_not_block(suite: Algorithm, phase: PrivateSettlementPhaseV1) {
+    let fixture = priced_fixture();
+    let barrier = fixture.barrier(&fixture.ledger, &fixture.market, &BarrierSpecV1::new(1));
+    let other = fixture.barrier(&fixture.ledger, &fixture.market, &BarrierSpecV1::new(2));
+    assert_ne!(
+        barrier.manifest.intent.bundle_id,
+        other.manifest.intent.bundle_id
+    );
+    let routes = barrier.manifest.routes();
+    let bls = [0, 1].map(|leg| barrier.authority_for_leg(leg).expect("authority"));
+    let (ml_dsa_keys, _) = ml_dsa_committee(routes[0]);
+    let ml_dsa = routes.map(|route| ml_dsa_committee(route).1);
+    let (authorities, keys) = match suite {
+        Algorithm::MlDsa => (&ml_dsa, &ml_dsa_keys[..]),
+        _ => (&bls, &fixture.keys[..]),
+    };
+    let catalog =
+        priced_authority_catalog_from_leg_authorities_v1(&routes, authorities).expect("catalog");
+    let authority = &authorities[0];
+    let keys = in_roster_order(authority, keys);
+    let certified = |barrier: &PricedPrepareBarrierV1| {
+        let prepared = matches!(phase, PrivateSettlementPhaseV1::Commit)
+            .then_some(barrier.prepared_bundle_digest);
+        priced_phase_body_v1(&barrier.manifest, &catalog, 0, phase, prepared).expect("phase body")
+    };
+    let (body, foreign) = (certified(&barrier), certified(&other));
+    let sign = |body: PricedPhaseBodyV1| {
+        keys.map(|key| sign_priced_phase_vote_v1(body, key).expect("vote"))
+    };
+    let (votes, elsewhere) = (sign(body), sign(foreign));
+    for faulty in 0..4 {
+        // The committee is the same, so the vote is genuine for its own bundle.
+        let verify = |member: usize, vote: &PricedPhaseVoteV1, body| {
+            verify_priced_phase_vote_v1(vote, authority, member, body)
+        };
+        assert_eq!(verify(faulty, &elsewhere[faulty], &foreign), Ok(()));
+        // It arrives before every other reply.
+        let arrivals = std::iter::once((faulty, elsewhere[faulty].clone())).chain(
+            (0..4)
+                .filter(|member| *member != faulty)
+                .map(|member| (member, votes[member].clone())),
+        );
+        let quorum = collect_replies(arrivals, |member, vote| {
+            verify(member, vote, &body).is_ok().then_some(vote.body)
+        })
+        .expect("three members certify the requested body");
+        let (members, chosen): (Vec<_>, Vec<_>) = quorum.into_iter().unzip();
+        assert!(!members.contains(&faulty));
+        let certificate = aggregate_priced_phase_votes_v1(body, authority, &chosen)
+            .expect("the collected quorum forms a certificate");
+        assert_eq!(certificate.signers_bitmap, 0b1111 ^ (1 << faulty));
+        assert_eq!(
+            verify(faulty, &elsewhere[faulty], &body),
+            Err(PricedProtocolErrorV1::Binding)
+        );
+    }
+    // No field of the body is left to the member.
+    let stray = Hash::new(b"another settlement");
+    for changed in [
+        PricedPhaseBodyV1 {
+            bundle_id: PricedBundleIdV1(stray),
+            ..body
+        },
+        PricedPhaseBodyV1 {
+            manifest_digest: stray,
+            ..body
+        },
+        PricedPhaseBodyV1 {
+            swap_statement_digest: foreign.swap_statement_digest,
+            ..body
+        },
+        PricedPhaseBodyV1 {
+            delta_digest: stray,
+            ..body
+        },
+        PricedPhaseBodyV1 {
+            authority_context_height: body.authority_context_height + 1,
+            ..body
+        },
+        PricedPhaseBodyV1 {
+            expiry_height: body.expiry_height + 1,
+            ..body
+        },
+        PricedPhaseBodyV1 {
+            prepared_bundle_digest: body.prepared_bundle_digest.map(|_| stray),
+            manifest_digest: body
+                .prepared_bundle_digest
+                .map_or(stray, |_| body.manifest_digest),
+            ..body
+        },
+    ] {
+        let vote = sign_priced_phase_vote_v1(changed, keys[0]).expect("vote");
+        assert_eq!(
+            verify_priced_phase_vote_v1(&vote, authority, 0, &body),
+            Err(PricedProtocolErrorV1::Binding)
+        );
+    }
+}
+
+#[test]
+fn a_bls_prepare_vote_for_another_bundle_does_not_block() {
+    a_vote_for_another_bundle_does_not_block(
+        Algorithm::BlsNormal,
+        PrivateSettlementPhaseV1::Prepare,
+    );
+}
+
+#[test]
+fn a_bls_commit_vote_for_another_bundle_does_not_block() {
+    a_vote_for_another_bundle_does_not_block(
+        Algorithm::BlsNormal,
+        PrivateSettlementPhaseV1::Commit,
+    );
+}
+
+#[test]
+fn an_ml_dsa_prepare_vote_for_another_bundle_does_not_block() {
+    a_vote_for_another_bundle_does_not_block(Algorithm::MlDsa, PrivateSettlementPhaseV1::Prepare);
+}
+
+#[test]
+fn an_ml_dsa_commit_vote_for_another_bundle_does_not_block() {
+    a_vote_for_another_bundle_does_not_block(Algorithm::MlDsa, PrivateSettlementPhaseV1::Commit);
+}
+
+#[test]
+fn phase_votes_are_verified_one_by_one_before_a_collector_counts_them() {
+    let fixture = priced_fixture();
+    let barrier = fixture.barrier(&fixture.ledger, &fixture.market, &BarrierSpecV1::new(1));
+    let bls = barrier.authority_for_leg(0).expect("authority");
+    let bls_body = barrier
+        .expected_phase_body(0, PrivateSettlementPhaseV1::Commit)
+        .expect("Commit body");
+    // The same leg under an ML-DSA-65 committee.
+    let (ml_dsa_keys, ml_dsa) = ml_dsa_committee(bls.route);
+    let ml_dsa_body = PricedPhaseBodyV1 {
+        authority_digest: ml_dsa.digest().expect("authority digest"),
+        ..bls_body
+    };
+    let other_leg = barrier
+        .expected_phase_body(1, PrivateSettlementPhaseV1::Commit)
+        .expect("other leg's body");
+    let prepare = barrier
+        .expected_phase_body(0, PrivateSettlementPhaseV1::Prepare)
+        .expect("Prepare body");
+    for (authority, body, keys, outsider) in [
+        (
+            &bls,
+            bls_body,
+            &fixture.keys[..],
+            KeyPair::from_seed(vec![0x09; 32], Algorithm::BlsNormal),
+        ),
+        (
+            &ml_dsa,
+            ml_dsa_body,
+            &ml_dsa_keys[..],
+            KeyPair::from_seed(vec![0x0A; 32], Algorithm::MlDsa),
+        ),
+    ] {
+        let at = |vote: &PricedPhaseVoteV1| {
+            authority
+                .validators
+                .iter()
+                .position(|validator| validator == &vote.signer)
+                .expect("roster member")
+        };
+        let verify = |vote: &PricedPhaseVoteV1, index| {
+            verify_priced_phase_vote_v1(vote, authority, index, &body)
+        };
+        let votes: Vec<_> = keys
+            .iter()
+            .map(|key| sign_priced_phase_vote_v1(body, key).expect("vote"))
+            .collect();
+        for vote in &votes {
+            assert_eq!(verify(vote, at(vote)), Ok(()));
+            assert_eq!(
+                verify(vote, (at(vote) + 1) % 4),
+                Err(PricedProtocolErrorV1::Vote)
+            );
+            for expected in [&other_leg, &prepare] {
+                assert_eq!(
+                    verify_priced_phase_vote_v1(vote, authority, at(vote), expected),
+                    Err(PricedProtocolErrorV1::Binding)
+                );
+            }
+        }
+        // Malformed replies: a corrupted signature, another member's signature, a
+        // signature by a key outside the roster, a body bound to the other committee.
+        let mut corrupted = votes[0].clone();
+        crate::private_settlement::protocol::corrupt_member_signature_for_tests_v1(
+            &mut corrupted.signature,
+            0,
+        );
+        let mut swapped = votes[1].clone();
+        swapped.signature = votes[2].signature.clone();
+        let foreign = sign_priced_phase_vote_v1(body, &outsider).expect("outsider vote");
+        let other_committee = if std::ptr::eq(authority, &bls) {
+            &ml_dsa
+        } else {
+            &bls
+        };
+        for malformed in [&corrupted, &swapped] {
+            assert_eq!(
+                verify(malformed, at(malformed)),
+                Err(PricedProtocolErrorV1::Vote)
+            );
+        }
+        for index in 0..4 {
+            assert_eq!(verify(&foreign, index), Err(PricedProtocolErrorV1::Vote));
+        }
+        assert_eq!(
+            verify_priced_phase_vote_v1(&votes[3], other_committee, at(&votes[3]), &body),
+            Err(PricedProtocolErrorV1::Binding)
+        );
+        // The collector's view: member 0's first reply is malformed, member 2 never
+        // answers, and member 0 answers validly only after member 3. Counting only
+        // verified replies still reaches an exact quorum that aggregates.
+        let mut by_member = vec![None; 4];
+        for (index, vote) in votes.iter().enumerate() {
+            by_member[at(vote)] = Some(index);
+        }
+        let reply = |member: usize| votes[by_member[member].expect("member vote")].clone();
+        let mut malformed_first = reply(0);
+        crate::private_settlement::protocol::corrupt_member_signature_for_tests_v1(
+            &mut malformed_first.signature,
+            1,
+        );
+        let arrivals = [
+            (0, malformed_first),
+            (1, reply(1)),
+            (3, reply(3)),
+            (0, reply(0)),
+        ];
+        let mut accepted = std::collections::BTreeMap::new();
+        for (member, vote) in arrivals {
+            if accepted.len() < 3
+                && !accepted.contains_key(&member)
+                && verify(&vote, member).is_ok()
+            {
+                accepted.insert(member, vote);
+            }
+        }
+        assert_eq!(accepted.keys().copied().collect::<Vec<_>>(), vec![0, 1, 3]);
+        let chosen: Vec<_> = accepted.into_values().collect();
+        let certificate =
+            aggregate_priced_phase_votes_v1(body, authority, &chosen).expect("certificate");
+        assert_eq!(certificate.signers_bitmap, 0b1011);
+        assert_eq!(
+            verify_priced_phase_certificate_v1(&certificate, authority),
+            Ok(())
+        );
+    }
+}
+
 #[test]
 fn certificate_verification_refuses_tampering_and_other_committees() {
     let fixture = priced_fixture();
@@ -1299,7 +1613,10 @@ fn certificate_verification_refuses_tampering_and_other_committees() {
     );
 
     let mut bad_signature = certificate.clone();
-    bad_signature.aggregate_signature[5] ^= 1;
+    crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+        &mut bad_signature.quorum_signature,
+        5,
+    );
     assert_eq!(
         verify_priced_phase_certificate_v1(&bad_signature, &authority),
         Err(PricedProtocolErrorV1::Certificate)
@@ -1356,7 +1673,7 @@ fn an_ordinary_certificate_never_verifies_as_a_priced_one() {
     // over the ordinary signing domain.
     let mut replayed = priced.clone();
     replayed.signers_bitmap = ordinary.signers_bitmap;
-    replayed.aggregate_signature = ordinary.aggregate_signature.clone();
+    replayed.quorum_signature = ordinary.quorum_signature.clone();
     assert_eq!(
         verify_priced_phase_certificate_v1(&replayed, &authority),
         Err(PricedProtocolErrorV1::Certificate)
@@ -1375,7 +1692,10 @@ fn prepare_barrier_verification_checks_structure_and_both_certificates() {
 
     for leg in 0..2 {
         let mut forged = barrier.clone();
-        forged.prepares[leg].aggregate_signature[9] ^= 1;
+        crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+            &mut forged.prepares[leg].quorum_signature,
+            9,
+        );
         assert_eq!(
             verify_priced_prepare_barrier_v1(&forged),
             Err(PricedProtocolErrorV1::Certificate)
@@ -1384,8 +1704,8 @@ fn prepare_barrier_verification_checks_structure_and_both_certificates() {
 
     // A Commit aggregate in a Prepare slot signs another body.
     let mut commit_as_prepare = barrier.clone();
-    commit_as_prepare.prepares[0].aggregate_signature =
-        fixture.commit(&barrier, 0, [0, 1, 2]).aggregate_signature;
+    commit_as_prepare.prepares[0].quorum_signature =
+        fixture.commit(&barrier, 0, [0, 1, 2]).quorum_signature;
     assert_eq!(
         verify_priced_prepare_barrier_v1(&commit_as_prepare),
         Err(PricedProtocolErrorV1::Certificate)
@@ -1997,7 +2317,10 @@ fn registration_takes_exactly_its_locks_and_a_retry_is_a_no_op() {
 
     // A retry whose certificates do not verify is refused, not treated as equivalent.
     let mut forged = recertified.clone();
-    forged.prepares[1].aggregate_signature[3] ^= 1;
+    crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+        &mut forged.prepares[1].quorum_signature,
+        3,
+    );
     assert_eq!(
         ledger.register(&fixture, (12, 2), &forged),
         Err(PrivateSwapLedgerErrorV1::Certificate)
@@ -2494,7 +2817,10 @@ fn commit_records_are_refused_unless_they_complete_the_live_registration() {
     }
     // A forged aggregate, and a certificate over another statement.
     let mut forged = certificate.clone();
-    forged.aggregate_signature[0] ^= 1;
+    crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+        &mut forged.quorum_signature,
+        0,
+    );
     assert_eq!(
         ledger.record(&fixture, (11, 0), &forged),
         Err(PrivateSwapLedgerErrorV1::Certificate)
@@ -3747,7 +4073,10 @@ fn restore_refuses_every_damaged_swap_table() {
             &|ledger| {
                 match ledger.bundles.get_mut(&completed_id) {
                     Some(PricedBundleStateV1::Completed(receipt)) => {
-                        receipt.commits[0].certificate.aggregate_signature[1] ^= 1;
+                        crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+                            &mut receipt.commits[0].certificate.quorum_signature,
+                            1,
+                        );
                     }
                     other => panic!("unexpected bundle state: {other:?}"),
                 }
@@ -3859,11 +4188,14 @@ fn restore_refuses_every_damaged_swap_table() {
             &|ledger| {
                 match ledger.bundles.get_mut(&live_id) {
                     Some(PricedBundleStateV1::Registered(registration)) => {
-                        registration.recorded[1]
-                            .as_mut()
-                            .expect("recorded certificate")
-                            .certificate
-                            .aggregate_signature[1] ^= 1;
+                        crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+                            &mut registration.recorded[1]
+                                .as_mut()
+                                .expect("recorded certificate")
+                                .certificate
+                                .quorum_signature,
+                            1,
+                        );
                     }
                     other => panic!("unexpected bundle state: {other:?}"),
                 }
@@ -3877,7 +4209,10 @@ fn restore_refuses_every_damaged_swap_table() {
             &|ledger| {
                 match ledger.bundles.get_mut(&live_id) {
                     Some(PricedBundleStateV1::Registered(registration)) => {
-                        registration.barrier.prepares[0].aggregate_signature[1] ^= 1;
+                        crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+                            &mut registration.barrier.prepares[0].quorum_signature,
+                            1,
+                        );
                     }
                     other => panic!("unexpected bundle state: {other:?}"),
                 }

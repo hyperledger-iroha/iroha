@@ -16,6 +16,9 @@ use iroha_data_model::{
 use iroha_fs::PrivateDirectory;
 use sha2::{Digest, Sha256};
 
+#[path = "commission/authorization.rs"]
+mod authorization;
+pub(super) use authorization::review_boundary;
 #[path = "commission/release.rs"]
 mod release;
 
@@ -187,10 +190,21 @@ fn verify_target(
         if <[u8; 32]>::from(Sha256::digest(&source)) != review.source.snapshot_sha256 {
             return Err("source snapshot changed during lineage review".into());
         }
+        let request = authorization::runtime(
+            &review.source,
+            std::str::from_utf8(&source)?,
+            next_committee,
+            release,
+            local,
+        )?;
+        let approvals = read(&local.join("author-approvals.json"), 4 << 20)?;
         verify_transition(
             std::str::from_utf8(&source)?,
+            state.get("sccp").ok_or("missing target SCCP history")?,
             &world,
             review.source.height,
+            &request,
+            std::str::from_utf8(&approvals)?,
             next_committee,
         )
         .map_err(parse)?;
@@ -219,7 +233,13 @@ fn verify_target(
 pub(super) fn accepts(action: &str, count: usize) -> bool {
     matches!(
         (action, count),
-        ("commission-source", 1) | ("commission-request", 5) | ("commission-approve", 6)
+        ("commission-source", 1)
+            | ("commission-runtime-request", 3)
+            | ("commission-runtime-assemble", 4)
+            | ("commission-author-request", 2)
+            | ("commission-author-verify", 3)
+            | ("commission-request", 5)
+            | ("commission-approve", 6)
     )
 }
 
@@ -242,6 +262,15 @@ pub(super) fn run(source: &Source, action: &str, args: &[String], output: &Path)
             hex::encode(Sha256::digest(&encoded))
         );
         return Ok(());
+    }
+    if matches!(
+        action,
+        "commission-runtime-request"
+            | "commission-runtime-assemble"
+            | "commission-author-request"
+            | "commission-author-verify"
+    ) {
+        return authorization::run(source, &donor, action, args, output);
     }
     let [_, local, release_path, block, execution, rest @ ..] = args else {
         return Err("missing review inputs".into());
@@ -278,14 +307,7 @@ pub(super) fn run(source: &Source, action: &str, args: &[String], output: &Path)
     {
         return Err("incomplete transition, cannot request approval".into());
     }
-    let next_committee = source
-        .consensus
-        .next()?
-        .epoch
-        .committee
-        .iter()
-        .map(|seat| seat.validator.public_key().clone())
-        .collect::<Vec<_>>();
+    let next_committee = authorization::next(source)?;
     verify_target(local, &review, &executable, &next_committee)?;
     let message = norito::encode_canonical_with_prefix(&review, APPROVAL)?;
     match (action, rest) {

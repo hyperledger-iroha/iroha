@@ -11,7 +11,7 @@ namespace Iroha.Isi.Witness.PrivateSwap
 open Iroha.Isi.Privacy Iroha.Isi.PrivateSwap Iroha.Isi.Witness.Privacy
 open Iroha.Isi.Privacy.Settlement (Route PoolKey)
 open Iroha.Isi.Witness.PrivacySettlement
-  (crypto poolOf bridgePrepared bridgeCommit bridgeMaterial bridgePlan)
+  (crypto poolOf ciphertext bridgePrepared bridgeCommit bridgeMaterial bridgePlan)
 
 def route1 : Route := ⟨1, 1, 3⟩
 def route2 : Route := ⟨2, 2, 3⟩
@@ -92,9 +92,8 @@ witness "iroha.private_swap.update_pool.v1" := updatePool_succeeds
 
 def delta (r : Route) (base : Nat) : Delta :=
   let outputs := [base + 11, base + 12, base + 13]
-  let ciphertext : List UInt8 := [73, 80, 78, 69] ++ List.replicate 220 1
   ⟨1, 56, r.space - 1, ⟨r, 4⟩, 7, (poolOf ⟨r, 4⟩).root, 1, [base + 1, base + 2], outputs,
-    outputs.map fun v => ⟨v + 10, v + 20, v, ciphertext⟩, 3, 4, 5, 2, 1, none⟩
+    outputs.map fun v => ⟨v + 10, v + 20, v, ciphertext 1⟩, 3, 4, 5, 2, 1, none⟩
 
 def barrier : Barrier :=
   ⟨56, 70, 1, gov, 6, 20, ⟨42, 77, booked⟩, some ⟨2, 31, 502⟩, [route1, route2],

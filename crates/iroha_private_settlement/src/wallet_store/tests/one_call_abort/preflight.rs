@@ -175,19 +175,35 @@ impl Harness {
         std::fs::read(self.path.path().join("wallet").join(STATE_NAME)).unwrap()
     }
 
-    // Every wallet custody file by name: the index, which holds every staged authorization,
-    // and its lock.
-    fn wallet_files(&self) -> BTreeMap<String, Vec<u8>> {
-        std::fs::read_dir(self.path.path().join("wallet"))
-            .unwrap()
-            .map(|entry| {
-                let entry = entry.unwrap();
-                (
-                    entry.file_name().into_string().unwrap(),
-                    std::fs::read(entry.path()).unwrap(),
-                )
-            })
-            .collect()
+    // Compare the original lock identity and every wallet file's exact contents by name.
+    fn wallet_files(&self) -> (iroha_fs::FileIdentity, BTreeMap<String, Vec<u8>>) {
+        use crate::wallet_store::LOCK_NAME;
+        use std::io::Read as _;
+
+        let directory = iroha_fs::PrivateDirectory::open(self.path.path().join("wallet")).unwrap();
+        let lock = directory.open_read(LOCK_NAME).unwrap();
+        directory.require_same_lock(LOCK_NAME, &lock).unwrap();
+        let identity = iroha_fs::FileIdentity::of(&lock).unwrap();
+        let mut files = BTreeMap::new();
+        for entry in std::fs::read_dir(directory.path()).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let mut file = directory.open_read(&name).unwrap();
+            let before = iroha_fs::FileSnapshot::of(&file, true).unwrap();
+            let length = usize::try_from(file.metadata().unwrap().len()).unwrap();
+            if name == LOCK_NAME {
+                assert_eq!(iroha_fs::FileIdentity::of(&file).unwrap(), identity);
+                assert_eq!(length, 0, "the custody lock must be empty");
+            }
+            // Windows enforces the writer's byte-range lock even beyond EOF. Read the
+            // entire measured extent without probing the first byte past it.
+            let mut bytes = vec![0; length];
+            file.read_exact(&mut bytes).unwrap();
+            assert_eq!(iroha_fs::FileSnapshot::of(&file, true).unwrap(), before);
+            assert!(files.insert(name, bytes).is_none());
+        }
+        assert!(files.contains_key(LOCK_NAME));
+        directory.require_same_lock(LOCK_NAME, &lock).unwrap();
+        (identity, files)
     }
 
     // Every durable artifact name; prepared legs are `<round>-<ordinal>.prepared`.

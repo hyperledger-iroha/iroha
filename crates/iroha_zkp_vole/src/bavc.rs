@@ -97,7 +97,7 @@ use crate::{
     field::{BinaryField, Gf128, Gf192, Gf256},
     hash::{HashError, Hasher, Namespace, Oracle, h0_as},
     params::{IV_BYTES, SecurityLevel, VoleParams},
-    prg::{Prg, PrgError},
+    prg::{PrgError, prg},
     universal_hash::{UniversalHashError, leaf_hash_bytes},
     variant::{Construction, EXTENDED_CHECK_BYTES, VariantError},
 };
@@ -457,7 +457,14 @@ fn expand_node(
 ) -> Result<(), BavcError> {
     let lb = shape.lb;
     let (head, children) = keys.split_at_mut((2 * node + 1) * lb);
-    Prg::new(key(head, lb, node))?.fill(iv, shape.tweak(node)?, &mut children[..2 * lb])?;
+    let tweak = shape.tweak(node)?;
+    prg(
+        key(head, lb, node),
+        iv,
+        tweak,
+        16 * lb,
+        &mut children[..2 * lb],
+    )?;
     Ok(())
 }
 
@@ -590,23 +597,23 @@ impl LeafCommitter {
         check_length(Input::LeafKey, lb, node_key.len())?;
         check_length(Input::LeafSeed, lb, sd.len())?;
         check_length(Input::LeafCommitment, self.commitment_bytes(), com.len())?;
-        let generator = Prg::new(node_key)?;
+        let expand = |out: &mut [u8]| prg(node_key, &self.iv, tweak, 8 * out.len(), out);
         match self.rule {
             LeafRule::Hashed => {
                 let mut expanded = Zeroizing::new([0u8; 4 * MAX_LAMBDA_BYTES]);
                 let expanded = &mut expanded[..4 * lb];
-                generator.fill(&self.iv, tweak, expanded)?;
+                expand(expanded)?;
                 sd.copy_from_slice(&expanded[..lb]);
                 leaf_hash(self.level, &self.uhash[..3 * lb], expanded, com)?;
             }
             LeafRule::Direct => {
-                generator.fill(&self.iv, tweak, com)?;
+                expand(com)?;
                 sd.copy_from_slice(node_key);
             }
             LeafRule::AffineChecked => {
                 // sd[lb] || b0[3 lb] || b1[16], with lb = 32 by `LeafRule::of`.
                 let mut expanded = Zeroizing::new([0u8; EXTENDED_EXPANSION_BYTES]);
-                generator.fill(&self.iv, tweak, &mut expanded[..])?;
+                expand(&mut expanded[..])?;
                 let (hashed, b1) = expanded.split_at(4 * lb);
                 let (h0, h1) = self.uhash.split_at(3 * lb);
                 let (c0, c1) = com.split_at_mut(3 * lb);
@@ -1152,6 +1159,7 @@ mod tests {
     use crate::{
         hash::hash,
         params::{FAEST_PARAMETER_SETS, MAX_VOLE_BITS},
+        prg::Prg,
     };
 
     const REFERENCE: Namespace<'static> = Namespace::REFERENCE;

@@ -646,8 +646,9 @@ impl MainProverBufferPlanV1 {
         // Eight original coefficient owners and eight common-domain FFT outputs;
         // two native columns cover source/interpolation or mask-replacement
         // overlap. The latter is smaller than two maximum native columns.
-        // Query evaluation retains these same eight common-domain allocations
-        // through the next source callback; it never retains a second matrix.
+        // CPU pruning can keep this matrix through the next source callback.
+        // A read-only query releases it before preparing eight full outputs.
+        // Compact gathers are already charged in selected_replay.
         let replay_batch = sum(&[
             product(&[
                 aggregate::MASKED_TRACE_LDE_COLUMN_BATCH_V1,

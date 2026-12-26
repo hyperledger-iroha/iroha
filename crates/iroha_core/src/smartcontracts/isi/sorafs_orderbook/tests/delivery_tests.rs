@@ -14,7 +14,7 @@ fn settlement_requires_the_buyers_exact_single_use_delivery_acknowledgement() {
         &buyer,
         &provider,
         &treasury,
-        TEST_TRADE_LOCK_MICRO,
+        TEST_TRADE_LOCK_MICRO + 1,
     );
     seed_component_crypto_policy(&state);
     activate_additions_for_testing(&state.world, SORAFS_RELIABILITY.module).unwrap();
@@ -50,6 +50,13 @@ fn settlement_requires_the_buyers_exact_single_use_delivery_acknowledgement() {
     delivery.chunk_hash = *blake3::hash(b"0123456789").as_bytes();
     let delivery = sign_receipt(delivery, &provider);
     open_settlement_lock(&mut tx, &buyer_id, &provider_id, &settler_id, &delivery);
+    // A transfer from outside into the channel's custody must not stop the payment below.
+    super::reliability_tests::donate(
+        &mut tx,
+        &buyer_id,
+        &orderbook_settlement_escrow_id(delivery.channel_id),
+    )
+    .unwrap();
     assert!(ensure_settlement_drained(tx.world()).is_err());
     let channel = read_channel(tx.world(), delivery.channel_id)
         .unwrap()

@@ -128,8 +128,8 @@ def codec : Whole.Codec where
 
 def blank : Whole.State := by fill_empty
 
-/-- Every key uses algorithm 1, which the installed policy admits. -/
-def admission : Admission.State := {blank.admission with installed := some ⟨7, [1]⟩}
+/-- Every key uses algorithm 1, which the policy committed before the block admits. -/
+def admission : Admission.State := {blank.admission with beforeBlock := some ⟨7, [1]⟩}
 
 def reservation : Fastpq.Profile := ⟨⟨1, 1, 1, 1000, 1000, 1000⟩, 8⟩
 

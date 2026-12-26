@@ -1,4 +1,4 @@
-//! Per-stream timing hint for compression and public gossip credit runs.
+//! Per-stream timing hint for compression and delayed tail markers.
 
 use super::record::GossipPath;
 use std::time::Duration;
@@ -6,19 +6,15 @@ use tokio::time::Instant;
 
 const DELAY: Duration = Duration::from_millis(20);
 const SHORT: Duration = Duration::from_millis(4);
-// A short wait can still include a nearby network hop. Keep the broader
-// compression hint independent of the stricter gate for reserving credits.
-const FAST_GRANT: Duration = Duration::from_millis(1);
 const REQUIRED_SAMPLES: i8 = 2;
 
 /// Request-to-grant time includes scheduling and admission delays. It can
-/// guide encoding and requests. The receiver enforces all limits independently.
+/// guide encoding and tail markers. The receiver enforces all limits independently.
 #[derive(Default)]
 pub(super) struct PathDelay {
     pending: Option<(u64, Instant)>,
     // Negative for short waits, positive for delayed waits.
     streak: i8,
-    fast_grants: i8,
 }
 
 impl PathDelay {
@@ -35,11 +31,6 @@ impl PathDelay {
             return;
         };
         let wait = sent.elapsed();
-        self.fast_grants = if wait <= FAST_GRANT {
-            (self.fast_grants + 1).min(REQUIRED_SAMPLES)
-        } else {
-            0
-        };
         self.streak = if wait >= DELAY {
             (self.streak.max(0) + 1).min(REQUIRED_SAMPLES)
         } else if wait <= SHORT {
@@ -47,12 +38,6 @@ impl PathDelay {
         } else {
             0
         };
-    }
-
-    /// Runs avoid control wakeups on very fast links and round trips on
-    /// delayed links. Intermediate waits keep ordinary credit requests.
-    pub(super) fn allows_run(&self) -> bool {
-        self.fast_grants == REQUIRED_SAMPLES || self.streak == REQUIRED_SAMPLES
     }
 
     /// Require two consecutive observations. One contrary sample restores
@@ -100,26 +85,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn credit_runs_have_a_tighter_short_threshold_than_compression() {
+    async fn short_grant_hint_includes_four_milliseconds_and_resets_above_it() {
         use GossipPath::{Delayed, Short, Unknown};
         let mut path = PathDelay::default();
-        for (sequence, micros, expected, allows_run) in [
-            (1, 4000, Unknown, false),
-            (2, 4000, Short, false),
-            (3, 1000, Short, false),
-            (4, 1000, Short, true),
-            (5, 1001, Short, false),
-            (6, 999, Short, false),
-            (7, 20_000, Unknown, false),
-            (8, 20_000, Delayed, true),
-            (9, 0, Unknown, false),
-            (10, 0, Short, true),
+        for (sequence, micros, expected) in [
+            (1, 4000, Unknown),
+            (2, 4000, Short),
+            (3, 1000, Short),
+            (4, 1000, Short),
+            (5, 4001, Unknown),
+            (6, 999, Unknown),
+            (7, 20_000, Unknown),
+            (8, 20_000, Delayed),
+            (9, 0, Unknown),
+            (10, 0, Short),
         ] {
             path.sent(sequence);
             tokio::time::advance(Duration::from_micros(micros)).await;
             path.granted(sequence);
             assert_eq!(path.path(), expected, "sequence {sequence}");
-            assert_eq!(path.allows_run(), allows_run, "sequence {sequence}");
         }
     }
 

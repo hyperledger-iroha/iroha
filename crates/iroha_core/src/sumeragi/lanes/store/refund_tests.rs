@@ -363,7 +363,7 @@ impl AvailabilitySchedule for HeldReadAuthority {
     fn height_config(
         &self,
         _: u64,
-    ) -> Result<Option<iroha_sumeragi::types::HeightConfig>, Attempt<io::Error>> {
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
         if self.armed.swap(false, Ordering::SeqCst) {
             let mut state = self.state.lock();
             state.0 = true;
@@ -372,7 +372,7 @@ impl AvailabilitySchedule for HeldReadAuthority {
                 self.changed.wait(&mut state);
             }
         }
-        Ok(Some(self.source.config().clone()))
+        Ok(Some(self.source.config().clone().into()))
     }
 }
 

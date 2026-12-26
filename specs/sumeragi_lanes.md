@@ -298,6 +298,13 @@ The queue-backed lane selection budget counts each complete cached entrypoint fr
 including its enum envelope, commitment and salt. The inner signed/variant size used
 for transaction admission is a separate limit. The lane builder still checks its
 actual complete encoded batch against the pinned payload limit.
+An unmetered fresh build reuses the final prefix's exact byte count within
+that call. The writer checks the actual output length. Before creating signing
+custody, the builder rechecks the original lease, clock and anchor hash.
+The hash checks read the generation-bound published journal. An intervening
+writer requires the regular State read before deciding whether a hash is absent.
+The authenticated anchor time belongs to that hash and that attempt. A retry
+reads the canonical anchor time again. Metered operations keep all traversals.
 
 It is never empty (work-driven, `sumeragi.md` §6.10): the lane's payload builder answers `EMPTY`
 when the lane queue partition (§5) has nothing admissible. Future-only queued work instead
@@ -426,6 +433,20 @@ alongside directly routed work and fills the remaining slots from the Global FIF
 A block with merges and no
 transactions of its own is work: lanes never wait for lane-0 traffic.
 
+The Global builder may reuse the exact packed length once for the same
+unmetered proposal and original allocation pool. A certified range with
+`merged_count = 0` is already part of that proposal. The writer can fill
+the exact funded destination directly, subject to the current archive limit
+and full canonical length check. A nonzero count requires the ordinary
+projection of the original prefix and header roots. A retry without completed
+bytes measures again. A completed lend still requires the original ranges,
+physical parent, admission and Queue checks.
+
+When scanning a contiguous prefix, the proposer retains the last accepted
+height, certified hash and result after accounting for the frame's slots
+and time floor. It releases that decoded batch before reading the next one.
+Execution independently authenticates and expands the selected ranges.
+
 A fresh builder samples the number of verified ballot carriers in its local
 admission index, capped at `b0 = min(B_work, floor(B_bytes / 425,984))` under the
 parent's input policy. The global request runs the bounded expiry check before
@@ -453,6 +474,23 @@ treatment. A lane input that no longer fits stays queued under the existing
 expiry and rescue rules (§5.1). No attempt, due index or pulse request enters
 the calculation. Queue contents cannot trigger early rescue or change
 lane validity.
+
+Before taking a new Queue selection, a lane reads its own incarnation's merged
+height and the applied Global anchor together. The Queue view must still be at
+that anchor height before scanning. If Global advanced, the builder resamples
+the frontier and rotation before taking any lease or moving its cursor. The
+original publication fence covers changes during and after selection.
+With `L` lanes in the next merge
+rotation, it may build up to `min(LANE_DEDUP_WINDOW, max(1, floor(A / L)))`
+heights ahead of that frontier. This keeps outstanding fresh frames within
+the recovered duplicate window. Under the service assumptions of §4.4, those
+rotations fit in the freshness interval when `A ≥ L`. A shorter interval still
+permits the next frame. A full window leaves the original admissions queued.
+When a merge or a shorter rotation raises the limit for the same live
+incarnation, the runner signals that driver to check for work again. The
+signal grants no authority. Each fresh selection, including after a new view
+or restart, checks the committed frontier. The limit never invalidates
+received frames, retained selections, certified re-proposals or replay.
 
 Each certified frame requires authentication even when stale. In view zero the
 local builder uses the full per-lane limit. In a later view `v`, a fresh build
@@ -842,6 +880,13 @@ its partition from committed routing at selection time. A worker checks its exac
 before selecting work. A replacement at the same lane ID cannot borrow the original worker's
 lease. Admission, gossip limits, charges and expiry remain per node.
 
+Within an unmetered FIFO scan, a builder may reuse the successful I105
+conversion of an identical account pattern in the first eight route positions.
+It compares the current authority on every match. Body, alias, instruction,
+data space and activation checks still run for each input. No route decision,
+refusal or parsed ID survives the scan. A metered read always pays its own
+conversion cost.
+
 For a fresh global fill the same FIFO has two indexes, one for verified Parliament
 ballots and one for other residents. Each admission occupies exactly one of them.
 When ballots are resident, their page takes at most 256 positions and at most half
@@ -894,7 +939,12 @@ keeps its own scan and rescue policy (§5.1). These local cursors confer no cons
 
 After sizing, the lane builder and its asynchronous first-signature task share the
 same funded admission table. A refused allocation leaves the original builder and
-encoded bytes available for retry. Before signing a fresh proposal the signer checks
+encoded bytes available for retry. Before reserving a fresh view, Core probes that
+same lease without blocking. After a busy Queue defers a nonempty build,
+Core waits up to the shorter of the local build timeout and the chain payload
+retry interval, even if the driver has already signaled readiness.
+The builder retains the original admission, encoded bytes and charge while they
+remain current. Before signing a fresh proposal the signer independently rechecks
 the original Queue rows, their expiry and the State publication that authorized that
 incarnation. Re-admission of identical bytes cannot revive a withdrawn selection.
 A certified reproposal or recovery of an authenticated reservation remains bound to
@@ -992,6 +1042,50 @@ itself.
 pinned committee and parameters, activation, closing, merged frontier, stall bookkeeping) and the
 status of the node's instance of it (the same `SumeragiStatus` as `G`'s, or none before the
 instance runs). Lane instances report through the node's log observer like `G`.
+
+For public validator, stake and reward queries, the serving peer binds the
+path selector and expected route to the same lane and data space. The State
+view supplying the rows must authorize public visibility. A manifest lookup
+across views also checks the original tip and lane incarnation before release.
+An incoming proxy read requires an explicit single route. Restricted, missing
+and mismatched assignments are indistinguishable to the caller. A successful
+upstream response must carry one matching lane header, one matching data
+space header and one `x-iroha-route-lane-incarnation` with the canonical
+hash from the view serving the rows. The envelope and all rows must name
+the selected lane. The requesting peer pins its assignment and incarnation
+before dispatch and rechecks both before returning success. A remote 401,
+403 or 404 yields the local missing-lane response without remote details.
+
+For an ordinary external transaction, a pending status read can join a
+committed replay-index miss to the exact unexpired Queue resident under
+the mutation fence. The journal and membership readers release before
+Queue acquisition. A changed publication, a busy index, a committed hit
+or a carrier needing extra replay checks takes the full State path.
+This observation grants no admission, signing or settlement authority.
+
+With driver audit logging at DEBUG, `scripts/sumeragi_transfer_phases.py`
+reports local Global builder attempts in `builds`. The six successive intervals
+cover initial State and demand sampling, merge selection, parent and retained
+source checks, FIFO selection, assembly including parent preparation, and
+encoding through admission. A merge refusal stops the timer as selection
+returns, before cleanup and refund callbacks. Other outcomes include cleanup
+in the final stage. Skipped stages record zero. Merge work counts directory ancestry
+walks and opens on the worker thread. `persistence` records body and safety
+record write attempts separately. Neither series establishes a signature,
+certificate or applied result.
+
+After the four validators stop, the scaling gate prints numeric phase
+summaries before it discards their private boot logs. The interval runs
+from load command launch through return, including warmup and drain.
+Each series reports the observation count, sum and nearest-rank p50 and
+p95. The Global and lane series pool peer observations separately. Row
+acquisition starts at the first admitted row observed for that process,
+acquisition, instance, height, block and availability digest within one
+boot. Both endpoints must fall in the interval. Build attempts are grouped
+by outcome and are independent of applied blocks. These diagnostics are
+outside the settlement ledger and do not affect either scaling verdict.
+Missing or malformed logs, a boot log over 64 MiB or more than 50,000
+relevant observations in one boot can make the summary unavailable.
 
 Global work (`iroha_core::sumeragi::lanes::work::GlobalBlockWork`) is read from each committed
 `G` block once, by the telemetry actor's classification of the committed chain, so speculative
@@ -1101,8 +1195,22 @@ and fee on all sixteen replacements without an idempotency submission.
 
 For scaling, the four-validator fixture reads each genesis transaction's
 `topology` and keeps each BLS-normal peer paired with its proof when sorting
-the fixed committee. Reanalysis follows the receipted collector journal from
-preflight through the last scheduled drain sample and finish. Each sample must
+the fixed committee. Before starting transport, the collector puts the offer
+index, transaction hash and monotonic offset on the bounded journal queue.
+The sole writer formats the Norito JSON row in order. A full or closed queue
+or a missed deadline on either side of enqueue prevents submission.
+Reanalysis checks the receipted collector journal against the planned account
+selection, effect limit, submission lag, preparation bounds, concurrency limits
+and polling interval. After the last scheduled drain sample and resource
+finish, each scheduled request must have one final journal row in cohort
+order. Its account, input, offer, acknowledgment and global application must
+match the schedule and trace. The peer-local observation must report the same
+applied height after the offer and within the original deadline (strictly
+before measurement for warmup, through the drain endpoint for measurement).
+Only the global observation contributes to measured latency.
+The recorded ceiling must match the input
+slots observed on every validator at preflight and the recorded chain cadence.
+Each sample must
 meet the collector's timing bounds and retain the same four distinct process
 identities and pinned executable across both sides of the observation.
 The gate binds P2P and Torii to the probed loopback ports while retaining the
@@ -1111,11 +1219,17 @@ within the original startup deadline. The collector keeps its account and
 observer SDK contexts and requests HTTP/1 connection closure after each
 exchange. This avoids reusing an idle socket at Torii's next-header deadline
 without repeating an observation or a signed submission.
+For a cached `Queued` hint, Torii can use the Queue's full State check of the
+exact uncommitted input and recheck the hint after that read. Stale hints
+and committed outcomes still take the canonical path. A pending hint cannot
+establish settlement.
 The collector awaits the account-bound SDK's signed parameter and baseline
 queries before starting its clock. When a signed request is due and both
 submission and outstanding request capacity are available, the collector
 checks the clock on wake and polls that submission before handling unrelated
-acknowledgments, status results or later preparations. At capacity it processes
+acknowledgments, status results or later preparations. It starts one status
+read at a time, rechecking the offer clock between starts. Pending Global and
+local reads still share the same concurrent read limit. At capacity it processes
 ready completions first. Dispatch checks the actual time against the original
 slot and lag bound. After drain it reads each signer's account again, one at
 a time, and compares the complete canonical account with the

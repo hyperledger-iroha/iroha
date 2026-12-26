@@ -676,8 +676,14 @@ captures and two tracking pairs in `petal_captures_v6.json`, whose turn and kana
 lanes it reads exactly as the reference) and ports the reference unit tests;
 `test/petalKana.test.js` ports the reference's glyph, card layout, kana lane and
 band reader tests and pins the reader's intermediates on the golden captures, and
-`test/petalMerge.test.js` the merge sets. Run them on their own with
-`node --test test/petal.test.js test/petalKana.test.js test/petalMerge.test.js`.
+`test/petalMerge.test.js` the merge sets. Run them on their own, one file per
+command: Node ignores a listed file that does not exist when another one does.
+
+```bash
+node --test test/petal.test.js
+node --test test/petalKana.test.js
+node --test test/petalMerge.test.js
+```
 
 Run `node scripts/benchmark-petal.mjs` in this directory to measure encoding,
 vector preparation, software rendering, camera decoding and repair-only
@@ -1183,7 +1189,7 @@ genesis block `GET /v1/explorer/blocks/1` and returns
 `NetworkIdentityMismatchError`. Pinning the result across resets is left to the
 caller.
 
-From Node.js 22 or later, `createConnectAppSession` from
+From Node.js 22.23.4 or later, `createConnectAppSession` from
 `@iroha/iroha-js/connect-browser` uses the global `WebSocket` and sends the
 token only as `Sec-WebSocket-Protocol: iroha-connect.token.v1.<b64url>`; Torii
 echoes that subprotocol. A wallet approval carries the approving account's
@@ -1231,8 +1237,9 @@ pre-state digest buffers plus the canonical proof envelope. Its required context
 is a typed deployment `NetworkId`, canonical call domain/name, full original host
 and participant `AccountId` values, an exact `bigint` participation sequence,
 and one of `hostCreate`, `join`, `leave`, or `hostEnd`. Only the two host actions
-take `preRosterRoot`. Join requires a vacant standing and leave requires the
-stored `activeCommitment`. Pass the returned `preRosterRoot` to the instruction's
+take `preRosterRoot`. Join requires a vacant standing. Leave requires the stored
+`activeCommitment` and hostEnd the stored `hostCommitment`; a blinding that does not
+open it is refused before proving with `error.code === "BLINDING_MISMATCH"`. Pass the returned `preRosterRoot` to the instruction's
 `rosterRoot` field for all four actions.
 The blinding buffer is cleared on success and rejection. Callers must keep any
 separate copies under their own secret-lifetime policy. This API requires the
@@ -1248,6 +1255,10 @@ the stored raw `hostCommitment`, and mutable `blinding` bytes. It rejects an
 opening that does not match the stored host C before proving, and returns
 `{ hostCommitment, usageCommitment, preRosterRoot, proof }` only after Core verifies
 the final 21-row usage relation. The supplied blinding is cleared on every call.
+`verifyKaigiProofV1()` checks a proof made elsewhere. It takes the same context, the
+proof's public outputs and envelope, and the verifying-key hash that the network's
+certified ZK policy pins. It returns only if the envelope proves exactly that
+statement. For leave, end and usage, pass the commitment stored by the ledger.
 Use `usageCommitment` and `proof` in `buildRecordKaigiUsageInstruction` with those
 same public metrics. Native authorization and usage cache only each fixed
 circuit's public proving material; caller secrets remain owned by the invocation.
@@ -2122,7 +2133,7 @@ const page = await client.listSccpRecentMessagesV1({
 
 The methods send no configured credentials and return validated native snake_case JSON. Networks
 in records retain `{ network: "ethereum_mainnet", profile: null }`; query filters use the current
-`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, or `ton-testnet` profile keys. Integer JSON values exceeding the
+`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, or `ton-testnet-kusd` profile keys. Integer JSON values exceeding the
 safe JavaScript range remain `bigint`; native decimal strings remain strings. Capabilities, registry,
 and recent-message responses are capped at 256 KiB, 4 MiB, and 1 MiB respectively. Recent pages
 contain at most 50 messages and can be empty with a continuation cursor when the native scan budget
@@ -2151,15 +2162,27 @@ Subscription plans are stored on asset definitions and billed by triggers. Use
 on the first for last month's usage); fixed-price plans typically bill the next
 period in advance.
 
-```js
-import { ToriiClient } from "@iroha/iroha-js";
+The methods that create, change, charge or record usage for a subscription do not
+submit anything. Each one returns an unsigned draft, and the ledger changes only
+after the account signs it and submits the transaction. They need per-request
+`canonicalAuth` for the account named as `authority`, and an exact-network
+`LocalSigningContext` on the client. Requests never carry a private key: the
+client rejects one before it sends anything.
 
-const torii = new ToriiClient("http://127.0.0.1:8080", {
-  authToken: "provider-token",
+```js
+import { LocalSigningContext, NetworkId, ToriiClient } from "@iroha/iroha-js";
+
+const torii = new ToriiClient(toriiUrl, {
+  localSigningContext: new LocalSigningContext(NetworkId.parse(exactNetworkId), networkPrefix),
 });
 
+const provider = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
+const subscriber = "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U";
+const providerAuth = { accountId: provider, privateKey: providerPrivateKey };
+const subscriberAuth = { accountId: subscriber, privateKey: subscriberPrivateKey };
+
 const usagePlan = {
-  provider: "<provider_account_i105>",
+  provider,
   billing: {
     cadence: {
       kind: "monthly_calendar",
@@ -2180,30 +2203,38 @@ const usagePlan = {
   },
 };
 
-await torii.createSubscriptionPlan({
-  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
-  plan_id: "aws_compute#commerce",
-  plan: usagePlan,
-});
+const planDraft = await torii.createSubscriptionPlan(
+  { authority: provider, plan_id: "aws_compute#commerce", plan: usagePlan },
+  { canonicalAuth: providerAuth },
+);
+console.log(planDraft.submitted); // false
 
-await torii.createSubscription({
-  authority: "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
-  private_key: "subscriber-private-key-hex",
-  subscription_id: "sub-001",
-  plan_id: "aws_compute#commerce",
-});
+const subscriptionDraft = await torii.createSubscription(
+  {
+    authority: subscriber,
+    subscription_id: "sub-001$subscriptions",
+    plan_id: "aws_compute#commerce",
+  },
+  { canonicalAuth: subscriberAuth },
+);
+console.log(subscriptionDraft.tx_instructions.length);
 
-await torii.recordSubscriptionUsage("sub-001", {
-  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
-  unit_key: "compute_ms",
-  delta: "3600000",
-});
+const usageDraft = await torii.recordSubscriptionUsage(
+  "sub-001$subscriptions",
+  { authority: provider, unit_key: "compute_ms", delta: "3600000" },
+  { canonicalAuth: providerAuth },
+);
 
-await torii.chargeSubscriptionNow("sub-001", {
-  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
-  private_key: "provider-private-key-hex",
-});
+const chargeDraft = await torii.chargeSubscriptionNow(
+  "sub-001$subscriptions",
+  { authority: provider },
+  { canonicalAuth: providerAuth },
+);
 ```
+
+The plan and usage drafts carry `transaction_payload_b64` and
+`signing_message_b64`, to be signed locally. The others carry `tx_instructions`,
+to be put into a transaction that the account signs.
 
 ## Multisig TTL preview and enforcement
 
@@ -2311,8 +2342,16 @@ membership check without building a payload (the signer is a member when the sin
 account of one member key is that signer), and `buildExecuteTriggerInstruction(...)`
 when you want the JSON form before Norito encoding.
 
+### Signing and submitting instructions
+
+Use a disposable local network for the example below. The generated Ed25519
+account needs registration, funding and the required permissions before making
+authenticated requests. Use the network's configured I105 prefix and exact
+`NetworkId`. The two asset definition IDs below are examples for the builders.
+
 ```js
 import {
+  AccountAddress,
   LocalSigningContext,
   NetworkId,
   ToriiClient,
@@ -2338,12 +2377,14 @@ import {
   buildRegisterDomainAndMintTransaction,
   buildRegisterAccountAndTransferTransaction,
   buildRegisterAssetDefinitionAndMintTransaction,
+  buildRegisterAssetDefinitionMintAndTransferTransaction,
   buildRegisterRwaTransaction,
   buildRegisterDomainInstruction,
   buildRegisterAccountInstruction,
   buildTransferAssetInstruction,
   buildTransferAssetTransaction,
   buildTransferRwaInstruction,
+  buildSetRwaKeyValueInstruction,
   submitSignedTransaction,
   normalizeAccountId,
   normalizeAssetId,
@@ -2352,14 +2393,11 @@ import {
 } from "@iroha/iroha-js";
 
 const { publicKey, privateKey } = generateKeyPair({ algorithm: "ed25519" });
-const authorityInput =
-  "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
-const newAccountIdInput =
-  "soraQﾌ2aGｿHEﾍHﾒﾀｵ3QxUFﾐEkｹVmbb5ﾎﾆﾜﾎｦﾜaｵaﾁヰヰﾃ7ﾕh8ﾁﾘﾂﾗorrCｻCﾓﾍｿﾖxCHL9G4";
-const authority = normalizeAccountId(authorityInput);
-const newAccountId = normalizeAccountId(newAccountIdInput);
-const roseAssetId = normalizeAssetId("<base58-asset-definition-id>");
-const lilyAssetId = normalizeAssetId("<base58-asset-definition-id>");
+const networkPrefix = Number(process.env.IROHA_NETWORK_PREFIX);
+const authority = AccountAddress.fromAccount({ publicKey, algorithm: "ed25519" }).toI105(networkPrefix);
+const newAccountId = normalizeAccountId(process.env.IROHA_RECIPIENT_I105);
+const roseAssetId = normalizeAssetId("62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
+const lilyAssetId = normalizeAssetId("4jAY5UbAxnGPt31CkijmAsqXP4o4");
 const roseAssetHoldingId = normalizeAssetHoldingId(`${roseAssetId}#${authority}`);
 const lilyAssetHoldingId = normalizeAssetHoldingId(`${lilyAssetId}#${newAccountId}`);
 const vaultLotId = normalizeRwaId(
@@ -2394,6 +2432,7 @@ console.log(meta.contentType, meta.size, meta.createdMs);
 // Every attachment upload/list/get/delete call requires canonicalAuth. The
 // immutable LocalSigningContext binds its one-shot signature to this exact
 // genesis-derived NetworkId; redirects and retries are rejected.
+```
 
 When you pass `authToken` or `apiToken` credentials, prefer an `https://` Torii base URL; the
 client will reject insecure schemes unless you opt into `allowInsecure: true` for local/dev use.
@@ -2401,6 +2440,7 @@ The client copies default canonical-auth key bytes and keeps credentials,
 origins, retry policy, and validation caches in private state; underscored
 properties are not a supported configuration or inspection surface.
 
+```js
 const instruction = buildRegisterDomainInstruction({
   domainId: "wonderland",
   metadata: { key: "value" },
@@ -2415,13 +2455,15 @@ const registerAccountInstruction = buildRegisterAccountInstruction({
   accountId: newAccountId,
   metadata: { nickname: "alice" },
 });
-console.log(noritoDecodeInstruction(registerAccountInstruction, networkPrefix).Register.Account.id);
+const accountBytes = noritoEncodeInstruction(registerAccountInstruction, networkPrefix);
+console.log(noritoDecodeInstruction(accountBytes, networkPrefix).Register.Account.id);
 
+const feePayment = { payer: "authority", chargeLimits: [] };
 const { signedTransaction, hash } = buildTransaction({
   networkId,
   authority,
   instructions: [instruction],
-  feePayment: { payer: "authority", chargeLimits: [] },
+  feePayment,
   privateKey,
 });
 const receipt = await torii.submitTransaction(signedTransaction);
@@ -2467,26 +2509,32 @@ try {
   throw error;
 }
 
-// Submit while re-signing with a fresh private key (mutating buffer supported)
-await submitSignedTransaction(torii, encoded, { networkId, privateKey });
+// Alternatively, replace the submit and wait calls above with one helper.
+// await submitSignedTransaction(torii, signedTransaction, { waitForCommit: true });
+```
 
-// `torii` must carry an immutable exact-network OperatorSigningContext here.
-// The node-local read is signed fresh and sent once without redirects/retries.
-// Inspect the deterministic pipeline recovery sidecar for a given block height.
-const recovery = await torii.getPipelineRecoveryTyped(42);
+To inspect a block's pipeline recovery data, use a separate `operatorClient`
+configured with the exact-network `OperatorSigningContext`. The client signs
+this node-local read and dispatches it once.
+
+```js
+const recovery = await operatorClient.getPipelineRecoveryTyped(42);
 if (recovery) {
   console.log(
     `dag fingerprint: ${recovery.dag.fingerprintHex}, tx count=${recovery.txs.length}`,
   );
 }
+```
 
 ### Iterating NFTs, RWAs, and account assets
 
 Torii collections iterate with opaque cursors (see
 [Collection queries](#collection-queries)); Explorer feeds use the same `filter`, `select`, `limit`, and `cursor` controls.
-Their server order is fixed, so sorting, totals, and aggregation are unavailable.
+Explorer feeds have a fixed server order and omit sorting, totals and aggregation.
 
 ```js
+import { ToriiClient, field } from "@iroha/iroha-js";
+
 const torii = new ToriiClient("https://torii.example");
 
 const nftPage = await torii.nfts.list({ sort: "id", limit: 3 });
@@ -2540,8 +2588,12 @@ const torii = new ToriiClient("http://localhost:8080", {
 await torii.getStatusSnapshot(); // emits telemetry; throws if allowInsecure is false
 
 const rpc = new NoritoRpcClient("https://torii.example", { apiToken: "abc" });
-const payload = new Uint8Array([0x01]);
-await rpc.call("/v1/pipeline/submit", payload); // throws on host/protocol mismatch
+// A credentialed request to another host is rejected before Fetch sees the body.
+try {
+  await rpc.call("https://other.example/v1/query", new Uint8Array());
+} catch (error) {
+  console.warn(error.message);
+}
 ```
 
 Error strings stay stable (`ToriiClient: refusing to send credentials over insecure protocol …`)
@@ -2653,6 +2705,14 @@ are informational; code growth has no byte ceiling or percentage gate.
 `npm run bundle:check` verifies the declared eager/deferred module boundaries,
 complete output inventory, and browser isolation.
 
+### Transaction builders
+
+These independent examples reuse the inputs and imports from
+[Signing and submitting instructions](#signing-and-submitting-instructions).
+Instruction builders return structured objects. Transaction builders sign
+locally and leave submission to the caller.
+
+```js
 // Build a fresh RegisterDomain transaction using the native builder helper
 const built = buildRegisterDomainTransaction({
   networkId,
@@ -2676,7 +2736,7 @@ const transfer = buildTransferAssetInstruction({
   quantity: "5",
   destinationAccountId: authority,
 });
-console.log(noritoDecodeInstruction(mint)); // structured JSON
+console.log(mint); // Instruction builders return structured objects.
 
 const mintTx = buildMintAssetTransaction({
   networkId,
@@ -2726,14 +2786,14 @@ const transferRwa = buildTransferRwaInstruction({
   quantity: "2.5",
   destinationAccountId: newAccountId,
 });
-console.log(noritoDecodeInstruction(transferRwa));
+console.log(transferRwa);
 
 const setRwaMetadata = buildSetRwaKeyValueInstruction({
   rwaId: vaultLotId,
   key: "grade",
   value: { origin: "AE", score: 9n },
 });
-console.log(noritoDecodeInstruction(setRwaMetadata));
+console.log(setRwaMetadata);
 
 const mintAndTransferTx = buildMintAndTransferTransaction({
   networkId,
@@ -2760,8 +2820,8 @@ const domainAndMintTx = buildRegisterDomainAndMintTransaction({
   feePayment,
   domain: { domainId: "garden_of_live_flowers", metadata: { key: "value" } },
   mints: [
-    { assetId: roseAssetId, quantity: "5" },
-    { assetId: normalizeAssetId("<base58-asset-definition-id>"), quantity: "2" },
+    { assetHoldingId: roseAssetHoldingId, quantity: "5" },
+    { assetHoldingId: lilyAssetHoldingId, quantity: "2" },
   ],
   privateKey,
 });
@@ -2791,12 +2851,12 @@ const assetDefinitionAndMintTx = buildRegisterAssetDefinitionAndMintTransaction(
   authority,
   feePayment,
   assetDefinition: {
-    assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+    assetDefinitionId: roseAssetId,
     name: "rose",
     owningDomain: null,
     balanceScopePolicy: "Global",
     metadata: { description: "Rose asset" },
-    mintable: "Not",
+    mintable: "Infinitely",
     spec: { scale: 4 },
   },
   mints: [
@@ -2805,7 +2865,7 @@ const assetDefinitionAndMintTx = buildRegisterAssetDefinitionAndMintTransaction(
       quantity: "3",
     },
     {
-      assetId: roseAssetId,
+      assetHoldingId: roseAssetHoldingId,
       quantity: "1",
     },
   ],
@@ -2817,7 +2877,7 @@ const assetDefinitionMintAndTransferTx = buildRegisterAssetDefinitionMintAndTran
   authority,
   feePayment,
   assetDefinition: {
-    assetDefinitionId: "4jAY5UbAxnGPt31CkijmAsqXP4o4",
+    assetDefinitionId: lilyAssetId,
     name: "lily",
     owningDomain: null,
     balanceScopePolicy: "Global",
@@ -2829,7 +2889,7 @@ const assetDefinitionMintAndTransferTx = buildRegisterAssetDefinitionMintAndTran
       quantity: "8",
     },
     {
-      assetId: lilyAssetId,
+      assetHoldingId: lilyAssetHoldingId,
       quantity: "5",
     },
   ],
@@ -2900,57 +2960,49 @@ console.log(Buffer.from(kaigiInvitationTx.hash).toString("hex"));
 
 ## Norito RPC client
 
-The `NoritoRpcClient` provides the binary Norito-RPC transport without requiring
-manual Fetch calls throughout your code. It automatically sets the required
-`Content-Type: application/x-norito` header, defaults `Accept` to the same
-media type, and lets you provide shared headers (authorization tokens, custom
-trace identifiers, etc.) when the client is constructed.
+Use `NoritoRpcClient` for low-level access to a Torii response body.
+`call` defaults to `POST` with both `Content-Type` and `Accept` set to
+`application/x-norito`. It returns a `Uint8Array` for every successful
+response, including when you request JSON with `accept: "application/json"`.
+The caller must decode the bytes according to the route's response format.
+
+The following example takes an **unsent** result from `buildTransaction`.
+Use it in place of the submission in
+[Signing and submitting instructions](#signing-and-submitting-instructions).
+The request body must be the complete versioned signed transaction.
+Keep its local hash for status checks even if the request times out.
 
 ```js
-import {
-  NoritoRpcClient,
-  noritoEncodeInstruction,
-  buildRegisterDomainInstruction,
-} from "@iroha/iroha-js";
+import { NoritoRpcClient, NoritoRpcError, ToriiClient } from "@iroha/iroha-js";
 
-const rpc = new NoritoRpcClient("https://localhost:8080", {
-  defaultHeaders: { Authorization: `Bearer ${process.env.API_TOKEN ?? ""}` },
-  timeoutMs: 5_000,
-  // For http:// endpoints during local development, pass allowInsecure: true and attach
-  // insecureTransportTelemetryHook to log the downgraded transport.
-});
+const baseUrl = "https://localhost:8080";
+const rpc = new NoritoRpcClient(baseUrl, { timeoutMs: 5_000 });
+const torii = new ToriiClient(baseUrl);
 
-const payload = noritoEncodeInstruction(
-  buildRegisterDomainInstruction({
-    domainId: "wonderland",
-    metadata: {},
-  }), networkPrefix,
-);
-
-// Returns the raw Norito bytes Torii responds with (Uint8Array).
-const responseBytes = await rpc.call("/v1/pipeline/submit", payload);
-
-// Override media type and append query parameters when needed.
-await rpc.call("/v1/pipeline/status", payload, {
-  params: { hash: "deadbeef" },
-  accept: "application/json",
-});
-```
-
-Use the exported `NoritoRpcError` to detect non-success responses:
-
-```js
-import { NoritoRpcClient, NoritoRpcError } from "@iroha/iroha-js";
-
-try {
-  await rpc.call("/v1/pipeline/submit", payload);
-} catch (error) {
-  if (error instanceof NoritoRpcError) {
-    console.error(`status ${error.status}: ${error.code ?? error.body}`);
+async function submitOnce({ signedTransaction, hash }) {
+  const hashHex = hash.toString("hex");
+  try {
+    const receiptBytes = await rpc.call("/v1/pipeline/transactions", signedTransaction);
+    return { hashHex, receiptBytes };
+  } catch (error) {
+    if (error instanceof NoritoRpcError) {
+      console.error(hashHex, error.status, error.code);
+    }
+    throw error;
   }
-  throw error;
 }
+
+// Read status independently by hash. This GET never sends the transaction body.
+const readStatus = (hashHex) => torii.getTransactionStatus(hashHex);
 ```
+
+Torii normally responds with HTTP `202` and a signed admission receipt.
+`Prefer: return=minimal` requests an empty body. The low-level helper does
+not expose response headers or verify the receipt. For identity checks during
+submission, use `ToriiClient.submitTransaction` instead. An acknowledgement
+does not establish finality. `getTransactionStatus` reads
+`GET /v1/pipeline/transactions/status` and `waitForTransactionStatus` waits
+for the authoritative outcome using the same transaction hash.
 
 When the error body is Torii's canonical Norito error envelope, `error.code`,
 `error.errorMessage` and `error.details` carry its code, exact message and
@@ -3186,6 +3238,8 @@ ambiguous transport failures are never retried.
 > `ISO_ALIAS_INDEX` so ISO bridge gate jobs can confirm deterministic account
 > bindings without writing bespoke tooling.
 
+## Sumeragi status
+
 Sumeragi status is the native protocol-1 observation. With an exact-network
 operator signing context, the Node and browser clients expose the same closed
 21-field schema through `getSumeragiStatusTyped()`:
@@ -3201,7 +3255,7 @@ numeric-token drift, duplicate fields and malformed native keys, fingerprints,
 beacon horizons and halt reasons. Parsed objects are immutable observations;
 they are not finality proofs. Key admission uses the canonical Rust binding.
 `getSumeragiStatus()` returns raw JSON. Retired global QC and grouped diagnostics
-methods are removed. Native capture parity and actual cross-dataspace settlement
+methods are removed. Native capture parity and settlement across data spaces
 qualification remain open.
 
 ## Advanced Sumeragi Observability
@@ -3910,7 +3964,7 @@ const torii = new ToriiClient(toriiUrl, {
 });
 
 const manifest = JSON.parse(
-  await fs.readFile("fixtures/space_directory/capability/cbdc.manifest.json", "utf8"),
+  await fs.readFile("fixtures/space_directory/capability/cbdc_wholesale.manifest.json", "utf8"),
 );
 
 const controller = new AbortController();
@@ -4129,11 +4183,57 @@ const artifacts = buildKaigiAuthorizationProofV1({
 `getKaigiCallParticipation` is signed and reports only the signing account's own
 standing, from one committed state. It withholds `host_account_id` until the
 account is the host or has a retained participation, so a first join takes the host
-from the invitation. To leave, use `action: "leave"` and supply
-`activeCommitment: Buffer.from(standing.active_commitment_hex, "hex")`.
+from the invitation. An account that was rekeyed or signs under an alias also passes the
+identity it was created with as `originalAccountId`. Without it the read is refused, and
+for a rekeyed account the error carries the account that the answer named as
+`namedAccountId`: the call knows this member as that account; pass it as the original
+account if it is a former ID of yours. To leave, use `action: "leave"` and supply
+`activeCommitment: Buffer.from(standing.active_commitment_hex, "hex")`. The host ends
+the call with `action: "hostEnd"` and the same field as `hostCommitment`.
 Other members' roster changes leave these proofs valid. If your own standing
-changes, re-read it before proving again. Host end and usage still require the
-current global roster root. A rejected submission costs the full fee.
+changes, re-read it before proving again. Host end and usage bind `roster_root_hex`:
+the current roster root of a baseline call, or the constant instance hash of a typed
+call. When `kaigiStaleStateV1(error)` returns a value, the call changed after the proof
+was made: re-read the participation and prove again. A rejected submission costs the
+full fee.
+
+Typed calls add a media key for each member and payment for acknowledged service. A member
+pays from what Torii answers: read the call, show its tariff to the person, open a deposit
+with exactly that tariff and instance, then read the serial number that the vouchers name.
+
+```js
+const call = await torii.getKaigiCall(callId);
+const { asset, price_per_minute: pricePerMinute, claim_window_ms: claimWindowMs } = call.tariff;
+const tariff = { asset, pricePerMinute, claimWindowMs };
+await confirmPrice(tariff); // the person agrees to exactly this tariff
+const instance = kaigiCallInstanceV1(call);
+const voucherKey = generateKaigiVoucherKeyV1(); // keep it: it signs every voucher of this deposit
+const deposit = buildFundKaigiUsageInstruction({
+  callId: { domainId, callName }, instance, tariff,
+  voucherPublicKey: kaigiVoucherPublicKeyV1(voucherKey), amount: "12.5",
+});
+await submit(deposit);
+
+const paying = await torii.getKaigiCallParticipation(callId);
+const voucher = signKaigiUsageVoucherV1({
+  networkId, instance, payerId: paying.original_account_id,
+  serial: BigInt(paying.deposit.serial), cumulativeMs,
+}, voucherKey);
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or instance
+differs from the stored one. A voucher with a wrong serial or instance pays nothing. `tariff`
+is absent until the host has set it, and `kaigiCallInstanceV1` refuses a call that is not
+typed. `buildSetKaigiMediaKeyInstruction` with `kaigiMediaKeyIdV1(mediaPublicKey)` names a
+member's media key.
+
+`buildTopUpKaigiUsageInstruction`, `buildClaimKaigiUsageInstruction`,
+`buildRefundKaigiUsageInstruction`, `buildSetKaigiTariffInstruction`,
+`buildWithdrawKaigiMediaKeyInstruction` and `buildPruneKaigiInstruction` complete the set.
+A closed call stays readable for its members for seven days; only then can it be pruned.
+
+This SDK does not carry encrypted media: it has no handshakes, rooms or certified roster
+reads.
 
 `streamKaigiCallEvents` also reports `relay_manifest_updated`, after which
 participants should re-read the manifest from `getKaigiCall`, and `usage_updated`.
@@ -4748,6 +4848,7 @@ import { AccountAddress } from "@iroha/iroha-js";
 import { Buffer } from "node:buffer";
 
 const address = AccountAddress.fromAccount({
+  algorithm: "ed25519",
   publicKey: Buffer.from("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "hex"),
 });
 console.log(address.canonicalHex());
@@ -4847,12 +4948,19 @@ const registerTx = buildRegisterZkAssetTransaction({
   feePayment,
   registration: {
     assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-    unshieldVerifyingKey: { backend: "halo2/ipa", name: "vk_unshield" },
+    unshieldVerifyingKey: { backend: "pipa-r/pasta", name: "vk_unshield" },
   },
   privateKey,
 });
 
 ```
+
+Asset registration accepts an optional `unshieldVerifyingKey`. Election
+creation requires both `ballotVerifyingKey` and `tallyVerifyingKey`. Each of
+these inputs accepts `"backend:name"` or exactly `{ backend, name }`. Use the
+builder field names declared in `index.d.ts` when constructing inputs.
+Scheduling a policy transition requires an explicit `newMode` of
+`TransparentOnly`, `ShieldedOnly` or `Convertible`.
 
 `ProofAttachmentInput` requires the exact `{ backend, name }`
 `verifyingKeyRef` shape; string shorthands, aliases, and embedded key bytes are
@@ -4864,11 +4972,10 @@ transitions are charged exactly. Optional
 be non-zero, and `envelopeHash` must equal the typed BLAKE2b-256 hash of the
 proof bytes. Lane Merkle inputs require a complete 1–255-level path; raw
 32-byte siblings are converted to canonical prehashed `HashOf` bytes before
-Norito encoding. Election
-builders (`buildCreateElectionTransaction`, `buildSubmitBallotTransaction`, and
-`buildFinalizeElectionTransaction`) enforce the 2..=64 V1 election option
-bound. Ballot ciphertexts and Halo2 proofs use canonical helper paths across
-SDKs. See `index.d.ts` for the full set of confidential input shapes.
+Norito encoding. Election creation and finalization enforce the V1 range of
+2–64 options. These builders validate input shape only. See [governance vote
+circuits](../../specs/zk_envelopes.md#governance-vote-circuits) for the
+registry limits on ballot and tally proofs.
 
 ### Direct X509 preparation and signing
 
@@ -4932,8 +5039,10 @@ that do not inspect release fixtures do not retain the complete Exact12 codec.
 Binding-only IVM verifier labels are retired and rejected. Production proof-backed IVM invocation remains closed until the complete native execution relation and finalized State authority are implemented and qualified.
 
 Verifying-key registry helpers mirror the Torii app API (`/v1/zk/vk/*`). Read
-methods validate the canonical response before returning it; there is no parallel
-raw/typed API or compatibility casing layer:
+methods validate the canonical response before returning it. Supply the
+deployment's I105 `networkPrefix` and the compiled confidential-transfer
+relation's `vkBytes` and `publicInputsSchemaHashHex` for the draft below.
+Use a fresh name for registration.
 
 ```js
 import { LocalSigningContext, NetworkId, ToriiClient } from "@iroha/iroha-js";
@@ -4944,24 +5053,25 @@ const torii = new ToriiClient("http://localhost:8080", {
   // Immutable local-signing context. Read-only clients may omit this.
   localSigningContext: new LocalSigningContext(networkId, networkPrefix),
 });
-const list = await torii.listVerifyingKeys({ backend: "halo2/ipa", status: "Active" });
+const list = await torii.listVerifyingKeys({ backend: "pipa-r/pasta", status: "Active" });
 console.log(list[0]?.record?.commitment_hex);
-for await (const item of torii.iterateVerifyingKeys({ backend: "halo2/ipa", pageSize: 1 })) {
+for await (const item of torii.iterateVerifyingKeys({ backend: "pipa-r/pasta", pageSize: 1 })) {
   console.log(item.id.name);
 }
 
-const detail = await torii.getVerifyingKey("halo2/ipa", "vk_main");
-console.log(detail.record.status); // "Active"
+const detail = await torii.getVerifyingKey("pipa-r/pasta", "vk_main");
+console.log(detail.record.status);
 
 const draft = await torii.registerVerifyingKey({
   authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
-  backend: "halo2/ipa",
-  name: "vk_main",
+  backend: "pipa-r/pasta",
+  name: "vk_transfer_new",
   version: 1,
-  circuit_id: "halo2/ipa::transfer_v1",
-  public_inputs_schema_hash_hex: "ab".repeat(32),
-  gas_schedule_id: "halo2_default",
-  vk_bytes: Buffer.from("vk-bytes"),
+  circuit_id: "pipa-r/pasta/confidential-transfer-v1",
+  public_inputs_schema_hash_hex: publicInputsSchemaHashHex,
+  gas_schedule_id: "native_pipa_r_default",
+  curve: "vesta",
+  vk_bytes: vkBytes,
 });
 console.log(draft.submitted); // false
 // Give transaction_payload_b64 and signing_message_b64 to the account's local
@@ -5551,7 +5661,7 @@ file; selecting the live suite without `IROHA_TORII_INTEGRATION_URL` fails.
 - `IROHA_TORII_INTEGRATION_CONNECT_PREVIEW` — optional JSON object consumed by the Connect preview bootstrapper test (`{"network_id":"hash:<64 uppercase hex>#<CRC16>","node":"torii.devnet.example","sessionOptions":{"node":"ingress.devnet.example"}}`). When present and `IROHA_TORII_INTEGRATION_MUTATE=1`, the suite calls `bootstrapConnectPreviewSession()`, validates the deeplink URIs/tokens, and deletes the staged session.
 - `IROHA_TORII_INTEGRATION_CONNECT_APP` — optional JSON object describing a Connect app registration payload (`{"appId":"demo","namespaces":["apps"],"metadata":{"suite":"ci"}}`); when present and `IROHA_TORII_INTEGRATION_MUTATE=1`, the suite registers the app, verifies that list/get/iterator APIs return it, and then deletes it.
 - `IROHA_TORII_INTEGRATION_CONTRACT_CALL` — optional JSON object describing a contract call payload (for example: `{"contractAddress":"irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw","entrypoint":"ping","payload":{"value":1},"feePayment":{"payer":"authority","value":{"charge_limits":[{"kind":{"kind":"pipeline_gas","value":null},"asset_definition_id":"xor#universal","max_amount":"1500000"}],"gas_limit":1500000}}}`). When supplied alongside `IROHA_TORII_INTEGRATION_MUTATE=1`, the suite invokes `ToriiClient.prepareContractCall` and validates the returned local-signing draft. The helper accepts camelCase keys plus overrides for `authority` and the required exact quoted `feePayment` intent.
-- `IROHA_TORII_INTEGRATION_GOV_BALLOT` — optional JSON object ({`referendumId`,`owner`,`amount`,`durationBlocks`,`direction`} are the common keys) drafted via `governanceSubmitPlainBallot` when `IROHA_TORII_INTEGRATION_MUTATE=1`. Missing fields default to the configured `authority` and exact `NetworkId`, so the env var only needs vote-specific fields.
+- `IROHA_TORII_INTEGRATION_GOV_BALLOT` — optional JSON object ({`referendumId`,`owner`,`amount`,`durationBlocks`,`direction`} are the common keys) drafted via `draftGovernancePlainBallot` when `IROHA_TORII_INTEGRATION_MUTATE=1`. Missing fields default to the configured `authority` and exact `NetworkId`, so the env var only needs vote-specific fields.
 - `IROHA_TORII_INTEGRATION_NETWORK_ID` — canonical checksummed genesis-derived `NetworkId` used by Connect, governance drafts, and ordinary mutation transactions.
 - `IROHA_TORII_INTEGRATION_ACCOUNT_ID` / `IROHA_TORII_INTEGRATION_PRIVATE_KEY_HEX` — optional overrides for the default signer (`defaults/client.toml`); the defaults target the canonical encoded account id derived from `account.public_key`.
 - `IROHA_TORII_INTEGRATION_MUTATE` — set to `1` to enable mutation tests (registering disposable domains via the builder helpers). The docker harness described below enables this flag automatically.
@@ -5584,8 +5694,7 @@ node --test javascript/iroha_js/test/integrationTorii.test.js
 
 Use the bundled integration harness to spin up the four-validator Docker
 Compose topology, wait for `/status`, and run the mutation-enabled smoke suite.
-The `docker-compose.single.yml` filename is retained for compatibility; it no
-longer denotes a one-validator network.
+The default fixture is `defaults/docker-compose.single.yml`.
 
 ```bash
 export IROHA_GENESIS_SIGNED_FILE="$PWD/target/js-integration-genesis/genesis.signed.nrt"
@@ -5917,6 +6026,8 @@ console.log(qr.svg); // inline SVG (192x192) ready to drop into your UI
 
 const block = await torii.getBlock(42);
 console.log(block?.height); // null when the block is missing
+// createdAt is null when Torii cannot read the block's body; its transaction counts are then
+// unknown too, although they read zero.
 // hash, prevBlockHash, and transactionsHash retain canonical hash:<HEX>#<CRC>
 // literals after checksum and marker validation; optional hash fields may be null.
 
@@ -6026,7 +6137,7 @@ const deployDraft = await torii.governanceProposeDeployContract({
 }, { canonicalAuth: governanceCanonicalAuth, signal: writeController.signal });
 console.log("proposal instructions", deployDraft.tx_instructions.length);
 
-const ballot = await torii.governanceSubmitPlainBallot({
+const ballot = await torii.draftGovernancePlainBallot({
   authority,
   networkId,
   referendumId: "ref-plain",
@@ -6037,21 +6148,8 @@ const ballot = await torii.governanceSubmitPlainBallot({
 }, { canonicalAuth: governanceCanonicalAuth, signal: writeController.signal });
 console.log("ballot draft instructions", ballot.tx_instructions.length);
 
-const zkOwner = "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U"; // canonical I105 account id for ZK public inputs
-await torii.governanceSubmitZkBallotV1({
-  authority,
-  networkId,
-  electionId: "ref-zk",
-  backend: "halo2/ipa",
-  envelope: Buffer.from(ballotEnvelopeBytes),
-  owner: zkOwner,
-  amount: "5000",
-  durationBlocks: 7_200,
-  direction: "Aye",
-}, { canonicalAuth: governanceCanonicalAuth, signal: writeController.signal });
-
-// governanceSubmitZkBallotProofV1 accepts the BallotProof DTO described in
-// specs/governance_api.md.
+// The V1 native registry has no admitted governance ballot and tally
+// circuit pair. A draft alone cannot establish that an election can execute.
 
 // Governance mutation payloads are closed, secret-free DTOs. Deploy proposals
 // accept the exact public manifest provenance object above; the retired opaque
@@ -6069,14 +6167,21 @@ await torii.governanceSubmitZkBallotV1({
 // Protected namespace labels are exact printable-ASCII tokens and are never
 // trimmed.
 
+//
+// Replacing the protected namespaces takes a signed transaction. This call only
+// drafts it, needs the client's `operatorSigningContext` and refuses a draft that
+// carries another list. Nothing changes until an account with `CanSetParameters`
+// signs and submits the instruction.
 const protectedNamespaceAbort = new AbortController();
-await torii.setProtectedNamespaces(["apps", "system"], {
+const protectedDraft = await torii.draftProtectedNamespaces(["universal"], {
   signal: protectedNamespaceAbort.signal,
 });
+console.log(protectedDraft.submitted, protectedDraft.tx_instructions); // false, [SetParameter]
 const protectedNamespaces = await torii.getProtectedNamespaces({
+  canonicalAuth: governanceCanonicalAuth,
   signal: protectedNamespaceAbort.signal,
 });
-console.log(protectedNamespaces.namespaces); // ["apps", "system"]
+console.log(protectedNamespaces.namespaces); // the committed list, not the draft
 
 // Triggers are registered and removed through transactions; Torii has no
 // `/v1/triggers` registry routes. The builders below serialise a trigger
@@ -6629,7 +6734,9 @@ Canonical staking values are available through `encodeValidatorStakingValueV1`
 and `decodeValidatorStakingValueV1` on the root and `norito` exports. The typed
 monetary preconditions, automatic reward entitlements (with mandatory exact
 `fee_claim`), signing generations and epoch authorizations use the Rust shared
-fixtures. Monetary plans require a positive activation height and a slash amount
+fixtures. A generation holds one suite, BLS-normal or ML-DSA-65, in strict key
+order. An authorization's beacon is `bootstrap`, `installed` or `pq_v1`, and
+version 2 marks the one voting upgrade. Monetary plans require a positive activation height and a slash amount
 no greater than the declared exposure. Amounts remain exact decimal strings and unsigned heights accept
 `bigint`; native identity validation is mandatory. These are bare value codecs,
 not preparation observations or evidence of authority. The executing network
@@ -6652,6 +6759,37 @@ ordered balance set before returning the plan for review. There is one dispatch
 with no retry or redirect. The client rejects an unexpected response URL or
 an HTTP 200 carrying a rejection code. Execution must recompute all monetary effects and
 preconditions before any signed plan changes ledger balances.
+
+A reviewed preparation becomes a signable instruction through
+`buildRegisterPublicLaneValidatorInstruction`, `buildBondPublicLaneStakeInstruction`,
+`buildFinalizePublicLaneUnbondInstruction` or `buildClaimPublicLaneRewardsInstruction`:
+
+```js
+const instruction = buildBondPublicLaneStakeInstruction(prepared, {
+  networkId, networkPrefix, xorAssetDefinitionId, laneId: 0,
+  validator, staker, amount: "250",
+  delegation: { commissionBps: 525, limitXorMinor: 1_000_000_000_000n },
+});
+```
+
+The builder checks the request against the preparation. Direct registration
+requires `candidate: false`. Omit `delegation` for self-stake only.
+
+For baseline registration, supply a positive `limitXorMinor` in billionths of
+XOR (up to 2^64 − 1) and `commissionBps` from 0 to 9,999. For a new registration
+under `iroha.staking.commission.v1`, omit the limit and supply a commission
+from 0 to 10,000. Zero opens nominations without charging commission.
+
+A nomination or top-up must repeat the validator’s full registered terms,
+including any limit, even after a policy change. The example signs a 1,000 XOR
+limit and 5.25% commission. The builder checks the nomination amount against
+that limit. Core also counts active and pending nominations. Omit `delegation`
+for a self-bond.
+Review the withdrawal and reward amounts in the preparation before signing.
+
+Staking instructions carry `u64` values as exact JSON integer tokens. Integers
+above 2^53 - 1 are `bigint` in instruction objects, and an unsafe `number` is
+refused. The same values decode as `bigint`.
 
 JavaScript preparation retains one cancellation deadline through dispatch,
 headers and success/error body reads, including responses arriving after the

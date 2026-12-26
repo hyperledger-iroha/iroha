@@ -88,6 +88,13 @@ another group, while the kernel-level fork denial prevents an untracked descenda
 Normal return requires the leader reaped, the original group empty, and the
 watchdog reaped.
 
+While the controller runs, it sends no signal to the job after it has reaped the
+leader, because the numeric ID can then be reused. If the group is not empty at
+that point, the controller reports an error but does not kill the remaining
+member. The fork denial in the profile keeps this case unreachable: the leader is
+the only process that is ever in the group. A profile that allowed forks would
+first need a controller that kills the group before it reaps the leader.
+
 `run-v1` retains a generic direct-output isolation contract for a future trusted
 caller. Before Seatbelt starts, the controller securely pre-creates every absent
 allowlisted output as a private regular file; the profile then grants data

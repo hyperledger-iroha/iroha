@@ -387,7 +387,7 @@ fn control_status(context: &mut impl RunContext, args: &DeploymentArgs) -> Resul
             super::ton::TonDestination::connect(
                 &context.sccp_config()?,
                 &args.rpc_url,
-                deployment.master_account,
+                &deployment,
                 destination,
             )?
             .control_observation(original.network, original.instance)?

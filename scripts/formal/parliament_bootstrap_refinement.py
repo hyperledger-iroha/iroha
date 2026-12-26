@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
 import re
 
@@ -61,7 +63,7 @@ RULES = {
             chain_id: &ChainId,
             network: NetworkId,
         ) -> Result<Option<TairaParliamentBootstrapPlanV1>, ExecutionDeferred> {
-            if !super::taira_activation::is_taira(chain_id, network) {
+            if !is_deployment(chain_id, network) {
                 return Ok(None);
             }
             let Some(certificate) = verified(retained(world))?.flatten() else {
@@ -123,7 +125,9 @@ RULES = {
             let Some(plan) = activated(world, chain_id, network, height)? else {
                 return Ok(None);
             };
-            Ok(verified(plan.id())?.map(ParliamentNetworkBootstrapV1::taira_v1))
+            Ok(verified(plan.id())?.map(|id| ParliamentNetworkBootstrapV1 {
+                authorization_digest: plan.authorization_digest, plan: id,
+            }))
         }"""),
     "named": (CORE, None, 'pub(crate) fn certified_runtime_proposer(', """
         pub(crate) fn certified_runtime_proposer(
@@ -186,9 +190,25 @@ RULES = {
         }"""),
     "plan": (DATA, None, 'impl TairaParliamentBootstrapPlanV1', """
         impl TairaParliamentBootstrapPlanV1 {
+            fn matches_2536_decision(&self, proposer_sha256: [u8; 32]) -> bool {
+                @scope_body@
+            }
 
             $(#[doc = $_doc3:literal])*
             pub fn validate(&self) -> Result<(), TairaParliamentBootstrapErrorV1> {
+                use TairaParliamentBootstrapErrorV1::Shape;
+                if self.version != TAIRA_PARLIAMENT_BOOTSTRAP_VERSION_V1 {
+                    return Err(Shape($_version_message:literal));
+                }
+                if self.network_id.as_bytes() == &TAIRA_2536_NETWORK {
+                    use sha2::{Digest, Sha256};
+                    let proposer = Sha256::digest(self.runtime_proposer.id_bytes().as_bytes());
+                    if !self.matches_2536_decision(proposer.into()) {
+                        return Err(Shape($_scope_message:literal));
+                    }
+                } else if self.authorization_digest != TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 {
+                    return Err(Shape($_owner_message:literal,));
+                }
                 @validate_shape@
             }
 
@@ -224,13 +244,24 @@ RULES = {
                 )
             }
         }"""),
-    "authority": (PURPOSE, 'ParliamentNetworkBootstrapV1', 'pub const fn taira_v1(', """
-        pub const fn taira_v1(plan: [u8; 32]) -> Self {
-                Self {
-                    authorization_digest: TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
-                    plan,
-                }
-            }"""),
+    "deployments": (CORE, None, 'pub(super) fn is_deployment(', """
+        pub(super) fn is_deployment(chain_id: &ChainId, network: NetworkId) -> bool {
+            super::taira_activation::is_taira(chain_id, network)
+               || iroha_data_model::runtime::taira_parliament_bootstrap::is_taira_2536_parliament_deployment(chain_id, network)
+        }"""),
+    "genesis2536": (DATA, None, 'pub fn is_taira_2536_parliament_deployment(', """
+        pub fn is_taira_2536_parliament_deployment(chain: &ChainId, network: NetworkId) -> bool {
+            chain.as_str() == "fc56984b-2be7-431d-840e-21514d1883f0"
+                && network.as_bytes() == &TAIRA_2536_NETWORK
+        }"""),
+    "scope2536": (DATA, "TairaParliamentBootstrapPlanV1", 'fn matches_2536_decision(', """
+        fn matches_2536_decision(&self, proposer_sha256: [u8; 32]) -> bool {
+            is_taira_2536_parliament_deployment(&self.chain_id, self.network_id)
+                && self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+                && self.change_set.predecessor.0 == TAIRA_2536_PREDECESSOR
+                && self.notice == TAIRA_2536_NOTICE
+                && proposer_sha256 == TAIRA_2536_PROPOSER_SHA256
+        }"""),
     "creator": (CREATOR, None, 'impl Execute for CreateAnonymousRuntimeUpgradeAttemptV1', """
         impl Execute for CreateAnonymousRuntimeUpgradeAttemptV1 {
             fn execute(
@@ -287,8 +318,30 @@ RULES = {
 }
 
 
+def check_decision_2536(code):
+    """The signed plan must check the commitments retained in the owner decision."""
+    record = (ROOT / "specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json").read_bytes()
+    decision = json.loads(record)
+    digest = hashlib.sha256(record).hexdigest()
+    if digest != "faabe5d361e065695f1f0592bbae86fe9969ebdfbe7bacdaab61528c1073aa36":
+        raise ValueError("review the Taira 2536 owner decision before changing its scope")
+    for src, name, expected in [
+        (_source_code((ROOT / PURPOSE).read_text()), "TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1", digest),
+        (code, "TAIRA_2536_NETWORK", decision["genesis"].split(":")[1].split("#")[0]),
+        (code, "TAIRA_2536_PREDECESSOR", decision["predecessor"]),
+        (code, "TAIRA_2536_PROPOSER_SHA256", decision["runtime_proposer"]["account_id_bytes_sha256"]),
+    ]:
+        declaration = "pub " if "AUTHORIZATION" in name else ""
+        values = ", ".join(f"0x{v:02x}" for v in bytes.fromhex(expected))
+        _declaration(src, f"{declaration}const {name}: [u8; 32] = [{values},];", None, name)
+    _declaration(code, """const TAIRA_2536_NOTICE: RuntimeNoticeV1 = RuntimeNoticeV1 {
+        blocks: 100, ms: 86_400_000, approval_cushion_ms: 3_600_000,
+    };""", None, DATA)
+
+
 def layout():
     code = _source_code((ROOT / DATA).read_text())
+    check_decision_2536(code)
     for constant, value in (("TAIRA_PARLIAMENT_BOOTSTRAP_COMMITTEE_SIZE_V1", "4"),
                             ("TAIRA_PARLIAMENT_BOOTSTRAP_MAX_CERTIFICATE_BYTES_V1", "8 * 1024 * 1024")):
         _declaration(code, f"pub const {constant}: usize = {value};", None, DATA)
@@ -341,7 +394,9 @@ inductive Fault | invalid | unavailable deriving DecidableEq
 abbrev Read := Except Fault
 
 /-- `input` is the entry at the fixed bootstrap certificate State path. The deployment
-identifiers are the production constants in `runtime/sorafs_repair.rs`. Encoded identities
+identifiers and ownerAuthorization parameterize one of the two approved deployments.
+Successful signed-plan encoding includes validation of that deployment's digest. On
+2536 it also checks the fixed predecessor, proposer commitment and notice. Encoded identities
 on successful reads are represented by the identity fields of the argument itself. -/
 structure Host where
   input : Option Nat

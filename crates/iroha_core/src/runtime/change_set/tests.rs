@@ -11,7 +11,7 @@ use iroha_data_model::{
     NetworkId,
     parameter::runtime_upgrade_policy::RuntimeUpgradePolicyV1,
     runtime::{
-        definition::{DefinitionDescriptorV1, RestrictionEntryV1},
+        definition::{BindingV1, DefinitionDescriptorV1, RestrictionEntryV1},
         lifecycle::{ChangeSetRecordV1, RestrictionKindV1, RuntimeNoticeV1, SupportAttestationV1},
     },
 };
@@ -534,6 +534,69 @@ fn header_at(height: u64) -> iroha_data_model::block::BlockHeader {
         10_000,
         0,
     )
+}
+
+#[test]
+fn npos_kernel_stays_fixed_while_the_election_binding_requires_every_incumbent() {
+    use crate::runtime::{catalog::additions::NPOS_ELECTION, nomination_weighted_election};
+
+    // Start from only what a founding root published. A complete release catalog
+    // would hide a draft that failed to publish the new implementation.
+    let current = baseline();
+    let original = published();
+    let view = original.view();
+    let published = PublishedDefinitions(&view);
+    let change = release_catalog()
+        .unwrap()
+        .activation(
+            NPOS_ELECTION.module,
+            &current,
+            &published,
+            network(),
+            200,
+            [7; 32],
+        )
+        .expect("draft from the installed predecessor");
+    let id = admit(
+        &change,
+        &network(),
+        100,
+        notice(),
+        &current,
+        &BTreeMap::new(),
+        &published,
+    )
+    .expect("the proposal is admissible");
+    assert_eq!(id, change.id().unwrap());
+    assert!(!change.publish.is_empty());
+    let next = change.apply(&current, &published).unwrap().selection;
+    assert_eq!(next.kernel, current.kernel);
+    assert_eq!(next.installed_storage, current.installed_storage);
+    assert!(!nomination_weighted_election(&current).unwrap());
+    assert!(nomination_weighted_election(&next).unwrap());
+    for support in [3, 4] {
+        // The fixture supplies an already scheduled change. A CommitQC quorum
+        // can certify a block but cannot replace the fourth upgrade attestation.
+        let state = scheduled_state(&change, &validators(), support);
+        let block = state
+            .try_block(header_at(200))
+            .expect("process due election change");
+        let actual = block.world.runtime_selection.get();
+        assert_eq!(actual, if support == 4 { &next } else { &current });
+        assert_eq!(nomination_weighted_election(actual).unwrap(), support == 4);
+        let record = block.world.runtime_change_sets.get(&id).unwrap();
+        assert_eq!(
+            record.status == ChangeSetStatusV1::Activated(200),
+            support == 4
+        );
+        drop(block);
+        let restored = state.world.runtime_selection.view();
+        assert_eq!(
+            restored.get(),
+            &current,
+            "discarded block cannot leak a rule"
+        );
+    }
 }
 
 #[test]
@@ -1468,6 +1531,91 @@ fn private_settlement_padding_rechecks_policy_inventory_at_the_attested_cut() {
             );
         }
     }
+}
+
+/// Guards the ordinary redemption check in both `activate_due` and `lapse_reason`. A drained
+/// index holds no live liability, so no other check stops a change set that binds the wallet
+/// ledger back to its unindexed baseline implementation over the retained redemption history.
+#[test]
+fn drained_redemption_history_lapses_a_return_to_the_unindexed_ledger() {
+    use crate::kagemusha_wallet_v1::with_funded_redemption;
+    use iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1;
+
+    // The fixture selects the redemption index, funds one Load and pays its exact Unload.
+    with_funded_redemption(
+        3,
+        |_| (),
+        |state, ()| {
+            let is_ledger =
+                |binding: &BindingV1| binding.wire_id == KagemushaWalletLedgerV1::WIRE_ID;
+            let original = baseline().bindings.into_iter().find(is_ledger).unwrap();
+            let current = state.world.runtime_selection.view().get().clone();
+            let mut next = current.clone();
+            let binding = next.bindings.iter_mut().find(|b| is_ledger(b)).unwrap();
+            assert_ne!(*binding, original, "the fixture selects the index");
+            *binding = original.clone();
+            let change = ChangeSetV1 {
+                network: state.network_id,
+                root: RootScopeV1::Universal,
+                predecessor: current.id().unwrap(),
+                successor: next.id().unwrap(),
+                effective_height: 150,
+                publish: Vec::new(),
+                transitions: vec![SelectionTransitionV1::Bind(original)],
+                qualification: [0x5e; 32],
+            };
+            // The change set is well formed. Only the committed ledger rows can lapse it.
+            let id = admit(
+                &change,
+                &state.network_id,
+                5,
+                notice(),
+                &current,
+                &BTreeMap::new(),
+                &PublishedDefinitions(&state.world.runtime_definitions.view()),
+            )
+            .unwrap();
+            let keys = validators();
+            let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
+            let mut scheduled = record(change.clone());
+            for key in &keys {
+                record_attestation(&mut scheduled, attest(&change, key));
+            }
+            for history in [true, false] {
+                let mut world = state.world.block();
+                let mut tx = world.transaction_without_telemetry(
+                    iroha_config::parameters::actual::LaneConfig::default(),
+                    0,
+                );
+                tx.runtime_change_sets.insert(id, scheduled.clone());
+                if !history {
+                    // The same root before its first Load: it selected the index and issued nothing.
+                    let rows: Vec<_> = tx
+                        .kagemusha_wallet_ledger
+                        .iter()
+                        .map(|(key, _)| *key)
+                        .collect();
+                    assert!(!rows.is_empty());
+                    for key in rows {
+                        tx.kagemusha_wallet_ledger.remove(key);
+                    }
+                }
+                let reason = lapse_reason(&tx, id, 150, 10_000, &committee);
+                assert_eq!(
+                    reason.as_deref(),
+                    history.then_some("permanent replay key conflicts")
+                );
+                activate_due(&mut tx, 150, 10_000, &committee).unwrap();
+                let (status, selected) = if history {
+                    (ChangeSetStatusV1::Lapsed(150), &current)
+                } else {
+                    (ChangeSetStatusV1::Activated(150), &next)
+                };
+                assert_eq!(tx.runtime_change_sets.get(&id).unwrap().status, status);
+                assert_eq!(tx.runtime_selection.get(), selected);
+            }
+        },
+    );
 }
 
 #[test]

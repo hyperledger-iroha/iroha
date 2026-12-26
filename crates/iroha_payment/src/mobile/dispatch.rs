@@ -10,9 +10,10 @@ use iroha_torii_shared::route_catalog;
 use super::{MobileAccount, http::Incompatible};
 use crate::{
     client::{
-        sign::{check_transaction_binding, sign_transaction},
+        sign::sign_transaction,
         workflow_ledger::{
-            decode_signed, decode_unsigned, signed_step, signing_failure, verified_identity_of,
+            decode_unsigned, signed_step, signing_failure, verified_account_identity,
+            verified_dispatch_identity,
         },
     },
     media::{ACCEPT_NORITO_PREFERRED, APPLICATION_NORITO},
@@ -51,29 +52,6 @@ impl MobileAccount {
             .into_payload()
             .map_err(|error| StepFailure::new(WorkflowErrorCode::InvalidInput, error.to_string()))
     }
-
-    fn submission_identity(
-        &self,
-        bytes: &[u8],
-        identity: &TransactionIdentityV1,
-    ) -> Result<DispatchIdentity, StepFailure> {
-        let transaction = decode_signed(bytes)?;
-        check_transaction_binding(
-            self.network_id,
-            &self.authority,
-            &self.key_pair,
-            transaction.payload(),
-        )
-        .map_err(|error| signing_failure(&error))?;
-        if &verified_identity_of(&transaction)? != identity {
-            return Err(StepFailure::new(
-                WorkflowErrorCode::BindingMismatch,
-                "payment dispatch identity differs from its signed bytes",
-            ));
-        }
-        // The fallible identity check above has filled this transaction's hash memo.
-        Ok(DispatchIdentity::for_transaction(&transaction))
-    }
 }
 
 impl WorkflowAccount for MobileAccount {
@@ -95,8 +73,7 @@ impl WorkflowAccount for MobileAccount {
     }
 
     fn identify(&self, bytes: &[u8]) -> Result<TransactionIdentityV1, StepFailure> {
-        let transaction = decode_signed(bytes)?;
-        verified_identity_of(&transaction)
+        verified_account_identity(bytes, &self.network_id, &self.authority).map(Into::into)
     }
 }
 
@@ -107,7 +84,12 @@ impl WorkflowLedger for MobileAccount {
         identity: &'a TransactionIdentityV1,
     ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
         Box::pin(async move {
-            let expected = self.submission_identity(signed_transaction, identity)?;
+            let expected = verified_dispatch_identity(
+                signed_transaction,
+                &self.network_id,
+                &self.authority,
+                identity,
+            )?;
             self.http.ensure_compatible(true).await.map_err(|error| {
                 let code = if error.downcast_ref::<Incompatible>().is_some() {
                     WorkflowErrorCode::UnsupportedOperation

@@ -381,10 +381,10 @@ impl BoundSource {
             class,
             plaintext,
             scope: GrantScope::Class,
-            scratch: Some(scratch),
+            decode_buffer: Vec::new(),
+            scratch,
             retention: GrantRetention {
                 class,
-                _pool: Arc::clone(&self.pool),
                 _credits: self.credits.clone(), // strong registry owner survives all tenures
                 _partition: Arc::clone(&self.partition),
                 _credit: credit,
@@ -403,7 +403,6 @@ impl BoundSource {
 #[derive(Debug)]
 pub(super) struct GrantRetention {
     pub(super) class: Class,
-    _pool: Arc<Pool>,
     _credits: AuthenticatedSourceCredits,
     _partition: Arc<SourcePartition>,
     _credit: AuthenticatedSourceCreditGuard,
@@ -419,6 +418,7 @@ pub(super) struct GrantRetention {
     _source: SharedByteLease,
     _private: Option<SharedByteLease>,
     _dispatch: SharedByteLease,
+    // Owns the pool through the release of every sublease above.
     _released: ReleaseNotify,
 }
 #[derive(Debug)]
@@ -439,8 +439,8 @@ impl Drop for ReleaseNotify {
 }
 /// Registration of one stream that waits for released receive capacity.
 ///
-/// Create it, then enable the `changed` notification, then retry the
-/// reservation; drop it once the stream stops waiting.
+/// Register and create the `changed` notification before retrying the
+/// reservation. Drop the registration once the stream stops waiting.
 pub(super) struct BlockedOnRelease<'a>(&'a Pool);
 impl<'a> BlockedOnRelease<'a> {
     pub(super) fn register(pool: &'a Pool) -> Self {
@@ -470,18 +470,21 @@ struct Reservation {
     class: Class,
     plaintext: usize,
     scope: GrantScope,
-    scratch: Option<SharedByteLease>,
+    // Drop any reused storage before the scratch lease, including on teardown.
+    decode_buffer: Vec<u8>,
+    scratch: SharedByteLease,
     retention: GrantRetention,
 }
 impl Reservation {
     fn delivered<T: Pload>(
-        mut self,
+        self,
         peer: iroha_model_base::peer::Peer,
         payload: T,
         connection: ConnectionId,
     ) -> message::PeerMessage<T> {
         // Canonical decoding finished. Source and dispatch leases remain held.
-        self.scratch.take();
+        drop(self.decode_buffer);
+        drop(self.scratch);
         message::PeerMessage::from_receive_grant(
             peer,
             payload,

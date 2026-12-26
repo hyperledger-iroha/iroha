@@ -4,7 +4,7 @@ use super::*;
 use iroha_data_model::{
     isi::{InstructionBox, staking::BondPublicLaneStake},
     nexus::{
-        DelegationTerms, PublicLaneMonetaryBondV1, PublicLaneMonetaryPlanV1,
+        DelegationContract, PublicLaneMonetaryBondV1, PublicLaneMonetaryPlanV1,
         PublicLaneMonetaryPreconditionV1,
     },
 };
@@ -48,9 +48,16 @@ pub(super) fn payment_with_bond(
         account(6)
     };
     let mut terms = Metadata::default();
+    // Verify successful payments under both the original capped terms and
+    // the commission-only terms used by the overage case.
+    if case == BondCase::Paid {
+        terms.insert(
+            DelegationContract::LIMIT.parse().unwrap(),
+            2_000_000_000_u64,
+        );
+    }
     if case != BondCase::MissingConsent {
-        terms.insert(DelegationTerms::LIMIT.parse().unwrap(), 2_000_000_000_u64);
-        terms.insert(DelegationTerms::COMMISSION.parse().unwrap(), 100_u32);
+        terms.insert(DelegationContract::COMMISSION.parse().unwrap(), 100_u32);
     }
     let mut instructions = Vec::<InstructionBox>::new();
     if case != BondCase::MissingBond {
@@ -189,6 +196,15 @@ fn signed_bond_and_overage_qualify_before_conversion_with_trusted_opening_pricin
     args.push("--require-staking-fees".into());
     let output = run(args.clone()).unwrap();
     assert!(output.contains(STAKING_FEES_CHECK));
+    assert!(output.contains("\"receipt_inclusion\""));
+    for absent in [
+        "conversion_inclusion",
+        "allocation_inclusion",
+        "claim_inclusion",
+        "original_signed_reference_reports",
+    ] {
+        assert!(!output.contains(&format!("\"{absent}\"")), "{absent}");
+    }
     assert!(!output.contains(STAKING_FUNDING_CHECK));
     assert!(!output.contains(STAKING_CLAIMS_CHECK));
     args.push("--require-staking-funding".into());

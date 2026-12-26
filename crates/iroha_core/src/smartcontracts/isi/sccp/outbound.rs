@@ -402,7 +402,7 @@ mod tests {
             [definition],
             [Asset::new(
                 AssetId::of(xor, holder.clone()),
-                escrow::xor_quantity(10 * ONE_XOR).expect("quantity"),
+                escrow::unit_quantity(10 * ONE_XOR).expect("quantity"),
             )],
             [],
         );
@@ -553,7 +553,7 @@ mod tests {
             .map(|value| value.as_ref().clone());
         assert_eq!(
             escrow_balance,
-            Some(escrow::xor_quantity(5 * ONE_XOR).unwrap())
+            Some(escrow::unit_quantity(5 * ONE_XOR).unwrap())
         );
 
         let second =

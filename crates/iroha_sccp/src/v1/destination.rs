@@ -894,11 +894,13 @@ impl Destination {
     /// [`DeploymentError::Pin`], and for a TON deployment [`DeploymentError::TonKeys`].
     pub fn new(deployment: DeploymentV1) -> Result<Self, DeploymentError> {
         // The flavour of each profile: the EVM constructor takes `networkTag` 0x41 or 0x42
-        // only (§5.2.1), and a TON minter binds its network’s `GLOBALID` (§5.3.1).
+        // only (§5.2.1), and a TON minter binds its profile tag, which fixes `GLOBALID` (§5.3.1).
         let flavor_of_profile = match deployment.network {
             SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => DestinationFlavor::Evm,
-            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => DestinationFlavor::Ton,
-            _ => return Err(DeploymentError::Network),
+            SccpNetworkV1::TonMainnet
+            | SccpNetworkV1::TonTestnet
+            | SccpNetworkV1::TonTestnetKusd => DestinationFlavor::Ton,
+            SccpNetworkV1::SoraTaira => return Err(DeploymentError::Network),
         };
         let lane = lane_bytes(
             SccpNetworkV1::SoraTaira,
@@ -5678,6 +5680,7 @@ mod tests {
                 "bsc-mainnet" => SccpNetworkV1::BscMainnet,
                 "ton-mainnet" => SccpNetworkV1::TonMainnet,
                 "ton-testnet" => SccpNetworkV1::TonTestnet,
+                "ton-testnet-kusd" => SccpNetworkV1::TonTestnetKusd,
                 other => panic!("unknown profile `{other}`"),
             },
             destination_word: word(value, "destination_word"),

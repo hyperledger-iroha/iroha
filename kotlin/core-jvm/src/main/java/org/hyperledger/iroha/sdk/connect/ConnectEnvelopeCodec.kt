@@ -4,7 +4,6 @@ import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoEncoder
-import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.WireLayout
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
 
@@ -29,7 +28,6 @@ object ConnectEnvelopeCodec {
     private val UINT64 = NoritoAdapters.uint(64)
     private val STRING = NoritoAdapters.stringAdapter()
     private val BOOL = NoritoAdapters.boolAdapter()
-    private val BYTE_VECTOR = NoritoAdapters.byteVecAdapter()
     private val RAW_BYTES = NoritoAdapters.rawByteVecAdapter()
 
     enum class PayloadKind {
@@ -113,75 +111,6 @@ object ConnectEnvelopeCodec {
 
     private class EnvelopeValue(val sequence: Long, val payload: EnvelopePayload)
 
-    private class WalletSignature(val algorithm: Int, signature: ByteArray) {
-        val signature: ByteArray = signature.copyOf()
-    }
-
-    private val ROLE_ADAPTER: TypeAdapter<ConnectRole> =
-        object : TypeAdapter<ConnectRole> {
-            override fun encode(encoder: NoritoEncoder, value: ConnectRole) {
-                UINT32.encode(
-                    encoder,
-                    if (value == ConnectRole.WALLET) 1L else 0L,
-                )
-            }
-
-            override fun decode(decoder: NoritoDecoder): ConnectRole {
-                val tag = UINT32.decode(decoder).toInt()
-                if (tag == 0) return ConnectRole.APP
-                if (tag == 1) return ConnectRole.WALLET
-                throw IllegalArgumentException("Unknown Connect role tag: $tag")
-            }
-        }
-
-    private val WALLET_SIGNATURE_ADAPTER: TypeAdapter<WalletSignature> =
-        object : TypeAdapter<WalletSignature> {
-            override fun encode(encoder: NoritoEncoder, value: WalletSignature) {
-                val algorithmField: ByteArray
-                run {
-                    val child = encoder.childEncoder()
-                    UINT32.encode(child, value.algorithm.toLong())
-                    algorithmField = child.toByteArray()
-                }
-                val signatureField: ByteArray
-                run {
-                    val child = encoder.childEncoder()
-                    BYTE_VECTOR.encode(child, value.signature)
-                    signatureField = child.toByteArray()
-                }
-                val compactLen = (encoder.flags and NoritoHeader.COMPACT_LEN) != 0
-                encoder.writeLength(algorithmField.size.toLong(), compactLen)
-                encoder.writeBytes(algorithmField)
-                encoder.writeLength(signatureField.size.toLong(), compactLen)
-                encoder.writeBytes(signatureField)
-            }
-
-            override fun decode(decoder: NoritoDecoder): WalletSignature {
-                val compactLen = decoder.compactLenActive()
-
-                val algorithmLength = decoder.readLength(compactLen)
-                val algorithmBytes = decoder.readBytes(algorithmLength.toInt())
-                val algorithmDecoder = NoritoDecoder(algorithmBytes, decoder.flags)
-                val algorithm = UINT32.decode(algorithmDecoder).toInt()
-                if (algorithmDecoder.remaining() != 0) {
-                    throw IllegalArgumentException(
-                        "wallet_signature.algorithm trailing bytes: ${algorithmDecoder.remaining()}",
-                    )
-                }
-
-                val signatureLength = decoder.readLength(compactLen)
-                val signatureBytes = decoder.readBytes(signatureLength.toInt())
-                val signatureDecoder = NoritoDecoder(signatureBytes, decoder.flags)
-                val signature = BYTE_VECTOR.decode(signatureDecoder)
-                if (signatureDecoder.remaining() != 0) {
-                    throw IllegalArgumentException(
-                        "wallet_signature.signature trailing bytes: ${signatureDecoder.remaining()}",
-                    )
-                }
-                return WalletSignature(algorithm, signature)
-            }
-        }
-
     private val CONTROL_AFTER_KEY_ADAPTER: TypeAdapter<EnvelopePayload> =
         object : TypeAdapter<EnvelopePayload> {
             override fun encode(encoder: NoritoEncoder, value: EnvelopePayload) {
@@ -245,7 +174,7 @@ object ConnectEnvelopeCodec {
                         UINT32.encode(encoder, PAYLOAD_SIGN_RESULT_OK.toLong())
                         writeField(
                             encoder,
-                            WALLET_SIGNATURE_ADAPTER,
+                            WalletSignature.Adapter,
                             WalletSignature(algorithmTag(value.algorithm), value.signature()),
                         )
                     }
@@ -281,9 +210,9 @@ object ConnectEnvelopeCodec {
                     }
                     PAYLOAD_SIGN_RESULT_OK -> {
                         val signature = decodeField(
-                            decoder, WALLET_SIGNATURE_ADAPTER, "payload.sign_result_ok.signature",
+                            decoder, WalletSignature.Adapter, "payload.sign_result_ok.signature",
                         )
-                        SignResultOkPayload(algorithmName(signature.algorithm), signature.signature)
+                        SignResultOkPayload(algorithmName(signature.algorithm), signature.signature())
                     }
                     PAYLOAD_SIGN_RESULT_ERR -> {
                         val code = decodeField(decoder, STRING, "payload.sign_result_err.code")
@@ -401,34 +330,6 @@ object ConnectEnvelopeCodec {
         if (sequence < 0L) {
             throw IllegalArgumentException("sequence must be non-negative")
         }
-    }
-
-    private fun <T> writeField(encoder: NoritoEncoder, adapter: TypeAdapter<T>, value: T) {
-        val child = encoder.childEncoder()
-        adapter.encode(child, value)
-        val fieldBytes = child.toByteArray()
-        val compactLen = (encoder.flags and NoritoHeader.COMPACT_LEN) != 0
-        encoder.writeLength(fieldBytes.size.toLong(), compactLen)
-        encoder.writeBytes(fieldBytes)
-    }
-
-    private fun <T> decodeField(
-        decoder: NoritoDecoder,
-        adapter: TypeAdapter<T>,
-        fieldName: String,
-    ): T {
-        val compactLen = decoder.compactLenActive()
-        val fieldLength = decoder.readLength(compactLen)
-        if (fieldLength < 0 || fieldLength > Int.MAX_VALUE) {
-            throw IllegalArgumentException("$fieldName field too large: $fieldLength")
-        }
-        val fieldBytes = decoder.readBytes(fieldLength.toInt())
-        val child = NoritoDecoder(fieldBytes, decoder.flags)
-        val value = adapter.decode(child)
-        if (child.remaining() != 0) {
-            throw IllegalArgumentException("$fieldName trailing bytes: ${child.remaining()}")
-        }
-        return value
     }
 
     private fun algorithmTag(algorithm: String?): Int {

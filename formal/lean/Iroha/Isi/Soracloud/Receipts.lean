@@ -1,5 +1,6 @@
 import Iroha.Isi.Soracloud.Assignments
 import Iroha.Isi.Soracloud.InrouHost
+import Iroha.Isi.Soracloud.ServiceEvents
 
 /-!
 # Runtime state, receipts and the ordered mailbox
@@ -63,10 +64,6 @@ theorem within (a x) : (exec a x).Within Effects.tables := by
   unfold exec; effects [serviceAuthority_within]
 theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
     Authorized a x.state.service x.state.version w := ((ok ..).1 h).1
-
-/-- Every runtime row names the active revision of a deployed service. -/
-def RuntimeCurrent (s : State) : Prop := ∀ sv r, s.svc.runtime sv = some r →
-  ∃ d, s.deployment sv = some d ∧ d.version = r.version
 
 theorem current {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
     (hc : RuntimeCurrent w.fam) : RuntimeCurrent w'.fam ∧ w'.fam.seq = w.fam.seq := by
@@ -216,6 +213,7 @@ isi "soracloud::RecordSoracloudRuntimeReceipt" where
 
 isi "soracloud::RecordSoracloudMailboxMessage" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RecordSoracloudMailboxMessage {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_service_runtime_authority(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_mailbox_message(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_consensus_verified_ordered_mailbox_execution("]
   model := RecordMailbox.exec

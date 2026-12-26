@@ -417,6 +417,54 @@ fn destination_progress_is_strict_and_bounded_and_never_rewrites_clearance() {
             .dest_cleared_lc,
         Some(3_000)
     );
+    // A deployment registered now at generation 60 can still accept 60 and later, whatever
+    // cleared them before. Earlier generations stay cleared.
+    let mut record = prepare_record(
+        &stx,
+        &committee,
+        Creation {
+            generation: 66,
+            cause: SccpGenerationCauseV1::Heartbeat,
+            start_height: 66,
+            timestamp_ms: 1_000,
+            liability_clock: 1_000,
+        },
+        &parameters,
+    )
+    .unwrap();
+    record.end = None;
+    publish_record(&mut stx, record).expect("current generation");
+    store::committee_current::set(&mut stx, 66);
+    let cleared = |stx: &StateTransaction<'_, '_>, id| {
+        store::committee_generations::get(&*stx.world, &id)
+            .unwrap()
+            .dest_cleared_lc
+    };
+    reopen_destinations(&mut stx, 60).unwrap();
+    assert_eq!(cleared(&stx, 59), Some(2_000));
+    for id in 60..=66 {
+        assert_eq!(cleared(&stx, id), None, "generation {id}");
+    }
+    assert_eq!(
+        stx.world.sccp_destination_pending_generations.len(),
+        6,
+        "the reopened generations are visited again, and the current one is not"
+    );
+    client.head.latest_finalized.source_time_ms = deadline;
+    store::light_clients::insert(&mut stx, network, client).unwrap();
+    clear_destinations(&mut stx).unwrap();
+    assert_eq!(
+        cleared(&stx, 60),
+        None,
+        "the destination can still be there"
+    );
+    client.head.latest_finalized.source_time_ms = deadline + 1;
+    store::light_clients::insert(&mut stx, network, client).unwrap();
+    store::liability_clock::set(&mut stx, 4_000);
+    clear_destinations(&mut stx).unwrap();
+    for id in 60..=65 {
+        assert_eq!(cleared(&stx, id), Some(4_000), "generation {id}");
+    }
 }
 
 #[test]

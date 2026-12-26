@@ -765,6 +765,7 @@ fn malformed_foreign_trailing_oversized_and_gapped_originals_refuse_before_http(
                 .is_err(),
             "{label}"
         );
+        drop(catalogs);
         std::fs::remove_dir_all(path.join("catalogs")).unwrap();
     }
     let catalogs = publisher
@@ -782,6 +783,7 @@ fn malformed_foreign_trailing_oversized_and_gapped_originals_refuse_before_http(
             .advance(&mut TestLive::default(), deadline())
             .is_err()
     );
+    drop(catalogs);
     std::fs::remove_dir_all(path.join("catalogs")).unwrap();
     let catalogs = publisher
         .authority

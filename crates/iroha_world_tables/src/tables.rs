@@ -26,11 +26,19 @@ use iroha_data_model::governance::anonymous_ballot::{
     BallotScopeV1, ParliamentBallotBoardRecordV1, ParliamentCredentialRecordV1,
     RuntimeEnactmentReceiptV1,
 };
+use iroha_data_model::governance::citizen_referendum::CitizenReferendumV1;
 use iroha_data_model::governance::types::{
     AssignmentId, BeaconSessionId, GovernanceAttemptId, TleKeySessionId,
 };
 use iroha_data_model::identifier::{IdentifierClaimRecord, IdentifierPolicy, IdentifierPolicyId};
 use iroha_data_model::isi::settlement::{SettlementId, SettlementReceipt};
+use iroha_data_model::kaigi::{
+    KaigiId,
+    session::{
+        KaigiCallV1, KaigiDepositV1, KaigiRosterPageKeyV1, KaigiRosterPageV1, KaigiSeatKeyV1,
+        KaigiSeatV1,
+    },
+};
 use iroha_data_model::musubi::{
     ArchiveId, MusubiAliasHistoryEntryV1, MusubiAliasHistoryKeyV1, MusubiAliasNameV1,
     MusubiAliasRecordV1, MusubiArchiveAvailabilityV1, MusubiArchiveLocationKeyV1,
@@ -151,6 +159,12 @@ world_tables! {
         account_signing_keys: (AccountId, AccountSigningKeyRecordV1),
         account_signing_key_reservations: (AccountId, AccountSigningKeyReservationV1),
         private_swap_pools: (SwapPoolIdV1, SwapPoolRecordV1),
+        kaigi_calls: (KaigiId, KaigiCallV1),
+        kaigi_roster_pages: (KaigiRosterPageKeyV1, KaigiRosterPageV1),
+        kaigi_seats: (KaigiSeatKeyV1, KaigiSeatV1),
+        kaigi_deposits: (KaigiSeatKeyV1, KaigiDepositV1),
+        citizen_referenda: (String, CitizenReferendumV1),
+        citizen_referendum_proposers: (AccountId, String),
         sccp_risk: (u64, iroha_data_model::sccp::risk::SccpRiskV1),
         sccp_release_at: (String, u64),
         priced_settlement_bundles: (PricedBundleIdV1, PricedBundleStateV1),
@@ -286,7 +300,7 @@ world_tables! {
     [
         domains_by_owner: ((AccountId, DomainId), ()),
         kaigi_relay_registry: (AccountId, DomainId),
-        kaigi_account_dependencies: (AccountId, BTreeSet<(u8, DomainId, Name)>),
+        kaigi_account_dependencies: ((AccountId, (u8, DomainId, Name)), ()),
         uaid_accounts: (UniversalAccountId, AccountId),
         account_aliases_by_account: (AccountId, BTreeSet<AccountAlias>),
         account_scope_accounts: (((DataSpaceId, AccountAliasDomain), AccountId), ()),

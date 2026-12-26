@@ -21,7 +21,7 @@ use crate::{
     state::{State, WorldReadOnly},
     status::{self, SettlementOutcomeKind},
 };
-use http::StatusCode;
+use http::{Method, StatusCode};
 use iroha_crypto::HashOf;
 #[cfg_attr(not(feature = "telemetry"), allow(unused_imports))]
 use iroha_data_model::da::types::DaRentQuote;
@@ -551,6 +551,21 @@ pub struct ConfidentialTreeStats {
     pub root_evictions: u64,
     /// How many times the frontier evicted entries.
     pub frontier_evictions: u64,
+}
+/// The metric label of an HTTP method. Methods outside the standard set share `other`.
+fn http_method_label(method: &Method) -> &str {
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS
+        | Method::CONNECT
+        | Method::TRACE => method.as_str(),
+        _ => "other",
+    }
 }
 fn proof_status_label(status: ProofStatus) -> &'static str {
     use ProofStatus as PS;
@@ -4930,13 +4945,16 @@ impl Telemetry {
     [record_sorafs_alias_cache(result: &str, reason: &str, age_secs: f64);]
     }
     /// Record cardinality-safe HTTP request metrics for Torii.
+    ///
+    /// Clients can invent methods, and unmatched and gateway routes see every method. All methods
+    /// outside the standard set therefore share the label `other`.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_torii_http_request(
         &self,
         route_id: &str,
         route_template: &str,
         surface: &str,
-        method: &str,
+        method: &Method,
         status: StatusCode,
         content_type: &str,
         representation: &str,
@@ -4946,6 +4964,7 @@ impl Telemetry {
         response_bytes: Option<u64>,
     ) {
         if self.enabled {
+            let method = http_method_label(method);
             let status_label = status.as_u16().to_string();
             let content_label = if content_type.is_empty() {
                 String::from("unknown")
@@ -5483,62 +5502,87 @@ struct Actor {
 }
 impl Actor {
     async fn run(mut self) {
-        while let Some(message) = self.handle.recv().await {
-            match message {
-                #[cfg(test)]
-                Message::TestInspectStatusRefusal { inspect, reply } => {
-                    inspect(
-                        self.status_read_refusal
-                            .as_ref()
-                            .map(|(_, original)| original),
-                    );
-                    let _ = reply.send(());
+        // Drain only messages already queued, without waiting to fill the batch.
+        // Adjacent status requests can share one classification begun after all
+        // were admitted. No snapshot survives a sync, a barrier or a new drain.
+        const BATCH_LIMIT: usize = 16;
+        let mut batch = Vec::new();
+        loop {
+            let received = self.handle.recv_many(&mut batch, BATCH_LIMIT).await;
+            if received == 0 {
+                break;
+            }
+            #[cfg(feature = "telemetry")]
+            let mut classified = None;
+            for message in batch.drain(..received) {
+                #[cfg(feature = "telemetry")]
+                if !matches!(message, Message::Status { .. }) {
+                    classified = None;
                 }
-                #[cfg(test)]
-                Message::TestBarrier { entered, resume } => {
-                    let _ = entered.send(());
-                    let _ = resume.await;
-                }
-                #[cfg(test)]
-                Message::TestChunkBarrier { entered, resume } => {
-                    self.status_chunk_barrier = Some((entered, resume));
-                }
-                Message::Sync { reply } => {
-                    let result = self.sync().await.map(|_| ());
-                    self.sync_requested.store(false, Ordering::Release);
-                    if let Some(reply) = reply {
+                match message {
+                    #[cfg(test)]
+                    Message::TestInspectStatusRefusal { inspect, reply } => {
+                        inspect(
+                            self.status_read_refusal
+                                .as_ref()
+                                .map(|(_, original)| original),
+                        );
+                        let _ = reply.send(());
+                    }
+                    #[cfg(test)]
+                    Message::TestBarrier { entered, resume } => {
+                        let _ = entered.send(());
+                        let _ = resume.await;
+                    }
+                    #[cfg(test)]
+                    Message::TestChunkBarrier { entered, resume } => {
+                        self.status_chunk_barrier = Some((entered, resume));
+                    }
+                    Message::Sync { reply } => {
+                        let result = self.sync(true).await.map(|_| ());
+                        self.sync_requested.store(false, Ordering::Release);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(result);
+                        }
+                    }
+                    #[cfg(feature = "telemetry")]
+                    Message::Status {
+                        build,
+                        deadline,
+                        reply,
+                    } => {
+                        if reply.is_closed() || tokio::time::Instant::now() >= deadline {
+                            let _ = reply.send(Err(StatusSnapshotError::DeadlineElapsed));
+                            continue;
+                        }
+                        // Work remains actor-owned through finite chunked catch-up.
+                        // Expiration retires only the response, never verified progress.
+                        let target = if let Some(target) = &classified {
+                            Ok(target)
+                        } else {
+                            match self.sync(false).await {
+                                Ok(target) => Ok(&*classified.insert(target)),
+                                Err(error) => Err(error),
+                            }
+                        };
+                        // Each caller keeps its own build identity and absolute
+                        // deadline. A failed sampling attempt is never cached.
+                        let result = target.and_then(|target| self.owned_status(target, &build));
+                        let result = if tokio::time::Instant::now() >= deadline {
+                            Err(StatusSnapshotError::DeadlineElapsed)
+                        } else {
+                            result
+                        };
                         let _ = reply.send(result);
                     }
-                }
-                #[cfg(feature = "telemetry")]
-                Message::Status {
-                    build,
-                    deadline,
-                    reply,
-                } => {
-                    if reply.is_closed() || tokio::time::Instant::now() >= deadline {
-                        let _ = reply.send(Err(StatusSnapshotError::DeadlineElapsed));
-                        continue;
-                    }
-                    // Work remains actor-owned through finite chunked catch-up.
-                    // Expiration retires only the response, never verified progress.
-                    let result = match self.sync().await {
-                        Ok(target) => self.owned_status(&(target), &build),
-                        Err(error) => Err(error),
-                    };
-                    self.sync_requested.store(false, Ordering::Release);
-                    let result = if tokio::time::Instant::now() >= deadline {
-                        Err(StatusSnapshotError::DeadlineElapsed)
-                    } else {
-                        result
-                    };
-                    let _ = reply.send(result);
                 }
             }
         }
     }
-    #[allow(clippy::too_many_lines)]
-    async fn sync(&mut self) -> Result<crate::state::TelemetryStatusTarget, StatusSnapshotError> {
+    async fn sync(
+        &mut self,
+        include_network_counters: bool,
+    ) -> Result<crate::state::TelemetryStatusTarget, StatusSnapshotError> {
         // Disabled profiles skip recording/updating all metrics.
         if !self.enabled {
             return Err(StatusSnapshotError::Disabled);
@@ -5635,6 +5679,82 @@ impl Actor {
         self.metrics
             .sumeragi_tx_queue_oldest_queued_age_ms
             .set(pressure.oldest_queued_tx_age_ms);
+        // These gauges are only exported by metrics. Sampling all network
+        // topics and taking the time-service lock adds work to every status
+        // read without contributing to the returned document.
+        if include_network_counters {
+            self.refresh_network_counters();
+        }
+        // Capture routing and applied journal together; no State guard survives.
+        let target = self
+            .state
+            .telemetry_status_target()
+            .map_err(StatusSnapshotError::from)?;
+        self.classify_status_target(&target).await?;
+        #[allow(clippy::cast_possible_truncation)]
+        if self.state.committed_height() > 0 {
+            let index = NonZeroUsize::MIN;
+            let genesis_timestamp = if self.genesis_creation_time.is_some()
+                || self.kura.is_canonical_body_missing(index)
+            {
+                self.genesis_creation_time
+            } else {
+                let timestamp = self
+                    .read_status_block(index)?
+                    .map(|genesis_block| genesis_block.header().creation_time());
+                self.genesis_creation_time = timestamp;
+                timestamp
+            };
+            if let Some(timestamp) = genesis_timestamp {
+                let curr_time = self.time_source.get_unix_time();
+                // this will overflow in 584,942,417 years
+                let uptime = curr_time.checked_sub(timestamp).unwrap_or(Duration::ZERO);
+                self.metrics.uptime_since_genesis_ms.set(
+                    uptime
+                        .as_millis()
+                        .try_into()
+                        .expect("Timestamp should fit into u64"),
+                );
+            } else if !self.kura.is_canonical_body_missing(
+                NonZeroUsize::new(1).expect("genesis height is non-zero"),
+            ) {
+                iroha_logger::error!("Failed to get genesis block from Kura.");
+            }
+        }
+        let view = status_state_view(&self.state)?;
+        let world_view = view.world();
+        // These metrics may briefly lead "latest block" when the world snapshot is ahead;
+        // that observation window should remain very narrow.
+        self.metrics.domains.set(world_view.domains().len() as u64);
+        // Domains are registered by users: export a bounded label set, and
+        // count each domain from the account-scope index instead of visiting
+        // its accounts.
+        for domain in world_view.domains_iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
+            match self
+                .metrics
+                .accounts
+                .get_metric_with_label_values(&[domain.id().name().as_ref()])
+            {
+                Err(err) => {
+                    #[cfg(debug_assertions)]
+                    panic!("BUG: Failed to compose domains: {err}");
+                    #[cfg(not(debug_assertions))]
+                    iroha_logger::error!(?err, "Failed to compose domains")
+                }
+                Ok(metrics) => {
+                    metrics.set(domain_account_count(world_view, domain.id()) as u64);
+                }
+            }
+        }
+        // Runtime: export the fixed v1 ABI version used by this release.
+        self.metrics
+            .runtime_abi_version
+            .set(u64::from(world_view.abi_version()));
+        refresh_ivm_cache_metrics(&self.metrics);
+        Ok(target)
+    }
+    #[allow(clippy::too_many_lines)]
+    fn refresh_network_counters(&self) {
         // P2P counters (gauges): sample from p2p module
         self.metrics
             .p2p_dropped_posts
@@ -5924,73 +6044,6 @@ impl Actor {
         caps.with_label_values(&["Other"])
             .set(iroha_p2p::network::cap_violations_other());
         // Reconnect-success export remains pending a dedicated metrics counter.
-        // Capture routing and applied journal together; no State guard survives.
-        let target = self
-            .state
-            .telemetry_status_target()
-            .map_err(StatusSnapshotError::from)?;
-        self.classify_status_target(&target).await?;
-        #[allow(clippy::cast_possible_truncation)]
-        if self.state.committed_height() > 0 {
-            let index = NonZeroUsize::MIN;
-            let genesis_timestamp = if self.genesis_creation_time.is_some()
-                || self.kura.is_canonical_body_missing(index)
-            {
-                self.genesis_creation_time
-            } else {
-                let timestamp = self
-                    .read_status_block(index)?
-                    .map(|genesis_block| genesis_block.header().creation_time());
-                self.genesis_creation_time = timestamp;
-                timestamp
-            };
-            if let Some(timestamp) = genesis_timestamp {
-                let curr_time = self.time_source.get_unix_time();
-                // this will overflow in 584,942,417 years
-                let uptime = curr_time.checked_sub(timestamp).unwrap_or(Duration::ZERO);
-                self.metrics.uptime_since_genesis_ms.set(
-                    uptime
-                        .as_millis()
-                        .try_into()
-                        .expect("Timestamp should fit into u64"),
-                );
-            } else if !self.kura.is_canonical_body_missing(
-                NonZeroUsize::new(1).expect("genesis height is non-zero"),
-            ) {
-                iroha_logger::error!("Failed to get genesis block from Kura.");
-            }
-        }
-        let view = status_state_view(&self.state)?;
-        let world_view = view.world();
-        // These metrics may briefly lead "latest block" when the world snapshot is ahead;
-        // that observation window should remain very narrow.
-        self.metrics.domains.set(world_view.domains().len() as u64);
-        // Domains are registered by users: export a bounded label set, and
-        // count each domain from the account-scope index instead of visiting
-        // its accounts.
-        for domain in world_view.domains_iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
-            match self
-                .metrics
-                .accounts
-                .get_metric_with_label_values(&[domain.id().name().as_ref()])
-            {
-                Err(err) => {
-                    #[cfg(debug_assertions)]
-                    panic!("BUG: Failed to compose domains: {err}");
-                    #[cfg(not(debug_assertions))]
-                    iroha_logger::error!(?err, "Failed to compose domains")
-                }
-                Ok(metrics) => {
-                    metrics.set(domain_account_count(world_view, domain.id()) as u64);
-                }
-            }
-        }
-        // Runtime: export the fixed v1 ABI version used by this release.
-        self.metrics
-            .runtime_abi_version
-            .set(u64::from(world_view.abi_version()));
-        refresh_ivm_cache_metrics(&self.metrics);
-        Ok(target)
     }
 }
 /// Most domains exported with a per-domain `accounts` gauge, in domain-id order.
@@ -6324,7 +6377,7 @@ mod tests {
             "ledger.executed_block_wire",
             "/v1/ledger/block/{height}",
             "public",
-            "GET",
+            &Method::GET,
             StatusCode::NOT_FOUND,
             "application/json",
             "json",
@@ -6384,6 +6437,51 @@ mod tests {
         assert!(exposition.contains("route_template=\"/v1/ledger/block/{height}\""));
         assert!(!exposition.contains("op_8f61d9a9"));
         assert!(!exposition.contains("cursor=eyJzbmFwc2hvdCI6"));
+    }
+    #[test]
+    fn invented_http_methods_share_one_torii_series() {
+        let metrics = Arc::new(Metrics::default());
+        let telemetry = Telemetry::new(Arc::clone(&metrics), true);
+        let invented = |name: &[u8]| Method::from_bytes(name).expect("a valid method token");
+        for method in [
+            Method::OPTIONS,
+            invented(b"BREW"),
+            invented(b"A-METHOD-NAME-TOO-LONG-TO-BE-STORED-INLINE"),
+        ] {
+            telemetry.observe_torii_http_request(
+                "http.route_not_found",
+                "unmatched",
+                "unmatched",
+                &method,
+                StatusCode::NOT_FOUND,
+                "application/json",
+                "json",
+                "route_not_found",
+                Duration::from_millis(3),
+                Some(1),
+                Some(1),
+            );
+        }
+        let requests = |method: &str| {
+            metrics
+                .torii_http_requests_total
+                .with_label_values(&[
+                    "http.route_not_found",
+                    "unmatched",
+                    "unmatched",
+                    "json",
+                    "route_not_found",
+                    "application/json",
+                    method,
+                    "404",
+                ])
+                .get()
+        };
+        assert_eq!(requests("OPTIONS"), 1);
+        assert_eq!(requests("other"), 2);
+        let exposition = metrics.try_to_string().expect("encode metrics");
+        assert!(!exposition.contains("BREW"));
+        assert!(!exposition.contains("A-METHOD-NAME"));
     }
     #[test]
     fn checked_keypair_helpers_preserve_requested_algorithm() {

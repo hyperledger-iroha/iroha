@@ -74,11 +74,11 @@ record! {
         pub seats: Option<SccpPauseSeatsV1>,
         /// Whether the canonical Parliament eligibility source can derive seats now.
         pub eligibility_available: bool,
-        /// At most eight original rounds: four networks times two roles.
+        /// At most ten original rounds: five routes times two roles.
         pub rounds: Vec<SccpFastPauseRoundViewV1>,
-        /// At most four retained per-network pause records, including expired records.
+        /// At most five retained per-route pause records, including expired records.
         pub active: Vec<SccpFastPauseActiveViewV1>,
-        /// At most four retained per-network suspension deadlines.
+        /// At most five retained per-route suspension deadlines.
         pub suspended: Vec<SccpFastPauseSuspendedViewV1>,
     }
 }

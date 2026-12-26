@@ -94,7 +94,7 @@ artifact-role, available-inode and filesystem checks.
 ## Routine updater binding and admission
 
 Both `taira.runtime-deployment.v1` and `taira.runtime-deployment.v2` require
-`provider` set to `ovh`. Both [SSH routes](taira_retry.md#ovh-ssh-routes)
+`provider` set to `ovh`. Staging and installation require v2. Both [SSH routes](taira_retry.md#ovh-ssh-routes)
 use the same pinned `ubuntu` login on port 2222. The validator worker runs
 as root and the edge worker runs under its approved service account via
 noninteractive sudo. The command below binds the edge route to a new record. The source record must already name OVH and the validator route.

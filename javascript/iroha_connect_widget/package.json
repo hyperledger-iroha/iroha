@@ -52,6 +52,9 @@
   "peerDependencies": {
     "@iroha/iroha-js": "0.0.3"
   },
+  "overrides": {
+    "minimatch": "11.0.12"
+  },
   "devDependencies": {
     "@iroha/iroha-js": "file:../iroha_js",
     "esbuild": "0.28.2",

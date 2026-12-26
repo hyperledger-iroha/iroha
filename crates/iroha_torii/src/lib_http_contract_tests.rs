@@ -817,6 +817,21 @@ mod content_type_utf8_tests {
             Some(&HeaderValue::from_static("application/json; charset=utf-8"))
         );
     }
+    #[test]
+    fn canonical_json_headers_replace_duplicate_fields() {
+        for raw in ["application/json", "application/json; charset=utf-8"] {
+            let mut headers = HeaderMap::new();
+            headers.append(CONTENT_TYPE, HeaderValue::from_static(raw));
+            headers.append(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            normalize_json_response_content_type(&mut headers);
+            assert_eq!(headers.get_all(CONTENT_TYPE).iter().count(), 1);
+            assert_eq!(headers[CONTENT_TYPE], "application/json; charset=utf-8");
+        }
+        assert_eq!(
+            normalize_json_content_type("APPLICATION/Problem+JSON").as_deref(),
+            Some("APPLICATION/Problem+JSON; charset=utf-8")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -987,6 +1002,43 @@ mod response_negotiation_middleware_tests {
             .expect("response");
         assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
         assert!(response.headers().get(header::VARY).is_some());
+    }
+    #[tokio::test]
+    async fn typed_success_checks_alternate_formats_and_deferred_json() {
+        let router = Router::new()
+            .route(
+                "/json",
+                get(|| async { native_response("application/json") }),
+            )
+            .route("/binary", get(|| async { typed_norito_response() }))
+            .layer(axum::middleware::from_fn(capture_response_format));
+        for (path, accept, expected) in [
+            ("/json", "application/json", StatusCode::OK),
+            ("/json", "text/event-stream", StatusCode::NOT_ACCEPTABLE),
+            ("/binary", "application/json", StatusCode::NOT_ACCEPTABLE),
+            (
+                "/binary",
+                "application/json, application/x-norito;q=0.5",
+                StatusCode::OK,
+            ),
+            (
+                "/binary",
+                "application/x-norito;q=0, */*",
+                StatusCode::NOT_ACCEPTABLE,
+            ),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(native_request(
+                    path,
+                    accept,
+                    route_catalog::streaming::EVENTS_SSE,
+                ))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), expected, "{path} {accept}");
+            assert_eq!(response.headers()[header::VARY], "Accept");
+        }
     }
     #[tokio::test]
     async fn public_conditional_get_rejects_unacceptable_media_before_a_304_handler() {

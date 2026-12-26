@@ -15,6 +15,7 @@ import secrets
 import stat
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
 
 import taira_retry as native
 import taira_update_guest as guest
@@ -61,7 +62,25 @@ def _public(path: Path, *, limit: int = 1024**2) -> dict | list:
     return native.decode(native.public_record(path, limit=limit))
 
 
-def _custody(custody: Path) -> tuple[dict, list[str]]:
+def _retained_route(custody: Path, capability: dict, ports: list[int]) -> None:
+    """Prove the main public name serves the original network and stays there.
+
+    The coordinator always publishes the custody include. Only the exact live bytes
+    are admitted, so a deployment cannot move the name to its own validators.
+    """
+    claims = capability["incumbent"]["claims"]
+    live = claims["owned_publication"]["publication"]
+    route = native.public_record(live["file"]["path"], live["sha256"],
+                                 owner=claims["owner_uid"], limit=1024**2)
+    upstreams = re.findall(rb"^[ \t]*server[ \t]+([^\s;{}]+)[^;{}\n]*;", route, re.MULTILINE)
+    require(sorted(upstreams) == [b"127.0.0.1:%d" % port for port in guest.ORIGINAL_PORTS]
+            and not any(re.search(rb"(?<![0-9])%d(?![0-9])" % port, route) for port in ports),
+            "the main public name must serve the original network before a deployment")
+    require(native.public_record(custody / "taira.conf", limit=1024**2) == route,
+            "a deployment must republish the live public route unchanged")
+
+
+def _custody(custody: Path, ports: list[int]) -> tuple[dict, list[str]]:
     """Bind each validator guard and filesystem to the independently captured host pair."""
     require(os.geteuid() == OWNER, "native Taira deployment requires the root controller")
     _directory(custody)
@@ -98,12 +117,13 @@ def _custody(custody: Path) -> tuple[dict, list[str]]:
         }, f"{slug} guard does not match the provisioned Taira authority")
         hashes.append(hashlib.sha256(raw).hexdigest())
     require(hashes[0] == guest["guard_sha256"], "Taira coordinator guard differs from the host pair")
+    _retained_route(custody, capability, ports)
     return capability, hashes
 
 
-def check_vacant(custody: Path) -> tuple[dict, list[str]]:
+def check_vacant(custody: Path, ports: list[int]) -> tuple[dict, list[str]]:
     """Require existing owner custody, four empty state roots and no selected release."""
-    binding = _custody(custody)
+    binding = _custody(custody, ports)
     for slug in ROLES:
         require(not any((STATE / slug).iterdir()), f"{slug} has existing state")
         for entry in (SERVICE / slug).iterdir():
@@ -169,8 +189,11 @@ def _running_release(i: int, deployment: dict, plan: dict | None, previous_hash:
     link = selector.lstat()
     require(stat.S_ISLNK(link.st_mode) and link.st_uid == OWNER and os.readlink(selector) == str(selected),
             f"{slug} configuration selector differs")
+    ledger = STATE / slug
+    _directory(ledger, private=False)
+    original = ledger.lstat()
     journal_path = deployment.get("kura_hash_journal", "storage/kura/blocks/canonical/blocks.hashes")
-    journal = native.direct(STATE / slug / journal_path).lstat()
+    journal = native.direct(ledger / journal_path).lstat()
     require(stat.S_ISREG(journal.st_mode) and journal.st_uid == OWNER and journal.st_size > 0,
             f"{slug} has no retained ledger")
     unit = UNITS / f"iroha3d-{slug}.service"
@@ -209,21 +232,24 @@ def _running_release(i: int, deployment: dict, plan: dict | None, previous_hash:
             and actual in (argv, [*argv, "--sumeragi-assert-fresh-key"])
             and os.readlink(process / "exe") == str(daemon), f"{slug} running command differs")
     guest.public_identity(i, expected_commit=current["commit"], minimum_height=deployment["replay_floor"])
-    require(guest.systemd(unit.name) == state and native.identity(link) == native.identity(selector.lstat()),
+    after = ledger.lstat()
+    require(guest.systemd(unit.name) == state and native.identity(link) == native.identity(selector.lstat())
+            and (after.st_dev, after.st_ino) == (original.st_dev, original.st_ino),
             f"{slug} changed during observation")
+    # A rollback restores this directory and no other.
     return dict(commit=config_commit, release_root=str(selected), argv=actual, artifacts=artifacts,
-                service_state=dict(state="running", value=None))
+                service_state=dict(state="running", value=dict(device=original.st_dev, inode=original.st_ino)))
 
 
 def check_occupied(custody: Path, deployment: dict) -> tuple[dict, list[str], list[dict]]:
     """Admit only a complete, live, positively identified Taira predecessor."""
-    capability, guards = _custody(custody)
+    capability, guards = _custody(custody, deployment["ports"])
     previous = capability["incumbent"]["claims"]["next_genesis_hash"]
     current, ports = deployment["current"], deployment["ports"]
     modern = deployment["schema"] == "taira.runtime-deployment.v2"
     require((modern or deployment["schema"] == "taira.runtime-deployment.v1")
             and deployment["provider"] == "ovh"
-            and deployment["public_origin"] == "https://taira.sora.org"
+            and deployment["public_origin"] == guest.public_origin(deployment["network_id"])
             and deployment["runtime_root"] == str(RUNTIME) and deployment["config_root"] == str(SERVICE)
             and deployment["state_root"] == str(STATE) and deployment["roles"] == list(ROLES)
             and canonical_network_id(deployment["network_id"])[5:69].lower() == previous
@@ -434,10 +460,10 @@ def _check_inventory(value: dict, intent: dict, commit: str, genesis_hash: str) 
 
 def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source_manifest: Path,
                  custody: Path, *, apply: bool, deployment: dict | None = None) -> dict:
-    """Preview a checked inventory. Only vacant seats can authorize fresh genesis."""
+    """Preview a checked inventory. Fresh genesis needs vacant seats or the owner's one exception."""
     from taira_deploy_genesis import prepare_beacon
 
-    require(deployment is None or not apply,
+    require(deployment is None or not apply or deployment["network_id"] == guest.REPLACEABLE_TAIRA,
             "occupied Taira seats require a certified full-State transition and permit preview only")
     _directory(output)
     require(output.parent == RUNTIME and re.fullmatch("[0-9a-f]{40}", commit)
@@ -445,7 +471,8 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
             and re.fullmatch(f"release-import-{commit}-[0-9a-f]{{64}}", bin_dir.parents[1].name)
             and bin_dir.parts[-2:] == ("artifacts", "bin"), "wrong Taira run or signed import")
     if deployment is None:
-        capability, guards = check_vacant(custody)
+        ports = [urlsplit(row["probe_origin"]).port for row in _public(Path(genesis["validator_clients_file"]))]
+        capability, guards = check_vacant(custody, ports)
         releases = None
     else:
         capability, guards, releases = check_occupied(custody, deployment)
@@ -484,13 +511,20 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
     authentication = ["--inventory", inventory, "--authorization", authorization,
                       "--trusted-public-key", trusted, "--ssh-identity", custody / "id_ed25519",
                       "--known-hosts", custody / "known_hosts"]
-    require(check_vacant(custody) == (capability, guards), "Taira first-install custody changed")
+    if deployment is None:
+        require(check_vacant(custody, ports) == (capability, guards), "Taira first-install custody changed")
+    else:
+        require(check_occupied(custody, deployment) == (capability, guards, releases),
+                "Taira predecessor or custody changed")
     native.public_record(inventory, hashlib.sha256(raw).hexdigest(), private=True)
     template = bin_dir.parents[1] / 'source/source/configs/soranexus/taira/inrou-ovh.apparmor.in'
     guest.install_inrou_profile(native.public_record(template, limit=16384), commit)
     created = {}
     try:
-        _provision_units(assembled, created)
+        # On occupied seats only the native coordinator may archive state, stop
+        # services, swap units or restore the signed predecessor.
+        if deployment is None:
+            _provision_units(assembled, created)
         native.run_native([*cli, "preflight", *authentication], logs / "preflight", phase="preflight")
         frontier = native.preflight_identity(output, assembled)
         require(frontier["inventory_sha256"] == hashlib.sha256(raw).hexdigest(),
@@ -503,4 +537,11 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
     native.run_native([*cli, "apply", *authentication, *runtime], logs / "apply", phase="apply",
                       journal_path=journal / (intent["deployment_id"] + ".journal.json"))
     proof = native.completed_attempt({"runtime_root": str(RUNTIME)}, output, required=True)
+    # Commissioning is complete and stays up: a validator outside its profile only fails
+    # this command and later checks of the installed release. After a replacement the
+    # controller makes the same check once its anchor names the new network, because a
+    # failure here would leave the anchor on a network that no longer runs.
+    if deployment is None:
+        for role in ROLES:
+            guest.require_inrou_label(role, int(guest.systemd(f"iroha3d-{role}.service")["MainPID"]), commit)
     return dict(result, completed=True, receipt=proof["path"], receipt_sha256=proof["sha256"])

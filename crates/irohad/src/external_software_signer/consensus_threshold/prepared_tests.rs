@@ -1,7 +1,14 @@
 // Exact current/pending custody persistence through the native credential corridor.
 
-#[test]
-fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restart() {
+fn pending_seven_seat_fixture(
+    network_id: NetworkId,
+    budget: &AllocationBudget,
+    local_peer: &iroha_model_base::peer::PeerId,
+) -> (
+    iroha_data_model::nexus::ValidatorCommitteeTransitionV1,
+    BeaconFixtureV1,
+    u16,
+) {
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::nexus::{
         ValidatorCommitteeCredentialsV1, ValidatorCommitteePreparationV1,
@@ -10,8 +17,6 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
     use iroha_data_model::sumeragi::epoch::InstalledBeaconEpochBindingV1;
     use iroha_model_base::peer::PeerId;
 
-    let budget = test_credential_budget();
-    let network_id = network_id_v1(0xC1);
     let mut keys = (1..=7_u8)
         .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal).unwrap())
         .collect::<Vec<_>>();
@@ -20,16 +25,14 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
         .iter()
         .map(|key| PeerId::new(key.public_key().clone()))
         .collect::<Vec<_>>();
-    let local_peer = beacon_fixture_roster_v1(4)[0].clone();
     let pending_seat = u16::try_from(
         peers
             .iter()
-            .position(|peer| peer == &local_peer)
-            .expect("incumbent must be in the target committee")
+            .position(|peer| peer == local_peer)
+            .expect("local peer must be in the target committee")
             + 1,
     )
     .unwrap();
-    let incumbent = beacon_fixture_v1(network_id, 0x81, &budget);
     let preparation = ValidatorCommitteePreparationV1 {
         version: 1,
         network_id,
@@ -84,7 +87,7 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
         validated: validate_global_threshold_beacon_session_v1(
             &pending_record,
             &beacon_binding_v1(&pending_record),
-            &budget,
+            budget,
         )
         .unwrap(),
         record: pending_record,
@@ -103,6 +106,87 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
         outcome: None,
     };
     transition.validate().unwrap();
+    (transition, pending, pending_seat)
+}
+
+#[test]
+fn prepared_custody_emits_authenticated_admission_for_joining_seat() {
+    use super::provisioning_command::encode_seat_admission;
+    use iroha_core::beacon::verify_global_threshold_beacon_seat_readiness_v1;
+    use iroha_data_model::nexus::ValidatorCommitteeOperationV1;
+
+    let budget = test_credential_budget();
+    let network_id = network_id_v1(0xC1);
+    let incumbent = beacon_fixture_roster_v1(4);
+    let local = beacon_fixture_roster_v1(7)
+        .into_iter()
+        .rfind(|peer| !incumbent.contains(peer))
+        .unwrap();
+    let (transition, pending, seat) = pending_seven_seat_fixture(network_id, &budget, &local);
+    let share = |index| {
+        RuntimeGlobalBeaconShareProvisioningV1::new(
+            pending.validated.clone(),
+            index,
+            Zeroizing::new(*pending.components),
+        )
+    };
+    let target = share(seat);
+    let _credential = prepare_global_beacon_transition_credential_v1(
+        None,
+        HANDLE,
+        1,
+        &transition,
+        &local,
+        &target,
+        &budget,
+    )
+    .unwrap();
+    let json = encode_seat_admission(&transition, target).unwrap();
+    // committee-submit reads one bare operation, then signs its custom parameter.
+    let operation: ValidatorCommitteeOperationV1 = norito::json::from_slice(&json).unwrap();
+    assert_eq!(norito::json::to_vec(&operation).unwrap(), json);
+    let envelope = operation.into_custom_parameter();
+    let Some(ValidatorCommitteeOperationV1::AdmitSeat(command)) =
+        ValidatorCommitteeOperationV1::from_custom_parameter(&envelope).unwrap()
+    else {
+        panic!("expected a single AdmitSeat operation")
+    };
+    assert_eq!(
+        command.transition_id,
+        transition.preparation.transition_id().unwrap()
+    );
+    assert_eq!(command.target_epoch, transition.preparation.target_epoch);
+    assert_eq!(command.readiness.validator_index, u32::from(seat - 1));
+    assert_eq!(command.readiness.beacon.signer_index, seat);
+    let context = transition
+        .readiness_context(command.readiness.validator_index)
+        .unwrap();
+    verify_global_threshold_beacon_seat_readiness_v1(
+        &pending.validated,
+        &transition.preparation.generation(),
+        &context,
+        &command.readiness.beacon,
+    )
+    .unwrap();
+    for invalid in [0, 8, if seat == 1 { 2 } else { 1 }] {
+        assert!(encode_seat_admission(&transition, share(invalid)).is_err());
+    }
+    let mut foreign = transition.clone();
+    foreign.credentials.as_mut().unwrap().beacon.transcript_hash[0] ^= 1;
+    assert!(encode_seat_admission(&foreign, share(seat)).is_err());
+}
+
+#[test]
+fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restart() {
+    use iroha_data_model::sumeragi::epoch::InstalledBeaconEpochBindingV1;
+    use iroha_model_base::peer::PeerId;
+
+    let budget = test_credential_budget();
+    let network_id = network_id_v1(0xC1);
+    let local_peer = beacon_fixture_roster_v1(4)[0].clone();
+    let incumbent = beacon_fixture_v1(network_id, 0x81, &budget);
+    let (transition, pending, pending_seat) =
+        pending_seven_seat_fixture(network_id, &budget, &local_peer);
     let provisioning = vec![RuntimeGlobalBeaconShareProvisioningV1::new(
         incumbent.validated.clone(),
         1,

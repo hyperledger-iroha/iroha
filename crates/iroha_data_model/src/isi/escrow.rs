@@ -1,6 +1,7 @@
 use super::*;
 isi! {
     /// Open a ledger-managed numeric asset escrow.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::OpenAssetEscrow")]
     pub struct OpenAssetEscrow {
         /// Caller-selected escrow identifier.
@@ -47,6 +48,7 @@ impl OpenAssetEscrow {
 }
 isi! {
     /// Accept an open asset escrow as its buyer.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::AcceptAssetEscrow")]
     pub struct AcceptAssetEscrow {
         /// Escrow to accept.
@@ -62,6 +64,7 @@ impl AcceptAssetEscrow {
 }
 isi! {
     /// Mark an accepted asset escrow as paid off-chain.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::MarkEscrowPaymentSent")]
     pub struct MarkEscrowPaymentSent {
         /// Escrow whose payment has been sent.
@@ -77,6 +80,7 @@ impl MarkEscrowPaymentSent {
 }
 isi! {
     /// Release a paid escrow to its accepted buyer.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::ReleaseAssetEscrow")]
     pub struct ReleaseAssetEscrow {
         /// Escrow to release.
@@ -92,6 +96,7 @@ impl ReleaseAssetEscrow {
 }
 isi! {
     /// Cancel an open or accepted escrow before payment is marked.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::CancelAssetEscrow")]
     pub struct CancelAssetEscrow {
         /// Escrow to cancel.
@@ -107,6 +112,7 @@ impl CancelAssetEscrow {
 }
 isi! {
     /// Open a dispute for court moderation.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::OpenEscrowDispute")]
     pub struct OpenEscrowDispute {
         /// Escrow to dispute.
@@ -139,6 +145,7 @@ impl OpenEscrowDispute {
 }
 isi! {
     /// Resolve a disputed escrow by splitting funds between buyer and seller.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::ResolveEscrowDispute")]
     pub struct ResolveEscrowDispute {
         /// Escrow to resolve.
@@ -450,59 +457,35 @@ impl crate::seal::Instruction for ExpireConditionalEscrow {}
 impl crate::seal::Instruction for DrawdownAssetLock {}
 impl crate::seal::Instruction for CancelAssetLock {}
 impl crate::seal::Instruction for ExpireAssetLock {}
-fn escrow_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_escrow_decode_from_slice {
-    ($ty:ty { $($field:ident : $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = escrow_decode_flags();
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_escrow_decode_from_slice!(OpenAssetEscrow {
+super::impl_aos_decode_from_slice!(OpenAssetEscrow {
     escrow_id: crate::escrow::EscrowId,
     asset_definition: crate::asset::AssetDefinitionId,
     amount: iroha_primitives::numeric::Quantity,
     evidence_hashes: Vec<iroha_crypto::Hash>,
 });
-impl_escrow_decode_from_slice!(AcceptAssetEscrow {
+super::impl_aos_decode_from_slice!(AcceptAssetEscrow {
     escrow_id: crate::escrow::EscrowId,
 });
-impl_escrow_decode_from_slice!(MarkEscrowPaymentSent {
+super::impl_aos_decode_from_slice!(MarkEscrowPaymentSent {
     escrow_id: crate::escrow::EscrowId,
 });
-impl_escrow_decode_from_slice!(ReleaseAssetEscrow {
+super::impl_aos_decode_from_slice!(ReleaseAssetEscrow {
     escrow_id: crate::escrow::EscrowId,
 });
-impl_escrow_decode_from_slice!(CancelAssetEscrow {
+super::impl_aos_decode_from_slice!(CancelAssetEscrow {
     escrow_id: crate::escrow::EscrowId,
 });
-impl_escrow_decode_from_slice!(OpenEscrowDispute {
+super::impl_aos_decode_from_slice!(OpenEscrowDispute {
     escrow_id: crate::escrow::EscrowId,
     evidence_hashes: Vec<iroha_crypto::Hash>,
 });
-impl_escrow_decode_from_slice!(ResolveEscrowDispute {
+super::impl_aos_decode_from_slice!(ResolveEscrowDispute {
     escrow_id: crate::escrow::EscrowId,
     buyer_amount: iroha_primitives::numeric::Quantity,
     seller_amount: iroha_primitives::numeric::Quantity,
     evidence_hashes: Vec<iroha_crypto::Hash>,
 });
-impl_escrow_decode_from_slice!(OpenAssetLock {
+super::impl_aos_decode_from_slice!(OpenAssetLock {
     escrow_id: crate::escrow::EscrowId,
     asset_definition: crate::asset::AssetDefinitionId,
     destination: crate::account::AccountId,
@@ -511,7 +494,7 @@ impl_escrow_decode_from_slice!(OpenAssetLock {
     expires_at_ms: Option<u64>,
     evidence_hashes: Vec<iroha_crypto::Hash>,
 });
-impl_escrow_decode_from_slice!(OpenConditionalEscrow {
+super::impl_aos_decode_from_slice!(OpenConditionalEscrow {
     escrow_id: crate::escrow::EscrowId,
     asset_definition: crate::asset::AssetDefinitionId,
     beneficiary: crate::account::AccountId,
@@ -520,25 +503,25 @@ impl_escrow_decode_from_slice!(OpenConditionalEscrow {
     expires_at_ms: u64,
     evidence_hashes: Vec<iroha_crypto::Hash>,
 });
-impl_escrow_decode_from_slice!(AttestEscrowCondition {
+super::impl_aos_decode_from_slice!(AttestEscrowCondition {
     escrow_id: crate::escrow::EscrowId,
     condition_id: iroha_model_base::name::Name,
     value: crate::escrow::ConditionalEscrowValue,
     evidence_hash: Option<iroha_crypto::Hash>,
 });
-impl_escrow_decode_from_slice!(ExpireConditionalEscrow {
+super::impl_aos_decode_from_slice!(ExpireConditionalEscrow {
     escrow_id: crate::escrow::EscrowId,
 });
-impl_escrow_decode_from_slice!(DrawdownAssetLock {
+super::impl_aos_decode_from_slice!(DrawdownAssetLock {
     escrow_id: crate::escrow::EscrowId,
     amount: iroha_primitives::numeric::Quantity,
     expected_remaining_amount: iroha_primitives::numeric::Quantity,
 });
-impl_escrow_decode_from_slice!(CancelAssetLock {
+super::impl_aos_decode_from_slice!(CancelAssetLock {
     escrow_id: crate::escrow::EscrowId,
     expected_remaining_amount: iroha_primitives::numeric::Quantity,
 });
-impl_escrow_decode_from_slice!(ExpireAssetLock {
+super::impl_aos_decode_from_slice!(ExpireAssetLock {
     escrow_id: crate::escrow::EscrowId,
 });
 #[cfg(test)]

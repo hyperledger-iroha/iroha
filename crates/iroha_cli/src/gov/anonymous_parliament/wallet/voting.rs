@@ -1,8 +1,8 @@
 //! Match the wallet's private nullifier against the whole corpus before invoking the voter.
 
 use std::{
-    fs::TryLockError,
-    io::Write as _,
+    fs::{File, TryLockError},
+    io::{Seek as _, Write as _},
     path::Path,
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -23,7 +23,7 @@ use iroha_data_model::{
         types::{BodyInstanceId, GovernanceAttemptId, ParliamentBody, ParliamentSeatAssignmentV1},
     },
 };
-use iroha_fs::{PrivateDirectory, PublishMode};
+use iroha_fs::{FileSnapshot, PrivateDirectory, PublishMode};
 
 // Construction domain in the V1 proof profile (§6.1). The descriptor digest stored
 // in the sealed roster is a different value. Covered against the genuine fixture below.
@@ -116,7 +116,8 @@ pub(in super::super) fn board(
 
 const HANDLED: &[u8] = b"Peer returned 202. Confirm inclusion from the whole public board.\n";
 
-fn already_handled(directory: &PrivateDirectory, acknowledged: &[u8]) -> Result<bool> {
+fn already_handled(directory: &PrivateDirectory, lock: &File, acknowledged: &[u8]) -> Result<bool> {
+    directory.require_same_lock("cast.lock", lock)?;
     if let Some(receipt) = directory.read_optional("handled.nrt", acknowledged.len())? {
         ensure!(
             receipt.as_slice() == acknowledged,
@@ -127,7 +128,22 @@ fn already_handled(directory: &PrivateDirectory, acknowledged: &[u8]) -> Result<
     // The example prints exactly this line to stdout after its HTTP 202. Its stdout
     // inherits the private lock so even an orphaned prover excludes another driver
     // and can record its acknowledgment after the parent has disappeared.
-    if directory.read("cast.lock", 1024)?.as_slice() == HANDLED {
+    // A separate private reader would deny the existing writable lock on
+    // Windows. Read from the locked object and retain the same custody checks.
+    let before = FileSnapshot::of(lock, true)?;
+    let mut bytes = zeroize::Zeroizing::new([0_u8; 1024]);
+    let length = usize::try_from(lock.metadata()?.len())?;
+    ensure!(
+        length <= bytes.len(),
+        "ballot acknowledgment exceeds its bound"
+    );
+    iroha_fs::read_exact_at(lock, &mut bytes[..length], 0)?;
+    ensure!(
+        FileSnapshot::of(lock, true)? == before,
+        "ballot acknowledgment changed while reading"
+    );
+    directory.require_same_lock("cast.lock", lock)?;
+    if &bytes[..length] == HANDLED {
         publish_exact(directory, "handled.nrt", acknowledged)?;
         return Ok(true);
     }
@@ -201,7 +217,7 @@ pub(in super::super) fn cast(
     tools: &WalletTools,
 ) -> Result<bool> {
     let directory = PrivateDirectory::open(dir)?;
-    let lock = directory.open_lock("cast.lock")?;
+    let mut lock = directory.open_lock("cast.lock")?;
     match lock.try_lock() {
         Ok(()) => (),
         Err(TryLockError::WouldBlock) => return Ok(false),
@@ -285,7 +301,7 @@ pub(in super::super) fn cast(
         &norito::encode_canonical(&(scope, choice))?,
     )?;
     let acknowledged = norito::encode_canonical(&(scope, id, choice))?;
-    let handled = already_handled(&directory, &acknowledged)?;
+    let handled = already_handled(&directory, &lock, &acknowledged)?;
     if handled {
         ensure!(
             directory
@@ -305,6 +321,8 @@ pub(in super::super) fn cast(
         return Ok(false);
     };
     lock.set_len(0)?;
+    // Windows offset reads advance the shared cursor inherited by the wallet.
+    lock.rewind()?;
     let mut wallet = Command::new(&tools.ballot_wallet_bin);
     wallet.arg(config_path).arg(dir).arg("--resume");
     if peer != 0 {
@@ -394,18 +412,19 @@ mod tests {
     fn temporary_peer_failure_advances_rotation_without_forging_a_receipt() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = PrivateDirectory::open_or_create(temp.path().join("seat"))?;
-        let _lock = root.open_lock("cast.lock")?;
+        let lock = root.open_lock("cast.lock")?;
+        lock.try_lock()?;
         assert_eq!(reserve_dispatch(&root, 1_000, 60_000, 1, false)?, Some(0));
         assert!(!record_dispatch(&root, b"statement", Some(75))?);
         for code in [None, Some(1), Some(101)] {
             assert!(record_dispatch(&root, b"statement", code).is_err());
         }
-        assert!(!already_handled(&root, b"statement")?);
+        assert!(!already_handled(&root, &lock, b"statement")?);
         assert_eq!(reserve_dispatch(&root, 16_000, 60_000, 1, false)?, Some(1));
         assert!(record_dispatch(&root, b"statement", Some(0))?);
-        assert!(already_handled(&root, b"statement")?);
+        assert!(already_handled(&root, &lock, b"statement")?);
         assert!(!record_dispatch(&root, b"statement", Some(75))?);
-        assert!(already_handled(&root, b"statement")?);
+        assert!(already_handled(&root, &lock, b"statement")?);
         Ok(())
     }
 
@@ -414,15 +433,38 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = PrivateDirectory::open_or_create(temp.path().join("owner"))?;
         let mut lock = root.open_lock("cast.lock")?;
-        assert!(!already_handled(&root, b"statement")?);
+        lock.try_lock()?;
+        assert!(!already_handled(&root, &lock, b"statement")?);
         // Wallet returned 202 while the parent was down. Recover the receipt even
         // though no parent had a chance to observe its successful process exit.
         lock.write_all(HANDLED)?;
         lock.sync_all()?;
-        assert!(already_handled(&root, b"statement")?);
+        assert!(already_handled(&root, &lock, b"statement")?);
         lock.set_len(0)?;
-        assert!(already_handled(&root, b"statement")?);
-        assert!(already_handled(&root, b"other").is_err());
+        drop(lock);
+        let lock = root.open_existing_lock("cast.lock")?;
+        lock.try_lock()?;
+        assert!(already_handled(&root, &lock, b"statement")?);
+        assert!(already_handled(&root, &lock, b"other").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn acknowledgment_requires_the_exact_bounded_seat_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = PrivateDirectory::open_or_create(temp.path().join("owner"))?;
+        let mut lock = root.open_lock("cast.lock")?;
+        lock.try_lock()?;
+        let mut other = root.open_lock("other.lock")?;
+        other.try_lock()?;
+        other.write_all(HANDLED)?;
+        assert!(already_handled(&root, &other, b"statement").is_err());
+        lock.write_all(HANDLED)?;
+        lock.set_len(1024)?;
+        assert!(!already_handled(&root, &lock, b"statement")?);
+        lock.set_len(1025)?;
+        assert!(already_handled(&root, &lock, b"statement").is_err());
+        assert!(root.read_optional("handled.nrt", 1024)?.is_none());
         Ok(())
     }
 

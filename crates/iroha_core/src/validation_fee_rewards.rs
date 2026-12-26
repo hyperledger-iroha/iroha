@@ -22,7 +22,9 @@ use crate::{
     state::{StateBlock, StateTransaction, WorldReadOnly},
     tx::TransactionRejectionReason,
 };
-pub(crate) use beneficiary::rekey_beneficiary;
+pub(crate) use beneficiary::{
+    ensure_current_owner as ensure_reward_identity_current, rekey_beneficiary,
+};
 #[cfg(test)]
 pub(crate) use exposure::before_block as reward_exposure_before_block_for_testing;
 pub(crate) use exposure::ensure_validator_capacity as ensure_reward_validator_capacity;
@@ -335,7 +337,9 @@ fn collect_pending_fee_evidence_records(
                     .ok_or_else(|| "custody asset has no fixed scale".to_owned())?;
                 stx.world
                     .assets
-                    .get(&AssetId::new(definition.clone(), account.clone()))
+                    .get(&crate::retail_fee::payment_asset(
+                        &stx.world, definition, account,
+                    ))
                     .map(|a| minor_units(a.as_ref(), scale).map_err(|e| e.to_string()))
                     .transpose()
                     .map(|v| v.unwrap_or(0))
@@ -862,6 +866,8 @@ pub(crate) struct ConversionOffer {
     pub(crate) sbd_minor: u64,
     pub(crate) min_xor_minor: u128,
     pub(crate) sequence: u64,
+    /// The exact retained reports that the minimum was quoted from.
+    pub(crate) reference_observations: Vec<ValidationFeeReferenceObservation>,
 }
 fn reference_minimum(
     binding: &ValidationFeeTreasuryPayoutBindingV1,
@@ -934,16 +940,7 @@ pub(crate) fn conversion_offer(
     if amount == 0 {
         return Ok(None);
     }
-    let mut records = Vec::new();
-    for account in &binding.reference_provider_accounts {
-        let leaf = format!(
-            "Oracle/{}",
-            hex::encode(Hash::new(account.to_string().as_bytes()).as_ref())
-        );
-        if let Some(record) = read(stx, &state_key(binding, &leaf)?)? {
-            records.push(record);
-        }
-    }
+    let records = reference_observations(stx, binding)?;
     let Some(min_xor_minor) =
         reference_minimum(binding, &records, now, stx.block_height(), amount, 9)?
     else {
@@ -954,6 +951,35 @@ pub(crate) fn conversion_offer(
         sbd_minor: amount,
         min_xor_minor,
         sequence: state.next_allocation,
+        reference_observations: records,
+    }))
+}
+/// The offer that this block published before any scheduled contract ran, while unconsumed.
+///
+/// A report admitted later in the same block replaces its provider's retained row. Quoting
+/// again would then fund an allocation that differs from the published attempt, and no fee
+/// evidence containing that block could be verified. A block without an attempt has no offer.
+pub(crate) fn published_conversion_offer(
+    stx: &StateTransaction<'_, '_>,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+) -> Result<Option<ConversionOffer>, Error> {
+    let key = state_key(binding, &format!("Attempt/{}", stx.block_height()))?;
+    let Some(attempt) = read::<ValidationFeeConversionAttempt>(stx, &key)? else {
+        return Ok(None);
+    };
+    let state = read_state(stx, binding)?;
+    // A conversion at this block's own time already consumed this block's only attempt.
+    if attempt.lifecycle_seal != binding.lifecycle_seal().map_err(|e| fail(e.to_string()))?
+        || state.last_conversion_ms == Some(stx.block_unix_timestamp_ms())
+    {
+        return Ok(None);
+    }
+    Ok(Some(ConversionOffer {
+        earning_period_start_ms: attempt.earning_period_start_ms,
+        sbd_minor: attempt.sbd_minor,
+        min_xor_minor: attempt.min_xor_minor,
+        sequence: state.next_allocation,
+        reference_observations: attempt.reference_observations,
     }))
 }
 /// Divide every XOR minor unit using historical service counts. Largest
@@ -1015,7 +1041,7 @@ pub(crate) fn reserve_conversion(
         converted_at_height: stx.block_height(),
         converted_at_ms: now,
         min_xor_minor: offer.min_xor_minor,
-        reference_observations: reference_observations(stx, binding)?,
+        reference_observations: offer.reference_observations.clone(),
         service_blocks: source.service_blocks,
         gross_shares,
     };
@@ -1091,7 +1117,7 @@ pub(crate) fn quantity(amount: u128, scale: u32) -> Result<Quantity, Error> {
     )
     .map_err(|e| fail(e.to_string()))
 }
-/// Read one exact global custody obligation from the immutable authenticated registry.
+/// Read one exact custody obligation from the immutable authenticated registry.
 /// Every lifecycle retains the same state key, so this counts the ledger once.
 pub(crate) fn reserved_fee_custody(
     world: &impl WorldReadOnly,
@@ -1108,9 +1134,10 @@ pub(crate) fn reserved_fee_custody(
             binding.reward_pool_account_id.clone(),
         );
     let treasury = asset
-        == &AssetId::new(
-            binding.ds_asset_id.clone(),
-            binding.treasury_account_id.clone(),
+        == &crate::retail_fee::payment_asset(
+            world,
+            &binding.ds_asset_id,
+            &binding.treasury_account_id,
         );
     if !reward && !treasury {
         return Ok(Quantity::zero());
@@ -1198,7 +1225,7 @@ pub(crate) fn validate_fee_custody_backing(
     };
     for asset in [
         AssetId::new(binding.xor_asset_id, binding.reward_pool_account_id),
-        AssetId::new(binding.ds_asset_id, binding.treasury_account_id),
+        crate::retail_fee::payment_asset(world, &binding.ds_asset_id, &binding.treasury_account_id),
     ] {
         let balance = world
             .assets()
@@ -1548,9 +1575,10 @@ pub(crate) fn process_finalized_service(
                         "missing serviced validator".into(),
                     )
                 })?;
-            let terms = iroha_data_model::nexus::DelegationTerms::read(&record.metadata).map_err(
-                |reason| crate::state::ExecutionOutputAttemptError::Owner(reason.into()),
-            )?;
+            let terms = iroha_data_model::nexus::DelegationContract::read(&record.metadata)
+                .map_err(|reason| {
+                    crate::state::ExecutionOutputAttemptError::Owner(reason.into())
+                })?;
             commissions.insert(key, terms.map_or(0, |terms| terms.commission_bps));
         }
     }
@@ -1686,7 +1714,7 @@ fn prepare_conversion_projections(
                 sbd_minor: offer.sbd_minor,
                 min_xor_minor: offer.min_xor_minor,
                 lifecycle_seal: binding.lifecycle_seal().map_err(|e| fail(e.to_string()))?,
-                reference_observations: reference_observations(stx, &binding)?,
+                reference_observations: offer.reference_observations.clone(),
             };
             write(stx, key, &attempt)?;
             let mut state = read_state(stx, &binding)?;
@@ -2178,6 +2206,41 @@ mod tests {
         assert_eq!(
             reference_minimum(&binding(), &records, 1001, 9, 100, 2).expect("quote"),
             Some(100)
+        );
+    }
+    #[test]
+    fn extreme_provider_reports_keep_their_rank_without_stopping_the_quorum() {
+        let quote = |prices: &[(i128, u32)], sbd_minor| {
+            let records: Vec<_> = (10..)
+                .zip(prices)
+                .map(|(seed, (mantissa, scale))| {
+                    let mut record = observation(seed, 999, 1000, 8);
+                    record.observation.body.outcome = ObservationOutcome::Value(ObservationValue {
+                        mantissa: *mantissa,
+                        scale: *scale,
+                    });
+                    record
+                })
+                .collect();
+            reference_minimum(&binding(), &records, 1001, 9, sbd_minor, 9)
+                .expect("a signed magnitude cannot fail the mandatory phase")
+        };
+        let extreme = (i128::MAX, 0);
+        // One provider moves neither an honest majority nor an honest median.
+        assert_eq!(
+            quote(&[(2, 0), (2, 0), (2, 0), (2, 0), extreme], 1000),
+            Some(19_800_000_000)
+        );
+        assert_eq!(
+            quote(&[(2, 0), (3, 0), extreme], 1000),
+            Some(29_700_000_000)
+        );
+        // An unrepresentable majority supplies no offer, as missing reports do.
+        assert_eq!(quote(&[(2, 0), extreme, extreme], u64::MAX), None);
+        // Honest full-scale prices whose product exceeds 128 bits stay exact.
+        assert_eq!(
+            quote(&[(4_000 * 10i128.pow(18), 18); 3], 10_000),
+            Some(396_000 * 10u128.pow(9))
         );
     }
     #[test]
@@ -2927,6 +2990,7 @@ mod tests {
                 sbd_minor: 100,
                 min_xor_minor: 100,
                 sequence: 0,
+                reference_observations: Vec::new(),
             };
             reserve_conversion(stx, b, &offer, 101).unwrap();
             accrue_all(stx, b);

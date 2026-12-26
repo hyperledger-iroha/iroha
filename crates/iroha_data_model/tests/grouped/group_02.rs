@@ -20,6 +20,8 @@ mod musubi_sdk_fixture;
 mod musubi_sdk_fixture_values;
 #[path = "../mutators.rs"]
 mod mutators;
+#[path = "../native_contract_call_fixture.rs"]
+mod native_contract_call_fixture;
 #[path = "../nft_market_v1_codec.rs"]
 mod nft_market_v1_codec;
 #[path = "../norito_chain_layout.rs"]

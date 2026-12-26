@@ -1,7 +1,7 @@
 //! The node's lane instances (`specs/sumeragi_lanes.md` §4.1): one driver per lane incarnation,
-//! as a member when the node's key is in the pinned committee and as an observer otherwise. An
-//! instance starts once the global chain has applied its `active_from` height and stops after
-//! the global chain retires it.
+//! as a member when the node enables signing and its key is in the pinned committee, and as an
+//! observer otherwise. An instance starts once the global chain has applied its `active_from`
+//! height and stops after the global chain retires it.
 //!
 //! Every instance shares the node's transport, ingress (frames carry their instance id), safety
 //! record store, key and driver limits with the global instance; its blocks go to the lane
@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use iroha_config::parameters::actual::SumeragiLocalOverrides;
+use iroha_config::parameters::actual::{NodeRole, SumeragiLocalOverrides};
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
     NetworkId,
@@ -38,7 +38,10 @@ use parking_lot::Mutex;
 
 use super::{
     executor::LaneExecutor,
-    global::{AppliedWatch, GlobalAnchors, QueueLaneTransactions, StatelessChecks},
+    global::{
+        AppliedWatch, GlobalAnchors, QueueLaneTransactions, StatelessChecks, merge_rotation_width,
+        proposal_ceiling,
+    },
     lane_genesis_result, lane_height_config, lane_instance,
     registry::LaneStores,
 };
@@ -79,6 +82,8 @@ impl Net for SharedNet {
 
 /// What lane instances share with the node's global instance.
 pub struct LaneRunnerInputs {
+    /// The node's local signing policy, applying to every lane incarnation.
+    pub role: NodeRole,
     /// The node's state.
     pub state: Arc<State>,
     /// The transaction queue.
@@ -114,6 +119,9 @@ pub struct LaneRunnerInputs {
 struct RunningLane {
     instance: Hash32,
     driver: RunningDriver,
+    // An advisory wake edge for this incarnation only. The executor rechecks
+    // the current committed anchor and Queue on every fresh selection.
+    last_proposal_ceiling: Option<u64>,
     // The original entry owns all shutdown handles until they physically finish.
     // Retirement removes delivery/status membership immediately, not join custody.
     retiring: bool,
@@ -438,14 +446,9 @@ impl Inner {
         // Cancellation and completion remain observable even after the native
         // storage latch closes; no pending original is stranded by an early return.
         self.poll_startups();
-        if self
-            .inputs
-            .state
-            .view()
-            .kura()
-            .native_consensus_gate()
-            .is_closed()
-        {
+        // Kura and its gate belong to State across all publication generations.
+        // Only the applied height and lane set below require a coherent view.
+        if self.inputs.state.kura().native_consensus_gate().is_closed() {
             return;
         }
         let (applied, lanes) = {
@@ -522,25 +525,41 @@ impl Inner {
         } else {
             self.inputs.stores.release_retired(&lanes);
         }
+        let rotation = merge_rotation_width(&lanes, applied);
         for record in &lanes.lanes {
             let key = (record.lane, record.incarnation);
-            let already_running = if cfg!(all(test, sumeragi_core_mutation = "HC394")) {
-                self.running.lock().contains_key(&key)
-            } else {
-                self.running
-                    .lock()
-                    .keys()
-                    .any(|(lane, _)| *lane == record.lane)
-            };
+            {
+                let mut running = self.running.lock();
+                if let Some(lane) = running.get_mut(&key) {
+                    // Ready already wakes a new owner. A later merge or shorter
+                    // rotation may admit previously queued work without a new
+                    // admission. Never lend that wake to a retiring driver.
+                    if !lane.retiring && record.admits_anchor(applied) {
+                        let ceiling = proposal_ceiling(record, rotation);
+                        let previous = lane.last_proposal_ceiling.replace(ceiling);
+                        if previous.is_some_and(|old| old < ceiling)
+                            && !self.stop.load(Ordering::Acquire)
+                            && !cfg!(all(test, sumeragi_core_mutation = "HC1066"))
+                        {
+                            let handle = lane.driver.handle();
+                            drop(running);
+                            handle.transactions_available();
+                        }
+                    }
+                    continue;
+                }
+                if !cfg!(all(test, sumeragi_core_mutation = "HC394"))
+                    && running.keys().any(|(lane, _)| *lane == record.lane)
+                {
+                    continue;
+                }
+            }
             let already_starting = self
                 .starting
                 .lock()
                 .keys()
                 .any(|(lane, _)| *lane == record.lane);
-            if record.active_from > applied
-                || already_running
-                || already_starting
-                || self.stop.load(Ordering::Acquire)
+            if record.active_from > applied || already_starting || self.stop.load(Ordering::Acquire)
             {
                 continue;
             }
@@ -674,6 +693,7 @@ impl LaneRunner {
                 RunningLane {
                     instance,
                     driver,
+                    last_proposal_ceiling: None,
                     retiring: false,
                 },
             )

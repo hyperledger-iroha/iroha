@@ -263,7 +263,7 @@ fn original_signed_frame(
     let config = lane_height_config(record).unwrap();
     assert_eq!(
         authority.schedule.height_config(1).unwrap(),
-        Some(config.clone())
+        Some(config.clone().into())
     );
     let anchor = chain.state().view().latest_block_hash().unwrap();
     let anchors = GlobalAnchors::new(
@@ -333,6 +333,7 @@ fn startup_runner(
     key_pair: KeyPair,
 ) -> LaneRunner {
     LaneRunner::for_retirement_test(LaneRunnerInputs {
+        role: iroha_config::parameters::actual::NodeRole::Validator,
         state: Arc::clone(chain.state()),
         queue,
         watch: Arc::new(AppliedWatch::new(

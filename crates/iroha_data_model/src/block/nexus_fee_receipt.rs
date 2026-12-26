@@ -481,15 +481,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn staged_result_replays_paid_network_output_and_transfer_transcript() {
-        use crate::{
-            block::{
-                BlockResult, RESULT_CHUNK_BYTES, StagedBlockResult, payload::output_leaf_hash,
-            },
-            fastpq::{TransferDeltaTranscript, TransferTranscript},
-        };
-        use iroha_allocation::AllocationBudget;
+    fn paid_output_and_transcript() -> (ExecutionOutputV1, crate::fastpq::TransferTranscript) {
+        use crate::fastpq::{TransferDeltaTranscript, TransferTranscript};
 
         let (input, receipt) = fixture(false);
         let FeeDebitSource::Account(payer) = receipt.debit_source.clone() else {
@@ -514,7 +507,18 @@ mod tests {
             authority_digest: Hash::new(b"authority"),
             poseidon_preimage_digest: Some(Hash::new(b"transfer")),
         };
-        let output = row(Some(receipt), None);
+        (row(Some(receipt), None), transcript)
+    }
+
+    #[test]
+    fn staged_result_replays_paid_network_output_and_transfer_transcript() {
+        use crate::block::{
+            BlockResult, RESULT_CHUNK_BYTES, StagedBlockResult, payload::output_leaf_hash,
+        };
+        use iroha_allocation::AllocationBudget;
+
+        let (output, transcript) = paid_output_and_transcript();
+        let batch_hash = transcript.batch_hash;
         let mut result = BlockResult {
             output_merkle: [output_leaf_hash(&output)].into_iter().collect(),
             outputs: vec![output],
@@ -542,6 +546,179 @@ mod tests {
             .insert(batch_hash, vec![transcript; 8]);
         assert!(prepare(&result).is_none(), "never replay partial results");
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    fn paid_result() -> crate::block::BlockResult {
+        let (output, transcript) = paid_output_and_transcript();
+        let mut result = crate::block::BlockResult::default();
+        for i in 0..257_u32 {
+            let mut output = output.clone();
+            let ExecutionOutputV1::Network(network) = &mut output else {
+                unreachable!()
+            };
+            network.input_index = i;
+            let mut entry = transcript.clone();
+            entry.batch_hash = Hash::new(i.to_le_bytes());
+            entry.deltas[0].from_balance_before = Quantity::from(i + 1);
+            entry.deltas[0].from_balance_after = Quantity::from(i);
+            result
+                .fastpq_transcripts
+                .insert(entry.batch_hash, vec![entry]);
+            result.outputs.push(output);
+        }
+        result.committed_fragment_count = 257;
+        result
+    }
+
+    #[test]
+    fn scheduled_paid_rows_preserve_receipts_map_order_and_wire_bytes() {
+        use crate::block::{output_proposal::output_tree, output_staging::Rows};
+        use iroha_allocation::AllocationBudget;
+        let mut result = paid_result();
+        let budget = AllocationBudget::new(257 * 1024);
+        let mut staging = Rows::new(
+            &result.outputs,
+            &result.fastpq_transcripts,
+            u64::MAX,
+            &budget,
+        )
+        .unwrap();
+        result.output_merkle = output_tree(&result.outputs, Some(&mut staging), |job| {
+            std::thread::scope(|scope| {
+                scope.spawn(job);
+            });
+        });
+        assert_eq!(
+            result.output_merkle,
+            output_tree(&result.outputs, None, |_| {})
+        );
+        assert!(budget.reserved_bytes() > 0);
+        assert_eq!(
+            norito::codec::encode_adaptive(
+                &staging.project(&result).expect("complete paid result")
+            ),
+            norito::codec::encode_adaptive(&result)
+        );
+        assert!(staging.project(&result.clone()).is_none());
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            assert!(staging.project(&result).is_none());
+        });
+        drop(staging);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn scheduled_paid_rows_never_replay_incomplete_or_refused_slots() {
+        use crate::block::{output_proposal::output_tree, output_staging::Rows};
+        use iroha_allocation::AllocationBudget;
+        let mut result = paid_result();
+        let budget = AllocationBudget::new(257 * 1024);
+        assert!(
+            Rows::new(
+                &result.outputs,
+                &result.fastpq_transcripts,
+                257 * 1024 - 1,
+                &budget
+            )
+            .is_none()
+        );
+        assert!(
+            Rows::new(
+                &result.outputs[..256],
+                &result.fastpq_transcripts,
+                u64::MAX,
+                &budget
+            )
+            .is_none()
+        );
+        let serial = output_tree(&result.outputs, None, |_| {});
+        for mode in 0..3 {
+            let mut staging = Rows::new(
+                &result.outputs,
+                &result.fastpq_transcripts,
+                u64::MAX,
+                &budget,
+            )
+            .unwrap();
+            let refused =
+                (mode == 0).then(|| budget.try_reserve_bytes(budget.limit_bytes()).unwrap());
+            let tree = output_tree(&result.outputs, Some(&mut staging), |job| match mode {
+                0 => job(),
+                1 => (),
+                _ => {
+                    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), job)
+                }
+            });
+            assert_eq!(tree, serial);
+            assert!(staging.project(&result).is_none());
+            drop(refused);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+        let (_, entries) = result.fastpq_transcripts.iter_mut().next_back().unwrap();
+        entries.resize(8, entries[0].clone());
+        {
+            let mut staging = Rows::new(
+                &result.outputs,
+                &result.fastpq_transcripts,
+                u64::MAX,
+                &budget,
+            )
+            .unwrap();
+            let last = result.outputs.len() - 1;
+            assert_eq!(
+                staging.start(&result.outputs).unwrap().capture(last),
+                Some(crate::block::payload::output_leaf_hash(
+                    &result.outputs[last]
+                ))
+            );
+            assert_eq!(
+                output_tree(&result.outputs, Some(&mut staging), |job| job()),
+                serial
+            );
+            assert!(budget.reserved_bytes() > 0);
+            assert!(staging.project(&result).is_none());
+        }
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[cfg(feature = "transparent_api")]
+    #[test]
+    fn paid_result_installation_checks_the_real_wire_and_declined_worker() {
+        use crate::block::{OutputProposal, decode_framed_signed_block, output_test_support};
+        let block = output_test_support::proposal(257);
+        let wire = block.encode_wire().unwrap();
+        let mut mangled = wire.clone();
+        *mangled.last_mut().unwrap() ^= 1;
+        let mut result = paid_result();
+        // This proposal has no fees. The test above covers the charged leaves.
+        result.outputs = (0..257)
+            .map(|i| output_test_support::network(i, Ok(vec![])))
+            .collect();
+        let mut expected = None;
+        for (candidate, run) in [(&wire, true), (&wire, false), (&mangled, true)] {
+            let mut installed = block.clone();
+            let (_, measured) = OutputProposal::new(&mut installed)
+                .install(
+                    result.outputs.clone(),
+                    257,
+                    result.fastpq_transcripts.clone(),
+                    vec![],
+                    Default::default(),
+                    Default::default(),
+                    &output_test_support::limits(),
+                    Some(candidate),
+                    |job| {
+                        if run {
+                            job()
+                        }
+                    },
+                )
+                .unwrap();
+            let bytes = installed.encode_wire().unwrap();
+            assert_eq!(measured, Some((bytes.len() as u64, Hash::new(&bytes))));
+            assert_eq!(decode_framed_signed_block(&bytes).unwrap(), installed);
+            assert_eq!(expected.get_or_insert_with(|| bytes.clone()), &bytes);
+        }
     }
 
     #[test]

@@ -601,7 +601,8 @@ fn run(
         network_builder = network_builder.with_config_layer(|layer| {
             layer.write(["logger", "format"], "json").write(
                 ["logger", "filter"],
-                "info,iroha_core::sumeragi::driver::audit=debug",
+                // The gossiper reports a frame its full mailbox drops only at debug level.
+                "info,iroha_core::sumeragi::driver::audit=debug,iroha_core::gossiper=debug",
             );
         });
     }

@@ -54,8 +54,6 @@ mod non_mintable;
 mod pagination;
 #[path = "permissions.rs"]
 mod permissions;
-#[path = "pipeline_block_rejected.rs"]
-mod pipeline_block_rejected;
 #[path = "repo.rs"]
 mod repo;
 #[path = "resource_policy_network.rs"]

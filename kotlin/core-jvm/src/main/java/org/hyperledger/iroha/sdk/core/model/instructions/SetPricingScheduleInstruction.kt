@@ -407,9 +407,11 @@ class SetPricingScheduleInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): SetPricingScheduleInstruction {
             val builder = builder()
-                .setVersion(require(arguments, "schedule.version").toInt())
-                .setCurrencyCode(require(arguments, "schedule.currency_code"))
-                .setDefaultStorageClass(StorageClass.fromLabel(require(arguments, "schedule.default_storage_class")))
+                .setVersion(arguments.requiredArgument("schedule.version").toInt())
+                .setCurrencyCode(arguments.requiredArgument("schedule.currency_code"))
+                .setDefaultStorageClass(
+                    StorageClass.fromLabel(arguments.requiredArgument("schedule.default_storage_class")),
+                )
                 .setCollateralPolicy(
                     CollateralPolicy.builder()
                         .setMultiplierBps(parseLong(arguments, "schedule.collateral.multiplier_bps"))
@@ -447,9 +449,13 @@ class SetPricingScheduleInstruction private constructor(
                 val base = "schedule.tiers.$tierIndex."
                 tierList.add(
                     TierRate.builder()
-                        .setStorageClass(StorageClass.fromLabel(require(arguments, "${base}storage_class")))
-                        .setStoragePriceNanoPerGibMonth(BigInteger(require(arguments, "${base}storage_price_nano_per_gib_month")))
-                        .setEgressPriceNanoPerGib(BigInteger(require(arguments, "${base}egress_price_nano_per_gib")))
+                        .setStorageClass(StorageClass.fromLabel(arguments.requiredArgument("${base}storage_class")))
+                        .setStoragePriceNanoPerGibMonth(
+                            BigInteger(arguments.requiredArgument("${base}storage_price_nano_per_gib_month")),
+                        )
+                        .setEgressPriceNanoPerGib(
+                            BigInteger(arguments.requiredArgument("${base}egress_price_nano_per_gib")),
+                        )
                         .build(),
                 )
                 tierIndex++
@@ -463,7 +469,7 @@ class SetPricingScheduleInstruction private constructor(
         }
 
         private fun parseLong(arguments: Map<String, String>, key: String): Long =
-            require(arguments, key).toLong()
+            arguments.requiredArgument(key).toLong()
 
         private fun parseInt(arguments: Map<String, String>, key: String): Int {
             val value = parseLong(arguments, key)
@@ -471,12 +477,6 @@ class SetPricingScheduleInstruction private constructor(
                 "Instruction argument '$key' is outside the signed 32-bit integer range"
             }
             return value.toInt()
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

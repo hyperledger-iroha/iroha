@@ -20,16 +20,24 @@ use clap::{Arg, ArgAction, Command, Id, builder::StyledStr};
 /// groups without expanding cross-argument requirements. This prevents a visible argument's
 /// dependency from revealing a hidden argument. Explicitly authored usage and help are retained.
 #[must_use]
-pub fn render_markdown(command: Command) -> String {
-    let document = Document::prepare(command);
-    let mut output = String::with_capacity(document.output_len());
-    document
-        .for_each_part(|part| {
-            output.push_str(part);
-            Ok::<_, std::convert::Infallible>(())
-        })
-        .unwrap_or_else(|never| match never {});
-    output
+pub fn render_markdown(mut command: Command) -> String {
+    let mut out = String::new();
+    if command.is_hide_set() {
+        return out;
+    }
+    let name = canonical_name(&command);
+    out.push_str("# Command-Line Help for ");
+    code(&mut out, name);
+    out.push_str("\n\nThis document contains the help content for the ");
+    code(&mut out, name);
+    out.push_str(" command-line program.\n\n**Command Overview:**\n\n");
+    let mut declared = DeclaredCommand::capture(&command, &mut Vec::new(), Some(&mut out));
+    out.push('\n');
+    declared.prepare(&mut command);
+    sections(&command, &declared, &mut Vec::new(), &mut out);
+    out.truncate(out.trim_end_matches('\n').len());
+    out.push('\n');
+    out
 }
 
 /// Write Markdown to an output stream without allocating a second complete document.
@@ -37,32 +45,64 @@ pub fn render_markdown(command: Command) -> String {
 /// # Errors
 /// Returns the output stream's first write error.
 pub fn write_markdown(command: Command, output: &mut impl io::Write) -> io::Result<()> {
-    Document::prepare(command).for_each_part(|part| output.write_all(part.as_bytes()))
-}
-
-struct Document {
-    text: String,
-    usage_offsets: Vec<usize>,
-    usages: Vec<String>,
+    output.write_all(render_markdown(command).as_bytes())
 }
 
 struct DeclaredCommand {
     name: String,
     source_name: String,
+    usage: String,
     arguments: Vec<(Id, bool)>,
     children: Vec<Self>,
 }
 
 impl DeclaredCommand {
-    fn capture(command: &Command) -> Self {
+    // Write the overview from the same declarations as the section headings,
+    // before Clap adds generated names and inherited arguments.
+    fn capture<'a>(
+        command: &'a Command,
+        path: &mut Vec<&'a str>,
+        overview: Option<&mut String>,
+    ) -> Self {
+        let name = canonical_name(command);
+        path.push(name);
+        let mut overview = overview.filter(|_| !command.is_hide_set());
+        if let Some(out) = overview.as_deref_mut() {
+            overview_entry(out, path);
+        }
+        let children = command
+            .get_subcommands()
+            .map(|child| Self::capture(child, path, overview.as_deref_mut()))
+            .collect();
+        path.pop();
         Self {
-            name: canonical_name(command).to_owned(),
+            name: name.to_owned(),
             source_name: command.get_name().to_owned(),
+            usage: String::new(),
             arguments: command
                 .get_arguments()
                 .map(|arg| (arg.get_id().clone(), !arg.get_default_values().is_empty()))
                 .collect(),
-            children: command.get_subcommands().map(Self::capture).collect(),
+            children,
+        }
+    }
+
+    fn prepare(&mut self, command: &mut Command) {
+        if command.is_hide_set() {
+            return;
+        }
+        // Build parents first for inherited visibility. Each command has its own
+        // section, so never let Clap flatten children into a parent's usage.
+        *command = std::mem::take(command).flatten_help(false);
+        self.usage = command.render_usage().to_string();
+        if command.get_overridden_usage().is_none() && command.get_arguments().any(Arg::is_hide_set)
+        {
+            self.usage = visible_usage(command);
+        }
+        for source in &mut self.children {
+            if let Some(child) = command.find_subcommand_mut(&source.source_name) {
+                source.prepare(child);
+            }
         }
     }
 
@@ -77,58 +117,6 @@ impl DeclaredCommand {
     }
 }
 
-impl Document {
-    fn prepare(mut command: Command) -> Self {
-        let mut document = Self {
-            text: String::new(),
-            usage_offsets: Vec::new(),
-            usages: Vec::new(),
-        };
-        if command.is_hide_set() {
-            return document;
-        }
-        let declared = DeclaredCommand::capture(&command);
-        document.text.push_str("# Command-Line Help for ");
-        code(&mut document.text, canonical_name(&command));
-        document
-            .text
-            .push_str("\n\nThis document contains the help content for the ");
-        code(&mut document.text, canonical_name(&command));
-        document
-            .text
-            .push_str(" command-line program.\n\n**Command Overview:**\n\n");
-        let mut path = Vec::new();
-        table_of_contents(&command, &mut path, &mut document.text);
-        document.text.push('\n');
-        collect_usages(
-            &mut command,
-            &declared,
-            &mut Vec::new(),
-            &mut document.usages,
-        );
-        sections(&command, &declared, &mut Vec::new(), &mut document);
-        document
-            .text
-            .truncate(document.text.trim_end_matches('\n').len());
-        document.text.push('\n');
-        document
-    }
-
-    fn output_len(&self) -> usize {
-        self.text.len() + self.usages.iter().map(String::len).sum::<usize>()
-    }
-
-    fn for_each_part<E>(&self, mut write: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
-        let mut start = 0;
-        for (&offset, usage) in self.usage_offsets.iter().zip(&self.usages) {
-            write(&self.text[start..offset])?;
-            write(usage)?;
-            start = offset;
-        }
-        write(&self.text[start..])
-    }
-}
-
 fn canonical_name(command: &Command) -> &str {
     command
         .get_display_name()
@@ -136,11 +124,7 @@ fn canonical_name(command: &Command) -> &str {
         .unwrap_or_else(|| command.get_name())
 }
 
-fn table_of_contents<'a>(command: &'a Command, path: &mut Vec<&'a str>, out: &mut String) {
-    if command.is_hide_set() {
-        return;
-    }
-    path.push(canonical_name(command));
+fn overview_entry(out: &mut String, path: &[&str]) {
     out.push_str("* [");
     path_code(out, path);
     out.push_str("↴](#");
@@ -157,24 +141,19 @@ fn table_of_contents<'a>(command: &'a Command, path: &mut Vec<&'a str>, out: &mu
         }
     }
     out.push_str(")\n");
-    for child in command.get_subcommands() {
-        table_of_contents(child, path, out);
-    }
-    path.pop();
 }
 
 fn sections<'a>(
     command: &Command,
     declared: &'a DeclaredCommand,
     path: &mut Vec<&'a str>,
-    document: &mut Document,
+    out: &mut String,
 ) {
     if command.is_hide_set() {
         return;
     }
-    path.push(&declared.name);
-    let out = &mut document.text;
     out.push_str("## ");
+    path.push(&declared.name);
     path_code(out, path);
     out.push_str("\n\n");
     paragraph(
@@ -187,19 +166,28 @@ fn sections<'a>(
             .get_before_long_help()
             .or_else(|| command.get_before_help()),
     );
-    // The complete usage is quoted later: custom usage may itself contain backticks.
     out.push_str("**Usage:** ");
-    document.usage_offsets.push(out.len());
+    let local = declared
+        .usage
+        .strip_prefix("Usage: ")
+        .unwrap_or(&declared.usage);
+    let parents = &path[..path.len() - 1];
+    let prefix = parents.join(" ");
+    if prefix.is_empty() {
+        code(out, local);
+    } else {
+        path_code(out, &[&prefix, local]);
+    }
     out.push_str("\n\n");
-    let mut aliases = command.get_visible_aliases().peekable();
-    if aliases.peek().is_some() {
-        let count = command.get_visible_aliases().count();
-        out.push_str(if count == 1 {
-            "**Command Alias:** "
-        } else {
+    let mut aliases = command.get_visible_aliases();
+    if let Some(first) = aliases.next() {
+        let mut rest = aliases.peekable();
+        out.push_str(if rest.peek().is_some() {
             "**Command Aliases:** "
+        } else {
+            "**Command Alias:** "
         });
-        code_list(out, aliases);
+        code_list(out, std::iter::once(first).chain(rest));
         out.push_str("\n\n");
     }
     paragraph(
@@ -208,17 +196,19 @@ fn sections<'a>(
             .get_after_long_help()
             .or_else(|| command.get_after_help()),
     );
-    let children = || {
-        declared.children.iter().filter_map(|child| {
+    let children: Vec<_> = declared
+        .children
+        .iter()
+        .filter_map(|child| {
             command
                 .find_subcommand(&child.source_name)
                 .filter(|command| !command.is_hide_set())
                 .map(|command| (command, child))
         })
-    };
-    if children().next().is_some() {
+        .collect();
+    if !children.is_empty() {
         out.push_str("###### **Subcommands:**\n\n");
-        for (child, source) in children() {
+        for (child, source) in &children {
             out.push_str("* ");
             code(out, &source.name);
             out.push_str(" — ");
@@ -229,72 +219,21 @@ fn sections<'a>(
         }
         out.push('\n');
     }
-    if declared
+    let (arguments, options): (Vec<_>, Vec<_>) = declared
         .arguments(command)
-        .any(|(arg, _)| arg.is_positional())
-    {
-        out.push_str("###### **Arguments:**\n\n");
-        for (arg, has_default) in declared
-            .arguments(command)
-            .filter(|(arg, _)| arg.is_positional())
-        {
-            argument(out, arg, has_default);
+        .partition(|(arg, _)| arg.is_positional());
+    for (heading, entries) in [("Arguments", arguments), ("Options", options)] {
+        if !entries.is_empty() {
+            writeln!(out, "###### **{heading}:**\n").unwrap();
+            for (arg, has_default) in entries {
+                argument(out, arg, has_default);
+            }
+            out.push('\n');
         }
-        out.push('\n');
-    }
-    let options = || {
-        declared
-            .arguments(command)
-            .filter(|(arg, _)| !arg.is_positional())
-    };
-    if options().next().is_some() {
-        out.push_str("###### **Options:**\n\n");
-        for (arg, has_default) in options() {
-            argument(out, arg, has_default);
-        }
-        out.push('\n');
     }
     out.push_str("\n\n");
-    for (child, source) in children() {
-        sections(child, source, path, document);
-    }
-    path.pop();
-}
-
-fn collect_usages<'a>(
-    command: &mut Command,
-    declared: &'a DeclaredCommand,
-    path: &mut Vec<&'a str>,
-    usages: &mut Vec<String>,
-) {
-    if command.is_hide_set() {
-        return;
-    }
-    // Markdown already gives every command its own section. Flattening here would make
-    // Clap clone and inline children before their hidden arguments have been projected out.
-    *command = std::mem::take(command).flatten_help(false);
-    // Building from the root down applies command-wide and inherited visibility policy.
-    let usage = command.render_usage().to_string();
-    let usage = if command.get_overridden_usage().is_none()
-        && command.get_arguments().any(Arg::is_hide_set)
-    {
-        visible_usage(command)
-    } else {
-        usage
-    };
-    let mut full_usage = path.join(" ");
-    if !full_usage.is_empty() {
-        full_usage.push(' ');
-    }
-    full_usage.push_str(usage.strip_prefix("Usage: ").unwrap_or(&usage));
-    let mut quoted = String::new();
-    code(&mut quoted, &full_usage);
-    usages.push(quoted);
-    path.push(&declared.name);
-    for source in &declared.children {
-        if let Some(child) = command.find_subcommand_mut(&source.source_name) {
-            collect_usages(child, source, path, usages);
-        }
+    for (child, source) in children {
+        sections(child, source, path, out);
     }
     path.pop();
 }
@@ -403,12 +342,7 @@ fn argument(out: &mut String, arg: &Arg, has_declared_default: bool) {
         } else {
             "\n  Default values: "
         });
-        for (index, value) in defaults.iter().enumerate() {
-            if index != 0 {
-                out.push_str(", ");
-            }
-            code(out, &value.to_string_lossy());
-        }
+        code_list(out, defaults.iter().map(|value| value.to_string_lossy()));
         out.push('\n');
     }
     if arg.is_hide_possible_values_set()
@@ -454,46 +388,38 @@ fn indented_help(out: &mut String, help: &str) {
     }
 }
 
-fn code_list<'a>(out: &mut String, values: impl Iterator<Item = &'a str>) {
+fn code_list(out: &mut String, values: impl Iterator<Item = impl AsRef<str>>) {
     for (index, value) in values.enumerate() {
         if index != 0 {
             out.push_str(", ");
         }
-        code(out, value);
+        code(out, value.as_ref());
     }
 }
 
-fn path_code(out: &mut String, path: &[&str]) {
-    code_parts(out, path.iter().copied());
-}
-
 fn code(out: &mut String, text: &str) {
-    code_parts(out, std::iter::once(text));
+    path_code(out, &[text]);
 }
 
-fn code_parts<'a>(out: &mut String, parts: impl Iterator<Item = &'a str> + Clone) {
+fn path_code(out: &mut String, parts: &[&str]) {
     // A longer delimiter prevents source-defined names/defaults from breaking out of code.
     // Newlines cannot become Markdown structure inside a code span.
     let fence = parts
-        .clone()
+        .iter()
         .flat_map(|part| part.split(|ch| ch != '`'))
         .map(str::len)
         .max()
         .unwrap_or(0)
         + 1;
     let padding = parts
-        .clone()
-        .next()
+        .first()
         .is_some_and(|part| part.starts_with(['`', ' ']))
-        || parts
-            .clone()
-            .last()
-            .is_some_and(|part| part.ends_with(['`', ' ']));
+        || parts.last().is_some_and(|part| part.ends_with(['`', ' ']));
     out.extend(std::iter::repeat_n('`', fence));
     if padding {
         out.push(' ');
     }
-    for (index, part) in parts.enumerate() {
+    for (index, part) in parts.iter().enumerate() {
         if index != 0 {
             out.push(' ');
         }

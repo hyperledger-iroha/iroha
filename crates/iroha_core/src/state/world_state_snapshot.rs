@@ -771,19 +771,28 @@ fn require_cut(
 
 /// Derive only the explicitly qualified native storage paths through real catalog changes.
 ///
-/// B is the baseline, G game partitions, K account signing keys, and A SoraFS authority.
+/// B is the baseline, S the signed SCCP foundation (`runtime_sccp_foundation_v1`), G game
+/// partitions, K account signing keys, and A SoraFS authority. This release compiles no
+/// authority services for the accounting that S selects, so S+A is not a path either.
 /// The endorsed-proposal addition is a required interface predecessor but adds no storage.
 /// Repair changes only the kernel, so its corresponding paths have the same schema. Neither
 /// Ironwood+A nor lifecycle+A is inferred. No subset/powerset of compiled tables is accepted.
+///
+/// R is citizen referenda. A root can select it at any of the other paths, so each of them has
+/// a successor with R. The schema folds the installed storage and not the order in which it was
+/// installed: `B+R` is also the root that `runtime_citizen_referenda_foundation_v1` founds,
+/// `S+R` the one that `runtime_sccp_citizen_referenda_foundation_v1` founds, and `B+A+R` the one
+/// that selected R before A.
 fn native_world_schema_selections_v1() -> Result<
     Vec<(
-        &'static str,
+        String,
         iroha_data_model::runtime::definition::RootSelectionV1,
     )>,
     String,
 > {
     use crate::runtime::catalog::additions::{
-        ACCOUNT_SIGNING_KEYS, ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, SORAFS_AUTHORITY,
+        ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, ENDORSED_RUNTIME_UPGRADE_PROPOSAL,
+        GAME_PARTITIONS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::runtime::definition::{
         DefinitionDescriptorV1, DefinitionId, RootSelectionV1,
@@ -830,27 +839,49 @@ fn native_world_schema_selections_v1() -> Result<
         }
         Ok((applied.selection, definitions))
     };
-    catalog
-        .baseline
-        .check_closure(&published)
+    let sccp = catalog
+        .sccp_foundation()
         .map_err(|error| error.to_string())?;
-    let mut selections = vec![("B", catalog.baseline.clone())];
-    let (authority, _) = advance(&catalog.baseline, &published, SORAFS_AUTHORITY.module)?;
-    selections.push(("B+A", authority));
-    let (mut prefix, mut definitions) = advance(
-        &catalog.baseline,
-        &published,
-        ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
-    )?;
+    let mut paths = Vec::new();
     // Exact dependency order, not arbitrary combinations of table identities.
-    for (module, plain, authority_name) in [
-        (GAME_PARTITIONS.module, "B+G", "B+G+A"),
-        (ACCOUNT_SIGNING_KEYS.module, "B+G+K", "B+G+K+A"),
+    for (founding, published, plain, authority) in [
+        (
+            &catalog.baseline,
+            &published,
+            ["B", "B+G", "B+G+K"],
+            Some(["B+A", "B+G+A", "B+G+K+A"]),
+        ),
+        (
+            &sccp.selection,
+            &sccp.definitions,
+            ["S", "S+G", "S+G+K"],
+            None,
+        ),
     ] {
-        (prefix, definitions) = advance(&prefix, &definitions, module)?;
-        selections.push((plain, prefix.clone()));
-        let (authority, _) = advance(&prefix, &definitions, SORAFS_AUTHORITY.module)?;
-        selections.push((authority_name, authority));
+        founding
+            .check_closure(published)
+            .map_err(|error| error.to_string())?;
+        let mut prefix = founding.clone();
+        let mut definitions = published.clone();
+        for (step, name) in plain.into_iter().enumerate() {
+            let additions: &[&str] = match step {
+                0 => &[],
+                1 => &[
+                    ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
+                    GAME_PARTITIONS.module,
+                ],
+                _ => &[ACCOUNT_SIGNING_KEYS.module],
+            };
+            for module in additions {
+                (prefix, definitions) = advance(&prefix, &definitions, module)?;
+            }
+            paths.push((name, prefix.clone(), definitions.clone()));
+            if let Some(names) = authority {
+                let (with_authority, definitions) =
+                    advance(&prefix, &definitions, SORAFS_AUTHORITY.module)?;
+                paths.push((names[step], with_authority, definitions));
+            }
+        }
     }
     let ironwood = catalog
         .ironwood
@@ -865,7 +896,19 @@ fn native_world_schema_selections_v1() -> Result<
             "native Ironwood schema contains unsupported definition {id}"
         ));
     }
-    selections.push(("Ironwood", ironwood.selection.clone()));
+    paths.push((
+        "Ironwood",
+        ironwood.selection.clone(),
+        catalog.definitions.clone(),
+    ));
+    let mut selections = Vec::with_capacity(2 * paths.len());
+    let mut successors = Vec::with_capacity(paths.len());
+    for (name, selection, definitions) in paths {
+        let (with_referenda, _) = advance(&selection, &definitions, CITIZEN_REFERENDA.module)?;
+        selections.push((name.to_owned(), selection));
+        successors.push((format!("{name}+R"), with_referenda));
+    }
+    selections.append(&mut successors);
     Ok(selections)
 }
 

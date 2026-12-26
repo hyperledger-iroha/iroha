@@ -19,6 +19,8 @@ mod parser_recovery;
 mod secret_security_diagnostics;
 #[path = "simple_contracts.rs"]
 mod simple_contracts;
+#[path = "statement_provenance.rs"]
+mod statement_provenance;
 #[path = "sugar_zero_cost.rs"]
 mod sugar_zero_cost;
 #[path = "v1_contract_edges.rs"]

@@ -5,7 +5,7 @@
 //! a body cap and an absolute deadline; dropping the fetcher cancels pending requests.
 use eyre::Result;
 use norito::{derive::JsonDeserialize, json};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 mod http;
@@ -274,35 +274,33 @@ async fn fetch_metrics(
     }
     let body = response.body;
     let text = String::from_utf8_lossy(&body);
-    if text.lines().any(|line| {
-        let line = line.trim();
-        !line.is_empty() && !line.starts_with('#') && line.split_once(' ').is_none()
-    }) {
-        return Err(PeerNotice::warning(
+    parse_prometheus_metrics(&text).ok_or_else(|| {
+        PeerNotice::warning(
             NoticeKind::MetricsParseFailed,
             format!("metrics payload parse failed for {url}"),
-        ));
-    }
-    Ok(parse_prometheus_metrics(&text))
+        )
+    })
 }
-fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
-    let mut values: HashMap<&str, u64> = HashMap::new();
+fn parse_prometheus_metrics(text: &str) -> Option<MetricsSnapshot> {
+    let mut metrics = MetricsSnapshot::default();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((key, value)) = line.split_once(' ')
-            && let Ok(parsed) = value.parse::<u64>()
-        {
-            values.insert(key, parsed);
+        // Validate every sample, but only parse the three displayed counters.
+        let (key, value) = line.split_once(' ')?;
+        let field = match key {
+            "block_gas_used" => &mut metrics.gas_used,
+            "block_fee_total_units" => &mut metrics.fee_units,
+            "block_fee_total_scale" => &mut metrics.fee_scale,
+            _ => continue,
+        };
+        if let Ok(parsed) = value.parse() {
+            *field = Some(parsed);
         }
     }
-    MetricsSnapshot {
-        gas_used: values.get("block_gas_used").copied(),
-        fee_units: values.get("block_fee_total_units").copied(),
-        fee_scale: values.get("block_fee_total_scale").copied(),
-    }
+    Some(metrics)
 }
 pub struct StubCluster {
     urls: Vec<String>,
@@ -372,7 +370,7 @@ mod tests {
     #[test]
     fn parse_prometheus_extracts_expected_metrics() {
         let text = "# HELP\nblock_gas_used 123\nblock_fee_total_units 456\nblock_fee_total_scale 3\nother_metric 1";
-        let metrics = parse_prometheus_metrics(text);
+        let metrics = parse_prometheus_metrics(text).unwrap();
         assert_eq!(metrics.gas_used, Some(123));
         assert_eq!(metrics.fee_units, Some(456));
         assert_eq!(metrics.fee_scale, Some(3));
@@ -380,10 +378,25 @@ mod tests {
     #[test]
     fn parse_prometheus_skips_non_integer_samples() {
         let text = "block_gas_used 12.5\nblock_gas_used 42\nblock_fee_total_units NaN\nblock_fee_total_units 24\nblock_fee_total_scale oops\nblock_fee_total_scale 2";
-        let metrics = parse_prometheus_metrics(text);
+        let metrics = parse_prometheus_metrics(text).unwrap();
         assert_eq!(metrics.gas_used, Some(42));
         assert_eq!(metrics.fee_units, Some(24));
         assert_eq!(metrics.fee_scale, Some(2));
+    }
+    #[test]
+    fn metrics_keep_last_valid_sample_and_check_trailing_lines() {
+        let text = "block_gas_used 4\nblock_fee_total_units 3\nblock_fee_total_scale 2\n\
+                    # duplicate and unrelated samples\nblock_gas_used 5\nblock_gas_used NaN\n\
+                    block_gas_used{peer=\"other\"} 7\n";
+        assert_eq!(
+            parse_prometheus_metrics(text),
+            Some(MetricsSnapshot {
+                gas_used: Some(5),
+                fee_units: Some(3),
+                fee_scale: Some(2),
+            })
+        );
+        assert_eq!(parse_prometheus_metrics(&format!("{text}malformed")), None);
     }
     #[test]
     fn stub_descriptor_parses_expected_format() {

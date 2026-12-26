@@ -189,7 +189,16 @@ fn live_reader_reuses_original_archived_contexts_through_actual_native_tip() {
         ))),
         "the live reader must propagate the original missing-record refusal"
     );
-    std::fs::write(&path, &original).unwrap();
+    // Recreate the missing record under the same protected directory policy
+    // as an ordinary archive publication, including the original NTFS DACL.
+    iroha_fs::OwnerDirectory::open(path.parent().unwrap())
+        .unwrap()
+        .write_private_atomic(
+            path.file_name().unwrap(),
+            &original,
+            iroha_fs::PublishMode::CreateNew,
+        )
+        .unwrap();
     assert!(
         chain
             .state()

@@ -19,15 +19,15 @@
 
 ### Metrics Snapshot
 
-- PQ ratio (`sorafs_orchestrator_pq_ratio`): ________
+- Average PQ ratio (`sorafs_orchestrator_pq_ratio_sum` / `sorafs_orchestrator_pq_ratio_count`): ________
 - Downgrade count last 24h: ________
 - Average circuit RTT (p95): ________ ms
-- PoW median solve time: ________ ms
+- PoW solve time (p95), measured by your client: ________ ms
 
 ### Attachments
 
-1. Support bundle hash (`sha256`): __________________________
-2. Dashboard screenshots (PQ ratio, circuit success, PoW histogram).
+1. Hash (`sha256`) of the saved relay metrics, log and directory snapshot: __________________________
+2. Dashboard screenshots (PQ ratio, circuit outcomes, refused puzzles).
 3. Signed drill bundle (`drills-signed.json` + signer public key hex and attachments).
 4. SNNet-10 metrics report (`cargo xtask soranet-testnet-metrics --input <snapshot> --out metrics-report.json`).
 

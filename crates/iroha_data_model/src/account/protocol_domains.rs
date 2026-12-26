@@ -46,6 +46,11 @@ pub const VPN_LEASE_CUSTODY: ProtocolDomain = ProtocolDomain::new(
     b"iroha-soranet-vpn-lease-v1",
     "iroha_core smartcontracts/isi/vpn.rs",
 );
+/// Deposits that Kaigi members made for metered service, one account per network.
+pub const KAIGI_USAGE_CUSTODY: ProtocolDomain = ProtocolDomain::new(
+    b"iroha:kaigi:usage-custody:v1",
+    "iroha_core smartcontracts/isi/kaigi/settlement.rs",
+);
 /// Bond vaults holding funded payment assets.
 pub const BOND_VAULT: ProtocolDomain =
     ProtocolDomain::new(b"iroha:bond:vault:v1", "iroha_data_model bond.rs");
@@ -111,6 +116,7 @@ pub const CONTRACT_SUBJECT: ProtocolDomain = ProtocolDomain::new(
 pub const ALL: &[ProtocolDomain] = &[
     ESCROW_CUSTODY,
     VPN_LEASE_CUSTODY,
+    KAIGI_USAGE_CUSTODY,
     BOND_VAULT,
     PROFILE_PROTOCOL_CUSTODY,
     PROFILE_KEYLESS_ROLE,

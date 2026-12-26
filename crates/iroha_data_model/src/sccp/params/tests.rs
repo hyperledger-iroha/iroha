@@ -1,7 +1,7 @@
 //! Unit tests for the SCCP v1 consensus parameters: every rule of the `specs/sccp.md` §4.1 table.
 
 use super::*;
-use crate::sccp::registry::SCCP_ROUTE_NETWORKS_V1;
+use crate::sccp::registry::SCCP_SOURCE_CHAINS_V1;
 use norito::codec::DecodeAll as _;
 
 const MINUTE_MS: u64 = 60_000;
@@ -55,9 +55,9 @@ fn constants_match_the_spec_constant_summary() {
 }
 
 #[test]
-fn fixed_exempt_quotas_are_one_keepalive_one_evidence_and_one_advance_per_network() {
-    let networks = u32::try_from(SCCP_ROUTE_NETWORKS_V1.len()).expect("network count");
-    assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 1 + 1 + networks);
+fn fixed_exempt_quotas_are_one_keepalive_one_evidence_and_one_advance_per_source_chain() {
+    let chains = u32::try_from(SCCP_SOURCE_CHAINS_V1.len()).expect("chain count");
+    assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 1 + 1 + chains);
     assert_eq!(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1, 6);
     // Every admitted cap leaves at least one self-claim slot beside the fixed quotas.
     const {

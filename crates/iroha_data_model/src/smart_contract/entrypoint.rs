@@ -172,11 +172,9 @@ pub const MAX_ENTRYPOINT_RETURN_RECORD_BYTES: usize =
     Encode,
     Decode,
     IntoSchema,
-    DeriveFast,
     DeriveJsonSer,
     DeriveJsonDe,
 )]
-#[norito(no_fast_from_json)]
 #[norito(tag = "kind", content = "value", deny_unknown_fields)]
 #[norito(decode_from_slice)]
 pub enum EntrypointValueKindV1 {
@@ -303,11 +301,9 @@ pub struct EntrypointListTypeNodeV1 {
     Encode,
     Decode,
     IntoSchema,
-    DeriveFast,
     DeriveJsonSer,
     DeriveJsonDe,
 )]
-#[norito(no_fast_from_json)]
 #[norito(tag = "kind", content = "value", deny_unknown_fields)]
 pub enum EntrypointValueTypeNodeV1 {
     /// Named product represented by an exact JSON object.
@@ -831,17 +827,11 @@ pub enum EntrypointValueWordKindV1 {
     Decode,
     IntoSchema,
     norito::NoritoSchema,
-    DeriveFast,
     DeriveJsonSer,
     DeriveJsonDe,
 )]
 #[norito_schema(name = "iroha_data_model::smart_contract::entrypoint::EntrypointValueAtomV1")]
-#[norito(
-    no_fast_from_json,
-    tag = "kind",
-    content = "value",
-    deny_unknown_fields
-)]
+#[norito(tag = "kind", content = "value", deny_unknown_fields)]
 pub enum EntrypointValueAtomV1 {
     /// Option/Result tag.
     Tag(bool),

@@ -127,27 +127,24 @@ class PrivateSettlementCaptureSplitTests(unittest.TestCase):
             self.assertEqual(
                 counts,
                 {
-                    "sanitized": 4,
-                    "torii": 2,
-                    "public_p2p": 1,
-                    "restricted_p2p": 1,
-                    "torii_requests": 1,
-                    "torii_responses": 1,
+                    "sanitized_packets": 4,
+                    "torii_packets": 2,
+                    "public_p2p_packets": 1,
+                    "restricted_p2p_packets": 1,
+                    "torii_request_packets": 1,
+                    "torii_response_packets": 1,
                 },
             )
             self.assertEqual(
                 {path.name for path in output.iterdir()},
                 set(MODULE.OUTPUT_NAMES.values()),
             )
-            self.assertEqual(MODULE.derive_split_counts(output, groups), counts)
-            explicit_packet_counts = MODULE.derive_split_packet_counts(output, groups)
-            self.assertEqual(
-                set(explicit_packet_counts),
-                set(MODULE.PACKET_COUNT_FIELDS),
-            )
-            self.assertEqual(MODULE.legacy_split_counts(explicit_packet_counts), counts)
+            self.assertEqual(MODULE.derive_split_packet_counts(output, groups), counts)
+            self.assertEqual(set(counts), set(MODULE.PACKET_COUNT_FIELDS))
             for channel, filename in MODULE.OUTPUT_NAMES.items():
-                self.assertEqual(pcapng_packet_count(output / filename), counts[channel])
+                self.assertEqual(
+                    pcapng_packet_count(output / filename), counts[f"{channel}_packets"]
+                )
 
             sanitized_path = output / MODULE.OUTPUT_NAMES["sanitized"]
             original_sanitized = sanitized_path.read_bytes()
@@ -160,7 +157,7 @@ class PrivateSettlementCaptureSplitTests(unittest.TestCase):
             with sanitized_path.open("ab") as stream:
                 stream.write(duplicate)
             with self.assertRaisesRegex(MODULE.CaptureSplitError, "exact union"):
-                MODULE.derive_split_counts(output, groups)
+                MODULE.derive_split_packet_counts(output, groups)
             sanitized_path.write_bytes(original_sanitized)
 
             torii_path = output / MODULE.OUTPUT_NAMES["torii"]
@@ -174,7 +171,7 @@ class PrivateSettlementCaptureSplitTests(unittest.TestCase):
             with torii_path.open("ab") as stream:
                 stream.write(truncated)
             with self.assertRaisesRegex(MODULE.CaptureSplitError, "lengths"):
-                MODULE.derive_split_counts(output, groups)
+                MODULE.derive_split_packet_counts(output, groups)
             torii_path.write_bytes(original_torii)
 
             unrelated = MODULE.pcapng._enhanced_packet(
@@ -186,7 +183,7 @@ class PrivateSettlementCaptureSplitTests(unittest.TestCase):
             with torii_path.open("ab") as stream:
                 stream.write(unrelated)
             with self.assertRaisesRegex(MODULE.CaptureSplitError, "outside"):
-                MODULE.derive_split_counts(output, groups)
+                MODULE.derive_split_packet_counts(output, groups)
 
     def test_loopback_ipv6_udp_ports_are_decoded(self) -> None:
         packet = null_ipv6_udp(44_000, 8080)

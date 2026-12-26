@@ -5,8 +5,42 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import org.hyperledger.iroha.sdk.norito.NoritoDecoder
+import org.hyperledger.iroha.sdk.norito.NoritoEncoder
+import org.hyperledger.iroha.sdk.norito.WireLayout
 
 class ConnectEnvelopeCodecTest {
+    @Test
+    fun closeControlPreservesBothRolesAndRejectsUnknownTags() {
+        for (role in listOf(ConnectRole.APP, ConnectRole.WALLET)) {
+            val bytes = ConnectEnvelopeCodec.encodeControlCloseEnvelope(1L, role, 200, "Done", false)
+            val close = ConnectEnvelopeCodec.decodeEnvelope(bytes).payload as ConnectEnvelopeCodec.ControlClosePayload
+            assertEquals(role, close.role)
+        }
+        val unknown = NoritoDecoder(byteArrayOf(0, 1, 0, 0), WireLayout.FIXED)
+        assertFailsWith<IllegalArgumentException> { ROLE_ADAPTER.decode(unknown) }
+    }
+
+    @Test
+    fun walletSignatureInheritsFieldLengthsAndRejectsTrailingBytes() {
+        val bytes = byteArrayOf(42)
+        val value = WalletSignature(7, bytes)
+        bytes[0] = 0
+        val encoder = NoritoEncoder(WireLayout.COMPACT)
+        WalletSignature.Adapter.encode(encoder, value)
+        val expected = byteArrayOf(4, 7, 0, 0, 0, 10, 1, 0, 0, 0, 0, 0, 0, 0, 1, 42)
+        assertContentEquals(expected, encoder.toByteArray())
+        val decoded = WalletSignature.Adapter.decode(NoritoDecoder(expected, WireLayout.COMPACT))
+        assertEquals(7, decoded.algorithm)
+        assertContentEquals(byteArrayOf(42), decoded.signature())
+
+        val badLength = byteArrayOf(5, 7, 0, 0, 0, 0)
+        val error = assertFailsWith<IllegalArgumentException> {
+            WalletSignature.Adapter.decode(NoritoDecoder(badLength, WireLayout.COMPACT))
+        }
+        assertEquals("wallet_signature.algorithm trailing bytes: 1", error.message)
+    }
+
     @Test
     fun aigisSignResultUsesTheSigningAlgorithmTagForItsRegisteredCurve() {
         val algorithm = "aigis-sig2-sm3"

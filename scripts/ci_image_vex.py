@@ -58,7 +58,7 @@ def document(image: str, packages: str, imports: str, build_info: str,
             dependencies[fields[1]] = fields[2]
     expected = {
         "github.com/docker/docker": "v28.5.2+incompatible",
-        "golang.org/x/net": "v0.60.0",
+        "golang.org/x/net": "v0.64.0",
         "github.com/moby/go-archive": "v0.3.0",
     }
     if any(dependencies.get(name) != version for name, version in expected.items()):

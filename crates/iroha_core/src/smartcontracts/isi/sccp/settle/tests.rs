@@ -14,7 +14,7 @@ use crate::{
             inbound::{SccpProvenInboundV1, record_proven},
             test_support::{
                 ONE_XOR, assert_escrow_invariant, authority, funded_route_state, header,
-                install_value_route, xor_balance,
+                install_value_route, route_balance, xor_balance,
             },
             voids::{SccpProvenVoidV1, apply_void},
         },
@@ -81,7 +81,7 @@ fn fund(stx: &mut StateTransaction<'_, '_>, network: SccpNetworkV1, revision: u3
     let escrow = escrow_of(stx, network);
     let binding = id_of(&format!(
         "fund/{network:?}/{}",
-        xor_balance(&*stx.world, &escrow)
+        route_balance(&*stx.world, network, &escrow)
     ));
     escrow::lock(stx, network, &holder(), amount, binding).expect("lock");
     credit_liability(stx, network, revision, amount).expect("liability");
@@ -222,7 +222,7 @@ fn set_holding_limit(stx: &mut StateTransaction<'_, '_>, account: &AccountId, li
     SetAssetHoldingLimit::new(
         account.clone(),
         sccp_taira_xor_asset_definition_id(),
-        limit.map(|limit| escrow::xor_quantity(limit).expect("quantity")),
+        limit.map(|limit| escrow::unit_quantity(limit).expect("quantity")),
     )
     .execute(&holder(), stx)
     .expect("holding limit");
@@ -1782,7 +1782,7 @@ fn random_operation(
                     iroha_sccp::v1::network::max_void_frozen_range(network).expect("external");
                 let count = 1 + rng.below(max);
                 // A frozen void fails only as a replay: it names no `Recorded` nonce and the
-                // revision is already frozen and drained. No refund refusal aborts it.
+                // revision is already frozen and accepts no burn. No refund refusal aborts it.
                 let world = &*stx.world;
                 let names_recorded = (first..first + count).any(|nonce| {
                     store::outbound_by_nonce::get(world, &(network, 1, nonce))
@@ -1792,7 +1792,8 @@ fn random_operation(
                 let replay = store::routes::get(world, &network)
                     .and_then(|route| route.revisions.get(&1))
                     .is_some_and(|revision| {
-                        revision.destination_frozen && !revision.activation.is_live()
+                        revision.destination_frozen
+                            && revision.activation != SccpRouteActivationV1::Bidirectional
                     });
                 let result = void_frozen(stx, network, first, count);
                 assert_eq!(
