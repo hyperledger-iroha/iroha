@@ -62,6 +62,11 @@ pub const fn ledger_query_gas_v1(
 pub const STATE_QUERY_GAS_BASE: u64 = 16;
 /// Charge for visiting one durable-state key in an ordered scan.
 pub const STATE_SCAN_ITEM_GAS: u64 = 1;
+/// Fixed native transfer charge quoted by the production host for a scoped asset transfer.
+/// This is a native instruction price, recorded separately from the IVM schedule hash.
+pub const NATIVE_TRANSFER_GAS: u64 = 180;
+/// Base charge for a successfully encoded or decoded durable-state record.
+pub const STATE_VALUE_CODEC_BASE: u64 = 32;
 /// Fixed charge for one guest heap allocation.
 pub const ALLOCATION_GAS_BASE: u64 = 1;
 /// Allocation granularity used by the pointer ABI.

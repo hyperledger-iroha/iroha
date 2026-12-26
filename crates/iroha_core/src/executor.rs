@@ -107,6 +107,7 @@ mod executable_source;
 mod execution_fee;
 mod fee_sponsor_multisig;
 mod generic_carrier;
+pub mod kotodama_settlement;
 mod settlement_replay;
 /// Test-only observations of the original signed executor input.
 #[cfg(test)]

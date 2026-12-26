@@ -377,6 +377,16 @@ impl BuildDriver {
             graph: Arc::new(ModuleBuildGraph::default()),
         }
     }
+    /// Exact compiler identity used in the input transcript.
+    pub fn toolchain_fingerprint(&self) -> &str {
+        &self.toolchain_fingerprint
+    }
+    /// Use these proof inputs for every production build by this driver.
+    #[must_use]
+    pub fn with_verification(mut self, options: crate::verify::VerificationOptions) -> Self {
+        self.session = self.session.with_verification(options);
+        self
+    }
     /// Create a driver whose cache identity includes the complete running executable.
     pub fn for_current_executable(session: CompilerSession) -> Result<Self, BuildError> {
         if let Some(fingerprint) = CURRENT_TOOLCHAIN_FINGERPRINT.get() {
@@ -464,6 +474,18 @@ impl BuildDriver {
         request: LinkedSourceBuildRequest,
     ) -> Result<BuildOutcome, BuildError> {
         let _chain_discriminant = self.session.enter_chain_discriminant();
+        let (fingerprint, input) = self.linked_build_input(&request)?;
+        if let Some(fresh) = self.try_fresh(&request.layout, &input) {
+            return Ok(fresh);
+        }
+        let output =
+            self.compile_linked_graph(graph, request.graph, &request.source_name, fingerprint)?;
+        self.finish_build(output, &request.layout, &input, request.mode)
+    }
+    fn linked_build_input(
+        &self,
+        request: &LinkedSourceBuildRequest,
+    ) -> Result<(Hash, String), BuildError> {
         validate_profile(&request.profile)?;
         reject_layout_collisions(&request.layout, &request.source_name)?;
         let graph_fingerprint =
@@ -474,27 +496,68 @@ impl BuildDriver {
             &request.profile,
             graph_fingerprint.as_ref(),
         );
-        if let Some(fresh) = self.try_fresh(&request.layout, &input_fingerprint.to_string()) {
-            return Ok(fresh);
-        }
+        Ok((graph_fingerprint, input_fingerprint.to_string()))
+    }
+    fn compile_linked_graph(
+        &self,
+        graph: &ModuleBuildGraph,
+        request: SourceLinkRequest,
+        source_name: &str,
+        graph_fingerprint: Hash,
+    ) -> Result<CompileOutput, BuildError> {
         let linked = graph
-            .link(request.graph, self.session.linker_options())
+            .link(request, self.session.linker_options())
             .map_err(BuildError::SourceGraph)?;
         if linked.fingerprint != graph_fingerprint {
             return Err(BuildError::Internal(
                 "module graph identity changed between preflight and linking".to_owned(),
             ));
         }
-        let output = self
-            .session
-            .build_typed_program(linked.program, Some(&request.source_name))
-            .map_err(BuildError::Compile)?;
-        self.finish_build(
-            output,
-            &request.layout,
-            &input_fingerprint.to_string(),
-            request.mode,
-        )
+        self.session
+            .build_typed_program(linked.program, Some(source_name))
+            .map_err(BuildError::Compile)
+    }
+    /// Check the exact compiled artifacts of every selected project before publishing any of them.
+    ///
+    /// The callback receives the logical source name and deployable bytes. A build record contains
+    /// no evidence of the requested checks, so this path always compiles and runs the callback.
+    /// The ordinary cache identity and publication checks apply to the accepted bytes.
+    ///
+    /// # Errors
+    /// Propagates compilation, policy and publication errors. A failed policy check writes nothing.
+    pub fn build_project_batch_checked(
+        &self,
+        requests: Vec<LinkedSourceBuildRequest>,
+        mut check: impl FnMut(&str, &[u8]) -> Result<(), BuildError>,
+    ) -> Result<Vec<BuildOutcome>, BuildError> {
+        reject_linked_output_collisions(&requests)?;
+        let mut pending = Vec::with_capacity(requests.len());
+        for request in requests {
+            let name = request.source_name.clone();
+            let (output, layout, input, mode) =
+                crate::session::run_with_compiler_stack(move || {
+                    let _chain_discriminant = self.session.enter_chain_discriminant();
+                    let (fingerprint, input) = self.linked_build_input(&request)?;
+                    let output = self.compile_linked_graph(
+                        &self.graph,
+                        request.graph,
+                        &request.source_name,
+                        fingerprint,
+                    )?;
+                    Ok::<_, BuildError>((output, request.layout, input, request.mode))
+                })
+                .map_err(|_| {
+                    BuildError::Compile(crate::session::compiler_worker_unavailable_diagnostic(
+                        Some(&name),
+                    ))
+                })??;
+            check(&name, &output.artifact)?;
+            pending.push((output, layout, input, mode));
+        }
+        pending
+            .into_iter()
+            .map(|(output, layout, input, mode)| self.finish_build(output, &layout, &input, mode))
+            .collect()
     }
     /// Build one project through this driver's reusable typed-module graph.
     ///
@@ -550,13 +613,14 @@ impl BuildDriver {
         options: &crate::verify::VerificationOptions,
     ) -> Result<crate::verify::VerificationReport, BuildError> {
         crate::session::run_with_compiler_stack(move || {
+            let source_name = graph.root.source_name.clone();
             let _chain_discriminant = self.session.enter_chain_discriminant();
             let linked = self
                 .graph
                 .link(graph, self.session.linker_options())
                 .map_err(BuildError::SourceGraph)?;
             self.session
-                .verify_typed_program(linked.program, None, options)
+                .verify_typed_program(linked.program, Some(&source_name), options)
                 .map_err(BuildError::Compile)
         })
         .map_err(|_| {
@@ -574,13 +638,19 @@ impl BuildDriver {
         options: &crate::verify::VerificationOptions,
     ) -> Result<crate::verify::CalleeSpecification, BuildError> {
         crate::session::run_with_compiler_stack(move || {
+            let source_name = graph.root.source_name.clone();
             let _chain_discriminant = self.session.enter_chain_discriminant();
             let linked = self
                 .graph
                 .link(graph, self.session.linker_options())
                 .map_err(BuildError::SourceGraph)?;
             self.session
-                .callee_specification(linked.program, None, options)
+                .callee_specification(
+                    linked.program,
+                    linked.fingerprint,
+                    Some(&source_name),
+                    options,
+                )
                 .map_err(BuildError::Compile)
         })
         .map_err(|_| {
@@ -1034,6 +1104,32 @@ impl BuildDriver {
         payload: &[u8],
     ) -> Hash {
         let mut transcript = b"kotodama-build-input-v1\0".to_vec();
+        let proof = self.session.verification();
+        if self.explicit_proof_inputs() {
+            append_field(&mut transcript, b"verification");
+            append_field(
+                &mut transcript,
+                &[
+                    proof.bytecode as u8,
+                    proof.queued_ledger as u8,
+                    proof.upgrade as u8,
+                    proof.require_coverage as u8,
+                ],
+            );
+            for bound in [
+                proof.limits.steps,
+                proof.limits.lemmas,
+                proof.limits.instances,
+                proof.limits.depth,
+            ] {
+                append_field(&mut transcript, &(bound as u64).to_le_bytes());
+            }
+            for callee in &proof.callees {
+                append_field(&mut transcript, callee.source_hash.as_ref());
+                append_field(&mut transcript, callee.image_hash.as_ref());
+                append_field(&mut transcript, callee.policy.as_ref());
+            }
+        }
         append_field(&mut transcript, kind);
         append_field(&mut transcript, self.toolchain_fingerprint.as_bytes());
         append_field(&mut transcript, self.session.policy_fingerprint().as_ref());
@@ -1042,7 +1138,21 @@ impl BuildDriver {
         append_field(&mut transcript, payload);
         Hash::new(transcript)
     }
+    fn explicit_proof_inputs(&self) -> bool {
+        let options = self.session.verification();
+        options.upgrade
+            || options.bytecode
+            || options.require_coverage
+            || options.queued_ledger
+            || !options.callees.is_empty()
+            || options.limits != crate::verify::VerificationOptions::default().limits
+    }
     fn try_fresh(&self, layout: &PublishLayout, input: &str) -> Option<BuildOutcome> {
+        // A publication record authenticates files. It contains no replayable
+        // proof of a dependency chain or retained-state obligation.
+        if self.explicit_proof_inputs() {
+            return None;
+        }
         let provisional = layout.resolve("artifact", input);
         let record_bytes = read_bounded_file(&provisional.record, MAX_BUILD_RECORD_BYTES)?;
         let record = BuildRecord::parse(std::str::from_utf8(&record_bytes).ok()?)?;
@@ -2534,6 +2644,49 @@ mod tests {
             }
         }
         fs::remove_dir_all(root).expect("remove test build root");
+    }
+    #[test]
+    fn checked_batch_validates_all_buffers_before_publication_and_rechecks_cache_hits() {
+        let root = temp_root("checked-batch");
+        let driver = BuildDriver::new(CompilerSession::default(), "test-toolchain");
+        let request = linked_request(
+            &root,
+            "module Math { export fn value() -> int { return 1; } }",
+        );
+        let mut second = request.clone();
+        second.layout = PublishLayout::standard(&root, "test", "other", true).unwrap();
+        let mut images = Vec::new();
+        let output = driver
+            .build_project_batch_checked(vec![request.clone(), second.clone()], |_, image| {
+                images.push(image.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(images.len(), 2);
+        for (checked, published) in images.iter().zip(&output) {
+            assert_eq!(*checked, fs::read(&published.paths.artifact).unwrap());
+        }
+        let mut changed = request;
+        changed.graph.packages[0].modules[0].source =
+            "module Math { export fn value() -> int { return 2; } }".into();
+        let mut count = 0;
+        let error = driver
+            .build_project_batch_checked(vec![changed, second], |_, image| {
+                count += 1;
+                if count == 1 {
+                    assert_ne!(image, images[0]);
+                    return Ok(());
+                }
+                assert_eq!(image, images[1]);
+                Err(BuildError::Internal("rejected by test policy".into()))
+            })
+            .expect_err("policy remains mandatory on a previously accepted image");
+        assert!(error.to_string().contains("rejected by test policy"));
+        assert_eq!(count, 2);
+        for (checked, published) in images.iter().zip(&output) {
+            assert_eq!(*checked, fs::read(&published.paths.artifact).unwrap());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn authenticated_module_graph_hit_with_fresh_driver_performs_zero_work_or_writes() {

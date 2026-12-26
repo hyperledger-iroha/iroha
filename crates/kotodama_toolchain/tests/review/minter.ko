@@ -1,0 +1,12 @@
+seiyaku Minter {
+    error enum MintError { Bad = 1 }
+    fn noisy(AccountId account, AssetDefinitionId asset) -> MintError {
+        ledger::asset::mint(account: account, asset_definition: asset, amount: 1);
+        MintError::Bad
+    }
+    kotoage fn touch(AccountId account, AssetDefinitionId asset) authorize(anyone)
+        requires(true, noisy(account, asset))
+        ensures(ledger::asset::total_supply(asset_definition: asset) == old(ledger::asset::total_supply(asset_definition: asset)))
+    {
+    }
+}

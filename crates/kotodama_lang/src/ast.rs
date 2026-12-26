@@ -139,10 +139,28 @@ pub enum FunctionKind {
     /// Read-only public query entrypoint (`view fn`).
     View,
 }
+/// Optional upper bound on a function's externally visible effects.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredEffects {
+    /// Mutation of durable state.
+    pub state: bool,
+    /// Ledger writes, including instruction submission.
+    pub ledger: bool,
+    /// Emission of native contract events.
+    pub event: bool,
+    /// Calls to another seiyaku, including views.
+    pub call: bool,
+    /// Other effectful host operations.
+    pub host: bool,
+}
 /// Parsed modifiers associated with a function.
 #[derive(Debug, PartialEq, Eq, Clone, Default)]
 pub struct FunctionModifiers {
     pub kind: FunctionKind,
+    /// Source effect bound. An empty declared set differs from an omitted one.
+    pub effects: Option<DeclaredEffects>,
+    /// Proof-only private predicate marked `#[lemma]`.
+    pub is_lemma: bool,
     /// Caller authorization identifier, or the explicit open policy `anyone`.
     pub authorization: Option<String>,
     /// Marks a function as a local-only Kotodama test.
@@ -325,12 +343,16 @@ pub struct EnsuresClause {
     /// Boolean postcondition.
     pub condition: Expr,
 }
-/// A seiyaku-level `invariant name(condition);` declaration.
+/// A seiyaku-level invariant, transition, or progress declaration.
 #[derive(Debug, PartialEq, Clone)]
 pub struct InvariantDecl {
+    /// A two-state property of each ordinary state-changing entry, never an entry assumption.
+    pub transition: bool,
+    /// Entry that must strictly decrease the integer rank while work remains.
+    pub progress_driver: Option<String>,
     /// Declared invariant name.
     pub name: String,
-    /// Boolean condition over durable state and constants.
+    /// Boolean condition or integer progress rank over durable state and constants.
     pub condition: Expr,
 }
 /// Operation available only inside a specification.
@@ -338,6 +360,10 @@ pub struct InvariantDecl {
 pub enum SpecOp {
     /// `implies(a, b)`: `b` whenever `a`.
     Implies,
+    /// A durable scalar or map retains its entry value.
+    Unchanged,
+    /// A durable map retains presence and values outside one or two named keys.
+    UnchangedExcept,
     /// `sum(map)`: the sum of every value of a numeric `StateMap`.
     Sum,
     /// `ledger::asset::balance(...)` over the effect ledger.
@@ -346,25 +372,37 @@ pub enum SpecOp {
     LedgerTotalSupply,
     /// `ledger::nft::owner(...)` over the effect ledger.
     LedgerNftOwner,
+    /// Project a global account balance for an explicit disposition and fee burn.
+    SettlementBalance,
+    /// Project global supply for an explicit disposition and fee burn.
+    SettlementSupply,
 }
 impl SpecOp {
     /// Every specification operation in declaration order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::Implies,
+        Self::Unchanged,
+        Self::UnchangedExcept,
         Self::Sum,
         Self::LedgerBalance,
         Self::LedgerTotalSupply,
         Self::LedgerNftOwner,
+        Self::SettlementBalance,
+        Self::SettlementSupply,
     ];
     /// Canonical source spelling.
     #[must_use]
     pub const fn source_name(self) -> &'static str {
         match self {
             Self::Implies => "implies",
+            Self::Unchanged => "unchanged",
+            Self::UnchangedExcept => "unchanged_except",
             Self::Sum => "sum",
             Self::LedgerBalance => "ledger::asset::balance",
             Self::LedgerTotalSupply => "ledger::asset::total_supply",
             Self::LedgerNftOwner => "ledger::nft::owner",
+            Self::SettlementBalance => "settlement::balance",
+            Self::SettlementSupply => "settlement::total_supply",
         }
     }
     /// Resolve a source spelling used inside a specification.
@@ -386,6 +424,8 @@ pub struct Block {
 #[derive(Debug, PartialEq, Clone)]
 pub struct StructDef {
     pub name: String,
+    /// Asset definition bound to a nominal quantity wrapper by `#[asset("…")]`.
+    pub asset: Option<String>,
     pub fields: Vec<(String, TypeExpr)>,
 }
 /// One closed, explicitly numbered nominal enum.
@@ -715,6 +755,11 @@ pub enum Statement {
     },
     /// `prove(condition);`, an obligation that emits no code.
     Prove(Expr),
+    /// Immutable specification value captured at this program point.
+    Ghost {
+        pat: Pattern,
+        value: Expr,
+    },
 }
 impl std::fmt::Debug for Statement {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -735,6 +780,7 @@ impl std::fmt::Debug for Statement {
             Self::For { .. } => "For(..)",
             Self::ForEachMap { .. } => "ForEachMap(..)",
             Self::Prove(_) => "Prove(..)",
+            Self::Ghost { .. } => "Ghost(..)",
         })
     }
 }
@@ -1083,6 +1129,7 @@ enum CloneStatement<'a> {
         invariant_count: usize,
     },
     Prove,
+    Ghost(&'a Pattern),
 }
 
 enum CloneValue {
@@ -1516,6 +1563,10 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                 Statement::Return(None) => {
                     values.push(CloneValue::Statement(Statement::Return(None)));
                 }
+                Statement::Ghost { pat, value } => {
+                    tasks.push(CloneTask::BuildStatement(CloneStatement::Ghost(pat)));
+                    tasks.push(CloneTask::Visit(CloneNode::Expr(value)));
+                }
                 Statement::Prove(expression) => {
                     tasks.push(CloneTask::BuildStatement(CloneStatement::Prove));
                     tasks.push(CloneTask::Visit(CloneNode::Expr(expression)));
@@ -1800,6 +1851,7 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                     | CloneStatement::Expr
                     | CloneStatement::Emit
                     | CloneStatement::Prove
+                    | CloneStatement::Ghost(_)
                     | CloneStatement::Return => 1,
                     CloneStatement::Let { has_type, .. } => 1 + usize::from(*has_type),
                     CloneStatement::AssignExpr(..) | CloneStatement::While => 2,
@@ -1904,6 +1956,10 @@ fn clone_ast_node(root: CloneNode<'_>) -> CloneValue {
                             .map(CloneValue::into_expr)
                             .collect(),
                         body: children.next().unwrap().into_block(),
+                    },
+                    CloneStatement::Ghost(pat) => Statement::Ghost {
+                        pat: pat.clone(),
+                        value: children.next().unwrap().into_expr(),
                     },
                     CloneStatement::Prove => Statement::Prove(children.next().unwrap().into_expr()),
                 };
@@ -2295,6 +2351,18 @@ fn ast_nodes_equal(root: CompareNode<'_>) -> bool {
                             .map(|(left, right)| CompareNode::Expr(left, right)),
                     );
                     pending.push(CompareNode::Expr(left_map, right_map));
+                }
+                (
+                    Statement::Ghost {
+                        pat: a,
+                        value: left,
+                    },
+                    Statement::Ghost {
+                        pat: b,
+                        value: right,
+                    },
+                ) if a == b => {
+                    pending.push(CompareNode::Expr(left, right));
                 }
                 (Statement::Prove(left), Statement::Prove(right)) => {
                     pending.push(CompareNode::Expr(left, right));
@@ -3173,6 +3241,7 @@ fn transform_program_provenance(program: &mut Program, action: ProvenanceAction)
                     Statement::Assign { value, .. }
                     | Statement::Expr(value)
                     | Statement::Prove(value)
+                    | Statement::Ghost { value, .. }
                     | Statement::Emit(value) => {
                         pending.push(Pending::Expr(value));
                     }
@@ -3518,7 +3587,10 @@ fn expression_depth_violation_impl(
                 | Statement::Emit(value) => {
                     push_expression(value, block_depth, &mut pending);
                 }
-                Statement::Prove(condition) => {
+                Statement::Prove(condition)
+                | Statement::Ghost {
+                    value: condition, ..
+                } => {
                     push_expression(condition, block_depth.saturating_add(1), &mut pending);
                 }
                 Statement::AssignExpr { target, value, .. } => {
@@ -3870,6 +3942,7 @@ pub(crate) fn drop_program_iterative(program: Program) {
                 Statement::Assign { value, .. }
                 | Statement::Expr(value)
                 | Statement::Prove(value)
+                | Statement::Ghost { value, .. }
                 | Statement::Emit(value) => {
                     pending.push(Pending::Expr(value));
                 }

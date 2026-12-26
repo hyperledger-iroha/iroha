@@ -38,8 +38,7 @@ pub(super) fn replay(
         (1..=16).contains(&expected_height),
         "unexpected fixture replay height"
     );
-    let config = read_replay_config(config_path, store, chain)?;
-    let inputs = prepare_replay(config, genesis, chain, voters, expected_height)?;
+    let inputs = replay_inputs(config_path, store, genesis, chain, voters, expected_height)?;
     let state = Arc::clone(&inputs.state);
     let report = check_replay(inputs, &mut |height, tip| {
         assert!(
@@ -53,6 +52,25 @@ pub(super) fn replay(
         expected_height,
     )?;
     Ok(state)
+}
+
+/// Authenticate the same fixture for audits that also need intermediate World views.
+pub(super) fn replay_inputs(
+    config_path: &Path,
+    store: &Path,
+    genesis: &GenesisBlock,
+    chain: &ChainId,
+    voters: &BTreeSet<PeerId>,
+    expected_height: u64,
+) -> Result<ReplayCheckInputs> {
+    // The paid escrow fixture uploads, registers and invokes two contracts.
+    // Keep this audit bounded, including artifact chunks and permission grants.
+    ensure!(
+        (1..=32).contains(&expected_height),
+        "unexpected retained audit height"
+    );
+    let config = read_replay_config(config_path, store, chain)?;
+    prepare_replay(config, genesis, chain, voters, expected_height)
 }
 
 // Release the parser and its large temporary configuration values before
@@ -238,7 +256,12 @@ fn prepare_replay(
     })
 }
 
-fn require_complete_replay(report: &ReplayCheckReport, applied: u64, expected: u64) -> Result<()> {
+/// Reject any prefix that did not replay from genesis through the exact expected tip.
+pub(super) fn require_complete_replay(
+    report: &ReplayCheckReport,
+    applied: u64,
+    expected: u64,
+) -> Result<()> {
     ensure!(
         report.start == ReplayCheckStart::Genesis
             && report.outcome == ReplayCheckOutcome::Matched

@@ -15,12 +15,10 @@
 //!   already sees the ledger its rollback restores. Code reads balances only from the
 //!   invocation's snapshot, which the model keeps apart from the projected ledger, so the callee's
 //!   proof cannot tie a read to its entry ledger.
-//! - The callee's `old` is the state after its public entry checks, whose error arguments are
-//!   evaluated even when the check passes. A clause with `old` is used only when those checks can
-//!   change nothing; otherwise its `old` is not the caller's state before the call.
+//! - The frontend enforces purity of both arguments of every public entry check. This model
+//!   independently restricts clauses with `old` to checks it recognizes as effect-free.
 //!
-//! The callee's durable state, which the caller cannot read, is never used. Its public `requires`
-//! are not used either: evaluating the error argument of a check can return before the check.
+//! The caller assumes neither the callee's public `requires` nor its private durable state.
 
 use super::{Machine, Outcomes};
 use crate::{
@@ -158,11 +156,24 @@ impl Machine<'_> {
         );
         let held = self.arena.le(&zero, &held);
         let balances = self.arena.forall(vec![account, definition], held);
+        let account = self.arena.bound(SCALAR_SORT);
+        let definition = self.arena.bound(SCALAR_SORT);
+        let space = self.arena.bound(SCALAR_SORT);
+        let held = self.arena.select(
+            prior.partition,
+            vec![
+                Poly::term(account),
+                Poly::term(definition),
+                Poly::term(space),
+            ],
+        );
+        let held = self.arena.le(&zero, &held);
+        let partitions = self.arena.forall(vec![account, definition, space], held);
         let total = self.arena.bound(SCALAR_SORT);
         let issued = self.arena.select(prior.supply, vec![Poly::term(total)]);
         let issued = self.arena.le(&zero, &issued);
         let supplies = self.arena.forall(vec![total], issued);
-        self.arena.and(vec![balances, supplies])
+        self.arena.and(vec![balances, partitions, supplies])
     }
 }
 
@@ -291,5 +302,54 @@ fn clause(
             usable
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ledger, Machine, Poly};
+    use crate::{
+        compiler::CompilerOptions,
+        session::{CompileRequest, CompilerSession},
+    };
+    use kotodama_verify::{Verdict, kernel::Obligation, prove};
+
+    #[test]
+    fn a_partition_deficit_blocks_the_fresh_ledger_premise() {
+        let session = CompilerSession::new(CompilerOptions::default());
+        let parsed = session
+            .parse_compilation_unit(CompileRequest {
+                source: "seiyaku Empty { view fn one() authorize(anyone) -> int { 1 } }",
+                source_name: None,
+            })
+            .expect("parses");
+        let resolved = session.resolve_compilation_unit(parsed).expect("resolves");
+        let program = session
+            .type_effect_compilation_unit(resolved)
+            .expect("checks");
+        let mut machine = Machine::new(&program, Default::default());
+        let mut ledger = Ledger::arbitrary(&mut machine.arena, &mut machine.fresh);
+        for deficit in [false, true] {
+            if deficit {
+                ledger.partition =
+                    machine
+                        .arena
+                        .store(ledger.partition, vec![Poly::zero(); 3], Poly::int(-1));
+            }
+            let guard = machine.nonnegative(&ledger);
+            let goal = if deficit {
+                machine.arena.not(guard)
+            } else {
+                guard
+            };
+            let obligation = Obligation {
+                assumptions: Vec::new(),
+                goal,
+            };
+            assert!(matches!(
+                prove(&mut machine.arena, &obligation, Default::default()),
+                Verdict::Proved(_)
+            ));
+        }
     }
 }

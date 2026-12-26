@@ -40,7 +40,7 @@ use std::borrow::Borrow;
 const BASE_REGISTER: u64 = 200;
 const BASE_UNREGISTER: u64 = 150;
 /// Fixed native charge for one asset or NFT transfer, also quoted before VM host dispatch.
-pub(crate) const BASE_TRANSFER: u64 = 180;
+pub(crate) const BASE_TRANSFER: u64 = ivm::gas::NATIVE_TRANSFER_GAS;
 const BASE_MINT: u64 = 150;
 const BASE_BURN: u64 = 150;
 const BASE_SET_KV: u64 = 64;

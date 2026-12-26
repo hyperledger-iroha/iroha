@@ -817,7 +817,11 @@ async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
 #[tokio::test]
 async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> Result<()> {
     let builder = streaming_network()?;
-    let Some(network) = start_network_async_or_skip(builder, "taikai_pin_restart").await? else {
+    // Leave room for synchronous genesis validation on the ordinary libtest
+    // stack while this scenario also owns the peer restart and pin evidence.
+    let Some(network) =
+        Box::pin(start_network_async_or_skip(builder, "taikai_pin_restart")).await?
+    else {
         return Ok(());
     };
     let (stream, opening_height) = open_stream(&network).await?;
@@ -858,7 +862,7 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
     // us whether Torii has reopened the spool and finished startup recovery.
     tokio::time::timeout(
         network.peer_startup_timeout(),
-        peer.start_checked(network.config_layers_for_peer(peer), None),
+        Box::pin(peer.start_checked(network.config_layers_for_peer(peer), None)),
     )
     .await??;
     network.ensure_blocks(opening_height).await?;

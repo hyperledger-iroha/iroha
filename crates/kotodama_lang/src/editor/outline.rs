@@ -361,7 +361,7 @@ impl EditorSnapshot {
                 )
             }
             DeclarationKind::Permission => (14, "permission".to_owned(), Vec::new()),
-            DeclarationKind::Invariant => (17, "invariant".to_owned(), Vec::new()),
+            DeclarationKind::Invariant => (17, spelled(unit, header.first()?), Vec::new()),
             DeclarationKind::Parameter => return None,
         };
         Some(EditorSymbol {

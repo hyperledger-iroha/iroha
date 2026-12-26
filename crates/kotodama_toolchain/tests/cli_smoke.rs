@@ -1,6 +1,8 @@
 //! Smoke tests for the `koto` CLI against the shared IVM documentation examples.
 use std::{fs, path::PathBuf, process::Command};
 
+mod review;
+
 /// Kotodama sample sources shipped with the IVM documentation.
 fn example(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

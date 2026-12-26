@@ -1,0 +1,7 @@
+seiyaku Step {
+    view fn base(bool increment) authorize(anyone) -> decimal
+        ensures(exists(decimal price: price == (increment ? result + 0.1 : result)))
+    {
+        1e153
+    }
+}

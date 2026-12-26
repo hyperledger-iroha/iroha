@@ -148,7 +148,7 @@ fn run(block: &mut StateBlock<'_>, source: &SignedBlock) {
     clippy::unnecessary_wraps,
     reason = "The fixture implements the production fallible callback contract"
 )]
-fn metadata(
+pub(super) fn metadata(
     block: &mut StateBlock<'_>,
     source: &SignedBlock,
     routes: &[crate::queue::RoutingDecision],

@@ -8,7 +8,7 @@ use super::{
 use crate::{
     ast::{FunctionKind, SourceUnitKind},
     diagnostic::{Diagnostic, DiagnosticBundle, DiagnosticPhase, SourceSpan},
-    semantic::{TypedFunction, TypedProgram},
+    semantic::{TypedFunction, TypedItem, TypedProgram},
     source::SourceRange,
 };
 use kotodama_verify::rational::BigInt;
@@ -112,8 +112,8 @@ pub struct ObligationReport {
 pub struct UnitReport {
     /// Function name.
     pub name: String,
-    /// `kotoage`, `view`, `hajimari`, `kaizen` or `fn`, or `bytecode` for the comparison of one
-    /// public function with its bytecode.
+    /// Function kind, `upgrade` for retained state without a hook, or `bytecode` for the
+    /// comparison of one public function with its bytecode.
     pub kind: &'static str,
     /// Obligations in generation order.
     pub obligations: Vec<ObligationReport>,
@@ -161,11 +161,96 @@ impl BytecodeCoverage {
     }
 }
 
+/// Feasibility of an ordinary, non-rollback return in the source model.
+/// A model is evidence about the generated formula only, never a settlement guarantee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReturnFeasibility {
+    /// The entry was outside the source proof.
+    NotChecked,
+    /// A model satisfies a successful return path.
+    Model,
+    /// An ordinary return is impossible. An outer error may still be returned.
+    RollbackOnly,
+    /// No return, including an outer error, is possible.
+    Unreachable,
+    /// Analysis was incomplete or exhausted its budget.
+    Unknown,
+}
+
+impl ReturnFeasibility {
+    /// Stable JSON spelling.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NotChecked => "not_checked",
+            Self::Model => "model",
+            Self::RollbackOnly => "rollback_only",
+            Self::Unreachable => "unreachable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Source coverage of one public function, including unannotated functions.
+#[derive(Clone, Debug)]
+pub struct EntryCoverage {
+    /// Source name.
+    pub name: String,
+    /// Kind of public entry.
+    pub kind: &'static str,
+    /// Number of entry guards.
+    pub requires: usize,
+    /// Number of explicit postconditions.
+    pub ensures: usize,
+    /// Explicit postconditions other than Boolean literals and reflexive equality.
+    pub nontrivial_ensures: usize,
+    /// Number of invariants to be established on exit.
+    pub invariants: usize,
+    /// Number of two-state properties that apply to this ordinary transaction.
+    pub transitions: usize,
+    /// Whether implicit faults are checked.
+    pub no_faults: bool,
+    /// Whether this entry can return in the symbolic model.
+    pub success: ReturnFeasibility,
+}
+
+/// Activation paths covered by the source invariant obligations.
+/// The scope describes the attempted proof. Its verdict is reported separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvariantScope {
+    /// The source declares no seiyaku invariants.
+    None,
+    /// Only the first deployment establishes the invariants.
+    FreshOnly,
+    /// Replacement must establish the invariants for arbitrary typed retained state.
+    RetainedState,
+    /// Replacement must establish the invariants through its migration hook.
+    Kaizen,
+}
+
+impl InvariantScope {
+    /// Stable spelling in the proof report.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::FreshOnly => "fresh_only",
+            Self::RetainedState => "retained_state",
+            Self::Kaizen => "kaizen",
+        }
+    }
+}
+
 /// Every obligation of one source unit.
 #[derive(Clone, Debug)]
 pub struct VerificationReport {
     /// Name of the verified source unit.
     pub subject: String,
+    /// Scope of the invariant obligations for fresh deployment and upgrades.
+    pub invariant_scope: InvariantScope,
+    /// Whether this unit carries a source specification.
+    pub specified: bool,
+    /// Every public entry, including entries with no source obligations.
+    pub entries: Vec<EntryCoverage>,
     /// Functions in declaration order.
     pub units: Vec<UnitReport>,
     /// Conditions outside the proofs.
@@ -178,9 +263,62 @@ pub struct VerificationReport {
 }
 
 impl VerificationReport {
-    pub(super) fn new(program: &TypedProgram) -> Self {
+    pub(super) fn new(program: &TypedProgram, upgrade: bool) -> Self {
+        let invariant_scope = if !program.invariants.iter().any(|i| !i.transition)
+            || program.unit.kind != SourceUnitKind::Seiyaku
+        {
+            InvariantScope::None
+        } else if program.items.iter().any(|TypedItem::Function(function)| {
+            !function.modifiers.is_test && function.modifiers.kind == FunctionKind::Kaizen
+        }) {
+            InvariantScope::Kaizen
+        } else if upgrade {
+            InvariantScope::RetainedState
+        } else {
+            InvariantScope::FreshOnly
+        };
         Self {
             subject: program.unit.name.clone(),
+            invariant_scope,
+            specified: super::is_specified(program),
+            entries: super::production_functions(program)
+                .filter(|f| f.modifiers.kind != FunctionKind::Private)
+                .map(|f| EntryCoverage {
+                    name: f.name.clone(),
+                    kind: kind_name(f.modifiers.kind),
+                    requires: f.spec.requires.len(),
+                    ensures: f.spec.ensures.len(),
+                    nontrivial_ensures: f
+                        .spec
+                        .ensures
+                        .iter()
+                        .filter(|clause| {
+                            use crate::{ast::BinaryOp, semantic::ExprKind};
+                            match clause.condition.kind() {
+                                ExprKind::Bool(_) => false,
+                                ExprKind::Binary {
+                                    op: BinaryOp::Eq,
+                                    left,
+                                    right,
+                                } => left != right,
+                                _ => true,
+                            }
+                        })
+                        .count(),
+                    invariants: if f.modifiers.kind == FunctionKind::View {
+                        0
+                    } else {
+                        program.invariants.iter().filter(|i| !i.transition).count()
+                    },
+                    transitions: if f.modifiers.kind == FunctionKind::Kotoage {
+                        program.invariants.iter().filter(|i| i.transition).count()
+                    } else {
+                        0
+                    },
+                    no_faults: f.spec.verified,
+                    success: ReturnFeasibility::NotChecked,
+                })
+                .collect(),
             units: Vec::new(),
             assumptions: Vec::new(),
             bytecode: None,
@@ -196,20 +334,18 @@ impl VerificationReport {
         self.units.push(unit);
     }
 
-    pub(super) fn note_assumptions(&mut self, program: &TypedProgram) {
-        if !program.invariants.is_empty() && program.unit.kind == SourceUnitKind::Seiyaku {
-            let declares_kaizen = self.units.iter().any(|unit| unit.kind == "kaizen");
-            if !declares_kaizen {
-                self.assumptions.push(
-                    "the instance was first deployed with this code, or its previous code \
-                     maintained the same invariants (this seiyaku declares no kaizen)"
-                        .to_owned(),
-                );
-            }
+    pub(super) fn note_assumptions(&mut self) {
+        if self.invariant_scope == InvariantScope::FreshOnly {
+            self.assumptions.push(
+                "invariants cover fresh deployment only. For replacement, supply --upgrade-from \
+                 to check retained state or define a kaizen that establishes the invariants"
+                    .to_owned(),
+            );
         }
         self.assumptions.push(
-            "ledger statements are about the effects this invocation queues; network fees, \
-             admission fees and triggers are applied outside it"
+            "executable ledger reads use the invocation snapshot. Ledger postconditions project \
+             queued principal effects conditional on successful settlement. Host authorization, \
+             admission fees, network fees, triggers and final settlement need separate checks"
                 .to_owned(),
         );
     }
@@ -242,8 +378,11 @@ impl VerificationReport {
     /// Whether every obligation is proved.
     #[must_use]
     pub fn is_proved(&self) -> bool {
-        self.obligations()
-            .all(|(_, item)| item.status == ObligationStatus::Proved)
+        self.specified
+            && self.obligations().any(|(unit, _)| unit.kind != "bytecode")
+            && self
+                .obligations()
+                .all(|(_, item)| item.status == ObligationStatus::Proved)
     }
 
     /// The checker that relates the bytecode to the source. It is listed even when it did not run.
@@ -273,12 +412,50 @@ impl VerificationReport {
     #[must_use]
     pub fn to_json(&self) -> Value {
         let units = self.units.iter().map(UnitReport::to_json).collect();
+        let entries = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let checks = |bytecode| {
+                    self.units
+                        .iter()
+                        .filter(|u| (u.kind == "bytecode") == bytecode && u.name == entry.name)
+                        .map(|u| u.obligations.len())
+                        .sum()
+                };
+                object([
+                    ("name", text(&entry.name)),
+                    ("kind", text(entry.kind)),
+                    ("requires", number(entry.requires)),
+                    ("ensures", number(entry.ensures)),
+                    ("nontrivial_ensures", number(entry.nontrivial_ensures)),
+                    ("invariants", number(entry.invariants)),
+                    ("transitions", number(entry.transitions)),
+                    ("implicit_faults", Value::Bool(entry.no_faults)),
+                    ("success", text(entry.success.name())),
+                    ("source_obligations", number(checks(false))),
+                    ("bytecode_obligations", number(checks(true))),
+                ])
+            })
+            .collect();
+        let kernel = if self
+            .obligations()
+            .any(|(unit, item)| unit.kind != "bytecode" && item.certificate.is_some())
+        {
+            "checked"
+        } else {
+            "not_run"
+        };
         let count = |status| json::to_value(&(self.count(status) as u64)).unwrap_or(Value::Null);
         object([
             ("schema", text(PROOF_REPORT_SCHEMA)),
             (
                 "subject",
-                object([("kind", text("seiyaku")), ("name", text(&self.subject))]),
+                object([
+                    ("kind", text("seiyaku")),
+                    ("name", text(&self.subject)),
+                    ("invariant_scope", text(self.invariant_scope.name())),
+                ]),
             ),
             (
                 "checkers",
@@ -286,7 +463,7 @@ impl VerificationReport {
                     object([
                         ("name", text("kotodama-kernel")),
                         ("version", text("1")),
-                        ("status", text("checked")),
+                        ("status", text(kernel)),
                     ]),
                     self.bytecode_checker(),
                 ]),
@@ -300,6 +477,9 @@ impl VerificationReport {
                     ("unsupported", count(ObligationStatus::Unsupported)),
                 ]),
             ),
+            ("specified", Value::Bool(self.specified)),
+            ("proved", Value::Bool(self.is_proved())),
+            ("entries", Value::Array(entries)),
             ("units", Value::Array(units)),
             (
                 "assumptions",

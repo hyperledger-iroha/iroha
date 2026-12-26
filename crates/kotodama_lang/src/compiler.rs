@@ -9446,6 +9446,7 @@ fn private_literal_candidates(typed: &TypedProgram) -> BTreeMap<String, ir::Data
                 authorization,
                 is_test,
                 test_fixture,
+                ..
             } = &function.modifiers;
             if *kind != FunctionKind::Private
                 || authorization.is_some()
@@ -12141,7 +12142,7 @@ fn validate_codegen_supported(tp: &semantic::TypedProgram) -> Result<(), Vec<ir:
                 S::Let { value, .. } => expr_ok(value)?,
                 S::Expr(e) => expr_ok(e)?,
                 S::Return(Some(e)) => expr_ok(e)?,
-                S::Return(None) | S::Break | S::Continue | S::Prove(_) => {}
+                S::Return(None) | S::Break | S::Continue | S::Prove(_) | S::Ghost { .. } => {}
                 S::If {
                     cond,
                     then_branch,

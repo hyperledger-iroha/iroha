@@ -4590,6 +4590,8 @@
         "exact_literals_inherit_decimal_and_quantity_expression_context",
         "ternary_literals_inherit_the_enclosing_numeric_context",
         "raw_semantic_analysis_does_not_leak_range_iterators",
+        "range_index_writes_are_reserved_for_the_compiler_step",
+        "raw_analysis_rejects_a_function_named_prove_even_without_a_call",
         "rounded_decimal_division_supports_every_v1_rounding_mode",
         "unknown_rounding_spellings_are_rejected",
         "rounded_numeric_methods_reject_noncanonical_signatures",
@@ -4815,7 +4817,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "6509298829a0b4bf1e5ada0252ad963c6bd381570679c1e8f02c5f38bf26d4d1"
+      "test_names_sha256": "ab201b06c1341372362b6c89a82144b674748deb925e96ad003a5db51fd8e286"
     },
     {
       "external_fixtures": [],
@@ -4944,5 +4946,5 @@
       "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "2afa7eee30e856bd7220b27f182052082225c81c732e1661058d55d01b76617c"
+  "test_inventory_sha256": "a6331bdb398a795abe8b3a434d89e48097dab6a172b945d839069ab5fbdcee0f"
 }
