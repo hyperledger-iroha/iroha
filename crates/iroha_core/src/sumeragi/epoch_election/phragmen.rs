@@ -148,11 +148,10 @@ pub(super) fn elect<'a>(
     budget: &AllocationBudget,
 ) -> Result<SelectedCommittee<'a>, Attempt<BoundaryCaptureError>> {
     let mut selected = SelectedCommittee::empty();
-    let cap = candidates.len().min(policy.max_validators as usize);
-    if cap < 4 {
+    let seats = super::committee_size(candidates.len().min(policy.max_validators as usize));
+    if seats == 0 {
         return Ok(selected);
     }
-    let seats = 1 + 3 * ((cap - 1) / 3);
     candidates.sort_unstable_by(|a, b| a.seat.record.validator.cmp(&b.seat.record.validator));
     let floor = minor_units(&policy.min_nomination_bond)?;
     let mut edges =

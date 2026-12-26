@@ -46,8 +46,9 @@ FRONT_SOURCE_PATHS = (
     "crates/iroha_parliament_ballot_proof/src/vote.rs",
     "rust-toolchain.toml",
 )
-# Source review pin, not a compiled-binary or dependency-closure certificate.
-REVIEWED_SOURCE_SHA256 = "7e92e75caf19f2e3fc9f68b5f2207f7e97cd87d255fa86140d9373fcf95b6a35"
+# VoteRelation::emit owns the batched selection buffers after verify_relation
+# takes over. The backend trace accounts for both buffers and their drops.
+REVIEWED_SOURCE_SHA256 = "60e4c3532baddc019fa1eb058917652ca3b5e03cdc42946c862040acceea5c72"
 
 
 def source_inventory(repo: Path = ROOT) -> dict:

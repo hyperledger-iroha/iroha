@@ -164,7 +164,7 @@ mod tests {
     use iroha_data_model::{
         bridge::SccpNetworkV1,
         parameter::{Parameter, system::SumeragiNposParameters},
-        sccp::{params::SccpParametersError, registry::SCCP_ROUTE_NETWORKS_V1},
+        sccp::params::SccpParametersError,
     };
     use mv::storage::StorageReadOnly as _;
 
@@ -327,15 +327,15 @@ mod tests {
             (1, 4_000, 4_000)
         );
         assert_eq!(generation.keys.len(), original.committee.len());
-        assert_eq!(SCCP_ROUTE_NETWORKS_V1.len(), 5, "one escrow per route");
-        for network in SCCP_ROUTE_NETWORKS_V1 {
+        for network in escrow::BASELINE_ROUTES {
             let route = store::routes::get(&*stx.world, &network).expect("route");
             assert!(route.revisions.is_empty(), "genesis registers no route");
         }
-        assert_eq!(
-            store::routes::len(&*stx.world),
-            SCCP_ROUTE_NETWORKS_V1.len()
-        );
+        assert_eq!(store::routes::len(&*stx.world), 4);
+        let kusd = SccpNetworkV1::TonTestnetKusd;
+        assert!(store::routes::get(&*stx.world, &kusd).is_none());
+        let account = escrow::escrow_account(stx.network_id(), kusd).unwrap();
+        assert!(stx.world.account(&account).is_err());
         assert!(store::routes::get(&*stx.world, &SccpNetworkV1::SoraTaira).is_none());
         let again = refusal(execute_initialize(instruction, &authority(1), &mut stx));
         assert!(again.contains("already initialized"), "{again}");

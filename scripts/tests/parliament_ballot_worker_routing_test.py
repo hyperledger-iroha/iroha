@@ -9,6 +9,7 @@ import struct
 import pytest
 
 import parliament_ballot_worker_routing as routing
+from parliament_ballot_measurement import measured_digest, measured_tool_digest
 
 
 @pytest.mark.parametrize("family", ["canonical", "charged"])
@@ -189,9 +190,7 @@ def test_retained_native_routing_binds_both_traversals_and_timed_images():
                  "complete_native_cost_certificate", "complete_workspace_certificate",
                  "profile_qualified", "production_qualified", "independent_review"):
         assert report[flag] is False
-    assert report["tool_sha256"] == {
-        name: hashlib.sha256((root / "scripts" / name).read_bytes()).hexdigest() for name in routing.TOOLS
-    }
+    assert report["tool_sha256"] == {name: measured_tool_digest(name) for name in routing.TOOLS}
     assert report["workers"].keys() == exceptional["workers"].keys()
     for name, row in report["workers"].items():
         previous = exceptional["workers"][name]
@@ -200,7 +199,7 @@ def test_retained_native_routing_binds_both_traversals_and_timed_images():
             assert row[key] == previous[key]
         family = name.split("/")[0]
         source, expected = routing.SOURCES[family]
-        assert row["workspace_sha256"] == expected == hashlib.sha256((root / source).read_bytes()).hexdigest()
+        assert row["workspace_sha256"] == expected == measured_digest(source)
         canonical = family == "canonical"
         assert row["merged_byte_inferred"] == (not canonical)
         inventory = row["activation"]

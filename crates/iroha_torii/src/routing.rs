@@ -60182,8 +60182,13 @@ pub async fn handle_v1_nexus_public_lane_validators(
     record_account_literal_selection(&telemetry, ENDPOINT_NEXUS_PUBLIC_LANE_VALIDATORS);
     let lane_id = route.lane_id;
     let view = public_lane_read_view(&state, route)?;
+    let incarnation = view
+        .lane_incarnations
+        .get(&lane_id)
+        .copied()
+        .ok_or_else(public_lane_not_found)?;
     if !view.is_lane_active_for_authority(lane_id) {
-        return lane_items_response(lane_id, Vec::new());
+        return lane_items_response(lane_id, incarnation, Vec::new());
     }
     let world = view.world();
     let mut entries = Vec::new();
@@ -60197,13 +60202,12 @@ pub async fn handle_v1_nexus_public_lane_validators(
         // spanning that lookup, including recreation under the same numeric ID.
         let height = u64::try_from(view.height()).map_err(|_| public_lane_not_found())?;
         let tip = view.latest_block_hash();
-        let incarnation = view.lane_incarnations.get(&lane_id).copied();
         drop(view);
         let bindings = state.manifest_lane_validator_bindings_at_height(lane_id, height);
         let current = public_lane_read_view(&state, route)?;
         if !current.is_lane_active_for_authority(lane_id)
             || current.latest_block_hash() != tip
-            || current.lane_incarnations.get(&lane_id).copied() != incarnation
+            || current.lane_incarnations.get(&lane_id).copied() != Some(incarnation)
         {
             return Err(public_lane_not_found());
         }
@@ -60216,6 +60220,7 @@ pub async fn handle_v1_nexus_public_lane_validators(
     entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
     lane_items_response(
         lane_id,
+        incarnation,
         entries.into_iter().map(|(_, value)| value).collect(),
     )
 }
@@ -60228,6 +60233,11 @@ pub async fn handle_v1_nexus_public_lane_stake(
 ) -> Result<impl IntoResponse> {
     let lane_id = route.lane_id;
     let view = public_lane_read_view(&state, route)?;
+    let incarnation = view
+        .lane_incarnations
+        .get(&lane_id)
+        .copied()
+        .ok_or_else(public_lane_not_found)?;
     let canonical_validator = canonicalize_query_account_literal(
         "validator",
         params.validator.as_deref(),
@@ -60252,7 +60262,7 @@ pub async fn handle_v1_nexus_public_lane_stake(
     };
     record_account_literal_selection(&telemetry, ENDPOINT_NEXUS_PUBLIC_LANE_STAKE);
     if !view.is_lane_active_for_authority(lane_id) {
-        return lane_items_response(lane_id, Vec::new());
+        return lane_items_response(lane_id, incarnation, Vec::new());
     }
     let world = view.world();
     let mut entries = Vec::new();
@@ -60274,6 +60284,7 @@ pub async fn handle_v1_nexus_public_lane_stake(
     entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
     lane_items_response(
         lane_id,
+        incarnation,
         entries.into_iter().map(|(_, value)| value).collect(),
     )
 }
@@ -60286,6 +60297,11 @@ pub async fn handle_v1_nexus_public_lane_rewards(
 ) -> Result<impl IntoResponse> {
     let lane_id = route.lane_id;
     let view = public_lane_read_view(&state, route)?;
+    let incarnation = view
+        .lane_incarnations
+        .get(&lane_id)
+        .copied()
+        .ok_or_else(public_lane_not_found)?;
     let canonical_account = canonicalize_query_account_literal(
         "account",
         params.account.as_deref(),
@@ -60318,7 +60334,7 @@ pub async fn handle_v1_nexus_public_lane_rewards(
     };
     record_account_literal_selection(&telemetry, ENDPOINT_NEXUS_PUBLIC_LANE_REWARDS);
     if !view.is_lane_active_for_authority(lane_id) {
-        return lane_items_response(lane_id, Vec::new());
+        return lane_items_response(lane_id, incarnation, Vec::new());
     }
     let height = u64::try_from(view.height())
         .map_err(|_| conversion_error("committed reward height overflow".into()))?;
@@ -60333,6 +60349,7 @@ pub async fn handle_v1_nexus_public_lane_rewards(
     entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
     lane_items_response(
         lane_id,
+        incarnation,
         entries.into_iter().map(|(_, value)| value).collect(),
     )
 }
@@ -60344,9 +60361,19 @@ fn build_lane_items_payload(lane_id: LaneId, items: Vec<Value>) -> Map {
     root.insert("items".into(), Value::Array(items));
     root
 }
-fn lane_items_response(lane_id: LaneId, items: Vec<Value>) -> Result<Response> {
+fn lane_items_response(
+    lane_id: LaneId,
+    incarnation: iroha_crypto::Hash,
+    items: Vec<Value>,
+) -> Result<Response> {
     let payload = build_lane_items_payload(lane_id, items);
-    pretty_json_response(&payload)
+    let mut response = pretty_json_response(&payload)?;
+    let incarnation = axum::http::HeaderValue::from_str(&incarnation.to_string())
+        .map_err(|_| public_lane_not_found())?;
+    response
+        .headers_mut()
+        .insert(super::PUBLIC_LANE_INCARNATION, incarnation);
+    Ok(response)
 }
 fn public_lane_validator_record_matches_key(
     key: &(LaneId, AccountId),

@@ -401,8 +401,11 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   custody, real-XOR 4→7 and 4→7→4 transitions and a four-seat self-bond with a
   separate gas asset. The 4→7 cases start three or four observers after height five,
   omit their addresses from the founders’ trusted peers and authenticate
-  the first paid seven-seat block through a newly admitted voter. The eight-candidate
-  test requires overlapping funded nominations to decide the winners. Run all ten with
+  the first paid seven-seat block through a newly admitted voter. The three-observer
+  expansion and missing-incumbent draw exercise the baseline seed order. The other
+  committee scenarios sign `runtime_npos_election_foundation_v1` into genesis.
+  The four-observer test requires overlapping funded nominations to decide which
+  three observers win seats. Run all ten with
   `python3 scripts/validator_staking_network.py` from the chosen checkout.
   The runner builds the daemon, ceremony, broker and harness with the locked
   dependencies and requires an exact passing result for every named case.
@@ -895,11 +898,14 @@ maximum committee size and target epoch length. Later configuration changes
 govern subsequent selections. Current custody and complete credentials still
 must satisfy the frozen attempt at activation. Mandatory finality-authorized
 slashing remains executable; voluntary withdrawals and rebinding cannot release
-the boundary's retained obligations. The native selector uses
-[sequential Phragmén](npos_election.md) on self-bonds and nomination lots to
-freeze the largest allowed exact `3f+1` committee. The authenticated seed breaks
-equal scores. Every elected validator has one vote. Target BLS credentials and
-beacon shares are prepared during E+1.
+the boundary's retained obligations. The baseline ranks eligible candidates by
+network, selection epoch, target epoch, authenticated seed and canonical peer
+identity. A signed genesis recipe or a governed activation of
+`iroha.npos.election.v1` selects [sequential Phragmén](npos_election.md) on
+self-bonds and nomination lots, with the same seeded rank breaking ties.
+Both rules freeze the largest allowed exact `3f+1` committee. Every elected
+validator has one vote. Target BLS credentials and beacon shares are prepared
+during E+1.
 
 If credentials were available, a target missing its proof at certified cancellation
 must renew with the same peer and the certified cutoff hash. If no credentials

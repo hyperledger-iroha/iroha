@@ -1,15 +1,13 @@
 # Hyperledger Iroha SDK for .NET
 
-The C# SDK is the typed .NET 10 client for Hyperledger Iroha 3. This first-release
-surface exposes the V1 protocol directly and removes pre-release wrappers, fallback
-codecs, compatibility modes, and deprecated transport APIs. Parser vocabulary shared
-with other SDKs changes only through coordinated cross-SDK updates.
+The C# SDK is the typed .NET 10 client for Hyperledger Iroha 3's V1 protocol.
+Coordinate changes to shared parser vocabulary across SDKs.
 
 For operator and protocol documentation, see [docs.iroha.tech](https://docs.iroha.tech/).
 This file focuses on getting a .NET application connected safely.
 
 Contract-artifact reads and verified-source jobs use `ContractArtifactId(dataspaceId,
-codeHash)` and canonical request credentials. The dataspace is an explicit `ulong`;
+codeHash)` and canonical request credentials. The data space ID is an explicit `ulong` and
 the hash is the lowercase marked hash of the complete `.to` artifact. Responses bind
 both the configured network and requested artifact identity, and bytecode reads verify
 the domain-separated complete-artifact hash. Singular manifest queries use
@@ -193,7 +191,7 @@ await foreach (var holder in client.Torii.AssetHolders(assetDefinitionId)
   `client.Torii.AssetHolders(id).Rows.GetPageAsync(aggregateQuery)`. Torii executes
   each collection query once over the caller-visible global state. For collections
   that support totals and `POST` aggregates, visible rows contribute exactly once
-  even when they span several dataspace routes.
+  even when they span several data space routes.
 - `Cursor` resumes after a page (`query with { Cursor = page.NextCursor }`);
   `IncludeTotal = true` adds `Page<T>.Total`.
 

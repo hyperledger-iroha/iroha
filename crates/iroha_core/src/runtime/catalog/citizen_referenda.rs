@@ -93,7 +93,10 @@ impl ReleaseCatalog {
                     .copied()
                     .collect(),
             ));
-            declare(&mut successor.invokes, addition.interfaces.values().copied());
+            declare(
+                &mut successor.invokes,
+                addition.interfaces.values().copied(),
+            );
             successor.code = code.clone();
             for touched in [
                 &mut successor.reads,

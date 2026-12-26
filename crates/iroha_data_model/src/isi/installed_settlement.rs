@@ -280,7 +280,15 @@ mod receipt_frame_json {
                 if count > current::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 {
                     return Err(Error::Message("oversized installed receipt frame".into()));
                 }
-                Ok(Vec::with_capacity(count))
+                norito::core::reserve_decode_allocation(count)
+                    .map_err(Error::from_decode_resource)?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(count).map_err(|_| {
+                    Error::from_decode_resource(norito::Error::AllocationFailed {
+                        bytes: u64::try_from(count).unwrap_or(u64::MAX),
+                    })
+                })?;
+                Ok(bytes)
             },
             u8::json_deserialize,
             Vec::push,
@@ -288,7 +296,7 @@ mod receipt_frame_json {
         InstalledReceiptFrameV1 { canonical }
             .checked()
             .map(|frame| frame.canonical)
-            .map_err(|_| Error::Message("invalid installed receipt frame".into()))
+            .map_err(Error::from_decode_resource)
     }
 }
 
@@ -351,8 +359,11 @@ pub enum MigrationError {
 
 impl InstalledReceiptFrameV1 {
     fn checked(self) -> Result<Self, norito::Error> {
-        self.receipt()
-            .map_err(|_| norito::Error::NonCanonicalEncoding)?;
+        // The enclosing decoder must see a caller's refusal with its original
+        // resource identity. Only a failed evidence check is a new verdict.
+        self.verified(core::convert::identity, |_| {
+            norito::Error::NonCanonicalEncoding
+        })?;
         Ok(self)
     }
 
@@ -368,12 +379,22 @@ impl InstalledReceiptFrameV1 {
     ///
     /// Rejects an oversized, noncanonical or invalid installed receipt.
     pub fn receipt(&self) -> Result<PrivateSettlementReceiptV1, MigrationError> {
+        self.verified(|_| MigrationError::InvalidEvidence, core::convert::identity)
+    }
+
+    fn verified<E>(
+        &self,
+        on_decode: impl FnOnce(norito::Error) -> E,
+        on_evidence: impl FnOnce(MigrationError) -> E,
+    ) -> Result<PrivateSettlementReceiptV1, E> {
         if self.canonical.len() > current::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 {
-            return Err(MigrationError::ReceiptTooLarge);
+            return Err(on_evidence(MigrationError::ReceiptTooLarge));
         }
-        let receipt: PrivateSettlementReceiptV1 = norito::decode_canonical(&self.canonical)
-            .map_err(|_| MigrationError::InvalidEvidence)?;
-        receipt.validate_evidence()?;
+        let receipt = norito::core::decode_nested_attempt(|| {
+            norito::decode_canonical::<PrivateSettlementReceiptV1>(&self.canonical)
+        })
+        .map_err(on_decode)?;
+        receipt.validate_evidence().map_err(on_evidence)?;
         Ok(receipt)
     }
 }

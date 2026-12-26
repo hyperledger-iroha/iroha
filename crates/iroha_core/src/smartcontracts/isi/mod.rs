@@ -1118,6 +1118,13 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     let reliability: InstructionHandler = dispatch_sorafs_reliability;
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
     let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
+    // Candidate admission, signature checks and escrow stay identical. The bound
+    // implementation changes how the epoch boundary draws from the admitted pool.
+    let candidate: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::staking::RegisterPublicLaneCandidate>;
+    // The handler resolves the same binding during advert admission and placement reconciliation.
+    let inrou_advert: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::soracloud::AdvertiseSoracloudInrouHost>;
     let citizen_referenda: InstructionHandler = dispatch_citizen_referenda;
     let unclassified_pool: InstructionHandler = private_settlement::refuse_unclassified_pool;
     let native_game_import: InstructionHandler =
@@ -1162,6 +1169,20 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .iter()
                 .map(|wire| (*wire, reliability))
                 .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::NPOS_ELECTION.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::NPOS_ELECTION.rebinds[0],
+                candidate,
+            )]),
+        ),
+        (
+            crate::runtime::catalog::additions::INROU_WATERMARKS.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::INROU_WATERMARKS.rebinds[0],
+                inrou_advert,
+            )]),
         ),
         (
             crate::runtime::catalog::additions::MULTISIG_REGISTRATION.module,

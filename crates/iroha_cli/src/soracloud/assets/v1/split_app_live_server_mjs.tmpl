@@ -27,20 +27,23 @@ function sendJson(res, status, payload) {
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let raw = "";
+    let bytes = 0;
     req.setEncoding("utf8");
     req.on("data", (chunk) => {
       if (raw === null) {
         return;
       }
-      raw += chunk;
-      if (raw.length > 1024 * 1024) {
-        // Keep nothing of the rest.
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > 1024 * 1024) {
+        // Discard excess bytes. Closing mid-upload can hide the 400 behind EPIPE.
         raw = null;
-        reject(new Error("request body exceeds 1 MiB"));
+        return;
       }
+      raw += chunk;
     });
     req.on("end", () => {
       if (raw === null) {
+        reject(new Error("request body exceeds 1 MiB"));
         return;
       }
       if (raw.trim().length === 0) {

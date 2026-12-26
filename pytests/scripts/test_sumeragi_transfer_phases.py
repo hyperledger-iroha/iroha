@@ -52,6 +52,8 @@ class TransferPhaseTests(unittest.TestCase):
             (other_peer / "run-1-stdout.log").write_text(rows[-2])
             data = report(base)
         self.assertEqual(len(data["logs"]), 3)
+        self.assertEqual(data["persistence"], [])
+        self.assertEqual(data["builds"], [])
         complete, conflicting, restart, other_peer = data["candidates"]
         interval = complete["intervals"][0]
         self.assertEqual(interval["custody_to_execution_end_ms"], 20)
@@ -101,6 +103,141 @@ class TransferPhaseTests(unittest.TestCase):
         self.assertNotIn("block", first)
         for key in fields.keys() - {"message"}:
             self.assertEqual(first[key], fields[key])
+
+    def test_builds_keep_each_stage_and_retained_retry_outside_candidate_history(self):
+        initial = dict(
+            message="sumeragi global proposal attempt", height=3, view=1,
+            stage="demand", outcome="empty", elapsed_us=10, demand_us=10, merge_us=0,
+            parent_us=0, selection_us=0, assembly_us=0, encoding_us=0, merge_walks=0, merge_opens=0,
+        )
+        merge = {**initial, "stage": "merge", "outcome": "retry", "elapsed_us": 60,
+                 "merge_us": 50, "merge_walks": 5, "merge_opens": 3}
+        parent = {**merge, "stage": "parent", "outcome": "deferred", "elapsed_us": 90, "parent_us": 30}
+        selection = {**parent, "stage": "selection", "elapsed_us": 110, "selection_us": 20}
+        assembly = {**selection, "stage": "assembly", "outcome": "recovery_required",
+                    "elapsed_us": 119, "assembly_us": 7}
+        retained = {**initial, "stage": "encoding", "outcome": "ready", "elapsed_us": 31, "encoding_us": 21}
+        attempts = [initial, merge, parent, selection, assembly, retained]
+        worker = dict(message="sumeragi block worker completed", instance="00" * 32,
+                      height=3, block="ab" * 32, phase="execute", outcome="ok",
+                      certified=False, elapsed_us=25)
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            peer = base / "alice"
+            peer.mkdir()
+            (peer / "run-1-stdout.log").write_text("\n".join(
+                json.dumps({"timestamp": "1970-01-01T00:00:00.014250Z", "fields": record})
+                for record in [*attempts, worker]
+            ))
+            (peer / "run-2-stdout.log").write_text(json.dumps({
+                "timestamp": "1970-01-01T00:00:00.015000Z", "fields": merge,
+            }))
+            data = report(base)
+        self.assertEqual(len(data["candidates"]), 1)
+        self.assertEqual(data["candidates"][0]["proposals"], [])
+        self.assertEqual(data["packing"], [])
+        self.assertEqual(data["persistence"], [])
+        expected = [
+            {"peer": "alice", "boot": "run-1-stdout.log", "end_ms": 14.25,
+             **{key: value for key, value in attempt.items() if key != "message"}}
+            for attempt in attempts
+        ]
+        expected.append({**expected[1], "boot": "run-2-stdout.log", "end_ms": 15.0})
+        self.assertEqual(data["builds"], expected)
+
+    def test_builds_reject_missing_counters_and_inconsistent_stage_times(self):
+        build = dict(
+            message="sumeragi global proposal attempt", height=3, view=1,
+            stage="merge", outcome="retry", elapsed_us=25, demand_us=5, merge_us=15,
+            parent_us=0, selection_us=0, assembly_us=0, encoding_us=0, merge_walks=8, merge_opens=4,
+        )
+        with TemporaryDirectory() as tmp:
+            peer = Path(tmp) / "alice"
+            peer.mkdir()
+            log = peer / "run-1-stdout.log"
+            for fields in (
+                {key: value for key, value in build.items() if key != "merge_walks"},
+                {key: value for key, value in build.items() if key != "encoding_us"},
+                {**build, "merge_opens": -1}, {**build, "view": False},
+                {**build, "elapsed_us": 19}, {**build, "parent_us": 1},
+                {**build, "stage": "encoding", "encoding_us": 6},
+                {**build, "stage": "demand", "merge_us": 0},
+                {**build, "stage": "unknown"}, {**build, "outcome": "unknown"},
+            ):
+                with self.subTest(fields=fields):
+                    log.write_text(json.dumps({"timestamp": "2026-01-01T00:00:00Z", "fields": fields}))
+                    with self.assertRaisesRegex(ValueError, "global proposal attempt"):
+                        report(Path(tmp))
+
+    def test_persistence_retries_remain_separate_from_signing_and_candidate_history(self):
+        instance, block, other = "01" * 32, "ab" * 32, "cd" * 32
+
+        def event(ms, message, **fields):
+            return json.dumps({
+                "timestamp": f"1970-01-01T00:00:00.{ms:03d}250Z",
+                "level": "DEBUG", "target": "iroha_core::sumeragi::driver::audit",
+                "fields": {"message": "sumeragi " + message, "instance": instance, "height": 3, **fields},
+            })
+
+        worker = event(1, "block worker completed", block=block, phase="execute",
+                       outcome="ok", certified=False, elapsed_us=25)
+        durable = event(8, "record durable", signed=f"proposal:1:{block}")
+        attempts = [
+            event(2, "persistence attempt", phase="body", block=other, outcome="retry", elapsed_us=31),
+            event(4, "persistence attempt", phase="body", block=other, outcome="ok", elapsed_us=0),
+            event(5, "persistence attempt", phase="record", outcome="retry", elapsed_us=58),
+            event(7, "persistence attempt", phase="record", outcome="ok", elapsed_us=213),
+        ]
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for peer in ("alice", "bob"):
+                (base / peer).mkdir()
+            log = base / "alice/run-1-stdout.log"
+            log.write_text("\n".join([worker, durable]))
+            before = report(base)
+            log.write_text("\n".join([worker, *attempts, durable]))
+            (base / "alice/run-2-stdout.log").write_text(attempts[0])
+            (base / "bob/run-1-stdout.log").write_text(attempts[2])
+            data = report(base)
+        self.assertEqual(data["candidates"], before["candidates"])
+        self.assertEqual(data["packing"], [])
+        rows = data["persistence"]
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(rows[0], {
+            "peer": "alice", "boot": "run-1-stdout.log", "instance": instance,
+            "height": 3, "phase": "body", "block": other, "outcome": "retry",
+            "elapsed_us": 31, "end_ms": 2.25,
+        })
+        self.assertEqual(rows[1], {**rows[0], "outcome": "ok", "elapsed_us": 0, "end_ms": 4.25})
+        self.assertEqual(rows[2], {
+            "peer": "alice", "boot": "run-1-stdout.log", "instance": instance,
+            "height": 3, "phase": "record", "outcome": "retry", "elapsed_us": 58, "end_ms": 5.25,
+        })
+        self.assertEqual(rows[3], {**rows[2], "outcome": "ok", "elapsed_us": 213, "end_ms": 7.25})
+        self.assertEqual(rows[4], {**rows[0], "boot": "run-2-stdout.log"})
+        self.assertEqual(rows[5], {**rows[2], "peer": "bob"})
+
+    def test_persistence_requires_complete_unambiguous_timing_and_identity(self):
+        record = dict(message="sumeragi persistence attempt", instance="01" * 32, height=3,
+                      phase="record", outcome="ok", elapsed_us=10)
+        with TemporaryDirectory() as tmp:
+            peer = Path(tmp) / "alice"
+            peer.mkdir()
+            log = peer / "run-1-stdout.log"
+            for change in (
+                {"phase": "body"}, {"phase": "body", "block": "xyz"}, {"block": "ab" * 32},
+                {"phase": "prune"}, {"outcome": "unknown"}, {"instance": "short"},
+                {"height": -1}, {"elapsed_us": -1}, {"elapsed_us": 1.5},
+                {"elapsed_us": True}, {"elapsed_us": 2**64},
+            ):
+                with self.subTest(change=change):
+                    log.write_text(json.dumps({"timestamp": "2026-01-01T00:00:00Z",
+                                               "fields": {**record, **change}}))
+                    with self.assertRaisesRegex(ValueError, "persistence attempt"):
+                        report(Path(tmp))
+            log.write_text(json.dumps({"timestamp": "2026-01-01T00:00:00Z", "fields": record}))
+            with self.assertRaisesRegex(ValueError, "no per-block worker audit"):
+                report(Path(tmp))
 
     def test_missing_worker_instrumentation_is_reported(self):
         with TemporaryDirectory() as tmp:

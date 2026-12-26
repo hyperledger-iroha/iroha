@@ -39,9 +39,9 @@ pub(crate) use global_foundation::{
     GlobalFoundation, has_foundation_form, names_global_foundation,
 };
 pub use global_foundation::{
-    citizen_referenda_genesis_parameter_v1, private_swap_genesis_parameter_v1,
-    sccp_citizen_referenda_genesis_parameter_v1, sccp_genesis_parameter_v1,
-    sorafs_reliability_genesis_parameter_v1,
+    citizen_referenda_genesis_parameter_v1, npos_election_genesis_parameter_v1,
+    private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
+    sccp_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
 };
 pub(crate) mod ivm_c10;
 mod kagemusha_spartan;
@@ -57,6 +57,7 @@ pub(crate) mod private_settlement_padding;
 mod retirement;
 pub(crate) mod sccp;
 mod service_addition;
+pub(crate) mod single_rebind;
 mod stock_replay;
 
 use std::{
@@ -201,6 +202,8 @@ pub struct ReleaseCatalog {
     sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Typed Kaigi call owners keyed by the predecessor bundle that answers the call instructions.
     kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Single-interface successors by native module and predecessor bundle.
+    single_rebinds: BTreeMap<(&'static str, DefinitionId), AdditionDefinitions>,
     /// Citizen referendum owners keyed by the predecessor bundle that answers the public ballots.
     citizen_referendum_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Pool policy successors keyed by the exact preceding native bundle.
@@ -274,10 +277,6 @@ impl AdditionDefinitions {
     }
 }
 
-/// Strict transport remains pinned for this frame, but the adopted foundation
-/// inventory contains no binding for it. Decodability grants no execution right.
-const RETAINED_SERVICE_REPORT: &str = "soracloud::SetSoracloudRuntimeState";
-
 /// Whether a wire ID belongs to the immutable foundation roster.
 pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     use iroha_data_model::isi::{
@@ -293,8 +292,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     };
     !matches!(
         wire_id,
-        RETAINED_SERVICE_REPORT
-            | iroha_data_model::isi::game::CommitStockCheckpointV1::WIRE_ID
+        iroha_data_model::isi::game::CommitStockCheckpointV1::WIRE_ID
             | iroha_data_model::isi::game::SettleStockSessionV1::WIRE_ID
             | BootstrapPrivacyIronwoodPoolV1::WIRE_ID
             | SubmitPrivacyIronwoodProofV1::WIRE_ID
@@ -712,6 +710,7 @@ impl ReleaseCatalog {
             sorafs_reliability_compositions: BTreeMap::new(),
             sccp_risk_compositions: BTreeMap::new(),
             kaigi_session_compositions: BTreeMap::new(),
+            single_rebinds: BTreeMap::new(),
             citizen_referendum_compositions: BTreeMap::new(),
             padding_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
@@ -930,6 +929,8 @@ impl ReleaseCatalog {
                 || addition.module == additions::MULTISIG_REGISTRATION.module
                 || addition.module == additions::SCCP_RISK.module
                 || addition.module == additions::KAIGI_SESSIONS.module
+                || addition.module == additions::NPOS_ELECTION.module
+                || addition.module == additions::INROU_WATERMARKS.module
                 || addition.module == additions::CITIZEN_REFERENDA.module
                 || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
@@ -1011,6 +1012,8 @@ impl ReleaseCatalog {
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
         catalog.compile_kaigi_sessions()?;
+        catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
+        catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
@@ -1068,6 +1071,8 @@ impl ReleaseCatalog {
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
         catalog.compile_kaigi_sessions()?;
+        catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
+        catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         // A signed child starts with its own administrator service. Index AMX
@@ -1701,6 +1706,10 @@ impl ReleaseCatalog {
             self.sccp_risk_for(current)?
         } else if module == additions::KAIGI_SESSIONS.module {
             self.kaigi_sessions_for(current)?
+        } else if module == additions::NPOS_ELECTION.module {
+            self.single_rebind_for(current, additions::NPOS_ELECTION)?
+        } else if module == additions::INROU_WATERMARKS.module {
+            self.single_rebind_for(current, additions::INROU_WATERMARKS)?
         } else if module == additions::CITIZEN_REFERENDA.module {
             self.citizen_referenda_for(current)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
@@ -1781,6 +1790,10 @@ impl ReleaseCatalog {
             Some(additions::SCCP_RISK.rebinds[0])
         } else if module == additions::KAIGI_SESSIONS.module {
             Some(additions::KAIGI_SESSIONS.rebinds[0])
+        } else if module == additions::NPOS_ELECTION.module {
+            Some(additions::NPOS_ELECTION.rebinds[0])
+        } else if module == additions::INROU_WATERMARKS.module {
+            Some(additions::INROU_WATERMARKS.rebinds[0])
         } else if module == additions::CITIZEN_REFERENDA.module {
             Some(additions::CITIZEN_REFERENDA.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {

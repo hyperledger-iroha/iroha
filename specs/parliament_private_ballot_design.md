@@ -2467,13 +2467,25 @@ the candidate on its own signed schedule. Binding production use stays disabled
   is one Aye and one Nay, below the absolute turnout floor of three. The
   verifier checks the certified interval before and after a second restart.
   A refusal before inclusion contributes no rejected ballot to that interval.
-  `scripts/check_parliament_ballot_activation.py` discovers and runs the
-  prebuilt tests serially. The independent reader's offline `--governed`
+  `scripts/check_parliament_ballot_activation.py` compares both libtest
+  listings with the current Unix `core_api` module tree, including nested
+  tests and their ignored flags. It runs every case serially and checks
+  the source and executable hashes again at the end. A matching test list
+  alone cannot establish the origin of a prebuilt executable.
+  The independent reader's offline `--governed CHANGE_SET_HEX DAEMON_SHA256 OPEN_BOARD.nrt`
   option verifies both original grants, the signed schedule, separate support
-  and the signed proposal through the same certified seal. The runner checks
-  the `--json` receipt against the original network and seal. It exercises
-  missing heights, altered bytes and wrong chain, network, change and daemon
-  pins on the public archive.
+  and the signed proposal through the same certified seal. The archived
+  `sealed-board.nrt` must equal the canonical open board with the successor
+  clock, before any casts. The reader derives that record by removing only
+  the closure and entries from the board it verifies. The runner checks
+  the `--json` receipt against the original network, seal, replayed interval
+  and committed duplicate count. It requires one public proof per certified
+  height, the sealed and closed boards and the receipt. It rejects unexpected
+  files, links and repeated fields. Negative controls cover missing heights,
+  substituting the closed board for the open one, and incorrect chain, network,
+  change, daemon and seal position. Flipping the last byte of a copy of the
+  seal proof must produce a canonical Norito checksum failure at that height.
+  An unrelated read or resource failure fails this control.
   The test requires the matching native executables and a private disposable
   directory. Run it explicitly with `--ignored --exact` and require real sockets.
 - **Retained generation capacity.** Core reserves the complete 16 MiB attempt
@@ -2642,8 +2654,11 @@ drafts are separate. A candidate certificate cannot authorize enactment.
   authenticated seal, including any previously observed opening, successor
   clock, corpus prefix or closure. It confirms the durable choice before
   proving and retains the exact envelope before returning it to the separate
-  signerless client. A saved submission must still match the choice, proof
-  and stamp. A missing intent alongside a saved envelope is a refusal.
+  signerless client. A known deadline is checked before storage and again
+  after durable readback. If the window closes during storage, the wallet
+  keeps the confirmed envelope and returns no bytes. A saved submission must
+  still match the choice, proof and stamp. A missing intent alongside a
+  saved envelope is a refusal.
   Cancellation can win while finish waits. It suppresses publication and
   preserves any prior enrollment and choice. In-flight proving can finish
   before cleanup. Dropping the last unfinished owner cancels and joins the

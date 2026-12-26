@@ -195,6 +195,14 @@ esac
         self.assertIn("expected asset_name XOR", result.stderr)
         self.assertTrue((root / "network" / "stopped").exists())
 
+    def test_skip_build_alias_is_rejected(self) -> None:
+        result = subprocess.run(
+            [str(SCRIPT), "--skip-build", "--help"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Unknown option: --skip-build", result.stderr)
+
     def test_bad_args_and_force_cannot_erase_an_unrelated_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / "unrelated"

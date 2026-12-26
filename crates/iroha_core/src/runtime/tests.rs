@@ -34,12 +34,60 @@ fn the_baseline_resolves_every_baseline_instruction() {
         .iter()
         .map(|binding| binding.wire_id.as_str())
         .collect();
-    let baseline_instructions: std::collections::BTreeSet<&str> =
+    let strict_transport: std::collections::BTreeSet<&str> =
         iroha_data_model::isi::registry::built_in_instruction_schemas()
             .filter(|schema| !schema.tolerant)
             .map(|schema| schema.wire_id)
             .collect();
-    assert_eq!(bound, baseline_instructions);
+    assert_eq!(bound, strict_transport);
+}
+
+#[test]
+fn service_report_resolves_under_each_foundation_selection() {
+    use iroha_data_model::{
+        isi::{
+            decode_instruction_envelope, framed_instruction_payload,
+            soracloud::SetSoracloudRuntimeState,
+        },
+        soracloud::{
+            SORA_SERVICE_RUNTIME_STATE_VERSION_V1, SoraServiceHealthStatusV1,
+            SoraServiceRuntimeStateV1,
+        },
+    };
+    let report: InstructionBox = SetSoracloudRuntimeState {
+        state: SoraServiceRuntimeStateV1 {
+            schema_version: SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
+            service_name: "service_report".parse().unwrap(),
+            active_service_version: "1.0.0".into(),
+            health_status: SoraServiceHealthStatusV1::Healthy,
+            load_factor_bps: 100,
+            materialized_bundle_hash: iroha_crypto::Hash::new(b"service bundle"),
+        },
+    }
+    .into();
+    let (wire, frame) = framed_instruction_payload(&report).unwrap();
+    assert_eq!(wire, "soracloud::SetSoracloudRuntimeState");
+    let decoded = decode_instruction_envelope(wire, &frame).unwrap();
+    assert_eq!(decoded, report);
+    let catalog = release_catalog().unwrap();
+    let (_, scoped, _) = catalog::parliament_runtime_enactment::tests::candidate_scoped(catalog);
+    for root in [
+        &catalog.baseline,
+        &catalog.lifecycle,
+        &catalog.ironwood.as_ref().unwrap().selection,
+        &scoped,
+    ] {
+        let binding = root
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == wire)
+            .expect("the foundation binds service reports");
+        envelope::refuse_unexecutable_envelope(root, 1, &decoded).unwrap();
+        assert_eq!(
+            envelope::resolve_envelope(root, 1, &decoded, || None),
+            Ok(Some(binding.implementation))
+        );
+    }
 }
 
 #[test]

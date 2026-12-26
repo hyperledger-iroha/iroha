@@ -5,6 +5,25 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { AnonymousBallotClientV1, AnonymousBallotRefusal } from "../src/anonymousBallot.js";
 
+test("anonymous ballot HTTP requires an explicit boolean opt-in on a local origin", () => {
+  for (const allowLocalHttp of ["false", 1, {}]) {
+    assert.throws(() => new AnonymousBallotClientV1("http://127.0.0.1", { allowLocalHttp }), TypeError);
+  }
+  assert.throws(() => new AnonymousBallotClientV1("http://torii.example", { allowLocalHttp: true }), TypeError);
+});
+
+test("a malformed refusal retains HTTP status and retry delay without publishing a code", async (t) => {
+  const bytes = Buffer.from('{"code":"untrusted","message":"\xff"}', "latin1");
+  t.mock.method(globalThis, "fetch", async (url) => ({
+    url, status: 429, ok: false, redirected: false,
+    headers: new Headers({ "content-type": "application/json", "retry-after": "7" }),
+    body: new Response(bytes).body,
+  }));
+  const client = new AnonymousBallotClientV1("https://torii.example");
+  await assert.rejects(client.submitAnonymousBallot(new Uint8Array([1])), (error) =>
+    error instanceof AnonymousBallotRefusal && error.status === 429 && error.code === null && error.retryAfterSeconds === 7);
+});
+
 test("fragmented anonymous boards respect the smaller of route and declared lengths", async (t) => {
   const limit = 1048576;
   const chunk = new Uint8Array(1024).fill(0x5b);

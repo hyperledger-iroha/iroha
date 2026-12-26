@@ -7,10 +7,10 @@ is kept beside the worker's source, and public fixture directories. Nothing is
 built. Each run is a fresh supervised worker and changes no file but --output.
 
 The executable is searched as a whole for AES, Keccak, SHA-256 and carry-less
-multiplication kernels. Hardware breakpoints then count every kernel block while
-the unmodified worker verifies a fixture. `expected` derives the same totals from
-the fixture and the reviewed source, so a different compiled program, a skipped
-kernel, a second verification or another provider cannot agree by accident.
+multiplication kernels. Hardware breakpoints count their basic blocks on a
+separate worker invocation per group of sites. Counts are checked against the
+fixture and reviewed source. Portable AES reports fixslice calls, and portable
+field products are scheduled in software. Neither is a count of hardware work.
 
     parliament_ballot_site_counts.py --worker W --mode accel --counter LIB \\
         --fixture DIR [--fixture DIR ...] --output NEW_FILE
@@ -46,7 +46,7 @@ SCHEMA = "parliament-ballot-site-counts-v2"
 PROOF_START = 443        # Offset of the proof in every canonical V1 envelope.
 AES_FIPS = {"aese", "aesd", "aesmc", "aesimc"}
 KECCAK = {"bcax", "rax1"}  # Only the SHA-3 extension kernel uses both.
-SOFT_AES = re.compile(r"aes::(?:backends::)?soft::fixslice::aes(128|192|256)::(encrypt|key_schedule)")
+SOFT_AES = re.compile(r"^aes::(?:backends::)?soft::fixslice::aes(128|192|256)::(encrypt|key_schedule|decrypt)\b")
 SOFT_KECCAK = re.compile(r"keccak::(?:backends::)?soft|keccak::keccak_p|keccak::f1600")
 VERIFY = re.compile(r"^iroha_zkp_vole::proof::verify::<")
 require = worker_image.require
@@ -67,6 +67,7 @@ def family(op: str) -> str:
     if base in AES_FIPS or base in KECCAK:
         return base
     if base in ("pmull", "pmull2"):
+        require(op in (base, base + ".1q"), "unexpected polynomial multiplication width")
         return "clmul64"
     return "sha256" if base == "sha256h" else ""
 
@@ -86,6 +87,7 @@ def inventory(image: worker_image.Image, mode: str) -> list[Site]:
         if soft:
             # The accelerated build links this fallback too. `compare` lets it run in
             # the portable build only.
+            require(function.name[soft.end():] in ("", "::<u64>"), "unexpected software AES word size")
             sites.append(Site(function.start, function.name, 0, {f"soft_aes{soft[1]}_{soft[2]}": 1}))
         if VERIFY.search(function.name):
             verify.append(function)
@@ -112,7 +114,9 @@ def inventory(image: worker_image.Image, mode: str) -> list[Site]:
                 require(set(units) <= KECCAK, "mixed Keccak kernel")
                 units = Counter(keccak_round_bcax=units["bcax"], keccak_round_rax1=units["rax1"])
                 keccak.append(function)
-            elif "clmul64" in units and re.search(r"crc64", function.name + "".join(callee_names(image, function))):
+            elif "clmul64" in units and any("crc64" in name for name in
+                                             [function.name, *callee_names(image, function)]):
+                require(set(units) == {"clmul64"}, "mixed checksum kernel")
                 units = Counter(checksum_clmul64=units["clmul64"])
             if set(units) & AES_FIPS:
                 require(mode == "accel" and not {"aesd"} & set(units), "unexpected AES instructions")
@@ -122,7 +126,8 @@ def inventory(image: worker_image.Image, mode: str) -> list[Site]:
     require(len(verify) == 1, "expected one compiled verifier")
     sites.append(Site(verify[0].start, verify[0].name, 0, {"proof_verifications": 1}))
     names = Counter(unit for site in sites for unit in site.units)
-    require(names["aesmc" if mode == "accel" else "soft_aes256_encrypt"] > 0, "the reviewed AES provider is absent")
+    provider = ("aesmc", "aese") if mode == "accel" else ("soft_aes256_key_schedule", "soft_aes256_encrypt")
+    require(all(names[unit] for unit in provider), "the reviewed AES provider is absent")
     # Two sites can share an address, such as a function whose first block is a kernel.
     merged: dict[int, Site] = {}
     for site in sites:
@@ -214,15 +219,24 @@ def canonical(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def batch_digest(row: dict, case: probe.Case, sites: list[Site], index: int, batch: dict) -> str:
-    """Bind each observation to its ordered request. This is a checksum, not attestation."""
-    request = [SCHEMA, row["fixture"], row["seats"], case.name, case.options, case.code,
+def site_rows(sites: list[Site]) -> list[dict]:
+    """Encode the binary-derived site table in canonical address order."""
+    addresses = [site.address for site in sites]
+    require(addresses and addresses == sorted(set(addresses)), "invalid site inventory")
+    return [{**asdict(site), "address": f"{site.address:#x}"} for site in sites]
+
+
+def batch_digest(data: dict, row: dict, case: probe.Case, sites: list[Site], index: int, batch: dict) -> str:
+    """Checksum each observation together with its ordered request and build identity."""
+    request = [data["schema"], data["mode"], data["worker_sha256"], data["counter_sha256"],
+               row["fixture"], row["seats"], case.name, case.options, case.code,
                case.stage, case.outcome, row["envelope_sha256"], row["context_sha256"],
                index, [asdict(site) for site in sites]]
     return probe.digest(canonical([request, batch["page_hex"], batch["child"]]))
 
 
-def verify_batch(row: dict, case: probe.Case, sites: list[Site], index: int, batch: dict) -> dict[int, int]:
+def verify_batch(data: dict, row: dict, case: probe.Case, sites: list[Site], index: int,
+                 batch: dict) -> dict[int, int]:
     """Replay this exact child exit and debit before using any of its counts."""
     require(isinstance(batch, dict) and batch.keys() == {"page_hex", "child", "sha256"},
             "missing or extra batch evidence")
@@ -235,13 +249,16 @@ def verify_batch(row: dict, case: probe.Case, sites: list[Site], index: int, bat
     result = probe.supervisor.finish(process, raw_page(child.get("fatal_control_hex")), sum(case.lengths))
     require(canonical(child) == canonical(result.supervisor_evidence), "supervisor evidence differs")
     probe.validate(case, result)
-    require(batch["sha256"] == batch_digest(row, case, sites, index, batch), "batch checksum differs")
+    require(batch["sha256"] == batch_digest(data, row, case, sites, index, batch), "batch checksum differs")
     return counts
 
 
-def verify_pages(row: dict, sites: list[Site], expected_case: probe.Case) -> dict[int, int]:
-    """Re-derive a full site's counts from raw bytes and the trusted executable and case."""
+def verify_pages(row: dict, sites: list[Site], expected_case: probe.Case, data: dict) -> dict[int, int]:
+    """Derive all counts from retained pages, the checked build identity, sites and case."""
     case = expected_case
+    require(data.get("schema") == SCHEMA and data.get("mode") in ("accel", "portable")
+            and all(isinstance(data.get(key), str) and re.fullmatch("[0-9a-f]{64}", data[key])
+                    for key in ("worker_sha256", "counter_sha256")), "invalid site evidence identity")
     require(isinstance(row, dict) and row.keys() == {"fixture", "seats", "case", "outcome", "stage",
             "envelope_sha256", "context_sha256", "pages", "counts"}, "missing or extra case evidence")
     variant = "late-invalid" if case.stage == "proof" else "valid"
@@ -252,15 +269,14 @@ def verify_pages(row: dict, sites: list[Site], expected_case: probe.Case) -> dic
     for name, content in (("envelope", case.envelope), ("context", case.context)):
         require(row[name + "_sha256"] == (probe.digest(content) if content is not None else None),
                 f"counted another {name}")
-    addresses = [site.address for site in sites]
-    require(addresses and addresses == sorted(set(addresses)), "invalid site inventory")
+    require(canonical(data.get("sites")) == canonical(site_rows(sites)), "site inventory differs")
     pages = row["pages"]
     require(isinstance(pages, list) and len(pages) == (len(sites) + SLOTS - 1) // SLOTS,
             "missing or extra counter pages")
     counts = {}
     for index, batch in enumerate(pages):
         part = sites[index * SLOTS:(index + 1) * SLOTS]
-        counts.update(verify_batch(row, case, part, index, batch))
+        counts.update(verify_batch(data, row, case, part, index, batch))
     require(canonical(row["counts"]) == canonical({f"{address:#x}": n for address, n in counts.items()}),
             "retained counts differ from raw pages")
     return counts
@@ -342,6 +358,9 @@ def maximum() -> dict[str, int]:
 
 def compare(mode: str, measured: dict[str, int], wanted: dict[str, int]) -> dict[str, int]:
     """Convert counted instructions to scheduled work and require equality."""
+    require(mode in ("accel", "portable"), "unknown build mode")
+    require(all(type(n) is int and n >= 0 for n in (*measured.values(), *wanted.values())),
+            "invalid kernel work")
     used = {unit: amount for unit, amount in measured.items() if amount}
     require(used.pop("proof_verifications", 0) == wanted["proof_verifications"], "number of proof verifications differs")
     permutations = used.pop("keccak_f1600", 0)
@@ -351,6 +370,7 @@ def compare(mode: str, measured: dict[str, int], wanted: dict[str, int]) -> dict
     require(permutations == wanted["keccak_f1600"],
             f"{permutations} Keccak permutations differ from the scheduled {wanted['keccak_f1600']}")
     if mode == "accel":
+        calls = 0
         mixes, rounds = used.pop("aesmc", 0), used.pop("aese", 0)
         blocks, remainder = divmod(mixes, 13)
         keys, rest = divmod(rounds - 14 * blocks, 13)
@@ -362,14 +382,17 @@ def compare(mode: str, measured: dict[str, int], wanted: dict[str, int]) -> dict
     require((keys, blocks) == (wanted["aes256_keys"], wanted["aes256_blocks"]),
             f"{keys} AES-256 keys and {blocks} blocks differ from the schedule")
     products = used.pop("clmul64", 0)
-    # Portable field arithmetic multiplies without the instruction.
+    # Portable field arithmetic uses the scalar limb schedule and shift-based
+    # reduction. Only the vector path can be measured directly from PMULL.
     scheduled = wanted["field_word_products"] if mode == "accel" else 0
     require(products == scheduled, f"{products} carry-less products differ from the scheduled {scheduled}")
     # The codec's checksum and the hashes of schema names are not proof work.
     other = {name: used.pop(name, 0) for name in ("checksum_clmul64", "sha256")}
     require(not used, f"unscheduled kernels ran: {sorted(used)}")
     return {"aes256_keys": keys, "aes256_blocks": blocks, "keccak_f1600": permutations,
-            "field_word_products": products, **other}
+            "field_word_products": products, "soft_aes256_encrypt": calls,
+            "scheduled_scalar_word_products": wanted["scalar_word_products"] if mode == "portable" else 0,
+            **other}
 
 
 def required(case: probe.Case, permutations: dict[str, int]) -> dict[str, int]:
@@ -377,11 +400,13 @@ def required(case: probe.Case, permutations: dict[str, int]) -> dict[str, int]:
     # The arena refuses the first request of a verification without a heap.
     stage = case.stage or "admission"
     backend = stage in ("complete", "proof")
-    work = {"aes256_keys": 0, "aes256_blocks": 0, "soft_aes256_encrypt": 0, "field_word_products": 0}
+    work = {"aes256_keys": 0, "aes256_blocks": 0, "soft_aes256_encrypt": 0, "field_word_products": 0,
+            "scalar_word_products": 0}
     if backend:
         entries = worker_shapes.Context.read(case.context).commitments
         phases = field_products.verification("candidate", "vote", len(entries), b"".join(entries))
-        work = {**expected(case.envelope), "field_word_products": field_products.word_products(phases)}
+        work = {**expected(case.envelope), "field_word_products": field_products.word_products(phases),
+                "scalar_word_products": field_products.scalar_word_products(phases)}
     return {**work, "proof_verifications": int(backend), "keccak_f1600": 0 if stage == "admission" else permutations[stage]}
 
 
@@ -393,7 +418,7 @@ def campaign(worker: Path, mode: str, library: Path, fixtures: list[Path], timeo
     sites = inventory(image, mode)
     data = {"schema": SCHEMA, "mode": mode, "worker_sha256": image.sha256,
             "counter_sha256": probe.digest(library.read_bytes()),
-            "sites": [{**asdict(site), "address": f"{site.address:#x}"} for site in sites], "cases": []}
+            "sites": site_rows(sites), "cases": []}
     seen = set()
     try:
         for directory in fixtures:
@@ -413,8 +438,8 @@ def campaign(worker: Path, mode: str, library: Path, fixtures: list[Path], timeo
                     raw, child = run(worker, library, manifest, case, [site.address for site in part], timeout)
                     batch = {"page_hex": raw.hex(), "child": child}
                     row["pages"].append(batch)
-                    batch["sha256"] = batch_digest(row, case, part, index, batch)
-                    counts = verify_batch(row, case, part, index, batch)
+                    batch["sha256"] = batch_digest(data, row, case, part, index, batch)
+                    counts = verify_batch(data, row, case, part, index, batch)
                     row["counts"].update({f"{address:#x}": n for address, n in counts.items()})
                 print(name, case.name, "counted", flush=True)
         require(probe.digest(worker.read_bytes()) == image.sha256, "worker changed during the campaign")

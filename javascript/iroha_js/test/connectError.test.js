@@ -110,3 +110,54 @@ test("http 4xx client errors no longer map to authorization by default", () => {
   assert.equal(converted.code, "http.client_error");
   assert.equal(converted.httpStatus, 404);
 });
+
+test("HTTP error mapping keeps the response message and prefers a direct numeric status", () => {
+  for (const [status, code] of [
+    [302, "http.other"],
+    [401, "http.forbidden"],
+    [407, "http.forbidden"],
+    [499, "http.client_error"],
+    [500, "http.server_error"],
+  ]) {
+    const error = { status: "408", response: { status, statusText: "" }, code: "ETIMEDOUT" };
+    const converted = connectErrorFrom(error);
+    assert.equal(converted.httpStatus, status);
+    assert.equal(converted.message, "");
+    assert.equal(converted.code, code);
+  }
+  const direct = connectErrorFrom(
+    { status: 429, response: { status: 403, statusText: "Forbidden" } },
+    { httpStatus: "503", fatal: true },
+  );
+  assert.equal(direct.message, "HTTP 429");
+  assert.equal(direct.code, "http.rate_limited");
+  assert.equal(direct.httpStatus, 503);
+  assert.equal(direct.fatal, true);
+});
+
+test("overlapping Connect errors keep their classification priority", () => {
+  for (const [input, category, code] of [
+    [{ name: "TimeoutError", message: "Certificate" }, "authorization", "network.tls_failure"],
+    [{ name: "DecodeTimeout", code: "ECONNRESET" }, "timeout", "network.timeout"],
+    [{ name: "AbortError", code: "EPIPE" }, "transport", "network.socket_failure"],
+    [{ name: "AbortError", message: "WebSocket" }, "transport", "client.aborted"],
+    [{ name: "DecodeError", message: "WebSocket" }, "transport", "network.websocket_failure"],
+    [{ name: "DecodeError" }, "codec", "codec.decode_failure"],
+    [null, "internal", "unknown_error"],
+  ]) {
+    const result = connectErrorFrom(input);
+    assert.equal(result.category, category);
+    assert.equal(result.code, code);
+  }
+  assert.equal(connectErrorFrom({ name: "AbortError" }).message, "The connection was aborted");
+  assert.equal(connectErrorFrom("bad input").message, "Unknown Connect error");
+});
+
+test("zero queue limits are retained and missing limits fall back to the error details", () => {
+  assert.equal(connectErrorFrom(ConnectQueueError.overflow(0)).underlying, "limit=0");
+  assert.equal(connectErrorFrom(ConnectQueueError.expired(0)).underlying, "ttlMs=0");
+  const expired = ConnectQueueError.expired();
+  const converted = connectErrorFrom(expired);
+  assert.equal(converted.underlying, expired.stack);
+  assert.equal(converted.cause, expired);
+});

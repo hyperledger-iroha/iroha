@@ -13,6 +13,8 @@
 //! - `sumeragi persistence attempt` (DEBUG) separates body and record service time
 //!   from queueing and the time spent behind the publication barrier. Only
 //!   `sumeragi record durable` supplies signing evidence.
+//! - `sumeragi global proposal attempt` (DEBUG) records one builder call, including
+//!   refusals. A local attempt has no certified identity or signing authority.
 //!
 //! The fields are stable; hashes and keys are lowercase hex. `signed` lists what the record
 //! says its key signed at `height` (`-` when nothing), comma-separated:
@@ -39,6 +41,113 @@ use super::{
     persist::Write,
     traits::PublicationError,
 };
+
+/// Sequential phases of one local Global offer, before RS16 authoring.
+#[derive(Clone, Copy)]
+pub(in crate::sumeragi) enum ProposalStage {
+    Demand,
+    Merge,
+    Parent,
+    Selection,
+    Assembly,
+    Encoding,
+}
+
+/// Observation only. No job, view, allocation or block reference survives a sample.
+pub(in crate::sumeragi) struct ProposalTiming {
+    since: Option<Instant>,
+    stage: ProposalStage,
+    micros: [u64; 6],
+    merge_work: iroha_fs::CustodyWorkV1,
+    merge_failed: bool,
+}
+
+impl ProposalTiming {
+    pub(in crate::sumeragi) fn start() -> Self {
+        Self {
+            since: tracing::enabled!(tracing::Level::DEBUG).then(Instant::now),
+            stage: ProposalStage::Demand,
+            micros: [0; 6],
+            merge_work: iroha_fs::CustodyWorkV1::default(),
+            merge_failed: false,
+        }
+    }
+
+    pub(in crate::sumeragi) fn enter(&mut self, next: ProposalStage) {
+        let Some(start) = self.since else {
+            return;
+        };
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(start).as_micros();
+        let slot = &mut self.micros[self.stage as usize];
+        *slot = slot.saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX));
+        if matches!(self.stage, ProposalStage::Merge) {
+            self.merge_work = iroha_fs::CustodyWorkV1::current_thread().since(self.merge_work);
+        }
+        if matches!(next, ProposalStage::Merge) {
+            self.merge_work = iroha_fs::CustodyWorkV1::current_thread();
+        }
+        self.stage = next;
+        self.since = Some(now);
+    }
+
+    /// Stop before failure cleanup releases the State view and runs refund callbacks.
+    pub(in crate::sumeragi) fn end_merge(&mut self, succeeded: bool) {
+        self.enter(ProposalStage::Parent);
+        self.merge_failed = !succeeded;
+    }
+
+    pub(in crate::sumeragi) fn finish(
+        mut self,
+        height: u64,
+        view: u64,
+        result: &Result<Option<iroha_sumeragi::proposal_admission::BuiltPayload>, PublicationError>,
+    ) {
+        if self.since.is_none() {
+            return;
+        }
+        let last = if self.merge_failed {
+            ProposalStage::Merge
+        } else {
+            let last = self.stage;
+            self.enter(ProposalStage::Encoding);
+            last
+        };
+        let stage = match last {
+            ProposalStage::Demand => "demand",
+            ProposalStage::Merge => "merge",
+            ProposalStage::Parent => "parent",
+            ProposalStage::Selection => "selection",
+            ProposalStage::Assembly => "assembly",
+            ProposalStage::Encoding => "encoding",
+        };
+        let outcome = match result {
+            Ok(Some(_)) => "ready",
+            Ok(None) => "empty",
+            Err(PublicationError::Retryable(_)) => "retry",
+            Err(PublicationError::Deferred(_)) => "deferred",
+            Err(PublicationError::RecoveryRequired(_) | PublicationError::RecoveryRefusal(_)) => {
+                "recovery_required"
+            }
+        };
+        let [
+            demand_us,
+            merge_us,
+            parent_us,
+            selection_us,
+            assembly_us,
+            encoding_us,
+        ] = self.micros;
+        let elapsed_us = self.micros.into_iter().fold(0_u64, u64::saturating_add);
+        iroha_logger::debug!(
+            height, view, stage = %stage, outcome = %outcome, elapsed_us,
+            demand_us, merge_us, parent_us, selection_us, assembly_us, encoding_us,
+            merge_walks = self.merge_work.ancestry_walks,
+            merge_opens = self.merge_work.ancestry_opens,
+            "sumeragi global proposal attempt"
+        );
+    }
+}
 
 /// One local storage attempt, without retaining the body or cloning the record.
 pub(super) struct PersistenceTiming(Instant);
@@ -428,6 +537,73 @@ mod tests {
         let lines = Capture::lines(|| record_durable(&record));
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].field("signed").unwrap().contains("prepare:"));
+    }
+
+    #[test]
+    fn proposal_timings_keep_merge_work_local_to_one_attempt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap().join("private");
+        let directory = iroha_fs::PrivateDirectory::open_or_create(root).unwrap();
+        let lines = Capture::matching(
+            || {
+                let mut attempt = ProposalTiming::start();
+                directory.revalidate().unwrap();
+                attempt.enter(ProposalStage::Merge);
+                directory.revalidate().unwrap();
+                attempt.end_merge(true);
+                directory.revalidate().unwrap();
+                attempt.enter(ProposalStage::Selection);
+                attempt.enter(ProposalStage::Assembly);
+                attempt.enter(ProposalStage::Encoding);
+                let payload = iroha_sumeragi::testing::built_payload(
+                    iroha_sumeragi::availability::PayloadBytes::from_untrusted(vec![7]).unwrap(),
+                );
+                attempt.finish(4, 2, &Ok(Some(payload)));
+                let mut retry = ProposalTiming::start();
+                retry.enter(ProposalStage::Merge);
+                retry.end_merge(false);
+                // Cleanup after a refusal is outside merge service.
+                directory.revalidate().unwrap();
+                retry.finish(
+                    4,
+                    2,
+                    &Err(PublicationError::Retryable("private cause".into())),
+                );
+                ProposalTiming::start().finish(4, 2, &Ok(None));
+            },
+            |line| line.message == "sumeragi global proposal attempt",
+        );
+        assert_eq!(lines.len(), 3);
+        for (line, (stage, outcome, walks)) in lines.iter().zip([
+            ("encoding", "ready", "1"),
+            ("merge", "retry", "0"),
+            ("demand", "empty", "0"),
+        ]) {
+            assert_eq!(line.level, "DEBUG");
+            assert_eq!(line.field("height"), Some("4"));
+            assert_eq!(line.field("view"), Some("2"));
+            assert_eq!(line.field("stage"), Some(stage));
+            assert_eq!(line.field("outcome"), Some(outcome));
+            assert_eq!(line.field("merge_walks"), Some(walks));
+            let micros = |key| line.field(key).unwrap().parse::<u64>().unwrap();
+            assert_eq!(micros("merge_opens") > 0, walks == "1");
+            let phases = [
+                "demand_us",
+                "merge_us",
+                "parent_us",
+                "selection_us",
+                "assembly_us",
+                "encoding_us",
+            ];
+            assert_eq!(
+                phases.into_iter().map(micros).sum::<u64>(),
+                micros("elapsed_us")
+            );
+            assert!(line.field("block").is_none() && line.field("signed").is_none());
+            assert!(!format!("{line:?}").contains("private cause"));
+        }
+        assert_eq!(lines[1].field("parent_us"), Some("0"));
+        assert_eq!(lines[2].field("merge_us"), Some("0"));
     }
 
     #[test]

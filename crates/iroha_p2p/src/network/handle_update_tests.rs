@@ -1399,6 +1399,25 @@ mod handle_update_tests {
             subscribe_rx,
         )
     }
+    #[tokio::test]
+    async fn control_stream_retains_latest_change_across_cancelled_selects_and_close() {
+        use futures::{FutureExt as _, StreamExt as _};
+
+        let (tx, rx) = control_update_channel();
+        send_control_update(&tx, "test", 1);
+        let updates = control_updates(&rx);
+        tokio::pin!(updates);
+        assert_eq!(updates.next().await, Some(1));
+        for _ in 0..3 {
+            assert!(updates.next().now_or_never().is_none());
+        }
+        send_control_update(&tx, "test", 2);
+        send_control_update(&tx, "test", 3);
+        drop(tx);
+        assert_eq!(updates.next().await, Some(3));
+        assert_eq!(updates.next().await, None);
+        assert_eq!(updates.next().await, None);
+    }
     #[tokio::test(flavor = "current_thread")]
     async fn control_update_channel_keeps_newest_unconsumed_value() {
         let (tx, mut rx) = control_update_channel();
@@ -1819,6 +1838,23 @@ mod handle_update_tests {
             NETWORK_HIGH_ACTOR_DRAIN_SATURATED
         );
     }
+    #[tokio::test]
+    async fn low_receive_distinguishes_a_park_from_a_ready_turn() {
+        use futures::FutureExt as _;
+
+        let (tx, mut rx) = mpsc::channel(2);
+        {
+            let next = receive_low(&mut rx);
+            tokio::pin!(next);
+            assert!(next.as_mut().now_or_never().is_none());
+            tx.try_send(1).unwrap();
+            tx.try_send(2).unwrap();
+            assert_eq!(next.await, (Some(1), true));
+        }
+        assert_eq!(receive_low(&mut rx).await, (Some(2), false));
+        drop(tx);
+        assert_eq!(receive_low(&mut rx).await, (None, false));
+    }
     #[test]
     fn low_actor_turns_are_bounded_by_fairness_and_post_capacity() {
         for (capacity, turns) in [(1, 1), (2, 2), (4, 4), (128, 4)] {
@@ -1835,7 +1871,7 @@ mod handle_update_tests {
         let mut streak = 0;
         assert!(!should_yield_actor(&mut streak, true, 4));
         assert!(!should_yield_actor(&mut streak, true, 4));
-        // An empty queue, a broadcast or higher-priority work ends the run.
+        // A broadcast or higher-priority work ends the run.
         assert!(should_yield_actor(&mut streak, false, 4));
         assert_eq!(streak, 0);
         assert!(!should_yield_actor(&mut streak, true, 4));

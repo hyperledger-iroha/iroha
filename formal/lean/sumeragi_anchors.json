@@ -1278,7 +1278,7 @@
     "crates/iroha_core/src/sumeragi/lanes/merge.rs::fn in_merge_rotation(": "5e631b8c1ad0a66ed7439c15f6f95875738d4fe65415bcc0944d22b4b40a4862",
     "crates/iroha_core/src/sumeragi/lanes/merge.rs::fn load(": "9c110d4d24ac7fc1a34c8e95883c180a110d7d7e873b1e3afc11cce76059e266",
     "crates/iroha_core/src/sumeragi/lanes/merge.rs::fn merge_window_closed(": "1b21a4f67cec25ff7c5aeba2e81a6910a25f347208cba0d909a3b0cbbea00d3a",
-    "crates/iroha_core/src/sumeragi/lanes/merge.rs::fn propose<": "bea1410a5b02f26f3c0086d01a17ce551206f0d0c084be0fa901fdb72cffa85f",
+    "crates/iroha_core/src/sumeragi/lanes/merge.rs::fn propose<": "fd91cdde7ea0cc6b87e3a216e7e7ffc314f42ce6126e22bac33ae8412944b68a",
     "crates/iroha_core/src/sumeragi/lanes/merge.rs::impl MergeBudget {": "3832f441b3c16c92ccee097c93fabd68b1c4bf536da5725a7b4c84fb69be2613",
     "crates/iroha_core/src/sumeragi/lanes/proposal_reads.rs::fn reserve_direct_inputs(": "d5c0a199ea7cff71e2116654fb721132530a6e50a804c717ae7ab2181e800cbe",
     "crates/iroha_core/src/sumeragi/lanes/routing.rs::fn global_candidate(": "13a2c462105e1ceb1f46c28ed9221a6fa929f93bca65f859833c44a221c5d631",

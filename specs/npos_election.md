@@ -1,9 +1,27 @@
 # Sumeragi NPoS committee selection
 
 The epoch boundary in [`epoch_election.rs`](../crates/iroha_core/src/sumeragi/epoch_election.rs)
-and the governed upgrade rehearsal use the same
-[sequential Phragmén implementation](../crates/iroha_core/src/sumeragi/epoch_election/phragmen.rs).
-Stake determines who wins a seat. Each winner has exactly one Sumeragi vote.
+and the governed upgrade rehearsal use the election rule selected at the
+authenticated eligibility cut. Each elected validator has one Sumeragi vote.
+
+## Selection and activation
+
+The baseline ranks eligible candidates by ascending `validator_seat_rank`,
+breaking ties by canonical peer ID. The rank binds the network, selection
+epoch, target epoch, election seed and peer. Stake gates eligibility. The
+selector retains only the best candidates up to the signed ceiling, takes
+the largest valid committee from that prefix and orders it by peer ID.
+Increasing the ceiling from four to seven leaves this rule in force.
+
+The [`iroha.npos.election.v1` addition](../crates/iroha_core/src/runtime/catalog/additions.rs)
+rebinds `iroha.staking.register_public_lane_candidate` to the implementation
+that selects [sequential Phragmén](../crates/iroha_core/src/sumeragi/epoch_election/phragmen.rs).
+The candidate encoding and custody requirements stay unchanged. An existing
+root activates the addition through a governed change set. A fresh root can
+select it in signed genesis with `runtime_npos_election_foundation_v1`.
+The authenticated selection determines which rule runs even when there are
+no nominations. A later activation cannot rerank an existing preparation or
+change a certified roster.
 
 ## Algorithm review on 26 December 2026
 
@@ -31,7 +49,7 @@ For Taira, the useful follow-up is to replay candidate graphs at both sizes
 and measure how often related operators exceed one of four or two of seven
 seats, including with deliberately split nominations.
 
-## Input and ownership
+## Common eligibility and weighted ballots
 
 Use the authenticated eligibility cut for E, which precedes the boundary
 transactions. For the installed BLS beacon this is the B−1 prestate. For
@@ -41,6 +59,8 @@ keys, proof of possession, tenure and any one-election deferrals. Apply the
 existing suite and self-bond filters first. Only the primary lane participates.
 Let K be the largest valid `3f+1` up to the eligible count and signed ceiling.
 There is no preparation below four. The target starts in E+2.
+
+Only the weighted election constructs approval ballots.
 
 * A validator's own bond is a separate ballot approving itself alone.
 * For each third-party position sum its bonded lots effective by the first
@@ -61,7 +81,7 @@ A validator can also make separate third-party nominations. An operator
 concentration analysis must account for these choices before live adoption.
 No reward, commission, withdrawal or slash is reassigned by the election.
 
-## Deterministic election
+## Deterministic Phragmén election
 
 Measure weight in integer XOR minor units (10⁻⁹ XOR). Start every ballot load
 L at zero. For each of K rounds choose the remaining candidate with minimum
@@ -114,8 +134,8 @@ roster at height 64, seven readiness proofs, the four-seat authority through
 height 128 with exactly three signers and the paid successor at 129 with
 exactly five signers from the elected seven. The eighth candidate has no vote.
 
-This changes a deterministic execution rule. An existing chain requires
-coordinated, governed activation of a new definition and replay checks against
-the selected history. Preserve already certified rosters and pending preparations.
-The disposable fixture exercises the rule from genesis and provides no evidence
-of an in-place upgrade of a deployed chain.
+The disposable fixture exercises the weighted election from genesis.
+An in-place rollout also requires replay against the deployed selection
+history. The [selection regression](../crates/iroha_core/src/sumeragi/epoch_election/tests/nominations.rs)
+checks the same eight candidates and seed on both sides of activation.
+Only the weighted selection lets a large nomination change the seventh seat.

@@ -282,14 +282,6 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
     }
   }
 
-  /** Retained for binary compatibility; always fails closed because a challenge is required. */
-  @Override
-  public Optional<AttestationResult> verifyAttestation(
-      final String alias, final AttestationVerifier verifier)
-      throws AttestationVerificationException {
-    return verifyAttestation(alias, verifier, null);
-  }
-
   /** Attempts to create a keystore-backed provider when running on Android hardware. */
   public static Optional<KeystoreKeyProvider> maybeCreate(final KeyGenParameters parameters) {
     return AndroidKeystoreBackend.maybeCreate()
