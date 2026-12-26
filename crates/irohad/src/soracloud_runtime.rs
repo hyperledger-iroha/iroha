@@ -4085,7 +4085,7 @@ impl SoracloudRuntimeManager {
         let mut network_attachment =
             setup_inrou_tap_network(&cache_key, &materialization_dir, firewall_plan)
                 .wrap_err("setup Inrou tap network")?;
-        let startup_paths = (|| -> eyre::Result<(PathBuf, PathBuf)> {
+        let startup_config = (|| -> eyre::Result<PathBuf> {
             let root_disk_path = match plan
                 .lease_volumes
                 .iter()
@@ -4111,7 +4111,7 @@ impl SoracloudRuntimeManager {
                 bootstrap_user_data.as_deref(),
             )
             .wrap_err("build Inrou bootstrap seed image")?;
-            let firecracker_config_path = write_inrou_firecracker_config(
+            write_inrou_firecracker_config(
                 &materialization_dir,
                 &kernel_image_path,
                 initrd_image_path.as_deref(),
@@ -4120,28 +4120,18 @@ impl SoracloudRuntimeManager {
                 &network_attachment,
                 bundle.container.resources,
             )
-            .wrap_err("write Inrou Firecracker config")?;
-            let api_socket_path = materialization_dir.join("firecracker.sock");
-            if api_socket_path.exists() {
-                fs::remove_file(&api_socket_path)
-                    .wrap_err_with(|| format!("remove stale {}", api_socket_path.display()))?;
-            }
-            Ok((firecracker_config_path, api_socket_path))
+            .wrap_err("write Inrou Firecracker config")
         })();
-        let (firecracker_config_path, api_socket_path) = match startup_paths {
-            Ok(paths) => paths,
+        let firecracker_config_path = match startup_config {
+            Ok(path) => path,
             Err(error) => {
                 network_attachment.cleanup();
                 return Err(error);
             }
         };
 
-        let mut command = Command::new(&firecracker);
+        let mut command = inrou_firecracker_command(&firecracker, &firecracker_config_path);
         command
-            .arg("--api-sock")
-            .arg(&api_socket_path)
-            .arg("--config-file")
-            .arg(&firecracker_config_path)
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
         let mut child = command
@@ -12159,6 +12149,15 @@ fn build_inrou_bootstrap_seed_from_documents(
 #[cfg(target_os = "linux")]
 fn json_string_literal(value: impl AsRef<str>) -> String {
     norito::json::to_string(&norito::json!(value.as_ref())).expect("valid json string")
+}
+
+#[cfg(target_os = "linux")]
+fn inrou_firecracker_command(firecracker: &Path, config: &Path) -> Command {
+    // Inrou supplies the full configuration up front and never calls the API.
+    // A socket under the hashed replica path would exceed Linux's sun_path.
+    let mut command = Command::new(firecracker);
+    command.arg("--no-api").arg("--config-file").arg(config);
+    command
 }
 
 #[cfg(target_os = "linux")]
@@ -21741,6 +21740,30 @@ mod tests {
         assert!(user_data.contains("package_update: true"));
         assert!(user_data.contains("python3-minimal"));
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inrou_firecracker_starts_without_a_socket_under_long_replica_paths() {
+        use std::ffi::OsStr;
+
+        let service = Path::new("/var/lib/iroha/services")
+            .join(format!("sc-example-{}", "a".repeat(64)))
+            .join(format!("sc-revision-{}", "b".repeat(64)));
+        for slot in [0, 1] {
+            let replica = hosted_http_replica_materialization_dir(&service, slot);
+            assert!(replica.as_os_str().len() >= 108);
+            let config = replica.join("firecracker-config.json");
+            let command = inrou_firecracker_command(Path::new("firecracker"), &config);
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    OsStr::new("--no-api"),
+                    OsStr::new("--config-file"),
+                    config.as_os_str()
+                ]
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
