@@ -92,6 +92,7 @@ impl RecordFixture {
             &self.plaintext,
             crate::network::message::Topic::Consensus,
             record::GossipPath::Unknown,
+            Vec::new(),
         )
         .expect("encode benchmark frame")
         .seal(&self.crypto)
@@ -108,7 +109,7 @@ impl RecordFixture {
                 class: None,
                 tail: None,
                 ownership: None,
-                _bytes: None,
+                bytes: None,
             },
             sink: CountingWriter {
                 max_write,

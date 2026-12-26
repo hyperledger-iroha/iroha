@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -31,9 +32,12 @@ def _attempt_counts(log: Path, fields: Mapping[str, Any], *keys: str) -> dict[st
 def candidate_events(
     log: Path, packing: list[dict[str, Any]], persistence: list[dict[str, Any]],
     builds: list[dict[str, Any]],
+    *, window: tuple[float, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Collect candidate observations from a validator's JSON stdout for one boot."""
     candidates: dict[tuple[str, int, str], dict] = {}
+    first_rows = {}
+    observations = 0
 
     def entry(instance: str, height: int, block: str) -> dict:
         key = (instance, height, block)
@@ -51,16 +55,33 @@ def candidate_events(
             if event is None:
                 continue
             name, timestamp, fields = event
+            admitted = name == "sumeragi payload row admitted"
             if name not in (
                 "sumeragi block applied", "sumeragi block worker completed",
                 "sumeragi certified block queued", "sumeragi payload custody verified",
                 "sumeragi record durable", "sumeragi fresh proposal packed",
                 "sumeragi persistence attempt", "sumeragi global proposal attempt",
-            ):
+            ) and not (window is not None and admitted):
                 continue
             if not timestamp:
                 raise ValueError(f"missing timestamp for {name} in {log}")
             when = parse_timestamp_ms(timestamp)
+            first = None
+            if window is not None:
+                if not window[0] <= when <= window[1]:
+                    continue
+                observations += 1
+                if observations > 50_000:
+                    raise ValueError("too many scaling observations for one boot")
+                if admitted or (name == "sumeragi payload custody verified" and fields["origin"] == "network_rows"):
+                    # A retry for the same block can use an entirely new acquisition.
+                    source = tuple(fields[k] for k in (
+                        "process_id", "acquisition", "instance", "height", "block", "availability_digest",
+                    ))
+                    if admitted:
+                        first_rows.setdefault(source, when)
+                        continue
+                    first = first_rows.pop(source, None)
             if name == "sumeragi global proposal attempt":
                 # Retried or retained work can share a height and view. Keep
                 # every call independent of packing and signed observations.
@@ -131,10 +152,13 @@ def candidate_events(
                 continue
             candidate = entry(instance, height, fields["block"])
             if name == "sumeragi payload custody verified":
-                candidate["custody"].append({
+                observation = {
                     "at_ms": when, "origin": fields["origin"], "proposer": int(fields["proposer"]),
                     "payload_bytes": int(fields["payload_bytes"]),
-                })
+                }
+                if first is not None and first <= when:
+                    observation["first_row_to_custody_ms"] = round(when - first, 3)
+                candidate["custody"].append(observation)
             elif name == "sumeragi block worker completed":
                 candidate["worker"].append({
                     "phase": fields["phase"], "outcome": fields["outcome"],
@@ -186,6 +210,63 @@ def applied_intervals(candidate: dict, applied: dict) -> dict:
         "durable_lock_to_commit_queued_ms": difference(queued, lock),
         "commit_queued_to_apply_ms": difference(applied["at_ms"], queued),
     }
+
+
+def scaling_timings(
+    logs: list[Path], window: tuple[float, float], global_instance: str, lane_instances: set[str],
+) -> dict[str, dict[str, dict[str, float]]]:
+    """Pool load-window service times after shutdown. Emit only fixed names and numbers."""
+    if not logs or len(logs) > 4 or global_instance in lane_instances or window[1] <= window[0]:
+        raise ValueError("ambiguous scaling evidence")
+    samples = defaultdict(lambda: defaultdict(list))
+
+    def scope(instance: str) -> str:
+        if instance == global_instance:
+            return "global"
+        if instance in lane_instances:
+            return "lane"
+        raise ValueError("unknown instance in scaling evidence")
+
+    for log in logs:
+        if log.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError("scaling boot log too large")
+        packing, persistence, builds = [], [], []
+        rows = candidate_events(log, packing, persistence, builds, window=window)
+        for attempt in builds:
+            group = "build_" + attempt["outcome"]
+            for key in (*_BUILD_TIMINGS, "elapsed_us", "merge_walks", "merge_opens"):
+                samples[group][key].append(attempt[key])
+        for attempt in packing:
+            for key in ("pending_before", "slots", "inspected", "byte_skips", "included", "merged", "wire_bytes"):
+                samples["packing"][key].append(attempt[key])
+        for write in persistence:
+            metric = write["phase"] + "_" + write["outcome"] + "_us"
+            samples[scope(write["instance"])][metric].append(write["elapsed_us"])
+        for row in rows:
+            group = samples[scope(row["instance"])]
+            for custody in row["custody"]:
+                if "first_row_to_custody_ms" in custody:
+                    group["first_row_to_custody_ms"].append(custody["first_row_to_custody_ms"])
+            for worker in row["worker"]:
+                if worker["phase"] not in ("execute", "prepare", "append", "publish"):
+                    raise ValueError("invalid worker phase")
+                suffix = "_ok_us" if worker["outcome"] == "ok" else "_other_us"
+                group[worker["phase"] + suffix].append(worker["elapsed_us"])
+            for applied in row["applied"]:
+                for key, value in applied_intervals(row, applied).items():
+                    if key.endswith("_ms") and value is not None:
+                        group[key].append(value)
+    result = {}
+    for group, series in samples.items():
+        result[group] = {}
+        for key, values in series.items():
+            values.sort()
+            n = len(values)
+            result[group][key] = {
+                "n": n, "sum": round(sum(values), 3),
+                "p50": values[(n - 1) // 2], "p95": values[(95 * n - 1) // 100],
+            }
+    return result
 
 
 def report(directory: Path) -> dict:

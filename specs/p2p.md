@@ -91,7 +91,10 @@ flushed. Only the head can occupy the class's encoded writer partition. The
 other posts keep their original admission leases. The sender encodes the head
 directly behind the Data header and nonce slot in the final record buffer.
 An exact authenticated Grant permits in-place sealing. Successful flush
-acknowledges that post and releases the writer charge before the next encoding.
+acknowledges that post. An already queued successor in the same class with
+the same canonical length can then reuse the cleared allocation and writer
+charge. It gets its own header, nonce and tag. Otherwise the writer releases
+both storage and charge before another encoding.
 
 The receiver grants a contiguous prefix in FIFO order. Each grant charges
 the canonical plaintext size plus the envelope allowance `E`. For a class
@@ -140,8 +143,9 @@ to the interval. It guides compression and idle tail markers on this stream.
 | All other cases | 16 KiB | −7 from 128 KiB, −3 from 64 KiB, otherwise 1 |
 
 A single observation outside the active range restores the default.
-At negative levels the sender uses a 4,096-entry match table to limit
-setup work for each independent frame. For 64 to <128 KiB, variable waits
+At negative levels the sender uses a 4,096-entry match table below 128 KiB
+and 1,024 entries from 128 KiB to limit setup work for each independent
+frame. For 64 to <128 KiB, variable waits
 favor lower codec CPU cost at the expense of potentially more wire bytes.
 Consistently delayed grants keep the denser level 1 encoding in this range.
 The hint does not estimate available bandwidth. No extra probe is sent.
@@ -159,8 +163,11 @@ reader checks its extent against the exact head grant before reading the
 ciphertext. It verifies the tag before expansion, checks the public gossip
 cap and expands into the grant's aligned scratch. When the allocation is
 already aligned and exactly `L` bytes, the decoder initializes it directly.
-Otherwise the decoder receives an aligned slice of exactly `L` bytes. The
-raw and decoded Topic must both be public `TxGossip`. Inner Norito frames
+Otherwise the decoder receives an aligned slice of exactly `L` bytes.
+After successful decoding the next real Low request on this stream can
+take the cleared allocation only if it already holds a grant for the same
+`L`. Each grant releases its own scratch charge before delivery.
+The raw and decoded Topic must both be public `TxGossip`. Inner Norito frames
 and signatures are unchanged.
 
 The sender keeps the raw record intact while compressing into the body slot
@@ -256,7 +263,8 @@ before parking so a concurrent post can wake it.
 When an ordinary Low Request is the only ready rank, the writer can send
 up to four consecutive waiting Low Requests in one write and flush. Each
 must name a canonical frame above 16 KiB. The group fits one fixed control
-cell and never waits for more posts. Each Request keeps its own framing,
+cell and never waits for more posts. The writer seals the group directly
+into one allocation. Each Request keeps its own framing,
 sequence, nonce, tag and grant. A partial write resumes at the byte offset
 within the group. Only a subsequent Data flush acknowledges a post.
 
@@ -266,7 +274,7 @@ that class and directs its later messages through the same worker for the rest
 of the connection. Other classes can continue independently. Teardown joins
 the workers before closing the connection's delivery producer fence.
 
-The actor can process up to four consecutive ready Low messages between
+The actor can process up to eight consecutive ready Low messages between
 explicit yields, capped by the peer post queue capacity. It still checks
 shutdown, drains priority queues and runs the fair selection for each
 message. A broadcast or higher-priority drain ends the run. Parking in the
