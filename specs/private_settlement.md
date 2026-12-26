@@ -3994,21 +3994,20 @@ original quorum and signed transport observations. The private wallet return tim
 the same origin. These exploratory observations are excluded from registered
 latency percentiles, throughput and release qualification.
 
-Both registered profiles register the source and recipient accounts in genesis.
-Before timing, the sponsor transfers one signed fee maximum in XOR to each
-source for its consent, then registers the asset and mints the scoped balance.
-Each step is a separate paid transaction. The reimbursement uses the first
-source's original consent. This keeps per-attempt fee mints out of genesis.
-With three participants, five generated network inputs, three universal
-entries and three domain batches fit the eleven-input bootstrap limit.
-This only addresses the input count. The mixed topology still requires
-restricted-home registration on a global root, which the
-[root scope rules](sumeragi.md) currently refuse. An all-public run cannot
-establish the registered result.
-Four and eight participants still require too many separate routes. At sixteen
-participants even the universal validator funding and stake entries exceed
-the remaining bootstrap capacity. These profiles need a bounded setup that
-preserves routing, funding, visibility and validator independence.
+Both matched profiles keep domain creation, domain transfers and the session's
+read permissions in genesis. Each attempt uses fresh accounts. Before timing,
+the sponsor registers each source and recipient, transfers one signed fee
+maximum in XOR to each source, registers its asset and mints its scoped balance.
+Each instruction uses a separate paid transaction. The reimbursement uses the
+first source's original consent. This keeps the account-registration gas for
+all attempts out of the same genesis block. The single-route control also
+registers both ends before funding.
+
+The builder checks signed bootstrap for two, three, four and eight participants,
+including eight attempts per session. Sixteen participants still exceed the
+eleven-input limit for validator funding and stake. The matched definitions
+have public homes in `universal` with balances in the participant data spaces.
+These cases do not qualify a restricted home on a global root.
 
 Each registered private attempt runs the public wallet operation once for all matched
 legs, including the three legs in the primary profile. It stages the funded wallet authorizations before the ready boundary.

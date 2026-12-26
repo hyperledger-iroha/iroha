@@ -357,7 +357,23 @@ impl MatchedBenchmarkWorkloadV1 {
         Ok(governed)
     }
 
-    /// Accounts and domains, all on the universal route.
+    /// Register both ends before funding. Account registration charges a bounded
+    /// record read per account, so batching all attempts in genesis exceeds block gas.
+    pub(super) fn register_accounts(
+        &self,
+        mut commit: impl FnMut(InstructionBox) -> Result<()>,
+    ) -> Result<()> {
+        self.validate()?;
+        for (ordinal, payment) in self.payments.iter().enumerate() {
+            for id in [payment.source.account(), &payment.recipient] {
+                commit(Register::account(Account::new(id.clone())).into())
+                    .wrap_err_with(|| format!("register matched account for leg {ordinal}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Only the domains and their handoff to the sponsor require genesis.
     pub(super) fn genesis(&self) -> Result<Vec<InstructionBox>> {
         self.validate()?;
         // Keep per-attempt monetary instructions out of the bounded topology bootstrap.
@@ -365,7 +381,7 @@ impl MatchedBenchmarkWorkloadV1 {
         // so it can issue the assets on their actual routes after activation.
         // The test network already grants Alice the complete ledger read permission.
         let mut universal = Vec::new();
-        for (ordinal, payment) in self.payments.iter().enumerate() {
+        for ordinal in 0..self.payments.len() {
             let domain = Self::domain(
                 usize::from(self.participants),
                 self.seed,
@@ -373,9 +389,6 @@ impl MatchedBenchmarkWorkloadV1 {
                 self.warmup,
                 ordinal,
             )?;
-            universal
-                .push(Register::account(Account::new(payment.source.account().clone())).into());
-            universal.push(Register::account(Account::new(payment.recipient.clone())).into());
             universal.push(Register::domain(Domain::new(domain.clone())).into());
             universal.push(
                 Transfer::domain(
@@ -473,7 +486,7 @@ fn commit_matched_setup(
 ) -> Result<()> {
     ensure!(!workloads.is_empty(), "session workload set is empty");
     for workload in workloads {
-        workload.validate()?;
+        workload.register_accounts(&mut commit)?;
         for (ordinal, payment) in workload.payments.iter().enumerate() {
             let domain = MatchedBenchmarkWorkloadV1::domain(
                 usize::from(workload.participants),
@@ -603,10 +616,16 @@ fn retained_n3_genesis_and_paid_setup_cover_warmups_and_measured_payers() -> Res
         Ok(())
     })?;
     let mut payers = BTreeSet::new();
-    let mut entries = committed.chunks_exact(3);
+    let mut entries = committed.iter();
     for workload in &workloads {
+        for payment in &workload.payments {
+            for id in [payment.source.account(), &payment.recipient] {
+                let registration: InstructionBox =
+                    Register::account(Account::new(id.clone())).into();
+                assert_eq!(entries.next(), Some(&registration));
+            }
+        }
         for (ordinal, payment) in workload.payments.iter().enumerate() {
-            let entry = entries.next().expect("one paid setup per source");
             let payer = payment.source.account().clone();
             assert!(payers.insert(payer.clone()));
             let transfer: InstructionBox = Transfer::asset_quantity(
@@ -615,23 +634,34 @@ fn retained_n3_genesis_and_paid_setup_cover_warmups_and_measured_payers() -> Res
                 payer,
             )
             .into();
-            assert_eq!(entry[0], transfer);
-            assert!(
-                entry[1]
+            assert_eq!(entries.next(), Some(&transfer));
+            let definition = entries.next().expect("paid asset registration");
+            assert!(matches!(
+                definition
                     .as_any()
-                    .is::<iroha::data_model::isi::RegisterBox>()
-            );
+                    .downcast_ref::<iroha::data_model::isi::RegisterBox>(),
+                Some(iroha::data_model::isi::RegisterBox::AssetDefinition(_))
+            ));
             let mint: InstructionBox = Mint::asset_quantity(
                 payment.amount + 8 + if ordinal == 0 { 5 } else { 0 },
                 payment.source.clone(),
             )
             .into();
-            assert_eq!(entry[2], mint);
+            assert_eq!(entries.next(), Some(&mint));
         }
     }
-    assert!(entries.next().is_none() && entries.remainder().is_empty());
+    assert!(entries.next().is_none());
     assert_eq!(payers.len(), 24);
-    for fail_at in [0, 1, 2, committed.len() - 1] {
+    let funding = 2 * workloads[0].payments.len();
+    for fail_at in [
+        0,
+        1,
+        2,
+        funding,
+        funding + 1,
+        funding + 2,
+        committed.len() - 1,
+    ] {
         let mut calls = 0;
         let result = commit_matched_setup(&workloads, |instruction| {
             assert_eq!(instruction, committed[calls]);
@@ -1229,8 +1259,21 @@ mod tests {
         );
         assert_eq!(a.digest().unwrap(), b.digest().unwrap());
         let genesis = a.genesis().unwrap();
-        // Two accounts, one domain and its transfer for each payment.
-        assert_eq!(genesis.len(), 4 * a.payments.len());
+        assert_eq!(genesis.len(), 2 * a.payments.len());
+        for pair in genesis.chunks_exact(2) {
+            assert!(matches!(
+                pair[0]
+                    .as_any()
+                    .downcast_ref::<iroha::data_model::isi::RegisterBox>(),
+                Some(iroha::data_model::isi::RegisterBox::Domain(_))
+            ));
+            assert!(matches!(
+                pair[1]
+                    .as_any()
+                    .downcast_ref::<iroha::data_model::isi::TransferBox>(),
+                Some(iroha::data_model::isi::TransferBox::Domain(_))
+            ));
+        }
         assert!(
             genesis
                 .iter()
