@@ -1443,7 +1443,8 @@
      "status": "defined",
      "statement": "A lock record keeps its custody (asset definition, escrow account, slash receiver) with the referendum.",
      "sites": [
-      {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "let custody = crate::state::GovernanceLockCustody {"}
+      {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "let custody = crate::state::GovernanceLockCustody::of_plain_ballots(policy);"},
+      {"path": "crates/iroha_core/src/state.rs", "symbol": "pub fn of_plain_ballots("}
      ]
     },
     "cancellation_expiry": {
