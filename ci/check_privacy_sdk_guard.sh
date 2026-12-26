@@ -3091,7 +3091,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         and "Maturin rustc must not inherit the Cargo selector environment"
         in cargo_wrapper_source
         and "assert_authenticated_maturin_arguments" in cargo_wrapper_source
-        and "Maturin Cargo arguments do not match pinned 1.14.1"
+        and "Maturin Cargo arguments do not match pinned 1.15.0"
         in cargo_wrapper_source
         and "IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY"
         in cargo_wrapper_source
@@ -3137,6 +3137,8 @@ def check(overrides: dict[str, str] | None = None) -> None:
         and "PRIVACY_PYTHON_SDK_TEST_MODE" in python_sdk_guard_source
         and "PRIVACY_PYTHON_SDK_TEST_VENV" in python_sdk_guard_source
         and "assert_no_python_startup_injection" in python_sdk_guard_source
+        and "remove_setuptools_startup_file\nassert_no_python_startup_injection\n"
+        in python_sdk_guard_source
         and "capture_venv_distribution_names" in python_sdk_guard_source
         and "assert_expected_venv_distributions" in python_sdk_guard_source
         and "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1" in python_sdk_guard_source

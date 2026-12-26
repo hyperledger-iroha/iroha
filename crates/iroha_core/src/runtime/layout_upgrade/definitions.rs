@@ -99,7 +99,7 @@ fn storage_program(
         code: ImplementationCodeV1::Native {
             reference_closure: addition_digest(
                 &module,
-                &[b"ordered-copy-mirror-drain", &source.0, &id.0],
+                &[b"compact-v1-root-bound-copy-mirror-drain", &source.0, &id.0],
             ),
             module,
         },
@@ -214,13 +214,14 @@ fn cutover(
     }
     rewrite(&mut successor.active, &replacements);
     for binding in &mut successor.bindings {
-        let mut changed = false;
-        if let Some(&new) = wires.get(binding.wire_id.as_str()) {
+        let mut changed = if let Some(&new) = wires.get(binding.wire_id.as_str()) {
             transitions.push(Transition::Unbind(binding.wire_id.clone()));
             binding.wire_id = new.into();
             binding.interface = replacements[&binding.interface];
-            changed = true;
-        }
+            true
+        } else {
+            false
+        };
         if let Some(owner) = replacements.get(&binding.implementation) {
             binding.implementation = *owner;
             changed = true;

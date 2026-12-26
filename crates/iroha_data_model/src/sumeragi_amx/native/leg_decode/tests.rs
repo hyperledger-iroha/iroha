@@ -629,6 +629,10 @@ fn partial_native_leg_rejects_substituted_frame_and_retains_original_graph_throu
         pending.destination.receiver.as_ref(),
         Some(&original.destination)
     );
+    assert!(matches!(
+        pending.destination.assessment,
+        Some(DecodedAssessment(None))
+    ));
     assert!(pending.destination.amount.is_none());
     assert!(pending.destination.complete.is_none());
     assert!(pending.belongs_to(&pool));

@@ -39,19 +39,11 @@ fn the_baseline_resolves_every_baseline_instruction() {
             .filter(|schema| !schema.tolerant)
             .map(|schema| schema.wire_id)
             .collect();
-    assert!(bound.is_subset(&strict_transport));
-    assert_eq!(
-        strict_transport
-            .difference(&bound)
-            .copied()
-            .collect::<Vec<_>>(),
-        ["soracloud::SetSoracloudRuntimeState"],
-        "the retained service report is the only strict transport without a foundation binding"
-    );
+    assert_eq!(bound, strict_transport);
 }
 
 #[test]
-fn a_canonical_retained_service_report_never_authorizes_a_write() {
+fn service_report_resolves_under_each_foundation_selection() {
     use iroha_data_model::{
         isi::{
             decode_instruction_envelope, framed_instruction_payload,
@@ -65,7 +57,7 @@ fn a_canonical_retained_service_report_never_authorizes_a_write() {
     let report: InstructionBox = SetSoracloudRuntimeState {
         state: SoraServiceRuntimeStateV1 {
             schema_version: SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
-            service_name: "retained_report".parse().unwrap(),
+            service_name: "service_report".parse().unwrap(),
             active_service_version: "1.0.0".into(),
             health_status: SoraServiceHealthStatusV1::Healthy,
             load_factor_bps: 100,
@@ -85,20 +77,15 @@ fn a_canonical_retained_service_report_never_authorizes_a_write() {
         &catalog.ironwood.as_ref().unwrap().selection,
         &scoped,
     ] {
-        let refusal = || {
-            InstructionExecutionError::Runtime(RuntimeRejectionV1::DefinitionInactive {
-                wire_id: wire.to_owned(),
-            })
-        };
+        let binding = root
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == wire)
+            .expect("the foundation binds service reports");
+        envelope::refuse_unexecutable_envelope(root, 1, &decoded).unwrap();
         assert_eq!(
-            envelope::refuse_unexecutable_envelope(root, 1, &decoded),
-            Err(refusal())
-        );
-        assert_eq!(
-            envelope::resolve_envelope(root, 1, &decoded, || panic!(
-                "inactive wire checked obligations"
-            )),
-            Err(refusal())
+            envelope::resolve_envelope(root, 1, &decoded, || None),
+            Ok(Some(binding.implementation))
         );
     }
 }

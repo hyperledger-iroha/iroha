@@ -3695,13 +3695,12 @@ impl AppReleaseArgs {
             .mutation
             .release(mode, api_token, authority, key_pair)?;
         notes.extend(release_response.notes.iter().cloned());
-        let submitted = release_response
+        let submission = release_response
             .app_infra_response
             .as_ref()
-            .and_then(|response| response.pointer("/submission/submitted_tx_hash"))
-            .and_then(json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+            .and_then(|response| response.get("submission"))
+            .ok_or_else(|| eyre!("missing app release submission receipt"))?;
+        let submitted = decode_soracloud_submission_receipt(submission)?.submitted_tx_hash;
         let status_response = AppStatusArgs {
             manifest: manifest_path.clone(),
             torii_url: Some(torii_url.clone()),
@@ -14942,11 +14941,9 @@ fn report_submitted(
     payload: &json::Value,
     report: impl FnOnce() -> Result<json::Value>,
 ) -> Result<json::Value> {
+    // Display the same transaction ID accepted by `iroha tx get --hash`.
+    let transaction = decode_soracloud_submission_receipt(payload)?.submitted_tx_hash;
     report().wrap_err_with(|| {
-        let transaction = payload
-            .get("submitted_tx_hash")
-            .and_then(json::Value::as_str)
-            .unwrap_or("without a hash");
         format!(
             "transaction `{transaction}` was applied, but its result could not be read. Check status before you run the command again, because a repeat is a new change and can cost its fee again"
         )
@@ -23084,7 +23081,12 @@ fn apply_init_template_defaults(
     let dns_label = normalized_service_label(service_name.as_ref());
     let host = format!("{dns_label}.sora");
     match template {
-        InitTemplate::Baseline => {}
+        InitTemplate::Baseline => {
+            // The wire fixture exercises FHE. New services use admitted client encryption.
+            for binding in &mut service.state_bindings {
+                binding.encryption = SoraStateEncryptionV1::ClientCiphertext;
+            }
+        }
         InitTemplate::HttpService => {
             container.runtime = SoraContainerRuntimeV1::Inrou;
             "/app/server.mjs".clone_into(&mut container.bundle_path);

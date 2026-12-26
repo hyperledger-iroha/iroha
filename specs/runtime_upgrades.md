@@ -116,10 +116,17 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   until it is declared. Every baseline instruction's payload layout is pinned too
   (`runtime_baseline_instruction_layouts.tsv`, checked by `iroha_data_model`'s
   `baseline_instruction_layouts_stay_frozen`), because an interface descriptor names only the
-  payload's nominal type. The test authenticates the entire 410-row capture and compares every
-  wire ID and layout in order. The adopted catalog has 409 bindings. It excludes
-  the strict transport entry `soracloud::SetSoracloudRuntimeState`. Recognizing
-  that frame cannot grant a service write. `CommitGameCheckpointV1` still carries the two-field
+  payload's nominal type. The test authenticates the 410-row capture and checks every
+  wire ID in order. The foundation catalog binds all 410 instructions, including
+  `soracloud::SetSoracloudRuntimeState`. The service handler checks the caller's
+  authority before accepting a report.
+  For fresh genesis, 19 payloads use the [reviewed target layouts](runtime_successor_instruction_layouts.tsv).
+  The test checks those layouts, all 391 unchanged layouts and the digest of all
+  410 strict registrations. `RegisterAtomicPrivateSettlementPrepareV1`
+  and `FinalizeAtomicPrivateSettlementV1` carry suite-tagged quorum signatures through their
+  phase certificates. The [storage evidence](runtime_pq_genesis_storage_layouts.md) covers
+  the corresponding staged locks and receipts. These pins cannot change an installed selection.
+  `CommitGameCheckpointV1` still carries the two-field
   `SignedGameCheckpointV1`. `iroha.game.stock_replay.v1` adds the independent
   `CommitStockCheckpointV1` and `SettleStockSessionV1` interfaces, a
   `SignedStockCheckpointV1` payload with a required replay vector and
@@ -242,21 +249,18 @@ The candidate is available for offline qualification. It grants no support
 attestation and cannot be activated by the current dispatcher. The release
 guards for the installed registry and State remain mandatory.
 
-The current foundation binds 409 wires. The strict transport registry also
-recognizes `soracloud::SetSoracloudRuntimeState`. A frame with that ID has no
-binding on this foundation and execution rejects it as inactive. The
-[archived roster test](../crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment/retained.rs)
-reconstructs the distinct 410-wire foundation and its Ironwood and lifecycle
-owners for comparison with the original identities. This check cannot establish
-which roots installed or retired those definitions. A root still selecting an
-unsupported owner must keep its supporting release.
-
 The [installed source preflight](../crates/iroha_core/src/runtime/migration/installed.rs)
 binds to one State view. It checks closure, release support and exact published
 descriptors before inspecting authenticated bytes supplied by the caller.
+Each of the 19 retained instruction frames must match its original interface
+and wire ID. A successor envelope cannot substitute for one of those frames.
+
 The [SCCP projection](../crates/iroha_data_model/src/isi/installed_sccp/storage.rs)
 checks bare compact Norito keys and values of 20 direct tables, including each
 route's ID and genesis-derived escrow and each light client's chain and parameters.
+The installed selector accepts the TON testnet XOR route and refuses the new KUSD
+profile. Both codecs must reproduce the exact source bytes.
+
 For the seven other tables, [retained row inspection](../crates/iroha_core/src/runtime/layout_upgrade/preflight.rs)
 requires the exact selected baseline storage ID and bare compact V1 leaves.
 It checks the source and successor types for the owned trigger action, contract manifest
@@ -264,14 +268,14 @@ and governance proposal. Manifest inspection and copy require the artifact key's
 code hash and the presence of the ABI hash. Artifact verification remains with
 the contract owner. For settlement and SoraCloud rows inspection shares the
 offline program's typed checks and discards the projected leaf. It compares a
-retained signed receipt's canonical payload with the exact source leaf. A live obligation still requires the original
-owner. A local refusal from the leaf codec remains retryable. In particular, the
-Ironwood trigger table has its own storage identity and cannot use this baseline
-projection. These checks do not establish row membership, authority or readiness
-for cutover.
-The offline copy and mirror programs take complete canonical frames.
+retained signed receipt's canonical payload with the exact source leaf.
+A live obligation still requires the original owner. The Ironwood trigger table
+has its own storage identity and cannot use this baseline projection.
+
 [Layout checks](../crates/iroha_core/src/state/authority_registry/storage_layout/installed.rs)
-require both APIs to use identical source and destination types.
+compare the source schemas with the frozen evidence and the targets with the
+World registry. Inspection, copy and mirroring use the same compact leaves.
+These checks do not establish row membership, authority or readiness for cutover.
 
 - [Instruction pairs](../crates/iroha_data_model/src/isi/layout_successors.rs)
   assign 19 distinct IDs. An unsigned successor envelope takes a fresh signature.
@@ -286,6 +290,10 @@ require both APIs to use identical source and destination types.
   authority or changes notice, qualification, attestation or activation rules.
 - Start installs 27 empty tables and their ordered migration programs. The 16
   changed keys and 13 changed values include two tables with both positions changed.
+  Copy and mirror take bare compact V1 State leaves and the authenticated
+  source network. They reject transport frames, a route under another
+  network's escrow, invalid light-client parameters and noncanonical replica
+  slots. A local resource refusal defers inspection. It cannot invalidate a row.
   Copy seeks beyond the last typed source key and produces at most two effects
   with one lookahead. The storage owner must supply contiguous rows and commit
   the effects and cursor atomically. Updates and deletions mirror the copied prefix
@@ -303,8 +311,9 @@ require both APIs to use identical source and destination types.
 
 The [successor instruction](runtime_successor_instruction_layouts.tsv) and
 [storage](runtime_successor_storage_layouts.tsv) evidence files are test inputs.
-They neither change the frozen captures nor authorize transitions. The seven
-fresh-genesis-only deltas are outside this migration. Before declaring live
+They neither change the frozen captures nor authorize transitions. The candidate
+covers 29 of the [36 storage positions changed for fresh genesis](runtime_pq_genesis_storage_layouts.md).
+The seven staking and epoch changes are outside this migration. Before declaring live
 support, bind the typed codecs to both the dispatch and State owners, including
 snapshot restoration and historical replay, and qualify the entire composition.
 
@@ -1416,7 +1425,7 @@ snapshot of this release above `H`, and `--check-replay` refuses to start below 
 ### Taking over a Taira store
 
 This release does not take over a store that a660d601da wrote. An earlier build read and replayed
-one on a disposable network, but seven stored World values have changed since
+one on a disposable network, but 36 stored World positions have changed since
 ([inventory](runtime_pq_genesis_storage_layouts.md)), as have account identities. A stake share
 stored without liability lots does not decode, and no governed successor or migration of these
 values exists. The [recorded decision](account_id_commitment.md#92-owner-decision-and-taira)

@@ -448,6 +448,9 @@ fn append_service(
     stakes: &BTreeMap<AccountId, Quantity>,
     commission_bps: u16,
 ) -> Result<bool, Error> {
+    if commission_bps > 10_000 {
+        return Err(fail("invalid operator commission"));
+    }
     if stakes.is_empty()
         || stakes.values().any(Quantity::is_zero)
         || stakes.len() > MAX_REWARD_RECIPIENTS
@@ -479,9 +482,6 @@ fn append_service(
         .flat_map(|cohort| cohort.stakes.keys())
         .chain(stakes.keys())
         .collect();
-    if commission_bps >= 10_000 {
-        return Err(fail("invalid operator commission"));
-    }
     if commission_bps > 0 || page.exposure.iter().any(|c| c.commission_bps > 0) {
         recipients.insert(&page.validator);
     }
@@ -1224,6 +1224,13 @@ fn historical_operator_payment_changes_start_a_new_cohort() {
         iroha_data_model::validation_fee_rewards::allocate_page(300, 3, 0, &page).unwrap();
     assert_eq!(credits[&operator], 20);
     assert_eq!(credits.values().sum::<u128>(), 300);
+
+    assert!(append_service(&mut page, &stakes, 10_000).unwrap());
+    assert!(append_service(&mut page, &stakes, 10_001).is_err());
+    let credits =
+        iroha_data_model::validation_fee_rewards::allocate_page(400, 4, 0, &page).unwrap();
+    assert_eq!(credits[&operator], 120);
+    assert_eq!(credits.values().sum::<u128>(), 400);
 }
 
 #[cfg(test)]

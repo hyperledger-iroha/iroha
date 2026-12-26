@@ -124,12 +124,11 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
 
 #[test]
 fn bare_sccp_preflight_matches_the_governed_stage_and_barrier_codecs() {
-    // The Stage API takes complete frames and the World preflight takes bare
-    // leaves. Both must select the same original and destination types.
-    let mut framed = BTreeMap::new();
+    // The catalog and the World projection must agree on both leaf types.
+    let mut programs = BTreeMap::new();
     for (name, _, side, _, source, target) in crate::runtime::layout_upgrade::schema_pairs() {
         if name.starts_with("world.sccp_") {
-            assert!(framed.insert((name, side), (source, target)).is_none());
+            assert!(programs.insert((name, side), (source, target)).is_none());
         }
     }
     for table in installed_sccp::storage::TABLES {
@@ -137,9 +136,11 @@ fn bare_sccp_preflight_matches_the_governed_stage_and_barrier_codecs() {
         let (old_key, old_value) = table.installed_layouts();
         let (new_key, new_value) = table.expanded_layouts();
         for (side, source, target) in [("key", old_key, new_key), ("value", old_value, new_value)] {
-            let pair = framed.remove(&(name, side)).expect("missing framed table");
+            let pair = programs
+                .remove(&(name, side))
+                .expect("missing migration table");
             assert_eq!(pair, (source, target), "{name} {side}");
         }
     }
-    assert!(framed.is_empty(), "an SCCP table bypasses preflight");
+    assert!(programs.is_empty(), "an SCCP table bypasses preflight");
 }

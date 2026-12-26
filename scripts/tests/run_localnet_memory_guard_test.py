@@ -238,12 +238,9 @@ def test_extract_status_fields_reads_root_and_sumeragi_counters():
     assert fields["tx_gossip_queued"] == 43
 
 
-def test_tx_load_log_path_keeps_legacy_name_for_single_run(tmp_path):
-    assert MODULE.tx_load_log_path(tmp_path, 1, 1) == tmp_path / "tx_load.log"
-
-
-def test_tx_load_log_path_disambiguates_multiple_runs(tmp_path):
-    assert MODULE.tx_load_log_path(tmp_path, 2, 3) == tmp_path / "tx_load_run_2.log"
+def test_tx_load_log_path_numbers_every_run(tmp_path):
+    assert MODULE.tx_load_log_path(tmp_path, 1) == tmp_path / "tx_load_run_1.log"
+    assert MODULE.tx_load_log_path(tmp_path, 2) == tmp_path / "tx_load_run_2.log"
 
 
 def test_diagnostic_artifact_path_sanitizes_phase(tmp_path):

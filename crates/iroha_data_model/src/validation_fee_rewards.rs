@@ -632,8 +632,10 @@ pub fn validate_exposure_page(page: &ValidationFeeExposurePage) -> Result<(), St
         {
             return Err("reward exposure page stake entry bound exceeded".into());
         }
-        if cohort.commission_bps >= 10_000
-            || cohort.service_blocks == 0
+        if cohort.commission_bps > 10_000 {
+            return Err("operator commission cannot exceed 10000 bps".into());
+        }
+        if cohort.service_blocks == 0
             || cohort.stakes.is_empty()
             || cohort.stakes.values().any(Quantity::is_zero)
         {
@@ -1035,6 +1037,11 @@ mod tests {
             u128::MAX
         );
         source.exposure[0].commission_bps = 10_000;
+        for gross in [0, 1, 101, u128::MAX] {
+            let credits = allocate_page(gross, 1, 0, &source).unwrap();
+            assert_eq!((credits[&operator], credits[&nominator]), (gross, 0));
+        }
+        source.exposure[0].commission_bps = 10_001;
         assert!(validate_exposure_page(&source).is_err());
     }
 

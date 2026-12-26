@@ -4,9 +4,9 @@ use iroha_data_model::{
     isi::installed_sccp as old, runtime::definition::DefinitionId,
     smart_contract::ContractArtifactId,
 };
-use norito::{NoritoDeserialize, NoritoSerialize, codec, core::WireLayout};
+use norito::{codec::Decode, core::DecodeAttemptError};
 
-use super::{MigrationError, table};
+use super::{MigrationError, classify, leaf, table};
 use crate::{
     execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
     runtime::migration::installed::InstalledSource,
@@ -44,87 +44,41 @@ impl InstalledSource<'_> {
     }
 }
 
-// The entry point fixes the representation before any bytes are examined.
-// The two callers share the exact same typed conversions and invariants.
-pub(super) trait RowCodec: From<MigrationError> {
-    fn read<T: NoritoSerialize + for<'de> NoritoDeserialize<'de>>(
-        bytes: &[u8],
-        failure: MigrationError,
-    ) -> Result<T, Self>;
-    fn write<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Self>;
-    fn receipt_source<T: NoritoSerialize>(frame: &[u8]) -> Result<&[u8], Self>;
-}
+// Inspection retains the original retry owner. Offline copy and mirror
+// report the refusal category. Both paths verify exactly the same leaves.
+pub(super) trait RowError: From<MigrationError> {
+    fn from_decode(cause: DecodeAttemptError, invalid: MigrationError) -> Self;
 
-// The offline copy/mirror harness owns complete canonical frames.
-impl RowCodec for MigrationError {
-    fn read<T: NoritoSerialize + for<'de> NoritoDeserialize<'de>>(
-        bytes: &[u8],
-        failure: MigrationError,
-    ) -> Result<T, Self> {
-        norito::decode_canonical(bytes).map_err(|_| failure)
-    }
-    fn write<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Self> {
-        norito::encode_canonical(value).map_err(|_| Self::InvalidTarget)
-    }
-    fn receipt_source<T: NoritoSerialize>(frame: &[u8]) -> Result<&[u8], Self> {
-        Ok(frame)
+    fn read<T: Decode>(bytes: &[u8], invalid: MigrationError) -> Result<T, Self> {
+        leaf(bytes).map_err(|cause| Self::from_decode(cause, invalid))
     }
 }
 
-fn inspect<T>(
-    failure: MigrationError,
-    operation: impl FnOnce() -> Result<T, norito::Error>,
-) -> Result<T, Attempt> {
-    norito::core::classify_decode_attempt(operation)
-        .map_err(|cause| canonical_decode_attempt_error(cause, |_| failure))
+impl RowError for MigrationError {
+    fn from_decode(cause: DecodeAttemptError, invalid: MigrationError) -> Self {
+        classify(cause, invalid)
+    }
 }
 
-// A World owner supplies bare V1 leaves. Only the retained receipt embedded in
-// the projected value is framed. Authenticate that frame before comparing its
-// exact payload to the original leaf.
-impl RowCodec for Attempt {
-    fn read<T: NoritoSerialize + for<'de> NoritoDeserialize<'de>>(
-        bytes: &[u8],
-        failure: MigrationError,
-    ) -> Result<T, Self> {
-        inspect(failure, || {
-            let value = codec::decode_bare_with_layout(bytes, WireLayout::Compact)?;
-            codec::verify_exact_payload_with_layout(&value, bytes, WireLayout::Compact)?;
-            Ok(value)
-        })
-    }
-    fn write<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Self> {
-        inspect(MigrationError::InvalidTarget, || {
-            codec::encode_bare_with_layout(value, WireLayout::Compact)
-        })
-    }
-    fn receipt_source<T: NoritoSerialize>(frame: &[u8]) -> Result<&[u8], Self> {
-        inspect(MigrationError::InvalidTarget, || {
-            norito::canonical_frame_payload::<T>(frame, WireLayout::Compact.code())
-        })
+impl RowError for Attempt {
+    fn from_decode(cause: DecodeAttemptError, invalid: MigrationError) -> Self {
+        canonical_decode_attempt_error(cause, |_| invalid)
     }
 }
 
 // The two-sided check is deliberate. Checking only the destination would
 // admit tag 70 into the predecessor, including in a proposal or trigger.
-pub(super) fn verify_pair<K, V, NewK, NewV, E: RowCodec>(
+pub(super) fn verify_pair<K: Decode, V: Decode, NewV: Decode, E: RowError>(
     key: &[u8],
     value: &[u8],
     bound: impl FnOnce(&K, &V) -> bool,
-) -> Result<(), E>
-where
-    K: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-    V: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-    NewK: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-    NewV: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-{
+) -> Result<(), E> {
     if !bound(
         &E::read::<K>(key, MigrationError::InvalidSource)?,
         &E::read::<V>(value, MigrationError::InvalidSource)?,
     ) {
         return Err(MigrationError::InvalidSource.into());
     }
-    E::read::<NewK>(key, MigrationError::InvalidTarget)?;
     E::read::<NewV>(value, MigrationError::InvalidTarget)?;
     Ok(())
 }

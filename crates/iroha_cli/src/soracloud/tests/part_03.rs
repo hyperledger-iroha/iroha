@@ -927,9 +927,34 @@ impl Drop for MockHttpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(&self.address);
-        if let Some(handle) = self.handle.take() {
-            handle.join().expect("join mock HTTP server");
+        if let Some(handle) = self.handle.take()
+            && let Err(panic) = handle.join()
+            && !thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
         }
+    }
+}
+#[test]
+fn mock_server_cleanup_preserves_the_first_panic() {
+    for (test_panics, expected) in [(false, "server"), (true, "test")] {
+        let result = thread::spawn(move || {
+            let _server = MockHttpServer {
+                base_url: String::new(),
+                address: String::new(),
+                stop: Arc::default(),
+                requests: Arc::default(),
+                handle: Some(thread::spawn(|| {
+                    std::panic::resume_unwind(Box::new("server"))
+                })),
+            };
+            if test_panics {
+                std::panic::resume_unwind(Box::new("test"));
+            }
+        })
+        .join()
+        .expect_err("a failed server must fail the test");
+        assert_eq!(result.downcast_ref::<&str>(), Some(&expected));
     }
 }
 fn mock_http_connection_closed(error: &std::io::Error) -> bool {

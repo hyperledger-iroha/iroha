@@ -40768,8 +40768,8 @@
             "description": "Omit operator_commission_bps for self-stake only. An explicit rate, including zero, accepts nominations without an amount limit. Each nominator must sign the registered rate.",
             "properties": {
               "operator_commission_bps": {
-                "description": "Basis points of each historical cohort's gross reward paid to the operator before dividing the remainder by stake.",
-                "maximum": 9999,
+                "description": "Commission in basis points. At 10000 the operator receives the entire service reward and nominators receive zero.",
+                "maximum": 10000,
                 "minimum": 0,
                 "type": "integer"
               }

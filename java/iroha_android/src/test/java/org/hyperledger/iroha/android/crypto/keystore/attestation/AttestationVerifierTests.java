@@ -109,7 +109,9 @@ public final class AttestationVerifierTests {
     final KeyAttestation attestation = strongBoxAttestation();
     final AttestationVerifier verifier =
         verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
-    assertVerificationFails(() -> verifier.verify(attestation));
+    assert Arrays.stream(AttestationVerifier.class.getMethods())
+        .noneMatch(m -> m.getName().equals("verify") && m.getParameterCount() < 2)
+        : "Verification must require an explicit challenge";
     assertVerificationFails(() -> verifier.verify(attestation, null));
     assertVerificationFails(() -> verifier.verify(attestation, new byte[0]));
   }

@@ -625,11 +625,12 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    // Three Kaigi V1 modules, and the governance reads that toriiOptional.js defers.
-    ["toriiClient.js", { modules: 208 }],
+    // These three targets use noritoContractCodecs.js without noritoContractMetadata.js.
+    // Torii also includes Kaigi session calls and the deferred governance reads.
+    ["toriiClient.js", { modules: 207 }],
     // Game payouts also validate the destination's native account and controller.
-    ["transactionCodec.js (browser)", { modules: 112 }],
-    ["nexusApp.js (browser)", { modules: 126 }],
+    ["transactionCodec.js (browser)", { modules: 111 }],
+    ["nexusApp.js (browser)", { modules: 125 }],
     // The 50-byte account ID codec (accountIdCommitment.js and Noble's BLAKE2)
     // replaces accountId.js and blake2b.js in the canonical-request graph, and
     // kaigiStaleStateV1.js recognises a stale signed Kaigi call.

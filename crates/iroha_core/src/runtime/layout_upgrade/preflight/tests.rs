@@ -39,6 +39,7 @@ use iroha_data_model::{
 use iroha_model_base::topology::DataSpaceId;
 use iroha_primitives::const_vec::ConstVec;
 use mv::storage::StorageReadOnly as _;
+use norito::{NoritoSerialize, codec, core::WireLayout};
 
 fn state() -> State {
     State::new_for_testing(
@@ -157,9 +158,12 @@ fn installed_filters_and_proposals_reject_the_successor_only_network() {
         ] {
             let id = catalog.world_storage[name];
             let result = source.check_retained_row(id, &key, &value);
+            let copied = (table(name).unwrap().transform)(view.network_id(), name, &key, &value);
             if network == SccpNetworkV1::TonTestnet {
                 result.unwrap();
+                assert_eq!(copied.unwrap(), value);
             } else {
+                assert_eq!(copied, Err(MigrationError::InvalidSource));
                 assert!(matches!(
                     result,
                     Err(Rejected(MigrationError::InvalidSource))
@@ -244,25 +248,12 @@ fn canonical_manifest_and_key_are_both_required_and_local_refusals_are_retryable
     let framed_key = norito::encode_canonical(&artifact).unwrap();
     let framed_value = norito::encode_canonical(&installed).unwrap();
     let fixed = codec::encode_bare_with_layout(&installed, WireLayout::Fixed).unwrap();
-    let transform = table(name).unwrap().transform;
-    assert_eq!(
-        transform(name, &framed_key, &framed_value).unwrap(),
-        framed_value
-    );
-    assert_eq!(
-        transform(name, &key, &value),
-        Err(MigrationError::InvalidSource)
-    );
+    let transform = |key: &[u8], value: &[u8]| {
+        (table(name).unwrap().transform)(view.network_id(), name, key, value)
+    };
+    assert_eq!(transform(&key, &value).unwrap(), value);
     installed.abi_hash = None;
     let missing_abi = leaf(&installed);
-    assert_eq!(
-        transform(
-            name,
-            &framed_key,
-            &norito::encode_canonical(&installed).unwrap()
-        ),
-        Err(MigrationError::InvalidSource),
-    );
     for (key, value) in [
         (&key[..], &trailing[..]),
         (&key[1..], &value[..]),
@@ -274,6 +265,7 @@ fn canonical_manifest_and_key_are_both_required_and_local_refusals_are_retryable
         (&key[..], &framed_value[..]),
         (&key[..], &fixed[..]),
     ] {
+        assert_eq!(transform(key, value), Err(MigrationError::InvalidSource));
         assert!(matches!(
             inspect(key, value),
             Err(Rejected(MigrationError::InvalidSource))

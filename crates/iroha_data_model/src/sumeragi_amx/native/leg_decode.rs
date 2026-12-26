@@ -281,11 +281,14 @@ impl PendingAmxTransferLegDecodeV1 {
     }
 }
 
+/// A decoded absence must be rechecked on retry, just like a present quote.
+struct DecodedAssessment(Option<RetailFeeAssessmentV1>);
+
 struct LegDestination {
     complete: Option<AllocatedAmxTransferLegV1>,
     source: AssetDestination,
     receiver: Option<AccountId>,
-    assessment: Option<Option<RetailFeeAssessmentV1>>,
+    assessment: Option<DecodedAssessment>,
     amount: Option<PreparedQuantityDecode>,
     budget: AllocationBudget,
     valid: bool,
@@ -394,14 +397,14 @@ impl DecodeField<2, Option<RetailFeeAssessmentV1>> for LegDestination {
             .complete
             .as_ref()
             .map(|leg| &leg.canonical().retail_assessment);
-        if let Some(original) = cached.or(self.assessment.as_ref()) {
+        if let Some(original) = cached.or_else(|| self.assessment.as_ref().map(|value| &value.0)) {
             if *original != assessment {
                 return Err(destination(Error::Invariant(
                     "original native AMX assessment changed",
                 )));
             }
         } else {
-            self.assessment = Some(assessment);
+            self.assessment = Some(DecodedAssessment(assessment));
         }
         Ok(())
     }
@@ -451,7 +454,7 @@ impl DecodeField<3, Quantity> for LegDestination {
             let receiver = self.receiver.take().ok_or_else(|| {
                 destination(Error::Invariant("missing native AMX leg destination"))
             })?;
-            let assessment = self.assessment.take().ok_or_else(|| {
+            let DecodedAssessment(assessment) = self.assessment.take().ok_or_else(|| {
                 destination(Error::Invariant("missing native AMX leg assessment"))
             })?;
             self.complete = Some(bind_leg(source, receiver, assessment, amount));

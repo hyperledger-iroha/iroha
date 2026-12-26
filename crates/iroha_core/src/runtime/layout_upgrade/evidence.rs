@@ -1,7 +1,7 @@
 //! Governed row transforms for installed private settlement and SoraCloud evidence.
 //!
-//! Each caller fixes its representation before reading the row. The selected
-//! State view supplies bare compact leaves. Offline programs take full frames.
+//! Keys and values are bare compact State leaves. An installed receipt retains
+//! its canonical frame inside the successor value.
 //! A row carries no authority to recreate missing attestations or release a lock.
 
 use iroha_crypto::Hash;
@@ -17,14 +17,14 @@ use iroha_data_model::{
 };
 use iroha_model_base::name::Name;
 use norito::{
-    NoritoDeserialize, NoritoSerialize,
-    codec::{Decode, Encode},
+    codec::{Decode, Encode, encode_bare_with_layout},
+    core::{WireLayout, classify_decode_attempt},
     derive::{JsonDeserialize, JsonSerialize},
 };
 
 use super::{
     MigrationError,
-    preflight::{Attempt, RowCodec},
+    preflight::{Attempt, RowError},
 };
 use crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1;
 
@@ -69,12 +69,10 @@ enum PrivateSettlementStagedLockRecordV1 {
     },
 }
 
-// Round-trip the projected value under the caller's declared codec.
-fn target<T, E: RowCodec>(value: &T) -> Result<Vec<u8>, E>
-where
-    T: NoritoSerialize + for<'de> NoritoDeserialize<'de> + PartialEq,
-{
-    let bytes = E::write(value)?;
+// Confirm the successor leaf is canonical and restores the projected value.
+fn encode_target<T: Decode + PartialEq, E: RowError>(value: &T) -> Result<Vec<u8>, E> {
+    let bytes = classify_decode_attempt(|| encode_bare_with_layout(value, WireLayout::Compact))
+        .map_err(|cause| E::from_decode(cause, MigrationError::InvalidTarget))?;
     let restored = E::read::<T>(&bytes, MigrationError::InvalidTarget)?;
     if &restored != value {
         return Err(MigrationError::InvalidTarget.into());
@@ -155,7 +153,7 @@ pub(super) fn check(namespace: &str, key: &[u8], value: &[u8]) -> Result<(), Att
     project::<Attempt>(namespace, key, value).map(drop)
 }
 
-fn project<E: RowCodec>(namespace: &str, key: &[u8], value: &[u8]) -> Result<Vec<u8>, E> {
+fn project<E: RowError>(namespace: &str, key: &[u8], value: &[u8]) -> Result<Vec<u8>, E> {
     use MigrationError::InvalidSource;
 
     match namespace {
@@ -171,22 +169,31 @@ fn project<E: RowCodec>(namespace: &str, key: &[u8], value: &[u8]) -> Result<Vec
             let PrivateSettlementReceiptRecordV1::Installed(frame) = &retained else {
                 return Err(MigrationError::InvalidTarget.into());
             };
-            if E::receipt_source::<PrivateSettlementReceiptV1>(frame.canonical_bytes())? != value {
+            // Only the retained receipt has a header. Its authenticated payload
+            // must preserve every source byte, including both sets of signatures.
+            let payload = classify_decode_attempt(|| {
+                norito::canonical_frame_payload::<PrivateSettlementReceiptV1>(
+                    frame.canonical_bytes(),
+                    WireLayout::Compact.code(),
+                )
+            })
+            .map_err(|cause| E::from_decode(cause, MigrationError::InvalidTarget))?;
+            if payload != value {
                 return Err(MigrationError::InvalidTarget.into());
             }
-            target(&retained)
+            encode_target(&retained)
         }
         LOCKS => staged_lock(E::read(key, InvalidSource)?, E::read(value, InvalidSource)?)
             .map_err(E::from),
         DEPLOYMENTS => {
             let name = E::read::<Name>(key, InvalidSource)?;
             let service = E::read::<cloud::SoraServiceDeploymentStateV1>(value, InvalidSource)?;
-            target(&service.migrate(&name).map_err(cloud_error)?)
+            encode_target(&service.migrate(&name).map_err(cloud_error)?)
         }
         REPLICAS => {
             let slot = E::read::<(String, String, String)>(key, InvalidSource)?;
             let replica = E::read::<cloud::SoraInrouReplicaRuntimeStateV1>(value, InvalidSource)?;
-            target(&replica.migrate(&slot).map_err(cloud_error)?)
+            encode_target(&replica.migrate(&slot).map_err(cloud_error)?)
         }
         _ => Err(MigrationError::UnknownTable.into()),
     }

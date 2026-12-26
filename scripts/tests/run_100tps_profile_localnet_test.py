@@ -19,6 +19,20 @@ class Run100TpsProfileLocalnetSafetyTest(unittest.TestCase):
     def test_script_parses(self) -> None:
         subprocess.run(["bash", "-n", str(SCRIPT)], check=True)
 
+    def test_only_logger_level_is_advertised_and_accepted(self) -> None:
+        help_result = subprocess.run(
+            ["bash", str(SCRIPT), "--logger-level", "info", "--help"],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn("--logger-level", help_result.stdout)
+        self.assertNotIn("--rust-log", help_result.stdout)
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "--rust-log", "info", "--help"],
+            check=False, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Unknown option: --rust-log", result.stderr)
+
     def test_load_wait_uses_ps_liveness_without_sigkill(self) -> None:
         text = SCRIPT.read_text(encoding="utf-8")
 

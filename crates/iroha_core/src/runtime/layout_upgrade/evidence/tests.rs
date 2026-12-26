@@ -13,18 +13,9 @@ use iroha_data_model::{
     soracloud,
 };
 use iroha_model_base::peer::PeerId;
-use norito::core::WireLayout;
 
-fn frame(value: &impl NoritoSerialize) -> Vec<u8> {
-    norito::encode_canonical(value).unwrap()
-}
-
-fn leaf(value: &impl NoritoSerialize) -> Vec<u8> {
-    norito::codec::encode_bare_with_layout(value, WireLayout::Compact).unwrap()
-}
-
-fn payload<T: NoritoSerialize>(frame: &[u8]) -> &[u8] {
-    norito::canonical_frame_payload::<T>(frame, WireLayout::Compact.code()).unwrap()
+fn leaf(value: &impl Encode) -> Vec<u8> {
+    encode_bare_with_layout(value, WireLayout::Compact).unwrap()
 }
 
 fn deployment() -> cloud::SoraServiceDeploymentStateV1 {
@@ -72,10 +63,10 @@ fn suspended_lease_requires_resolution_in_both_inspection_and_copy() {
         accounted_egress_bytes: 42,
         last_status_reason: Some("policy hold".into()),
     });
-    let key = frame(&row.service_name);
-    let value = frame(&row);
+    let key = leaf(&row.service_name);
+    let value = leaf(&row);
     assert!(matches!(
-        check(DEPLOYMENTS, &leaf(&row.service_name), &leaf(&row)),
+        check(DEPLOYMENTS, &key, &value),
         Err(Attempt::Rejected(MigrationError::DrainRequired))
     ));
     assert_eq!(
@@ -87,25 +78,37 @@ fn suspended_lease_requires_resolution_in_both_inspection_and_copy() {
 #[test]
 fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_inputs() {
     let row = deployment();
-    let key = frame(&row.service_name);
-    let value = frame(&row);
+    let key = leaf(&row.service_name);
+    let value = leaf(&row);
     let migrated = migrate(DEPLOYMENTS, &key, &value).unwrap();
-    let bare_key = leaf(&row.service_name);
-    let bare_value = leaf(&row);
-    check(DEPLOYMENTS, &bare_key, &bare_value).unwrap();
+    check(DEPLOYMENTS, &key, &value).unwrap();
     let limits = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
     assert!(matches!(
-        norito::with_decode_limits_scope(limits, || check(DEPLOYMENTS, &bare_key, &bare_value)),
-        Err(Attempt::Deferred(_))
+        norito::with_decode_limits_scope(limits, || check(DEPLOYMENTS, &key, &value)),
+        Err(Attempt::Deferred(reason)) if reason.decode_refusal().is_some()
     ));
-    check(DEPLOYMENTS, &bare_key, &bare_value).unwrap();
+    assert_eq!(
+        norito::with_decode_limits_scope(limits, || migrate(DEPLOYMENTS, &key, &value)),
+        Err(MigrationError::Deferred(
+            norito::core::DecodeAttemptErrorKind::EnclosingLimit
+        ))
+    );
+    check(DEPLOYMENTS, &key, &value).unwrap();
     let expected = row.clone().migrate(&row.service_name).unwrap();
-    assert_eq!(migrated, frame(&expected));
+    assert_eq!(migrated, leaf(&expected));
+    let framed_key = norito::encode_canonical(&row.service_name).unwrap();
+    let framed_value = norito::encode_canonical(&row).unwrap();
+    let fixed_value = encode_bare_with_layout(&row, WireLayout::Fixed).unwrap();
+    let dense_value = encode_bare_with_layout(&row, WireLayout::Dense).unwrap();
     let mut trailing = value.clone();
     trailing.push(0);
-    let other = frame(&"other".parse::<Name>().unwrap());
+    let other = leaf(&"other".parse::<Name>().unwrap());
     for (key, value) in [
         (&other[..], &value[..]),
+        (&framed_key[..], &value[..]),
+        (&key[..], &framed_value[..]),
+        (&key[..], &fixed_value[..]),
+        (&key[..], &dense_value[..]),
         (&key[1..], &value[..]),
         (&key[..], &trailing[..]),
         (&key[..], &value[..value.len() - 1]),
@@ -114,13 +117,6 @@ fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_in
             migrate(DEPLOYMENTS, key, value),
             Err(MigrationError::InvalidSource)
         ));
-    }
-    for (key, value) in [
-        (&key[..], &bare_value[..]),
-        (&bare_key[..], &value[..]),
-        (payload::<Name>(&other), &bare_value[..]),
-        (&bare_key[..], &bare_value[..bare_value.len() - 1]),
-    ] {
         assert!(matches!(
             check(DEPLOYMENTS, key, value),
             Err(Attempt::Rejected(MigrationError::InvalidSource))
@@ -155,13 +151,13 @@ fn replica_slot_must_be_canonical_and_a_live_report_requires_drain() {
         last_error: None,
     };
     let key = |slot: &str| {
-        frame(&(
+        leaf(&(
             row.service_name.to_string(),
             row.service_version.clone(),
             slot.to_owned(),
         ))
     };
-    let value = frame(&row);
+    let value = leaf(&row);
     assert!(matches!(
         migrate(REPLICAS, &key("01"), &value),
         Err(MigrationError::InvalidSource)
@@ -171,19 +167,11 @@ fn replica_slot_must_be_canonical_and_a_live_report_requires_drain() {
         Err(MigrationError::DrainRequired)
     ));
     assert!(matches!(
-        check(
-            REPLICAS,
-            payload::<(String, String, String)>(&key("01")),
-            &leaf(&row)
-        ),
+        check(REPLICAS, &key("01"), &value),
         Err(Attempt::Rejected(MigrationError::InvalidSource))
     ));
     assert!(matches!(
-        check(
-            REPLICAS,
-            payload::<(String, String, String)>(&key("1")),
-            &leaf(&row)
-        ),
+        check(REPLICAS, &key("1"), &value),
         Err(Attempt::Rejected(MigrationError::DrainRequired))
     ));
     assert!(matches!(
@@ -280,39 +268,40 @@ fn installed_receipt() -> PrivateSettlementReceiptV1 {
 fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
     let receipt = installed_receipt();
     let id = receipt.manifest.bundle_id;
-    let original = frame(&receipt);
+    let original = leaf(&receipt);
+    let original_frame = norito::encode_canonical(&receipt).unwrap();
+    let key = leaf(&id);
     let oversized = vec![0; iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 + 1];
-    assert!(matches!(
-        migrate(RECEIPTS, &frame(&id), &oversized),
-        Err(MigrationError::InvalidSource)
-    ));
-    let migrated = migrate(RECEIPTS, &frame(&id), &original).unwrap();
-    let bare_receipt = leaf(&receipt);
-    assert_eq!(
-        payload::<PrivateSettlementReceiptV1>(&original),
-        bare_receipt
-    );
-    check(RECEIPTS, &leaf(&id), &bare_receipt).unwrap();
-    assert!(matches!(
-        check(RECEIPTS, &leaf(&id), &original),
-        Err(Attempt::Rejected(MigrationError::InvalidSource))
-    ));
+    for invalid in [&original_frame, &oversized] {
+        assert_eq!(
+            migrate(RECEIPTS, &key, invalid),
+            Err(MigrationError::InvalidSource)
+        );
+        assert!(matches!(
+            check(RECEIPTS, &key, invalid),
+            Err(Attempt::Rejected(MigrationError::InvalidSource))
+        ));
+    }
+    check(RECEIPTS, &key, &original).unwrap();
+    let migrated = migrate(RECEIPTS, &key, &original).unwrap();
     let PrivateSettlementReceiptRecordV1::Installed(retained) =
-        norito::decode_canonical(&migrated).unwrap()
+        super::super::leaf(&migrated).unwrap()
     else {
         panic!("installed public evidence must retain its frame")
     };
-    assert_eq!(retained.canonical_bytes(), original);
-    assert_eq!(retained.receipt().unwrap(), receipt);
+    assert_eq!(retained.canonical_bytes(), original_frame);
+    let restored = retained.receipt().unwrap();
+    assert_eq!(leaf(&restored), original);
+    assert_eq!(restored, receipt);
     let other = Hash::new(b"other bundle");
     assert!(matches!(
-        migrate(RECEIPTS, &frame(&other), &original),
+        migrate(RECEIPTS, &leaf(&other), &original),
         Err(MigrationError::InvalidSource)
     ));
     let mut bad = receipt.clone();
     bad.legs[0].commit.aggregate_signature[0] ^= 1;
     assert!(matches!(
-        migrate(RECEIPTS, &frame(&id), &frame(&bad)),
+        migrate(RECEIPTS, &leaf(&id), &leaf(&bad)),
         Err(MigrationError::InvalidSource)
     ));
     assert!(matches!(
@@ -321,16 +310,16 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
     ));
 
     let prepared_bundle_digest = receipt.legs[0].commit.body.prepared_bundle_digest;
-    let bundle_key = frame(&PrivateSettlementStagedLockKeyV1::Bundle(id));
-    let resource_key = frame(&PrivateSettlementStagedLockKeyV1::Recipient(
+    let bundle_key = leaf(&PrivateSettlementStagedLockKeyV1::Bundle(id));
+    let resource_key = leaf(&PrivateSettlementStagedLockKeyV1::Recipient(
         receipt.legs[0].delta.encrypted_outputs[0].recipient,
     ));
-    let resource = frame(&PrivateSettlementStagedLockRecordV1::Resource {
+    let resource = leaf(&PrivateSettlementStagedLockRecordV1::Resource {
         bundle_id: id,
         prepared_bundle_digest,
         leg_ordinal: 0,
     });
-    let bundle = frame(&PrivateSettlementStagedLockRecordV1::Bundle {
+    let bundle = leaf(&PrivateSettlementStagedLockRecordV1::Bundle {
         registered_at_height: receipt.manifest.authority_context_height,
         pinned_locks: vec![],
         barrier: PrivateSettlementPrepareBarrierV1 {
@@ -348,15 +337,11 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
             Err(MigrationError::DrainRequired)
         ));
         assert!(matches!(
-            check(
-                LOCKS,
-                payload::<PrivateSettlementStagedLockKeyV1>(key),
-                payload::<PrivateSettlementStagedLockRecordV1>(value)
-            ),
+            check(LOCKS, key, value),
             Err(Attempt::Rejected(MigrationError::DrainRequired))
         ));
     }
-    let other_key = frame(&PrivateSettlementStagedLockKeyV1::Bundle(other));
+    let other_key = leaf(&PrivateSettlementStagedLockKeyV1::Bundle(other));
     for (key, value) in [
         (&resource_key, &bundle),
         (&bundle_key, &resource),
@@ -367,13 +352,50 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
             Err(MigrationError::InvalidSource)
         ));
         assert!(matches!(
-            check(
-                LOCKS,
-                payload::<PrivateSettlementStagedLockKeyV1>(key),
-                payload::<PrivateSettlementStagedLockRecordV1>(value)
-            ),
+            check(LOCKS, key, value),
             Err(Attempt::Rejected(MigrationError::InvalidSource))
         ));
+    }
+}
+
+#[test]
+fn barrier_deletions_require_exact_compact_keys_for_every_evidence_table() {
+    use super::super::{MigrationRecordV1, MigrationStatusV1, NetworkId, barrier};
+
+    let id = Hash::new(b"bundle");
+    let root = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(id));
+    let mut record = MigrationRecordV1::started(1);
+    record.status = MigrationStatusV1::Complete(2);
+    let service = "portal".parse::<Name>().unwrap();
+    let slot = (service.to_string(), "2026.4".to_owned(), "1".to_owned());
+    let lock = PrivateSettlementStagedLockKeyV1::Bundle(id);
+    for (namespace, key, framed) in [
+        (RECEIPTS, leaf(&id), norito::encode_canonical(&id).unwrap()),
+        (LOCKS, leaf(&lock), norito::encode_canonical(&lock).unwrap()),
+        (
+            DEPLOYMENTS,
+            leaf(&service),
+            norito::encode_canonical(&service).unwrap(),
+        ),
+        (
+            REPLICAS,
+            leaf(&slot),
+            norito::encode_canonical(&slot).unwrap(),
+        ),
+    ] {
+        let deletion = barrier(&root, namespace, &record, &key, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(deletion.key, key);
+        assert_eq!(deletion.value, None);
+        let mut trailing = key.clone();
+        trailing.push(0);
+        for invalid in [&framed[..], &trailing[..], &key[..key.len() - 1], &[]] {
+            assert_eq!(
+                barrier(&root, namespace, &record, invalid, None),
+                Err(MigrationError::InvalidSource)
+            );
+        }
     }
 }
 

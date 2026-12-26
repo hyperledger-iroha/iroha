@@ -42,6 +42,10 @@ pub(super) fn mock_commit_app_status(routes: &mut BTreeMap<String, MockHttpRespo
     let aggregate = route.clone();
     routes.insert("/v1/soracloud/apps/status".to_owned(), aggregate);
     let status = routes.get_mut("/v1/soracloud/status").unwrap();
+    // An unavailable service status must reach the client exactly as configured.
+    if status.status != "200 OK" {
+        return;
+    }
     let mut payload: Value = json::from_slice(&status.body).unwrap();
     for entry in payload
         .pointer_mut("/control_plane/services")

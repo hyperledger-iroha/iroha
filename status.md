@@ -41,14 +41,12 @@ qualification and four-validator delivery remain open.
 
 The [governed layout candidate](specs/runtime_upgrades.md#governed-layout-replacement-candidate)
 has distinct wire contracts for 19 instructions and bounded migration programs
-for 16 keys and 13 values across 27 tables. Its release support remains blocked
-on selection-bound instruction dispatch, typed State owners, snapshots and replay.
-The frozen transport retains 410 IDs. The [foundation catalog](specs/runtime_baseline_catalog.json)
-binds 409, excluding `soracloud::SetSoracloudRuntimeState`. The live registry and
-storage guards still require qualification. Seven separate
-[fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv) confer no
-authority to migrate retained State.
-Disposable Parliament activation establishes no retained-network compatibility.
+for 16 keys and 13 values across 27 tables. Live activation still requires
+selection-bound instruction dispatch, typed State owners, snapshots and replay.
+The live registry and storage guards still require qualification. The seven
+[staking and epoch changes](specs/runtime_pq_genesis_storage_layouts.tsv) apply
+only to fresh genesis. Parliament activation on a disposable network does
+not qualify migration of retained State.
 
 SCCP uses native finality, original committee/staking custody and the 199-byte
 control leaf. Shared Keepalive and bounded due work, the native Prepare clock
@@ -534,14 +532,16 @@ flows still need qualification.
 The [Stock checkpoint addition](specs/runtime_upgrades.md#release-additions)
 keeps replay bytes in a distinct instruction and session table. Its governed
 cutover and retained-store recovery still need qualification on this candidate.
+The [foundation catalog](specs/runtime_baseline_catalog.json) binds all
+[410 strict transport IDs](specs/runtime_baseline_instruction_layouts.tsv),
+including `soracloud::SetSoracloudRuntimeState`. For fresh genesis, 19 payloads
+use the [reviewed target layouts](specs/runtime_successor_instruction_layouts.tsv).
 The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
-records seven changed World values for staking and validator epochs.
-The [remaining differences](#immediate-blockers) include changes that
-reach `SccpNetworkV1`, which gained `TonTestnetKusd` in `8adbe634ed`.
-These changes require [protocol review](specs/runtime_upgrades.md#release-additions).
-The inventory provides no migration authority for retained State. The
-[account ID cutover](specs/account_id_commitment.md) does not authorize
-these changes.
+accounts for 16 SCCP keys and 20 values that differ from the 460-position
+capture, including private settlement certificates with suite-tagged quorum
+signatures. These changes apply only to empty State. Neither the inventory
+nor the [account ID cutover](specs/account_id_commitment.md) authorizes a
+migration. Roots with installed definitions require [governed additions](specs/runtime_upgrades.md#release-additions).
 
 Core’s release, snapshot and trigger checks pin the compiled wire identity
 `21b0c1b5…` and first-release IVM ABI V1 hash `53704f53…`.

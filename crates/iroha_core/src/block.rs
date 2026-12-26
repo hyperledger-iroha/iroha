@@ -7587,7 +7587,7 @@ pub(crate) mod valid {
                             })
                             .collect_into_vec(&mut staged);
                     });
-                    for (idx, row) in (start..end).zip(staged.drain(..)) {
+                    for (idx, &row) in (start..end).zip(&staged) {
                         if let Some((key, identities)) = row.unwrap_or_else(|| prepare(idx)) {
                             visit(idx, key, identities);
                         }

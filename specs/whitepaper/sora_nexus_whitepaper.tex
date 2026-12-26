@@ -256,17 +256,18 @@ records and rules. A \emph{root} is the ledger whose validators execute
 transactions and certify the resulting state. By default a data space
 uses the global root. To settle locally, a bank establishes an
 independently signed root with its own founding record, validator
-committee and block history (Figure~\ref{fig:architecture}).
+committee and block history (Figure~\ref{fig:architecture})%
+~\cite{sumeragi,nexusmerge,accountid}.
 
 \begin{center}
-\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.24\linewidth}X@{}}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.24\linewidth}>{\raggedright\arraybackslash}X@{}}
 \toprule
 \textbf{Object} & \textbf{Responsibility} \\
 \midrule
 Data space & Sets the rules for membership, applications and data. \\
-Public lane & Routes and certifies ordered batches for global execution. \\
+Public lane & Checks admission and certifies ordered batches for global execution. \\
 Domain & Organizes names and domain-owned entities. \\
-Account & Identifies the party whose controller authorizes an operation. \\
+Account & Provides a domainless identity for a key, a multisignature policy or a keyless protocol account. \\
 Balance scope & Selects a global balance or a balance restricted to one data space. \\
 \bottomrule
 \end{tabularx}
@@ -483,8 +484,8 @@ Recipient's principal & 0 & $+250{,}000$ & 250,000 \\
 Payer's fee asset & 100 & $-1$ & 99 \\
 \bottomrule
 \end{tabular*}
-\caption{The merchant receives the full 250,000 units. Looking up the
-receipt leaves all three balances unchanged.}
+\caption{Balances for \texttt{invoice-250000}. The merchant receives the full
+250,000 units. The ledger deducts the fee from a separate asset~\cite{paymenttest}.}
 \label{tab:invoice}
 \end{table}
 
@@ -785,7 +786,8 @@ Accepting 51~B would leave room for only 249~B of the promised
 Suppose the global deadline is height $d=100$. If the global root verifies
 the last required Yes proof at height 100 and ledger time $t-1\,\mathrm{ms}$,
 it commits the exchange. At time $t$ the same proof is too late, as it
-is at height 101 even at $t-1\,\mathrm{ms}$. A late Yes records a vote.
+is at height 101 even at $t-1\,\mathrm{ms}$. The root records a late Yes
+only while the exchange is pending.
 After processing the block's transactions, the global root records
 Abort for each expired exchange still awaiting a decision
 (Figure~\ref{fig:amx-deadlines})~\cite{sumeragi,amxexpiry}.
@@ -819,8 +821,8 @@ time $t$ is already too late. Each cell represents a separate case.}
 \label{fig:amx-deadlines}
 \end{figure}
 
-Bank~B goes offline after Bank~A reserves Alice's 100~A. It may already
-have certified Yes. On an idle chain a funded relay submits
+Suppose Bank~B goes offline before the global root receives its vote.
+Bank~A reserves Alice's 100~A. On an idle chain a funded relay submits
 \texttt{ExpireAmxV1} so the global root can check height and ledger time.
 Once the root certifies Abort, Bank~A refunds Alice without waiting for
 Bank~B to return (Table~\ref{tab:amx-failures})~\cite{amxrelay,amxtest}.
@@ -834,13 +836,13 @@ Bank~B to return (Table~\ref{tab:amx-failures})~\cite{amxrelay,amxtest}.
 \midrule
 Grant revoked before Prepare & The revoked grant cannot authorize a reservation.\\[4pt]
 Abort arrives before Prepare & The bank records Abort without moving principal. If it later admits Prepare for that exchange, it records No.\\[4pt]
-A bank certifies No & The global root verifies the proof and records Abort. A bank that voted Yes can then refund the payer.\\[4pt]
-Global quorum unavailable & Escrow stays locked until a certified decision arrives.\\[4pt]
+Valid No received while pending & The global root records Abort. A bank that voted Yes refunds the payer once it verifies the certified Abort.\\[4pt]
+Global quorum lost before decision & Escrow stays locked until a certified decision arrives.\\[4pt]
 Decision proof delayed & The bank retains the committee history needed to verify the proof across rotations and restarts.\\[4pt]
 Decision delivered twice & Only an open Yes escrow can pay or refund. A repeat delivery transfers no additional principal.\\
 \bottomrule
 \end{tabularx}
-\caption{How each bank settles or refunds an outstanding reservation.}
+\caption{AMX failures before and after reservation~\cite{sumeragi,amxrelay}.}
 \label{tab:amx-failures}
 \end{table}
 
@@ -860,17 +862,17 @@ Sections~\ref{sec:consensus} and~\ref{sec:private} explain the voting rules.
 \small
 \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
 \toprule
-\textbf{Who commits} & \textbf{What it establishes} & \textbf{Recipient's check} \\
+\textbf{Commit record} & \textbf{What it establishes} & \textbf{Recipient's check} \\
 \midrule
 Public lane & The lane admitted an ordered batch against a global anchor. &
 Verify successful execution of the payment on the global root. \\[4pt]
 Execution root & The block is final, including any rejected transactions. &
 Match the successful transfer and fee outcome to the terms. \\[4pt]
-Global root for AMX & Every bank certified Yes. One decision binds them all. &
+AMX Commit decision & Every participating data space certified Yes. The decision binds them all. &
 Verify that the receiving bank applied the beneficiary's credit. \\[4pt]
 Private committee & The committee approved its leg of the registered
 bundle. The sponsor can still abort. &
-Verify global Finalize. For a note, check its value and pool membership. \\
+Verify successful global Finalize for this bundle. For a note, check its value and pool membership. \\
 \bottomrule
 \end{tabularx}
 \caption{Four meanings of Commit and the evidence needed for credit%
@@ -1743,17 +1745,19 @@ The pool's audit policy identifies the auditors who can open each capsule
 \renewcommand{\arraystretch}{1.16}
 \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.45cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
 \toprule
-\textbf{Role} & \textbf{Information received} & \textbf{Decision or use} \\
+\textbf{Role} & \textbf{Information available} & \textbf{Decision or use} \\
 \midrule
-Wallet & Note openings and spending secrets & Prove the spend and verify settlement \\
-Sponsor client & Proof, statement, opaque delta and encrypted capsule for each leg & Upload the legs, collect certificates and submit public transactions \\
-Committee node & Its leg's upload and signed audit approvals & Retain the encrypted capsule and verify the transition \\
-Local auditor & Parties, asset, amount, memo and note openings in its authorized capsule & Check local policy and sign an approval \\
-Global validator & Manifest, opaque deltas, encrypted outputs and certificates & Check public state and apply all certified legs \\
+Payer's wallet & Input note openings and spending secrets & Prove the spend and verify settlement \\
+Recipient's wallet & Settlement receipt and its own decrypted output & Verify the receipt, amount and pool membership \\
+Sponsor client & Manifest and each leg's proof, statement, opaque delta and encrypted capsule & Upload legs, collect certificates and submit public transactions \\
+Committee node & Manifest, its leg's upload and approvals, and all Prepare certificates & Verify the leg and audit approvals, then check the full Prepare set before Commit \\
+Local auditor & Parties, asset, amount, memo, note openings and output encryption openings & Check the capsule against public commitments and local policy before signing \\
+Global validator & Manifest, opaque deltas, encrypted outputs and certificates & Check rosters and certificates. Apply all legs together on successful Finalize \\
 \bottomrule
 \end{tabularx}
-\caption{Disclosure by role in a note-funded bundle. An institution with several
-roles sees the information available to each.}
+\caption{Disclosure in a note-funded bundle. A party with several roles sees
+their combined information. Audit capsules exclude spending secrets%
+~\cite{nexusprivate,privatewire}.}
 \label{tab:private-disclosure}
 \end{table}
 
@@ -2008,17 +2012,17 @@ roster appears only once, though every leg needs its own certificates
 \begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}llrr@{}}
 \toprule
 \textbf{Scheme} & \textbf{Rosters} & \textbf{Bytes at 255 legs} &
-\textbf{Most legs that fit}\\
+\textbf{Max. legs in 4~MiB}\\
 \midrule
-BLS & One shared & 1,495,027 & 255\\
-BLS & One per leg & 1,725,407 & 255\\
+BLS-normal & One shared & 1,495,027 & 255\\
+BLS-normal & One per leg & 1,725,407 & 255\\
 ML-DSA-65 & One shared & 6,539,722 & 163\\
 ML-DSA-65 & One per leg & 10,534,130 & 101\\
 \bottomrule
 \end{tabular*}
-\caption{Canonical receipt sizes in the encoding tests. The tests encode
-oversized examples to locate the boundary. For the two ML-DSA-65 cases,
-adding one more leg to the last column exceeds 4~MiB~\cite{receiptsizes}.}
+\caption{Canonical receipt sizes with a single-key sponsor. The last column
+applies the 4~MiB receipt limit and the 255-leg cap. Each ML-DSA-65
+receipt exceeds 4~MiB one leg beyond its listed maximum~\cite{receiptsizes}.}
 \label{tab:receipt-size}
 \end{table}
 
@@ -3857,7 +3861,8 @@ also has to preserve its latest debit while disconnected
 A delayed block illustrates the difference between agreement and
 progress. Honest validators can agree on the result while one of them
 waits for missing data. The Lean models treat those properties
-separately~\cite{irohaformal}.
+separately~\cite{irohaformal,sumeragi}. Private settlement and offline
+spending add their own assumptions~\cite{nexusprivatethreat,kagemushagoals}.
 
 \begin{center}
 \setstretch{1}
@@ -3865,23 +3870,24 @@ separately~\cite{irohaformal}.
 \small
 \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.26\textwidth}>{\raggedright\arraybackslash}X@{}}
 \toprule
-\textbf{Guarantee} & \textbf{Necessary assumptions} \\
+\textbf{Property} & \textbf{Key assumptions} \\
 \midrule
-Agreement per root & At most $f$ Byzantine members of the authenticated
-$3f+1$ committee, secure signatures and hashes, durable signing records
-and deterministic validation. \\
-Progress & Eventual bounded message delivery, responsive quorums, adequate
-timeouts and resources, and completion of predecessor obligations. \\
+Agreement per root & At most $\lfloor(n-1)/3\rfloor$ Byzantine members in an
+authenticated committee of size $n$, secure signatures and hashes,
+durable signing records and deterministic validation. \\
+Progress & Valid work at an eligible honest leader, a live honest quorum,
+eventually bounded delays, adequate timeouts and storage, and completion
+of predecessor obligations. \\
 Transparent validity & Availability of the complete authenticated body and
 matching execution by the responsible root. \\
 AMX completion & A certified global decision, authenticated committee
 history, funded delivery of the proof and a responsive quorum at each bank. \\
-Private validity & The local committee's fault bound, correct proof verification,
-and the stated audit-approval policy, in addition to global checks. \\
-Confidentiality & The chosen proof and encryption constructions, restricted
+Private validity & At most one fault per four-member committee, correct proof
+checks, independent plaintext checks by the required auditors and global validation. \\
+Note confidentiality & The chosen proof and encryption constructions, restricted
 distribution, endpoint security, and custody of decryption keys. \\
 Offline spending & Hardware-backed keys, an uncompromised wallet and OS,
-durable state without rollback, valid proofs and funded reserves. \\
+rollback protection before payment export, valid proofs and funded reserves. \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -3904,23 +3910,23 @@ delayed settlement in the last test.
 \textbf{Test configuration} & \textbf{Observed result}\\
 \midrule
 Payment and return, four validators &
-After all four validators restarted, the client verified the 250,000-unit
-payment at height 2 and its full return at height 3 through a different
-gateway. Neither receipt required a new block.\\[4pt]
+A separate 250,000-unit payment settled at height 2 and its full return
+at height 3. After all four validators restarted, a third gateway
+served both receipts without a fourth block.\\[4pt]
 AMX Commit, three roots of four validators each &
-Both banks settled the exchange. After restart, the original signed
-transactions, principal movements and fees reconciled without another block.\\[4pt]
+Both banks settled. After all three roots restarted, the signed Prepare
+and Settle transactions, balances and fees matched at unchanged heights.\\[4pt]
 AMX expiry, same topology &
-Bank B lost quorum. A paid expiry transaction produced a certified Abort,
-and Bank A refunded its customer before Bank B returned.\\[4pt]
+Bank~B went offline after owner consent. A paid expiry transaction
+triggered Abort at the time limit. Bank~A refunded its payer before Bank~B returned.\\[4pt]
 AMX across three global committee handoffs &
-After a restart, the relay received funds to deliver the original
-Commit to Bank~B. The bank settled once and rejected a separately
-paid replay.\\
+After Bank~B restarted, its relay account received funds. The relay
+delivered the original Commit. Bank~B settled once and rejected a
+separately paid replay.\\
 \bottomrule
 \end{tabularx}
 \caption{Payment and recovery tests on local networks%
-~\cite{irohastatus,paymenttest,amxtest,paymentreturn}.}
+~\cite{irohastatus,paymentreturn,amxtest,amxrotation}.}
 \label{tab:local-evidence}
 \end{table}
 
@@ -4587,7 +4593,7 @@ may be constant~\cite{fastpqgeometry,fastpqparams}.
 \centering
 \begin{tabular*}{0.91\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
 \toprule
-\textbf{Stage} & \textbf{Arity} & \textbf{Points} & \textbf{Degree below}\\
+\textbf{Stage} & \textbf{Arity} & \textbf{Points} & \textbf{Exclusive degree bound}\\
 \midrule
 Initial & --- & 8,388,608 & 131,072\\
 Fold 1 & 16 & 524,288 & 8,192\\
@@ -4598,7 +4604,8 @@ Fold 5 & 4 & 128 & 2\\
 \bottomrule
 \end{tabular*}
 \caption{The masked transfer proof keeps the ratio of the degree bound
-to the number of points at $1/64$ throughout the five FRI folds.}
+to the number of points at $1/64$ throughout the five FRI folds%
+~\cite{fastpqgeometry}.}
 \label{tab:fri}
 \end{table}
 
@@ -4737,19 +4744,21 @@ profile of Appendix~\ref{sec:fri}. A word assigns a symbol to every
 domain point. In the interactive experiment, sending a word fixes it
 before the next challenge. A missing symbol has a fixed zero completion
 for the analysis and a requested missing symbol causes rejection.
+The ten tapes drive nine commitments and a final opening request%
+~\cite{q77binding,q77tapes,fastpqengine}.
 
 \begin{center}
 \small
 \begin{tabularx}{\linewidth}{@{}l l X@{}}
 \toprule
-\textbf{Tape} & \textbf{Decoded challenge} & \textbf{What the prover fixes next}\\
+\textbf{Tape} & \textbf{Decoded challenge} & \textbf{Prover's next step}\\
 \midrule
-1 & 32 bytes, no field challenge & Private row word $A$ \\
-2 & $\alpha\in K^{923}$ & Joined word $(\widetilde Q_0,\widetilde Q_1,R)$ \\
-3 & $z\in K\setminus F$ & The 604 claimed evaluations \\
-4 & $\lambda\in K$ & Initial composition word $f_0$ \\
-5--9 & $\beta_0,\ldots,\beta_4\in K$ & One folded word per tape, ending with $f_5$ \\
-10 & $77$ distinct positions & Openings determined by the verifier \\
+1 & Empty (32 raw bytes) & Commit to the private row word $A$ \\
+2 & $\alpha\in K^{923}$ & Commit to the joined word $(\widetilde Q_0,\widetilde Q_1,R)$ \\
+3 & $z\in K\setminus F$ & Bind the 604 claimed evaluations \\
+4 & $\lambda\in K$ & Commit to the initial composition word $f_0$ \\
+5--9 & $\beta_0,\ldots,\beta_4\in K$ & Commit to $f_1$ through $f_5$, one per tape \\
+10 & $77$ distinct positions & Supply the requested authenticated openings \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -5329,19 +5338,19 @@ $\epsilon_{\rm abort}=2^{-139}$ for the combined failure probability
 in the independent sampling experiment.
 
 \textbf{Worked example.}
-For $t=2^{40}$ total calls and one proof, substitution gives the
-following conservative bounds. Each counts a whole tape as one call,
-regardless of the work needed to compute it.
+The first row covers one interactive execution. The oracle experiments
+allow $t=2^{40}$ calls in total, counting a whole tape as one call.
+The simulation uses one proof request ($m=1$).
 \begin{center}
 \small
-\begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}lr@{}}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llr@{}}
 \toprule
-\textbf{Experiment} & \textbf{Upper bound}\\
+\textbf{Experiment} & \textbf{Quantity bounded} & \textbf{Upper bound}\\
 \midrule
-False acceptance with independent interactive challenges & $2^{-198}$\\
-False acceptance with classical oracle queries & $2^{-157}$\\
-False acceptance with quantum oracle queries & $2^{-114}$\\
-Distinguishing the simulation with quantum oracle queries & $2^{-72}$\\
+Independent challenges (Theorem~1) & False acceptance & $2^{-198}$\\
+Classical oracle queries (Theorem~2) & False acceptance & $2^{-157}$\\
+Quantum oracle queries (Theorem~2) & False acceptance & $2^{-114}$\\
+Quantum observer (Theorem~4) & Distinguishing advantage & $2^{-72}$\\
 \bottomrule
 \end{tabular*}
 \end{center}
@@ -5431,17 +5440,17 @@ Section~11 of the Sumeragi specification defines the decision rules.
 The two-bank tests cover Commit, expiry and delivery after a change
 of committee~\cite{sumeragi,amxtest}. \\[4pt]
 The merchant's invoice (Table~\ref{tab:invoice}) &
-The receipt verifier checks the original payment. The network tests
-trace the balances through a restart and a full
-return~\cite{paymentverify,paymenttest,paymentreturn}. \\[4pt]
+The verifier checks the payment receipt. One test tracks invoice balances
+across a restart. Another returns a separate payment in full%
+~\cite{paymentverify,paymenttest,paymentreturn}. \\[4pt]
 Competing debits (Figures~\ref{fig:opening-funds} and~\ref{fig:merge-order}) &
 The lane specification defines the merge order. The settlement tests
 check which debits the opening balance can cover within a single
 instruction~\cite{nexusmerge,atomicfunding}. \\[4pt]
 Private receipt size (Table~\ref{tab:receipt-size}) &
 The encoding tests measure receipts with shared and separate rosters.
-The client tests measure the record kept for each
-round~\cite{receiptsizes,privaterounds}. \\[4pt]
+The client tests measure the availability and Prepare certificate
+lists~\cite{receiptsizes,privaterounds}. \\[4pt]
 Contract execution (Figures~\ref{fig:contract-checks} and~\ref{fig:scall-layout}) &
 The encoder places the call number in the low 24 bits. The host
 queues a transfer with the identity the executor checks%
@@ -5451,8 +5460,8 @@ The lease test follows ten bytes across three slots and two revisions.
 The price feed test flags one of three observations and retains it in
 the report~\cite{leaseexamples,oracleaggregation}. \\[4pt]
 Slot boundaries (Figure~\ref{fig:batch-thresholds}) &
-The merge code computes the slot charge and distinguishes a batch
-that must wait from one that can never fit~\cite{nexusmerge}. \\[4pt]
+A batch exceeding only the remaining slots waits. A batch exceeding
+the full budget at this height merges without effect~\cite{nexusmerge,mergebudget}. \\[4pt]
 Runtime upgrades (Figure~\ref{fig:upgrade-support}) &
 The root checks support at block start. The handoff tests repeat
 the check with two new committee members~\cite{upgrades,upgradehandoff}. \\[4pt]
@@ -5461,12 +5470,12 @@ The recovery report links to the individual timings. The Lean proof
 guide states the assumptions for recovering a certified body and
 explains how to check the model against Rust~\cite{rs16recovery,irohaformal}. \\[4pt]
 Sampling (Figure~\ref{fig:audit-sampling}) &
-The chunker fixes the leaf size. The audit planner selects the
+The chunker limits each leaf to 4~KiB. The audit planner selects the
 sample count and handles repeated draws~\cite{sorafsleaves,sorafspor}. \\[4pt]
 Transfer proofs (Table~\ref{tab:fri}, Appendix~\ref{sec:fastpq-security}) &
 The verifier fixes the folding schedule and challenge order. The
 masking construction and correlated agreement theorem underpin the
-security proofs~\cite{fastpqgeometry,q77binding,q77hiding,rsproximity}. \\
+security proofs~\cite{fastpqgeometry,q77binding,q77tapes,q77hiding,rsproximity}. \\
 \bottomrule
 \end{tabularx}
 \end{center}

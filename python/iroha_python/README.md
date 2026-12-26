@@ -3418,7 +3418,8 @@ canonical instruction for signing.
 
 Omit `delegation` at registration for self-stake only. Pass
 `delegation=StakingDelegationTermsV1(commission_bps=0)` to accept nominations
-without commission. The rate must be an integer from 0 to 9999 basis points.
+without commission. The rate must be an integer from 0 to 10,000 basis points
+(0% to 100% inclusive).
 Nominators restate the exact registered rate. Self-bonds omit it.
 
 Python preparation uses one original absolute deadline, including request

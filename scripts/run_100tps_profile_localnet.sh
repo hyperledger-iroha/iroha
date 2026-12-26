@@ -28,7 +28,6 @@ Options:
   --load-drain-timeout <SEC> tx_load drain timeout seconds (default: 180)
   --logger-level <LEVEL>     Override logger.level for generated peers (default: warn)
   --logger-filter <SPEC>     Override logger.filter for generated peers
-  --rust-log <LEVEL>         Back-compat alias for --logger-level
   --artifact-base <DIR>      artifact base directory (default: ./artifacts/localnet-100tps-profile)
   --out-base <DIR>           localnet base directory (default: /tmp/iroha-localnet-100tps)
   --base-api-port-perm <N>   permissioned base API port (default: 29080)
@@ -150,10 +149,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --logger-filter)
       LOGGER_FILTER="$2"
-      shift 2
-      ;;
-    --rust-log)
-      LOGGER_LEVEL="$2"
       shift 2
       ;;
     --artifact-base)

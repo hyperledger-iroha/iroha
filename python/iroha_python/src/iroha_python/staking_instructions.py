@@ -74,8 +74,8 @@ class StakingDelegationTermsV1:
     commission_bps: int
 
     def __post_init__(self) -> None:
-        if type(self.commission_bps) is not int or not 0 <= self.commission_bps < 10_000:
-            raise ValueError("operator commission must be an integer from 0 to 9999 basis points")
+        if type(self.commission_bps) is not int or not 0 <= self.commission_bps <= 10_000:
+            raise ValueError("operator commission must be an integer from 0 to 10000 basis points")
 
 
 @dataclass(frozen=True)
