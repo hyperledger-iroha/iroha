@@ -90,7 +90,7 @@ auto makeProposal(int height) {
                     shared_model::crypto::DefaultCryptoAlgorithmType::
                         generateKeypair())
                 .finish();
-  std::vector<shared_model::proto::Transaction> txs = {tx, tx};
+  std::vector<shared_model::proto::Transaction> txs = {tx};
   auto proposal = shared_model::proto::ProposalBuilder()
                       .height(height)
                       .createdTime(iroha::time::now())
@@ -111,6 +111,23 @@ auto makeTx(size_t created_time = iroha::time::now()) {
       .signAndAddSignature(
           shared_model::crypto::DefaultCryptoAlgorithmType::generateKeypair())
       .finish();
+}
+
+TEST_F(SimulatorTest, UnavailableWsvPreventsValidationAndSigning) {
+  EXPECT_CALL(*factory, createTemporaryWsv(_))
+      .WillOnce(Return(ByMove(std::unique_ptr<TemporaryWsv>{})));
+  EXPECT_CALL(*validator, validate(_, _)).Times(0);
+  EXPECT_CALL(*crypto_signer, sign(A<shared_model::interface::Block &>()))
+      .Times(0);
+  EXPECT_CALL(*factory, prepareBlock_(_, _)).Times(0);
+
+  auto ledger = std::make_shared<LedgerState>(
+      ledger_peers, ledger_sync_peers, 1, shared_model::crypto::Hash{"hash"});
+  OrderingEvent event{makeProposal(2), consensus::Round{2, 1}, ledger};
+  auto result = simulator->processProposal(event);
+  EXPECT_FALSE(result.verified_proposal_result);
+  EXPECT_FALSE(result.block);
+  EXPECT_FALSE(simulator->processVerifiedProposal(result).round_data);
 }
 
 TEST_F(SimulatorTest, ValidWhenPreviousBlock) {
@@ -142,6 +159,9 @@ TEST_F(SimulatorTest, ValidWhenPreviousBlock) {
 
   EXPECT_CALL(*crypto_signer, sign(A<shared_model::interface::Block &>()))
       .Times(1);
+  const shared_model::interface::Block *prepared = nullptr;
+  EXPECT_CALL(*factory, prepareBlock_(_, _))
+      .WillOnce(Invoke([&](auto &, const auto &block) { prepared = &block; }));
 
   auto ledger_state = std::make_shared<LedgerState>(
       ledger_peers,
@@ -162,6 +182,7 @@ TEST_F(SimulatorTest, ValidWhenPreviousBlock) {
   auto block_event =
       simulator->processVerifiedProposal(verified_proposal_event);
   auto block = getBlockUnsafe(block_event);
+  EXPECT_EQ(block.get(), prepared);
   EXPECT_EQ(block->height(), proposal->height());
   EXPECT_EQ(block->transactions(), proposal->transactions());
   EXPECT_EQ(block_event.ledger_state->ledger_peers,

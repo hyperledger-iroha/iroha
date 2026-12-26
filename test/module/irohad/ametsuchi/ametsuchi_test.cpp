@@ -7,6 +7,9 @@
 
 #include "ametsuchi/impl/flat_file/flat_file.hpp"
 #include "ametsuchi/impl/postgres_block_query.hpp"
+#include "ametsuchi/impl/postgres_indexer.hpp"
+#include "ametsuchi/impl/postgres_temporary_wsv_impl.hpp"
+#include "ametsuchi/impl/postgres_wsv_command.hpp"
 #include "ametsuchi/impl/postgres_wsv_query.hpp"
 #include "ametsuchi/impl/wsv_restorer_impl.hpp"
 #include "ametsuchi/mutable_storage.hpp"
@@ -721,19 +724,56 @@ TEST_F(AmetsuchiTest, TestingWsvAfterCommitBlock) {
       sql_query, kSameDomainUserId, kAssetId, transferredAmount);
 }
 
-class PreparedBlockTest : public AmetsuchiTest {
+TEST_F(AmetsuchiTest, FailedIndexFlushDoesNotStageBlock) {
+  auto genesis = createBlock({getGenesisTx()});
+  apply(storage, genesis);
+  auto next = createBlock({createAddAsset("5.00")}, 2, genesis->hash());
+
+  *sql << "ALTER TABLE tx_positions ADD CONSTRAINT reject_second_block "
+          "CHECK (height <> 2)";
+  auto staging = createMutableStorage();
+  EXPECT_FALSE(staging->apply(next));
+  auto result = storage->commit(std::move(staging));
+  *sql << "ALTER TABLE tx_positions DROP CONSTRAINT reject_second_block";
+
+  IROHA_ASSERT_RESULT_VALUE(result);
+  EXPECT_EQ(result.assumeValue()->top_block_info.height, 1);
+  EXPECT_EQ(block_storage_->size(), 1);
+  EXPECT_EQ(committed_blocks_.size(), 1);
+  validateAccountAsset(sql_query, kUserId, kAssetId, base_balance);
+}
+
+class PreparedBlockTest : public RestoreWsvTest {
  public:
   void SetUp() override {
-    AmetsuchiTest::SetUp();
+    RestoreWsvTest::SetUp();
     if (not prepared_blocks_enabled) {
       GTEST_SKIP();
     }
     genesis_block = createBlock({getGenesisTx()});
     initial_tx = clone(createAddAsset("5.00"));
+    candidate = createBlock({*initial_tx}, 2, genesis_block->hash());
     apply(storage, genesis_block);
     temp_wsv = storage->createTemporaryWsv(command_executor);
+    ASSERT_TRUE(temp_wsv);
   }
 
+  void checkRecoveredCandidate() {
+    restoreWsv();
+    auto ledger = storage->getLedgerState();
+    ASSERT_TRUE(ledger);
+    EXPECT_EQ((*ledger)->top_block_info.height, candidate->height());
+    EXPECT_EQ((*ledger)->top_block_info.top_hash, candidate->hash());
+    validateAccountAsset(
+        sql_query, kUserId, kAssetId, shared_model::interface::Amount("10.00"));
+    int indexed = 0;
+    *sql << "SELECT count(*) FROM tx_positions WHERE height = 2",
+        soci::into(indexed);
+    EXPECT_EQ(indexed, 1);
+    EXPECT_EQ(committed_blocks_.size(), 1);  // Only genesis was published.
+  }
+
+  BlockPtr candidate;
   std::unique_ptr<shared_model::proto::Transaction> initial_tx;
   std::shared_ptr<const shared_model::interface::Block> genesis_block;
   std::unique_ptr<iroha::ametsuchi::TemporaryWsv> temp_wsv;
@@ -749,7 +789,7 @@ TEST_F(PreparedBlockTest, PrepareBlockNoStateChanged) {
 
   auto result = temp_wsv->apply(*initial_tx);
   ASSERT_FALSE(framework::expected::err(result));
-  storage->prepareBlock(std::move(temp_wsv));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
 
   // balance remains unchanged
   validateAccountAsset(sql_query, kUserId, kAssetId, base_balance);
@@ -761,15 +801,19 @@ TEST_F(PreparedBlockTest, PrepareBlockNoStateChanged) {
  * @then state of the ledger is changed
  */
 TEST_F(PreparedBlockTest, CommitPreparedStateChanged) {
-  auto other_tx = createAddAsset("5.00");
-
-  auto block = createBlock({other_tx}, 2);
-
   auto result = temp_wsv->apply(*initial_tx);
   ASSERT_FALSE(framework::expected::err(result));
-  storage->prepareBlock(std::move(temp_wsv));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
 
-  auto commited_res = storage->commitPrepared(block);
+  // YAC appends the other validators' signatures after preparation.
+  auto block = clone(*candidate);
+  auto signature = shared_model::crypto::DefaultCryptoAlgorithmType::sign(
+      block->payload(), kUserKeypair);
+  ASSERT_TRUE(block->addSignature(
+      SignedHexStringView{signature},
+      PublicKeyHexStringView{kUserKeypair.publicKey()}));
+  ASSERT_EQ(block->hash(), candidate->hash());
+  auto commited_res = storage->commitPrepared(std::move(block));
   IROHA_ASSERT_RESULT_VALUE(commited_res);
 
   shared_model::interface::Amount resultingAmount("10.00");
@@ -786,15 +830,34 @@ TEST_F(PreparedBlockTest, CommitPreparedStateChanged) {
   EXPECT_EQ(top_block_info->top_hash, ledger_state->top_block_info.top_hash);
 }
 
-TEST_F(PreparedBlockTest, CanRollbackAfterBlockInsertFailure) {
-  auto block = createBlock({*initial_tx}, 2, genesis_block->hash());
+TEST_F(PreparedBlockTest, IndexFlushFailurePreventsPreparation) {
   ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
-  storage->prepareBlock(std::move(temp_wsv));
-  ASSERT_TRUE(block_storage_->insert(block));
+  auto &session = static_cast<PostgresTemporaryWsvImpl &>(*temp_wsv).getSession();
+  PostgresWsvCommand command{session};
 
-  ASSERT_TRUE(err(storage->commitPrepared(block)));
+  // Fail the indexer on a separate connection so the WSV transaction itself
+  // stays usable. Its success must not mask a failed index flush.
+  *sql << "SET search_path TO pg_catalog";
+  storage->prepareBlockImpl(std::move(temp_wsv),
+                            *candidate,
+                            command,
+                            std::make_unique<PostgresIndexer>(*sql));
+  *sql << "RESET search_path";
+
+  EXPECT_FALSE(storage->preparedCommitEnabled());
+  EXPECT_TRUE(err(storage->commitPrepared(candidate)));
+  EXPECT_EQ(block_storage_->size(), 1);
+  validateAccountAsset(sql_query, kUserId, kAssetId, base_balance);
+}
+
+TEST_F(PreparedBlockTest, CanRollbackAfterBlockInsertFailure) {
+  ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
+  ASSERT_TRUE(block_storage_->insert(candidate));
+
+  ASSERT_TRUE(err(storage->commitPrepared(candidate)));
   ASSERT_TRUE(storage->preparedCommitEnabled());
-  apply(storage, block);
+  apply(storage, candidate);
 
   EXPECT_FALSE(storage->preparedCommitEnabled());
   validateAccountAsset(
@@ -802,23 +865,93 @@ TEST_F(PreparedBlockTest, CanRollbackAfterBlockInsertFailure) {
   EXPECT_EQ(committed_blocks_.size(), 2);
 }
 
-TEST_F(PreparedBlockTest, PeerReadFailureAfterCommitBlocksReplay) {
-  auto block = createBlock({*initial_tx}, 2, genesis_block->hash());
+TEST_F(PreparedBlockTest, RestartAfterPreparedCommitReplyLost) {
   ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
-  storage->prepareBlock(std::move(temp_wsv));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
+  ASSERT_TRUE(storage->preparedCommitEnabled());
+  ASSERT_TRUE(block_storage_->insert(candidate));
+
+  // Commit on a separate connection, skipping every local post-commit step.
+  *sql << "COMMIT PREPARED '" + options_->preparedBlockName() + "'";
+  destroyWsvStorage();
+  initializeStorage(true);
+  ASSERT_TRUE(storage->getLedgerState());
+  EXPECT_EQ((*storage->getLedgerState())->top_block_info.height, 2);
+  checkRecoveredCandidate();
+}
+
+TEST_F(PreparedBlockTest, RestartRollsBackOrphanedPreparation) {
+  ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
+  // Model a lost PREPARE reply. The server knows this transaction, but
+  // storage never set its in-memory flag, so shutdown cannot roll it back.
+  temp_wsv->getDbTransaction().prepare(options_->preparedBlockName());
+  temp_wsv.reset();
+  destroyWsvStorage();
+  initializeStorage(true);
+
+  int pending = 0;
+  *sql << "SELECT count(*) FROM pg_prepared_xacts "
+          "WHERE database = current_database() AND gid = :gid",
+      soci::use(options_->preparedBlockName(), "gid"), soci::into(pending);
+  if (pending != 0) {
+    // Release the locks even when this regression would fail.
+    *sql << "ROLLBACK PREPARED '" + options_->preparedBlockName() + "'";
+  }
+  EXPECT_EQ(pending, 0);
+  validateAccountAsset(sql_query, kUserId, kAssetId, base_balance);
+  ASSERT_TRUE(storage->getLedgerState());
+  EXPECT_EQ((*storage->getLedgerState())->top_block_info.height, 1);
+  EXPECT_EQ(committed_blocks_.size(), 1);
+}
+
+TEST_F(PreparedBlockTest, RestartAfterPreparedRollbackReplaysOnlyOnce) {
+  ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
+  ASSERT_TRUE(storage->preparedCommitEnabled());
+  ASSERT_TRUE(block_storage_->insert(candidate));
+
+  // The block is persistent, but the outstanding preparation rolls back.
+  destroyWsvStorage();
+  initializeStorage(true);
+  ASSERT_TRUE(storage->getLedgerState());
+  EXPECT_EQ((*storage->getLedgerState())->top_block_info.height, 1);
+  validateAccountAsset(sql_query, kUserId, kAssetId, base_balance);
+  checkRecoveredCandidate();
+  checkRecoveredCandidate();
+}
+
+TEST_F(PreparedBlockTest, FailedRollbackBlocksProposalValidation) {
+  ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
+  ASSERT_TRUE(storage->preparedCommitEnabled());
+
+  // Resolve the transaction outside storage, so its own rollback will fail.
+  *sql << "ROLLBACK PREPARED '" + options_->preparedBlockName() + "'";
+  EXPECT_FALSE(storage->createTemporaryWsv(command_executor));
+  EXPECT_TRUE(err(storage->createMutableStorage(command_executor)));
+  validateAccountAsset(sql_query, kUserId, kAssetId, base_balance);
+}
+
+TEST_F(PreparedBlockTest, PeerReadFailureAfterCommitBlocksReplay) {
+  ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
 
   // Fail the final peer read after COMMIT PREPARED in this fixture's database.
   *sql << "ALTER TABLE sync_peer RENAME TO unavailable_sync_peer";
-  auto result = storage->commitPrepared(block);
+  auto result = storage->commitPrepared(candidate);
   *sql << "ALTER TABLE unavailable_sync_peer RENAME TO sync_peer";
 
   ASSERT_TRUE(err(result));
   EXPECT_FALSE(storage->preparedCommitEnabled());
   EXPECT_TRUE(err(storage->createMutableStorage(command_executor)));
-  EXPECT_TRUE(err(storage->commitPrepared(block)));
+  EXPECT_FALSE(storage->createTemporaryWsv(command_executor));
+  EXPECT_TRUE(err(storage->commitPrepared(candidate)));
   validateAccountAsset(
       sql_query, kUserId, kAssetId, shared_model::interface::Amount("10.00"));
   EXPECT_EQ(committed_blocks_.size(), 1);  // Only genesis was published.
+  destroyWsvStorage();
+  initializeStorage(true);
+  checkRecoveredCandidate();
 }
 
 /**
@@ -831,12 +964,15 @@ TEST_F(PreparedBlockTest, PrepareBlockCommitDifferentBlock) {
   // tx which actually gets commited
   auto other_tx = createAddAsset("10.00");
 
-  auto block = createBlock({other_tx}, 2);
+  auto block = createBlock({other_tx}, 2, genesis_block->hash());
 
   auto result = temp_wsv->apply(*initial_tx);
   ASSERT_TRUE(val(result));
-  storage->prepareBlock(std::move(temp_wsv));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
 
+  ASSERT_TRUE(err(storage->commitPrepared(block)));
+  ASSERT_TRUE(storage->preparedCommitEnabled());
+  EXPECT_EQ(block_storage_->size(), 1);
   apply(storage, block);
 
   shared_model::interface::Amount resultingBalance{"15.00"};
@@ -849,17 +985,14 @@ TEST_F(PreparedBlockTest, PrepareBlockCommitDifferentBlock) {
  * @then commitPrepared fails @and prepared state is not applied
  */
 TEST_F(PreparedBlockTest, CommitPreparedFailsAfterCommit) {
-  // tx which we prepare
-  auto tx = createAddAsset("5.00");
-
   // tx which actually gets commited
   auto other_tx = createAddAsset("10.00");
 
-  auto block = createBlock({other_tx}, 2);
+  auto block = createBlock({other_tx}, 2, genesis_block->hash());
 
   auto result = temp_wsv->apply(*initial_tx);
   ASSERT_FALSE(framework::expected::err(result));
-  storage->prepareBlock(std::move(temp_wsv));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
 
   apply(storage, block);
 
@@ -879,11 +1012,12 @@ TEST_F(PreparedBlockTest, CommitPreparedFailsAfterCommit) {
 TEST_F(PreparedBlockTest, TemporaryWsvUnlocks) {
   auto result = temp_wsv->apply(*initial_tx);
   ASSERT_TRUE(val(result));
-  storage->prepareBlock(std::move(temp_wsv));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
 
   temp_wsv = storage->createTemporaryWsv(command_executor);
+  ASSERT_TRUE(temp_wsv);
 
   result = temp_wsv->apply(*initial_tx);
   ASSERT_TRUE(val(result));
-  storage->prepareBlock(std::move(temp_wsv));
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
 }

@@ -32,36 +32,28 @@ namespace iroha {
     VerifiedProposalCreatorEvent Simulator::processProposal(
         network::OrderingEvent const &event) {
       if (event.proposal) {
-        auto const &proposal = *getProposalUnsafe(event);
-        log_->info("process proposal: {}", proposal);
+        auto const &requested = *getProposalUnsafe(event);
+        log_->info("process proposal: {}", requested);
 
         auto storage =
             ametsuchi_factory_->createTemporaryWsv(command_executor_);
+        if (not storage) {
+          log_->error("Temporary WSV unavailable. Skipping proposal.");
+          return VerifiedProposalCreatorEvent{
+              boost::none, event.round, event.ledger_state};
+        }
 
         std::shared_ptr<iroha::validation::VerifiedProposalAndErrors>
-            validated_proposal_and_errors =
-                validator_->validate(proposal, *storage);
-        ametsuchi_factory_->prepareBlock(std::move(storage));
-
-        return VerifiedProposalCreatorEvent{
-            validated_proposal_and_errors, event.round, event.ledger_state};
-      } else {
-        return VerifiedProposalCreatorEvent{
-            boost::none, event.round, event.ledger_state};
-      }
-    }
-
-    BlockCreatorEvent Simulator::processVerifiedProposal(
-        VerifiedProposalCreatorEvent const &event) {
-      if (event.verified_proposal_result) {
-        auto verified_proposal_and_errors = getVerifiedProposalUnsafe(event);
+            verified_proposal_and_errors =
+                validator_->validate(requested, *storage);
+        if (not verified_proposal_and_errors
+            or not verified_proposal_and_errors->verified_proposal) {
+          return VerifiedProposalCreatorEvent{
+              boost::none, event.round, event.ledger_state};
+        }
         auto const &top_block_info = event.ledger_state->top_block_info;
         auto const &proposal = verified_proposal_and_errors->verified_proposal;
-        if (proposal) {
-          log_->info("process verified proposal: {}", *proposal);
-        } else {
-          log_->info("process verified proposal: no proposal");
-        }
+        log_->info("process verified proposal: {}", *proposal);
         std::vector<shared_model::crypto::Hash> rejected_hashes;
         rejected_hashes.reserve(
             verified_proposal_and_errors->rejected_transactions.size());
@@ -76,9 +68,23 @@ namespace iroha {
                                               proposal->transactions(),
                                               std::move(rejected_hashes));
         crypto_signer_->sign(*block);
+        ametsuchi_factory_->prepareBlock(std::move(storage), *block);
         log_->info("Created block: {}", *block);
+        return VerifiedProposalCreatorEvent{verified_proposal_and_errors,
+                                            event.round,
+                                            event.ledger_state,
+                                            std::move(block)};
+      }
+      return VerifiedProposalCreatorEvent{
+          boost::none, event.round, event.ledger_state};
+    }
+
+    BlockCreatorEvent Simulator::processVerifiedProposal(
+        VerifiedProposalCreatorEvent const &event) {
+      if (event.verified_proposal_result and event.block) {
         return BlockCreatorEvent{
-            RoundData{verified_proposal_and_errors->verified_proposal, block},
+            RoundData{getVerifiedProposalUnsafe(event)->verified_proposal,
+                      event.block},
             event.round,
             event.ledger_state};
       } else {

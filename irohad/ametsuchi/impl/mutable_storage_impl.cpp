@@ -78,8 +78,9 @@ namespace iroha::ametsuchi {
         return false;
       }
 
-      block_storage_->insert(block);
-      block_index_->index(*block);
+      if (not block_index_->index(*block)) {
+        return false;
+      }
 
       boost::optional<
           std::vector<std::shared_ptr<shared_model::interface::Peer>>>
@@ -92,6 +93,11 @@ namespace iroha::ametsuchi {
           return false;
         }
 
+      // Failed indexing or peer reads must not leave a block staged for commit.
+      if (not block_storage_->insert(block)) {
+        log_->error("Failed to stage block {}", block->height());
+        return false;
+      }
       ledger_state_ = std::make_shared<const LedgerState>(
           std::move(*(opt_ledger_peers[0])),  // peers
           std::move(*(opt_ledger_peers[1])),  // syncing peers

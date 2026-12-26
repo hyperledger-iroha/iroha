@@ -151,8 +151,11 @@ namespace iroha::ametsuchi {
     return {};
   }
 
-  void StorageBase::prepareBlockImpl(std::unique_ptr<TemporaryWsv> wsv,
-                                     DatabaseTransaction &db_context) {
+  void StorageBase::prepareBlockImpl(
+      std::unique_ptr<TemporaryWsv> wsv,
+      const shared_model::interface::Block &block,
+      WsvCommand &wsv_command,
+      std::unique_ptr<Indexer> indexer) {
     if (not prepared_blocks_enabled_) {
       log()->warn("prepared blocks are not enabled");
       return;
@@ -163,22 +166,33 @@ namespace iroha::ametsuchi {
           "Multiple prepared states are not yet supported.");
     } else {
       try {
-        db_context.prepare(prepared_block_name_);
+        // Restart uses this tip to decide which persistent blocks to replay.
+        // Make it durable at exactly the same point as the balance changes.
+        prepared_top_ = TopBlockInfo{block.height(), block.hash()};
+        BlockIndexImpl block_index(
+            std::move(indexer),
+            logManager()->getChild("BlockIndex")->getLogger());
+        if (not block_index.index(block)) {
+          return;
+        }
+        if (auto e = expected::resultToOptionalError(
+                wsv_command.setTopBlockInfo(prepared_top_))) {
+          log()->warn("failed to prepare block tip: {}", e.value());
+          return;
+        }
+        wsv->getDbTransaction().prepare(prepared_block_name_);
         prepared_state_ = PreparedState::kPrepared;
+        log()->info("state prepared successfully");
       } catch (const std::exception &e) {
         log()->warn("failed to prepare state: {}", e.what());
       }
-
-      log()->info("state prepared successfully");
     }
   }
 
   CommitResult StorageBase::commitPreparedImpl(
       std::shared_ptr<const shared_model::interface::Block> block,
       DatabaseTransaction &db_context,
-      WsvCommand &wsv_command,
-      WsvQuery &wsv_query,
-      std::unique_ptr<Indexer> indexer) {
+      WsvQuery &wsv_query) {
     if (not prepared_blocks_enabled_) {
       return expected::makeError(
           std::string{"prepared blocks are not enabled"});
@@ -186,6 +200,11 @@ namespace iroha::ametsuchi {
 
     if (prepared_state_ != PreparedState::kPrepared) {
       return expected::makeError("there are no prepared blocks");
+    }
+
+    if (block->height() != prepared_top_.height
+        or block->hash() != prepared_top_.top_hash) {
+      return "Block does not match the prepared state.";
     }
 
     log()->info("applying prepared block");
@@ -199,15 +218,6 @@ namespace iroha::ametsuchi {
       // the old ledger state, even if the database reply is lost.
       prepared_state_ = PreparedState::kCommitting;
       db_context.commitPrepared(prepared_block_name_);
-      BlockIndexImpl block_index(
-          std::move(indexer),
-          logManager()->getChild("BlockIndex")->getLogger());
-      block_index.index(*block);
-
-      if (auto e = expected::resultToOptionalError(wsv_command.setTopBlockInfo(
-              TopBlockInfo{block->height(), block->hash()}))) {
-        throw std::runtime_error(e.value());
-      }
 
       boost::optional<
           std::vector<std::shared_ptr<shared_model::interface::Peer>>>

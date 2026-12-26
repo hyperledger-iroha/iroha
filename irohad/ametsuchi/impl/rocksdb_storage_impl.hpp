@@ -80,7 +80,9 @@ namespace iroha {
 
       std::shared_ptr<BlockQuery> getBlockQuery() const override;
 
-      void prepareBlock(std::unique_ptr<TemporaryWsv> wsv) override;
+      void prepareBlock(
+          std::unique_ptr<TemporaryWsv> wsv,
+          const shared_model::interface::Block &block) override;
 
       ~RocksDbStorageImpl() override = default;
 

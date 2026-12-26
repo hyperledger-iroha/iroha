@@ -202,13 +202,9 @@ namespace iroha::ametsuchi {
       std::shared_ptr<const shared_model::interface::Block> block) {
     RocksDbTransaction tx_context(db_context_);
 
-    RocksDBWsvCommand wsv_command(db_context_);
     RocksDBWsvQuery wsv_query(
         db_context_, this->logManager()->getChild("WsvQuery")->getLogger());
-    auto indexer = std::make_unique<RocksDBIndexer>(db_context_);
-
-    return StorageBase::commitPreparedImpl(
-        block, tx_context, wsv_command, wsv_query, std::move(indexer));
+    return StorageBase::commitPreparedImpl(block, tx_context, wsv_query);
   }
 
   std::shared_ptr<WsvQuery> RocksDbStorageImpl::getWsvQuery() const {
@@ -232,9 +228,14 @@ namespace iroha::ametsuchi {
     return boost::make_optional(std::move(setting_query_ptr));
   }
 
-  void RocksDbStorageImpl::prepareBlock(std::unique_ptr<TemporaryWsv> wsv) {
-    RocksDbTransaction db_context(db_context_);
-    StorageBase::prepareBlockImpl(std::move(wsv), db_context);
+  void RocksDbStorageImpl::prepareBlock(
+      std::unique_ptr<TemporaryWsv> wsv,
+      const shared_model::interface::Block &block) {
+    RocksDBWsvCommand wsv_command(db_context_);
+    StorageBase::prepareBlockImpl(std::move(wsv),
+                                  block,
+                                  wsv_command,
+                                  std::make_unique<RocksDBIndexer>(db_context_));
   }
 
 }  // namespace iroha::ametsuchi

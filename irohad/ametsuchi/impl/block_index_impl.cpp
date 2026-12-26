@@ -71,7 +71,7 @@ BlockIndexImpl::BlockIndexImpl(std::unique_ptr<Indexer> indexer,
                                logger::LoggerPtr log)
     : indexer_(std::move(indexer)), log_(std::move(log)) {}
 
-void BlockIndexImpl::index(const shared_model::interface::Block &block) {
+bool BlockIndexImpl::index(const shared_model::interface::Block &block) {
   auto height = block.height();
   for (auto tx : block.transactions() | boost::adaptors::indexed(0)) {
     const auto &creator_id = tx.value().creatorAccountId();
@@ -98,5 +98,7 @@ void BlockIndexImpl::index(const shared_model::interface::Block &block) {
 
   if (auto e = resultToOptionalError(indexer_->flush())) {
     log_->error(e.value());
+    return false;
   }
+  return true;
 }

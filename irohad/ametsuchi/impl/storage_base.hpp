@@ -64,6 +64,7 @@ namespace iroha::ametsuchi {
     boost::optional<std::shared_ptr<const iroha::LedgerState>> ledger_state_;
     bool prepared_blocks_enabled_;
     std::string prepared_block_name_;
+    TopBlockInfo prepared_top_{0, shared_model::crypto::Hash{}};
 
    protected:
     // Once COMMIT PREPARED is issued even a connection error can mean the
@@ -74,9 +75,7 @@ namespace iroha::ametsuchi {
     CommitResult commitPreparedImpl(
         std::shared_ptr<const shared_model::interface::Block> block,
         DatabaseTransaction &db_context,
-        WsvCommand &wsv_command,
-        WsvQuery &wsv_query,
-        std::unique_ptr<Indexer> indexer);
+        WsvQuery &wsv_query);
 
    public:
     using StoreBlockResult = iroha::expected::Result<void, std::string>;
@@ -158,7 +157,9 @@ namespace iroha::ametsuchi {
         std::unique_ptr<MutableStorage> mutable_storage) override;
 
     void prepareBlockImpl(std::unique_ptr<TemporaryWsv> wsv,
-                          DatabaseTransaction &db_context);
+                          const shared_model::interface::Block &block,
+                          WsvCommand &wsv_command,
+                          std::unique_ptr<Indexer> indexer);
 
     /**
      * add block to block storage

@@ -6,6 +6,7 @@
 #include "main/impl/pg_connection_init.hpp"
 
 #include <libpq-fe.h>
+#include <stdexcept>
 
 #include <boost/functional/hash.hpp>
 #include <boost/range/adaptor/transformed.hpp>
@@ -506,12 +507,17 @@ PgConnectionInit::prepareConnectionPool(
   try {
     auto try_rollback = [&](soci::session &session) {
       if (enable_prepared_transactions) {
-        rollbackPrepared(session, options.preparedBlockName())
-            .match([](auto &&v) {},
-                   [&](auto &&e) {
-                     log_manager->getLogger()->warn(
-                         "rollback on creation has failed: {}", e.error);
-                   });
+        int pending = 0;
+        session << "SELECT count(*) FROM pg_prepared_xacts "
+                   "WHERE database = current_database() AND gid = :gid",
+            soci::use(options.preparedBlockName(), "gid"), soci::into(pending);
+        if (pending != 0) {
+          auto rollback = rollbackPrepared(session, options.preparedBlockName());
+          if (iroha::expected::hasError(rollback)) {
+            throw std::runtime_error("Failed to roll back prepared block: "
+                                     + rollback.assumeError());
+          }
+        }
       }
     };
 

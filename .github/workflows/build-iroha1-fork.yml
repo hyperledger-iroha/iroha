@@ -56,12 +56,27 @@ jobs:
           trap 'pg_ctl -D "$RUNNER_TEMP/pg" -m fast -w stop' EXIT
           ctest --test-dir build -R '^module_' -j4 --output-on-failure --no-tests=error
           ctest --test-dir build -E '^module_' --repeat until-pass:3 --output-on-failure --no-tests=error
+          # Keep the default single-phase suite, then require the recovery
+          # cases to execute with PostgreSQL two-phase commit enabled.
+          pg_ctl -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/postgres.log" -w restart \
+            -o "-h localhost -k $RUNNER_TEMP -c max_prepared_transactions=100"
+          GTEST_FILTER='PreparedBlockTest.*' GTEST_COLOR=no \
+            ctest --test-dir build -V -R '^module_ametsuchi_test$' --no-tests=error \
+              --output-log "$RUNNER_TEMP/prepared.log"
+          grep -Eq '\[ +OK +\] PreparedBlockTest\.RestartAfterPreparedCommitReplyLost' "$RUNNER_TEMP/prepared.log"
+          if grep -Fq '[  SKIPPED ]' "$RUNNER_TEMP/prepared.log"; then exit 1; fi
       - name: Stage Debian packages and smoke-test the runtime image without publishing
         if: matrix.config == 'Release'
         run: |
           bash test/tool/test_runtime_readiness.sh
           bash test/tool/test_release_receipts.sh
           (cd build && cpack -G DEB)
+          dpkg-deb -x build/*-iroha_lib_sdk.deb "$RUNNER_TEMP/sdk"
+          cmake -S test/packaging/sdk-consumer -B "$RUNNER_TEMP/consumer" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/vcpkg-build/installed/x64-linux" \
+            -DSDK_PREFIX="$RUNNER_TEMP/sdk/usr" -DSDK_VARIANT=normal
+          cmake --build "$RUNNER_TEMP/consumer"
+          "$RUNNER_TEMP/consumer/consumer"
           cp build/*irohad.deb docker/release/iroha.deb
           cp build/*iroha_shepherd.deb docker/release/iroha_shepherd.deb
           docker build --tag iroha-pr:local docker/release

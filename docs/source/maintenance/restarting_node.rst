@@ -24,7 +24,7 @@ Although it can be a great idea for some of the cases, but please consider that 
 
 
 | :red:`Integrity`
-| **Reusing WSV:** blockstorage and WSV must match each other! Iroha will not check for that.
+| **Reusing WSV:** Iroha checks that the WSV tip height and hash match a stored block. This does not verify every individual row.
 | **Restore WSV from block storage:** Iroha will check every block, while restoring WSV.
 	Any error in blockstorage will be found (except genesis block, of course).
 	WSV is guaranteed to match the blockstorage.
@@ -37,6 +37,34 @@ Although it can be a great idea for some of the cases, but please consider that 
 	If blocks are less than should be – the option of reusing WSV will not work for you.
 	Please, restore it from blocks.
 
+
+Recovering an interrupted PostgreSQL prepared commit
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When PostgreSQL enables prepared transactions, Iroha prepares the balances,
+transaction index and block tip together. It saves the consensus block
+before sending ``COMMIT PREPARED``. If the reply is lost or the subsequent
+peer lookup fails, the running node refuses further commits and proposal
+validation until recovery.
+
+1. Stop all writers to this working database. Back up the database, block
+   storage and configuration, then resolve any database or storage errors.
+2. Restart a single node with its existing configuration and storage. Omit
+   ``--drop_state``, ``--overwrite_ledger`` and ``--genesis_block``. Startup
+   rolls back any outstanding preparation belonging to this database.
+   It compares the durable WSV tip with the stored block at that height.
+   If PostgreSQL committed, the tip already includes the block. Otherwise
+   recovery validates and applies the missing suffix from the block store.
+3. Check ``SELECT height, hash FROM top_block_info`` against the canonical
+   block at that height and verify the affected balances before resuming
+   traffic. Reindexing does not repeat live commit notifications. Consumers
+   should reconcile any missed notifications from the ledger.
+
+If the tip check or rollback fails, keep writers stopped. Do not edit the
+tip or issue a manual commit. For an uncertain commit made by an older
+binary that wrote its block tip separately, the tip alone cannot establish
+whether balances changed. Rebuild from a verified copy of the canonical
+blocks in an isolated database, following the precautions below.
 
 Dropping WSV
 ^^^^^^^^^^^^^^^^^^
