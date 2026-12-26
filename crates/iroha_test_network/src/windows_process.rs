@@ -55,6 +55,7 @@ mod tests {
     fn current_process_is_alive_and_idle_is_not_a_permit_owner() {
         assert_eq!(pid_alive(std::process::id()), Some(true));
         assert_eq!(pid_alive(0), None);
+        assert!(!crate::process_has_exited(0));
     }
 
     #[test]
@@ -100,10 +101,12 @@ mod tests {
             .spawn()
             .expect("start native child");
         assert_eq!(pid_alive(child.id()), Some(true));
+        assert!(!crate::process_has_exited(child.id()));
         drop(child.stdin.take());
         assert_eq!(child.wait().expect("native child exit").code(), Some(259));
         // Child retains its original process handle, so the PID still names
         // that terminated object for this observation, without PID reuse.
         assert_eq!(pid_alive(child.id()), Some(false));
+        assert!(crate::process_has_exited(child.id()));
     }
 }
