@@ -295,19 +295,40 @@
              apply eq
 --- a/Fastpq/Security/RawTargets.lean
 +++ b/Fastpq/Security/RawTargets.lean
-@@ -44,6 +44,11 @@
+@@ -32,6 +32,13 @@
+
+ variable {B K R C : Type} [Field B] [Field K] {xs : List C}
+
++-- Decide on an arbitrary option so instance search never unfolds a whole FRI vector.
++private def sameValue (a : Option K) (v : K) : Bool := decide (a = some v)
++
++private theorem sameValue_hit {a : Option K} {v : K} {b : Bool}
++    (h : (b && sameValue a v) = true) : a = some v :=
++  of_decide_eq_true ((Bool.and_eq_true _ _).mp h).2
++
+ def matchAt (m : Map B K) (q : Target B K C xs) (c : C) : Bool :=
+   match q with
+   | .absent => false
+@@ -39,7 +46,7 @@
+   | .trace _ cols x _ v => decide (row m cols c x = v)
+   | .joined _ x v => decide (padEval identityMap c x = v)
+   | .fri _ offset beta stage x v =>
+-    decide (friCoordinate (List.ofFn (fun j => c j + offset j)) beta stage x = some v)
++    sameValue (friCoordinate (List.ofFn (fun j => c j + offset j)) beta stage x) v
+
  def hit (m : Map B K) (q : Target B K C xs) (extra : C → Bool) (c : C) :=
    extra c && matchAt m q c
-
-+attribute [local irreducible] friCoordinate
-+private theorem extract (a : Bool) (P : Prop) [Decidable P] (h : (a && decide P) = true) : P := by
-+  simp only [Bool.and_eq_true,decide_eq_true_eq] at h
-+  exact h.2
-+
- variable [CommRing R] [LE R] [LT R] [LawfulOrderLT R] [IsLinearOrder R] [OrderedRing R]
+@@ -48,37 +55,37 @@
  variable (e : HybridExample.Embedding R) (m : Map B K) (s : FieldSizes B K)
    (distinct : s.extension.Nodup)
-@@ -54,29 +59,27 @@
+
++private theorem from_hit {P : Prop} [Decidable P] {b : Bool}
++    (h : (b && decide P) = true) : P :=
++  of_decide_eq_true ((Bool.and_eq_true _ _).mp h).2
++
+ omit [OrderedRing R] in
+ include distinct in
+ theorem measured (pos : 0 < xs.length) (nd : xs.Nodup) (q : Target B K C xs)
      (extra : C → Bool) :
      Nonempty (Sources.Case B K ((uniform e xs pos).avg fun c => mark R (hit m q extra c))) := by
    cases q with
@@ -317,39 +338,45 @@
 +  | @absent C xs =>
 +    have zero (i : C) : mark R (extra i && false) = 0 :=
 +      congrArg (mark R) (Bool.and_false (extra i))
-+    exact ⟨Sources.Case.empty (Eq.trans (congrArg (uniform e xs pos).avg (funext zero))
++    exact ⟨Sources.Case.empty ((congrArg (uniform e xs pos).avg (funext zero)).trans
 +      ((uniform e xs pos).const 0))⟩
    | label large v =>
 -    refine ⟨.label (source e pos nd _) large v ?_⟩
-+    refine ⟨.label (source e pos nd (hit m (.label large v) extra)) large v ?_⟩
-     intro c _ ok
+-    intro c _ ok
 -    simp only [source,hit,matchAt,Bool.and_eq_true,decide_eq_true_eq] at ok
 -    exact ok.2
-+    exact extract (extra c) (c = v) ok
++    exact ⟨.label (source e pos nd (fun c => extra c && decide (c = v))) large v
++      (fun c _ h => from_hit (P := c = v) (b := extra c) h)⟩
    | trace full cols x off v =>
 -    refine ⟨.trace m s cols x off (source e pos nd _) full v ?_⟩
-+    refine ⟨.trace m s cols x off (source e pos nd (hit m (.trace full cols x off v) extra)) full v ?_⟩
-     intro c ok
+-    intro c ok
 -    simp only [source,hit,matchAt,Bool.and_eq_true,decide_eq_true_eq] at ok
 -    exact ok.2
-+    exact extract (extra c) (row m cols c x = v) ok
++    exact ⟨.trace m s cols x off (source e pos nd (fun c => extra c && decide (row m cols c x = v)))
++      full v (fun c h => from_hit (P := row m cols c x = v) (b := extra c) h)⟩
    | joined full x v =>
 -    refine ⟨.joined s distinct x (source e pos nd _) full v ?_⟩
-+    refine ⟨.joined s distinct x (source e pos nd (hit m (.joined full x v) extra)) full v ?_⟩
-     intro c ok
+-    intro c ok
 -    simp only [source,hit,matchAt,Bool.and_eq_true,decide_eq_true_eq] at ok
 -    exact ok.2
-+    exact extract (extra c) (padEval identityMap c x = v) ok
++    exact ⟨.joined s distinct x (source e pos nd (fun c => extra c && decide (padEval identityMap c x = v)))
++      full v (fun c h => from_hit (P := padEval identityMap c x = v) (b := extra c) h)⟩
    | fri full offset beta stage x v =>
 -    refine ⟨.fri s distinct (source e pos nd _) full offset beta stage x v ?_⟩
-+    refine ⟨.fri s distinct (source e pos nd (hit m (.fri full offset beta stage x v) extra)) full offset beta stage x v ?_⟩
-     intro c ok
+-    intro c ok
 -    simp only [source,hit,matchAt,Bool.and_eq_true,decide_eq_true_eq] at ok
 -    exact ok.2
-+    exact extract (extra c) (friCoordinate (List.ofFn (fun j => c j + offset j)) beta stage x = some v) ok
++    exact ⟨.fri s distinct
++      (source e pos nd (fun c => extra c &&
++        sameValue (friCoordinate (List.ofFn (fun j => c j + offset j)) beta stage x) v))
++      full offset beta stage x v
++      (fun c h => sameValue_hit (b := extra c) (v := v)
++        (a := friCoordinate (List.ofFn (fun j => c j + offset j)) beta stage x) h)⟩
 
  end
  end Fastpq.Security.RawTargets
+-
+-
 --- a/Fastpq/Security/Retention.lean
 +++ b/Fastpq/Security/Retention.lean
 @@ -67,7 +67,8 @@
@@ -446,3 +473,21 @@
    · intro y hy
      obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hy
      have lt := List.mem_range.mp hi
+--- a/Fastpq/Security/TerminalSource.lean
++++ b/Fastpq/Security/TerminalSource.lean
+@@ -60,11 +60,11 @@
+   | zero => rfl
+   | succ n ih =>
+     rw [loop,DeepTerminal.scan]
++    change (if (DeepTerminal.inner xs freq).1 * scale ≠ 0 then false else
++      loop xs scale step n (freq*step)) = _
+     by_cases h : (DeepTerminal.inner xs freq).1 * scale = 0
+-    · simp only [DeepTerminal.inner] at h ⊢
+-      rw [if_neg (fun bad => bad h),if_pos h,ih]
+-    · simp only [DeepTerminal.inner] at h ⊢
+-      rw [if_pos h,if_neg h]
++    · rw [if_neg (fun bad => bad h),if_pos h,ih]
++    · rw [if_pos h,if_neg h]
+
+ /-- The preflighted Rust loop supplies the degree field in the walk. -/
+ theorem check_eq (xs : List K) : run xs = DeepTerminal.check xs := by

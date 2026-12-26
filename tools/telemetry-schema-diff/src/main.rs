@@ -201,15 +201,15 @@ struct PolicySummary {
 }
 fn main() -> Result<()> {
     let args = Args::parse();
-    let (android_schema, android_origin) = load_schema(
-        args.android_config.as_ref(),
-        args.android_commit.as_ref(),
+    let android_schema = load_schema(
+        args.android_config.as_deref(),
+        args.android_commit.as_deref(),
         &args.android_schema_path,
     )?;
     policy::validate_android_schema(&android_schema)?;
-    let (rust_schema, rust_origin) = load_schema(
-        args.rust_config.as_ref(),
-        args.rust_commit.as_ref(),
+    let rust_schema = load_schema(
+        args.rust_config.as_deref(),
+        args.rust_commit.as_deref(),
         &args.rust_schema_path,
     )?;
     policy::validate_rust_schema(&rust_schema)?;
@@ -218,15 +218,16 @@ fn main() -> Result<()> {
         build_recommendations(&outcome.intentional_differences, &outcome.field_mismatches);
     // Retain one clock sample for both outputs; metrics need no timestamp parsing.
     let run_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let config_path = |path: PathBuf| path.to_string_lossy().into_owned();
     let report = DiffReport {
         generated_at_utc: format_run_timestamp(run_timestamp)?,
         tool_version: format!("telemetry_schema_diff {}", env!("CARGO_PKG_VERSION")),
-        android_commit: android_origin.commit.clone(),
-        rust_commit: rust_origin.commit.clone(),
-        android_config: android_origin.config_path(),
-        rust_config: rust_origin.config_path(),
-        android_version: android_schema.version.clone(),
-        rust_version: rust_schema.version.clone(),
+        android_commit: args.android_commit,
+        rust_commit: args.rust_commit,
+        android_config: args.android_config.map(config_path),
+        rust_config: args.rust_config.map(config_path),
+        android_version: android_schema.version,
+        rust_version: rust_schema.version,
         summary: outcome.summary,
         intentional_differences: outcome.intentional_differences,
         android_only_signals: outcome.android_only_signals,
@@ -254,53 +255,27 @@ fn main() -> Result<()> {
     }
     enforce_policy(&report)
 }
-#[derive(Clone, Debug)]
-struct SchemaOrigin {
-    commit: Option<String>,
-    config: Option<PathBuf>,
-}
-impl SchemaOrigin {
-    fn config_path(&self) -> Option<String> {
-        self.config
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-    }
-}
 fn load_schema(
-    config: Option<&PathBuf>,
-    commit: Option<&String>,
+    config: Option<&Path>,
+    commit: Option<&str>,
     default_path: &Path,
-) -> Result<(TelemetrySchema, SchemaOrigin)> {
+) -> Result<TelemetrySchema> {
     match (config, commit) {
         (Some(config_path), None) => {
             let data = std::fs::read_to_string(config_path)
                 .with_context(|| format!("reading schema from {}", config_path.display()))?;
-            let schema: TelemetrySchema = json::from_str(&data)
-                .with_context(|| format!("parsing schema from {}", config_path.display()))?;
-            Ok((
-                schema,
-                SchemaOrigin {
-                    commit: None,
-                    config: Some(config_path.clone()),
-                },
-            ))
+            json::from_str(&data)
+                .with_context(|| format!("parsing schema from {}", config_path.display()))
         }
         (None, Some(commit_sha)) => {
             let data = read_file_from_commit(commit_sha, default_path)?;
-            let schema: TelemetrySchema = json::from_str(&data).with_context(|| {
+            json::from_str(&data).with_context(|| {
                 format!(
                     "parsing schema from {} at commit {}",
                     default_path.display(),
                     commit_sha
                 )
-            })?;
-            Ok((
-                schema,
-                SchemaOrigin {
-                    commit: Some(commit_sha.clone()),
-                    config: None,
-                },
-            ))
+            })
         }
         (None, None) => Err(anyhow!(
             "either --{platform}-config or --{platform}-commit must be supplied",
@@ -513,22 +488,25 @@ fn enforce_policy(report: &DiffReport) -> Result<()> {
         report.policy_violations.len()
     ))
 }
+impl DiffReport {
+    fn android_origin(&self) -> Option<&str> {
+        self.android_config
+            .as_deref()
+            .or(self.android_commit.as_deref())
+    }
+
+    fn rust_origin(&self) -> Option<&str> {
+        self.rust_config.as_deref().or(self.rust_commit.as_deref())
+    }
+}
 fn build_policy_summary(report: &DiffReport) -> PolicySummary {
     PolicySummary {
         generated_at_utc: report.generated_at_utc.clone(),
-        android_origin: origin_string(
-            report.android_config.as_deref(),
-            report.android_commit.as_deref(),
-        ),
-        rust_origin: origin_string(report.rust_config.as_deref(), report.rust_commit.as_deref()),
+        android_origin: report.android_origin().map(str::to_owned),
+        rust_origin: report.rust_origin().map(str::to_owned),
         summary: report.summary.clone(),
         policy_violations: report.policy_violations.clone(),
     }
-}
-fn origin_string(config: Option<&str>, commit: Option<&str>) -> Option<String> {
-    config
-        .map(str::to_string)
-        .or_else(|| commit.map(str::to_string))
 }
 fn write_table_section<'a, const N: usize>(
     buf: &mut String,
@@ -568,13 +546,8 @@ fn append_markdown_cell(buf: &mut String, value: &str) {
 }
 
 fn write_markdown_header(report: &DiffReport, buf: &mut String) -> Result<()> {
-    let android_origin = origin_string(
-        report.android_config.as_deref(),
-        report.android_commit.as_deref(),
-    )
-    .unwrap_or_else(|| "unknown".into());
-    let rust_origin = origin_string(report.rust_config.as_deref(), report.rust_commit.as_deref())
-        .unwrap_or_else(|| "unknown".into());
+    let android_origin = report.android_origin().unwrap_or("unknown");
+    let rust_origin = report.rust_origin().unwrap_or("unknown");
     writeln!(buf, "# Android vs Rust Telemetry Parity Snapshot")?;
     writeln!(
         buf,
@@ -665,15 +638,6 @@ fn write_policy_violations_section(report: &DiffReport, buf: &mut String) -> Res
     }
     Ok(())
 }
-fn persist_markdown(contents: &str, path: &Path) -> Result<()> {
-    let mut file = File::create(path)
-        .with_context(|| format!("creating markdown summary at {}", path.display()))?;
-    file.write_all(contents.as_bytes())
-        .with_context(|| format!("writing markdown summary to {}", path.display()))?;
-    file.flush()
-        .with_context(|| format!("flushing markdown summary {}", path.display()))?;
-    Ok(())
-}
 fn write_markdown_summary(report: &DiffReport, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         create_dir_all(parent)
@@ -683,7 +647,12 @@ fn write_markdown_summary(report: &DiffReport, path: &Path) -> Result<()> {
     write_markdown_header(report, &mut buf)?;
     write_markdown_tables(report, &mut buf)?;
     write_policy_violations_section(report, &mut buf)?;
-    persist_markdown(&buf, path)
+    let mut file = File::create(path)
+        .with_context(|| format!("creating markdown summary at {}", path.display()))?;
+    file.write_all(buf.as_bytes())
+        .with_context(|| format!("writing markdown summary to {}", path.display()))?;
+    file.flush()
+        .with_context(|| format!("flushing markdown summary {}", path.display()))
 }
 fn write_policy_summary(report: &DiffReport, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -700,16 +669,19 @@ fn write_policy_summary(report: &DiffReport, path: &Path) -> Result<()> {
     Ok(())
 }
 fn write_metrics(report: &DiffReport, path: &Path, run_timestamp: i64) -> Result<()> {
-    let android_origin = origin_label(
-        report.android_commit.as_ref(),
-        report.android_config.as_ref(),
-    );
-    let rust_origin = origin_label(report.rust_commit.as_ref(), report.rust_config.as_ref());
-    let status = metrics_status(report);
-    let origin_labels = [
-        ("android_origin", android_origin.as_str()),
-        ("rust_origin", rust_origin.as_str()),
-    ];
+    // Metrics prefer commit IDs. Escape both origins once for the whole report.
+    let mut labels = String::new();
+    for (key, commit, config) in [
+        (
+            "android_origin",
+            &report.android_commit,
+            &report.android_config,
+        ),
+        ("rust_origin", &report.rust_commit, &report.rust_config),
+    ] {
+        let origin = commit.as_deref().or(config.as_deref()).unwrap_or("unknown");
+        append_metric_label(&mut labels, key, origin);
+    }
     let summary_metrics = [
         (
             "telemetry_schema_diff_signals_compared",
@@ -754,17 +726,14 @@ fn write_metrics(report: &DiffReport, path: &Path, run_timestamp: i64) -> Result
     ];
     let mut buf = String::new();
     for (metric, help, value) in summary_metrics {
-        append_metric(&mut buf, metric, help, &origin_labels, value)?;
+        append_metric(&mut buf, metric, help, &labels, value)?;
     }
+    append_metric_label(&mut labels, "status", metrics_status(report));
     append_metric(
         &mut buf,
         "telemetry_schema_diff_run_status",
         "telemetry-schema-diff run status (ok/policy_violation/field_mismatch).",
-        &[
-            ("android_origin", android_origin.as_str()),
-            ("rust_origin", rust_origin.as_str()),
-            ("status", status),
-        ],
+        &labels,
         1.0,
     )?;
     let mut file = File::create(path)
@@ -788,12 +757,9 @@ fn format_run_timestamp(unix_seconds: i64) -> Result<String> {
         .format(&Rfc3339)
         .context("formatting report generation timestamp as UTC seconds")
 }
-fn metric_value(count: usize) -> f64 {
-    u64_to_f64(u64::try_from(count).expect("usize must fit into u64 for metrics conversion"))
-}
 #[allow(clippy::cast_precision_loss)]
-fn u64_to_f64(value: u64) -> f64 {
-    value as f64
+fn metric_value(count: usize) -> f64 {
+    count as f64
 }
 #[allow(clippy::cast_precision_loss)]
 fn i64_to_f64(value: i64) -> f64 {
@@ -803,28 +769,26 @@ fn append_metric(
     buf: &mut String,
     metric: &str,
     help: &str,
-    labels: &[(&str, &str)],
+    labels: &str,
     value: f64,
 ) -> Result<()> {
-    writeln!(buf, "# HELP {metric} {help}").map_err(|err| anyhow!(err))?;
-    writeln!(buf, "# TYPE {metric} gauge").map_err(|err| anyhow!(err))?;
+    writeln!(buf, "# HELP {metric} {help}")?;
+    writeln!(buf, "# TYPE {metric} gauge")?;
     if labels.is_empty() {
-        writeln!(buf, "{metric} {value}").map_err(|err| anyhow!(err))?;
+        writeln!(buf, "{metric} {value}")?;
     } else {
-        buf.push_str(metric);
-        buf.push('{');
-        for (index, (key, label)) in labels.iter().enumerate() {
-            if index != 0 {
-                buf.push(',');
-            }
-            buf.push_str(key);
-            buf.push_str("=\"");
-            append_escaped_label_value(buf, label);
-            buf.push('"');
-        }
-        writeln!(buf, "}} {value}").map_err(|err| anyhow!(err))?;
+        writeln!(buf, "{metric}{{{labels}}} {value}")?;
     }
     Ok(())
+}
+fn append_metric_label(buf: &mut String, key: &str, value: &str) {
+    if !buf.is_empty() {
+        buf.push(',');
+    }
+    buf.push_str(key);
+    buf.push_str("=\"");
+    append_escaped_label_value(buf, value);
+    buf.push('"');
 }
 fn append_escaped_label_value(buf: &mut String, value: &str) {
     let mut start = 0;
@@ -841,12 +805,6 @@ fn append_escaped_label_value(buf: &mut String, value: &str) {
         start = index + 1;
     }
     buf.push_str(&value[start..]);
-}
-fn origin_label(commit: Option<&String>, config: Option<&String>) -> String {
-    commit
-        .cloned()
-        .or_else(|| config.cloned())
-        .unwrap_or_else(|| "unknown".into())
 }
 mod policy {
     use super::{
@@ -1167,6 +1125,29 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
     const REPORT_TIMESTAMP: i64 = 1_771_891_200;
+
+    #[test]
+    fn load_schema_reads_config_and_requires_exactly_one_source() {
+        let path = temp_path("telemetry-schema").with_extension("json");
+        std::fs::write(&path, r#"{"version":"v1","signals":[{"name":"test"}]}"#).unwrap();
+        let default_path = Path::new("android.json");
+        let schema = load_schema(Some(&path), None, default_path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(schema.version.as_deref(), Some("v1"));
+        assert_eq!(schema.signals[0].name, "test");
+        assert_eq!(
+            load_schema(None, None, default_path)
+                .unwrap_err()
+                .to_string(),
+            "either --android-config or --android-commit must be supplied"
+        );
+        assert_eq!(
+            load_schema(Some(&path), Some("HEAD"), default_path)
+                .unwrap_err()
+                .to_string(),
+            "cannot use --config and --commit simultaneously for android.json"
+        );
+    }
 
     #[test]
     fn report_timestamps_are_utc_seconds_with_exact_calendar_boundaries() {
@@ -1889,13 +1870,7 @@ mod tests {
     fn policy_summary_writer_creates_parent_directories() {
         let mut report = report_with_origins();
         report.policy_violations.push("violation".into());
-        let dir = std::env::temp_dir().join(format!(
-            "telemetry-schema-summary-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock ok")
-                .as_nanos()
-        ));
+        let dir = temp_path("telemetry-schema-summary");
         let path = dir.join("policy_summary.json");
         write_policy_summary(&report, &path).expect("policy summary written");
         let data = std::fs::read_to_string(&path).expect("policy summary readable");
@@ -1946,17 +1921,13 @@ mod tests {
         report
             .policy_violations
             .push("Example violation captured in summary".into());
-        let dir = std::env::temp_dir().join(format!(
-            "telemetry-schema-markdown-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock ok")
-                .as_nanos()
-        ));
+        let dir = temp_path("telemetry-schema-markdown");
         let path = dir.join("summary.md");
         write_markdown_summary(&report, &path).expect("markdown summary written");
         let data = std::fs::read_to_string(&path).expect("markdown summary readable");
         assert!(data.contains("# Android vs Rust Telemetry Parity Snapshot"));
+        assert!(data.contains("- Android origin: `configs/android_telemetry.json`"));
+        assert!(data.contains("- Rust origin: `rust-commit`"));
         assert!(
             data.contains("| Intentional differences"),
             "intentional table header present"
@@ -1997,8 +1968,7 @@ mod tests {
     #[test]
     fn metric_without_labels_appends_exact_text() {
         let mut buf = String::from("previous metric\n");
-        append_metric(&mut buf, "sample_total", "Sample total.", &[], 12.5)
-            .expect("metric renders");
+        append_metric(&mut buf, "sample_total", "Sample total.", "", 12.5).expect("metric renders");
         assert_eq!(
             buf,
             "previous metric\n# HELP sample_total Sample total.\n# TYPE sample_total gauge\nsample_total 12.5\n"
@@ -2007,18 +1977,12 @@ mod tests {
     #[test]
     fn metric_labels_preserve_order_empty_values_and_exact_escaping() {
         let mut buf = String::new();
-        append_metric(
-            &mut buf,
-            "sample_total",
-            "Sample total.",
-            &[
-                ("second", ""),
-                ("first", "quote\"\\\n\r\t雪🦀"),
-                ("second", "tail"),
-            ],
-            -2.5,
-        )
-        .expect("metric renders");
+        let mut labels = String::new();
+        append_metric_label(&mut labels, "second", "");
+        append_metric_label(&mut labels, "first", "quote\"\\\n\r\t雪🦀");
+        append_metric_label(&mut labels, "second", "tail");
+        append_metric(&mut buf, "sample_total", "Sample total.", &labels, -2.5)
+            .expect("metric renders");
         assert_eq!(
             buf,
             concat!(
@@ -2047,9 +2011,7 @@ mod tests {
         report.summary.signals_compared = 4;
         report.summary.parity_matches = 3;
         report.summary.android_only_signals = 1;
-        let path = temp_metrics_path("metrics-ok");
-        write_metrics(&report, &path, REPORT_TIMESTAMP).expect("write metrics");
-        let contents = std::fs::read_to_string(&path).expect("read metrics file");
+        let contents = read_metrics(&report, "metrics-ok");
         assert!(
             contents.contains("telemetry_schema_diff_signals_compared"),
             "metrics must include signals compared gauge"
@@ -2061,15 +2023,25 @@ mod tests {
         assert!(contents.contains(
             r#"telemetry_schema_diff_last_run_timestamp_seconds{android_origin="android-commit",rust_origin="rust-commit"} 1771891200"#
         ));
-        let _ = std::fs::remove_file(&path);
     }
+    #[test]
+    fn metrics_reuse_escaped_origins_and_only_label_status_on_the_last_gauge() {
+        let mut report = report_with_policy_violations(Vec::new());
+        report.android_config = Some("雪\\\"\n".into());
+        let metrics = read_metrics(&report, "metrics-origins");
+        let origins = r#"android_origin="雪\\\"\n",rust_origin="unknown""#;
+        assert_eq!(metrics.matches(origins).count(), 9);
+        assert_eq!(metrics.matches("status=").count(), 1);
+        assert!(metrics.ends_with(&format!(
+            "telemetry_schema_diff_run_status{{{origins},status=\"ok\"}} 1\n"
+        )));
+    }
+
     #[test]
     fn metrics_status_reflects_policy_violation() {
         let mut report = report_with_origins();
         report.policy_violations.push("missing status".into());
-        let path = temp_metrics_path("metrics-policy");
-        write_metrics(&report, &path, REPORT_TIMESTAMP).expect("write metrics");
-        let contents = std::fs::read_to_string(&path).expect("read metrics file");
+        let contents = read_metrics(&report, "metrics-policy");
         assert!(
             contents.contains(r#"status="policy_violation""#),
             "status label should reflect policy violations"
@@ -2078,7 +2050,6 @@ mod tests {
             contents.contains("telemetry_schema_diff_policy_violations"),
             "metrics should report violation count"
         );
-        let _ = std::fs::remove_file(&path);
     }
     #[test]
     fn metrics_status_prioritises_policy_over_field_mismatches() {
@@ -2089,9 +2060,7 @@ mod tests {
             field: "authority".into(),
             difference: "representation drift".into(),
         });
-        let path = temp_metrics_path("metrics-policy-priority");
-        write_metrics(&report, &path, REPORT_TIMESTAMP).expect("write metrics");
-        let contents = std::fs::read_to_string(&path).expect("read metrics file");
+        let contents = read_metrics(&report, "metrics-policy-priority");
         assert!(
             contents.contains(r#"status="policy_violation""#),
             "run status must report policy violation even when mismatches exist"
@@ -2102,7 +2071,6 @@ mod tests {
             ),
             "policy violation gauge should reflect count"
         );
-        let _ = std::fs::remove_file(&path);
     }
     #[test]
     fn metrics_status_reports_field_mismatches_when_policy_clean() {
@@ -2112,9 +2080,7 @@ mod tests {
             field: "authority".into(),
             difference: "data_type mismatch".into(),
         });
-        let path = temp_metrics_path("metrics-field-mismatch");
-        write_metrics(&report, &path, REPORT_TIMESTAMP).expect("write metrics");
-        let contents = std::fs::read_to_string(&path).expect("read metrics file");
+        let contents = read_metrics(&report, "metrics-field-mismatch");
         assert!(
             contents.contains(r#"status="field_mismatch""#),
             "run status should flag field mismatches when policy is clean"
@@ -2125,15 +2091,20 @@ mod tests {
             ),
             "field mismatch gauge should reflect count"
         );
-        let _ = std::fs::remove_file(&path);
     }
-    fn temp_metrics_path(prefix: &str) -> PathBuf {
-        let mut path = std::env::temp_dir();
+    fn read_metrics(report: &DiffReport, prefix: &str) -> String {
+        let path = temp_path(prefix).with_extension("prom");
+        write_metrics(report, &path, REPORT_TIMESTAMP).expect("write metrics");
+        let contents = std::fs::read_to_string(&path).expect("read metrics file");
+        std::fs::remove_file(path).unwrap();
+        contents
+    }
+
+    fn temp_path(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock ok")
             .as_nanos();
-        path.push(format!("{prefix}-{nanos}.prom"));
-        path
+        std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
     }
 }

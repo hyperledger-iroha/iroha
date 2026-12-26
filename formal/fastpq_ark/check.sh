@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-# Compile the four Appendix C results in an isolated Lean 4.36 build.
+# Compile the Appendix C results in an isolated Lean 4.36 build.
 set -euo pipefail
 export LEAN_ABORT_ON_PANIC=1
 here=$(cd "$(dirname "$0")" && pwd)
-cd "$here"
-source_dir=${2:-"$here/../lean"}
+source_dir=$(cd "${2:-"$here/../lean"}" && pwd)
 work=${1:-"$here/.lake/check"}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
+cd "$here"
 ark="$work/ArkLib"
 model="$work/combined"
 pin=5ef00c63169a9e5a51afcc72930b8eefc8a1a5cc
 goal=ArkLib.Data.CodingTheory.ReedSolomon.MutualCorrelatedAgreement.Johnson.Curves
 targets=(Fastpq.Security.ConcreteExecution Fastpq.Security.ReceiptGame
          Fastpq.Security.VerifierLog Fastpq.Security.RawSequence
-         Fastpq.Security.ExecutionSequence Fastpq.Security.AdaptiveReplies)
+         Fastpq.Security.ExecutionSequence Fastpq.Security.AdaptiveReplies
+         Fastpq.Security.WireReceipt Fastpq.Security.BooleanReplies)
+
+# Large imported modules can exhaust the default stack on macOS.
+if [[ $(uname -s) == Darwin && $(ulimit -s) != unlimited ]] && (( $(ulimit -s) < 65520 )); then
+  ulimit -s 65520
+fi
 
 # Patch only a staging copy. Keep cache hits when the content is unchanged.
 stage=$(mktemp -d "$work/model.XXXXXX")
@@ -29,7 +35,9 @@ rsync -rc "$stage/" "$model/"
   cd "$model"
   lean --version | grep -F 'version 4.36.0'
   lake build "${targets[@]}"
-  lake env leanchecker -v "${targets[@]}"
+  for target in "${targets[@]}"; do
+    lake env leanchecker -v "$target"
+  done
 )
 
 if [[ ! -e "$ark" ]]; then
@@ -54,17 +62,22 @@ fi
 export LEAN_PATH="$work/results:$model/.lake/build/lib/lean:$(cat "$work/arkpath")"
 lean -o "$work/results/CurveProof.olean" CurveProof.lean
 lean -o "$work/results/Verified.olean" Verified.lean
-leanchecker -v CurveProof Verified
+leanchecker -v CurveProof
+leanchecker -v Verified
 
 # Replay the mathematical dependencies of every published result in an empty
 # kernel. The module checks above alone would trust their imported constants.
 roots=(
   Fastpq.Security.Curve.proved
+  Fastpq.Security.DeepWire.logged
+  Fastpq.Security.TerminalSource.check_eq
+  Fastpq.Security.DeepPayload.Codec.exact
   Fastpq.Security.Verified.interactive
   Fastpq.Security.Verified.classical
   Fastpq.Security.Verified.quantum
   Fastpq.Security.Verified.privacy
   Fastpq.Security.Verified.adaptive
+  Fastpq.Security.AdaptiveReplies.tested_sequential
   Fastpq.Security.AdaptiveReplies.sequential
   Fastpq.Security.Concrete.simulation
   Fastpq.Security.RawSequence.one_request
@@ -73,4 +86,6 @@ roots=(
   Fastpq.Security.SimulatorLaw.stream_bound
 )
 leanexport Verified -- "${roots[@]}" > "$stage/proofs.ndjson"
+python3 -B "$here/check_export.py" "$stage/proofs.ndjson" "${roots[@]}"
 leanchecker --from-export "$stage/proofs.ndjson"
+echo "Kernel replay of the exported Appendix C proofs passed"

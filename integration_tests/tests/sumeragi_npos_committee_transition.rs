@@ -21,6 +21,7 @@
 //! A four-voter network charges a self-bond in both XOR and a separate pipeline gas
 //! asset. It checks an unfunded attempt, the paid transfer, and every restarted peer.
 //! The four-peer governance scenario enacts payouts and pricing in separate Parliament votes.
+//! Each new proposal must reach the reading peer before the next release key targets a height.
 //! It checks payments before activation, restarts all peers and requires another finalized block.
 //! The resumable ledger repeats the votes on its own stores. Its price proposal allows two days
 //! for voting in addition to the thirty days of notice required from the enactment block.

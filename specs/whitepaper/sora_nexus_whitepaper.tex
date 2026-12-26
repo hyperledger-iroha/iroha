@@ -5404,31 +5404,36 @@ lists. The $39/k$ bound averages over $\lambda$ and allows the
 observer to change its guess with $\lambda$~\cite{q77fixed}.
 
 \textbf{Theorem 4.}
-\texttt{AdaptiveReplies.sequential} lets the next request depend on
-the history $h$. For a test $f$ taking values in $[0,1]$, write
-$Rf(h)$ and $Sf(h)$ for its expected value after one real or
-simulated reply. If $|Rf(h)-Sf(h)|\le b$ for every such test and
-history, the real and simulated continuations $f,g$ satisfy
+For one reply, \texttt{Verified.privacy} bounds the change in
+acceptance by $b=2^{-72}$ at $t=2^{40}$. The proof uses the same
+random draws throughout the 136 batches and subsequent reads.
+It includes sampling failure~\cite{q77entropy,q77tapes}.
+
+For a test $f$ with values in $[0,1]$, let $Rf(h)$ and $Sf(h)$
+be its expectations after a real or simulated reply to history $h$.
+The next request may depend on that history. Applying the bound
+to the simulated continuation $g$ gives
 \[
  |Rf(h)-Sg(h)|\le
  \mathrm{E}_{h'\sim R(h)}|f(h')-g(h')|+b .
 \]
-Starting with the same final test gives $\min(1,mb)$ for $m$
-requests. Here $b$ covers 136 batches, later reads and sampling
-failure~\cite{q77entropy,q77tapes}. Each retry counts as a request.
+Starting with the same final test, \texttt{Verified.adaptive}
+gives $\min(1,mb)$ for $m$ requests. Each retry counts once.
 
 \textbf{From Rust to the model.}
-Lean proves the translated decoder correct for every byte string.
-On the reference transcript Rust and Lean agree on all 3,720
+Lean proves the translated challenge decoder correct for every byte
+string. On the reference transcript Rust and Lean agree on all 3,720
 field limbs and 77 positions~\cite{fastpqengine,q77tapes}. The source
-checks also cover the verifier schedule, Merkle traversal and five
-folding rounds.
+checks cover the verifier schedule, Merkle traversal, five folds and
+the terminal degree test on 128 evaluations.
 
-Lean derives a successful replay from the logged calls and decoded
-payloads. Applying these bounds to the executable requires matching
-its encodings and arithmetic to that model. Simulation also requires
-the conditional sampling laws and circuit operations of
-Section~\ref{sec:fastpq-zk} for each request and continuation.
+An accepted receipt fixes a unique sequence of challenges. When
+tagged outputs are distinct, Lean proves that the logged calls and
+decoded openings reproduce the verifier's decision. Applying this
+result to Rust requires matching its callback trace, encodings and
+field operations to the model. Simulation uses the conditional sampling
+laws and circuit operations of Section~\ref{sec:fastpq-zk} for each
+request and continuation.
 
 \clearpage
 \setstretch{1.08}
