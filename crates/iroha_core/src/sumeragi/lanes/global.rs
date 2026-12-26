@@ -342,7 +342,7 @@ impl TransactionCheck for StatelessChecks {
             return Err("the transaction belongs to another network".into());
         }
         if let LaneTransactionAuthorization::MlDsa87(definition) = rule
-            && !cfg!(all(test, sumeragi_core_mutation = "HC816"))
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1069"))
             && signed
                 .metadata()
                 .get(mldsa87::DEFINITION_METADATA_KEY)

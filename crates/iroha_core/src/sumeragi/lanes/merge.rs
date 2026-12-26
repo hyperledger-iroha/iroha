@@ -858,7 +858,7 @@ fn admits_marked_at_carrier_anchor(
         record,
     ) {
         Ok(super::LaneTransactionAuthorization::Original) => {
-            Ok(cfg!(all(test, sumeragi_core_mutation = "HC817")))
+            Ok(cfg!(all(test, sumeragi_core_mutation = "HC1070")))
         }
         Ok(super::LaneTransactionAuthorization::MlDsa87(anchored)) => Ok(anchored == signing),
         Err(Attempt::Rejected(_)) => Ok(false),
