@@ -337,6 +337,12 @@ theorem sccp_missing_release_stops :
       (fun _ => ⟨.supported, true, true⟩) = none :=
   ⟨rfl, rfl, rfl⟩
 
+/-- A failed private sponsorship transition lapses even a unanimously supported row
+without selecting the successor or publishing its new definition. -/
+theorem private_sponsorship_lapse :
+    outcome { checks with native := fun check => check != .privateSponsorship } =
+      some (.lapsed, 30, none) := rfl
+
 theorem service_checks_can_lapse :
     outcome { checks with native := fun check => check != .soracloud } = some (.lapsed, 30, none) ∧
     outcome { checks with native := fun check => check != .replication } = some (.lapsed, 30, none) :=
