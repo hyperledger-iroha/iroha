@@ -41,21 +41,25 @@ origin may be visible.
 covers the three anonymous Parliament routes
 (`specs/parliament_private_ballot_design.md` sections 6 and 12.3).
 `submitAnonymousBallot` posts a wallet-produced canonical envelope frame
-(at most 262,144 bytes) to `/v1/gov/anonymous-ballots` over HTTPS with only
+(at most 262,144 bytes) to `/v1/gov/anonymous-ballots` over HTTPS with
 `Content-Type: application/x-norito`. It omits all configured headers and
 canonical authentication and bypasses account observers and telemetry.
 An empty `202` means the node handled the ballot. Check the public board
 for inclusion. `getAnonymousBallotBoard` (64-byte scope,
 1 MiB bound) and `getAnonymousParliamentAttempt` (32-byte id, 16 MiB bound) are
-public reads returning raw canonical Norito bytes. Both use only the Norito
+public reads returning raw canonical Norito bytes. Both use the Norito
 media type in `Accept` and omit all configured headers. All three requests
-require HTTPS unless the client explicitly permits local development HTTP.
-The factory requires a separate executor and rejects the account executor.
+set `Accept-Encoding: identity`. Development HTTP requires explicit opt-in
+and exact `localhost`, a loopback literal or an RFC 1918 IPv4 literal.
+The factory rejects the account executor and shared OkHttp connection pools.
 Use `AnonymousBallotToriiClientV1.builder()` for a client with its own default
 executor. An injected executor must use a separate connection pool and
-omit cookies, credentials and identifying telemetry. Refusals are
-`AnonymousBallotToriiExceptionV1` with the status and stable code. The SDK does
-not prove, stamp or decode ballots.
+omit cookies, credentials and identifying telemetry. A borrowed OkHttp
+client must also have no cookie jar or cache. Executors must honor the
+65,536-byte `maximumErrorResponseBytes` cap. An unreadable or oversized
+refusal keeps its status and any valid `Retry-After` with no code. Only
+intact UTF-8 JSON served as `application/json` or a valid Norito error
+envelope can supply a stable code to `AnonymousBallotToriiExceptionV1`.
 
 `ValidatorStakingNoritoV1` decodes first-release authority generations, epoch
 authorizations, signed all-edge beacon DKG records, committee transitions,

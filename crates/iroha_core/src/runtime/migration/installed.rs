@@ -1,4 +1,4 @@
-//! Read-only inspection of retained instruction frames and SCCP storage rows.
+//! Read-only inspection of retained instruction frames and installed storage rows.
 //!
 //! The installed descriptor identifies a nominal codec. The source projections
 //! additionally enforce its frozen recursive shape. This is a preflight over
@@ -83,14 +83,24 @@ impl<'view> InstalledSource<'view> {
             .iter()
             .find(|pair| pair.installed == wire_id)
             .ok_or("wire ID has no installed layout projection")?;
-        for selection in [self.selection, &self.catalog.baseline] {
-            let index = selection
+        let binds = |selection: &RootSelectionV1| {
+            selection
                 .bindings
                 .binary_search_by(|binding| binding.wire_id.as_str().cmp(wire_id))
-                .map_err(|_| "source wire ID is not bound")?;
-            if selection.bindings[index].interface != interface {
-                return Err("source interface identity mismatch".into());
-            }
+                .is_ok_and(|index| selection.bindings[index].interface == interface)
+        };
+        // Ironwood replaced event identities and contract statements while
+        // retaining the public instruction grammar. Select by exact interface
+        // ID before invoking the one installed decoder.
+        if !binds(self.selection)
+            || !(binds(&self.catalog.baseline)
+                || self
+                    .catalog
+                    .ironwood
+                    .as_ref()
+                    .is_some_and(|owner| binds(&owner.selection)))
+        {
+            return Err("source interface identity mismatch".into());
         }
         norito::core::classify_decode_attempt(|| pair.validate(wire_id, frame))
             .map_err(|error| canonical_decode_attempt_error(error, |cause| cause.to_string()))
@@ -108,10 +118,31 @@ impl<'view> InstalledSource<'view> {
         key: &'row [u8],
         value: &'row [u8],
     ) -> MigrationResult<(&'row [u8], &'row [u8])> {
+        let namespace = self.selected_storage(storage)?;
+        let table = TABLES
+            .iter()
+            .find(|table| table.namespace() == namespace)
+            .ok_or("no SCCP projection for source table")?;
+        table
+            .project(&self.network, key, value)
+            .map_err(|error| match error {
+                MigrationError::Source(cause) | MigrationError::Target(cause) => {
+                    canonical_decode_attempt_error(cause, |error| error.to_string())
+                }
+                other => other.to_string().into(),
+            })
+    }
+
+    // Both bare leaves and complete frames must first resolve to an installed
+    // source owner. Never dispatch by a namespace supplied by the caller.
+    pub(in crate::runtime) fn selected_storage(
+        &self,
+        storage: DefinitionId,
+    ) -> Result<&str, &'static str> {
         let Some(DefinitionDescriptorV1::Storage(descriptor)) =
             self.catalog.definitions.get(&storage)
         else {
-            return Err("unknown source storage".into());
+            return Err("unknown source storage");
         };
         if self
             .selection
@@ -130,20 +161,9 @@ impl<'view> InstalledSource<'view> {
                 .get(descriptor.namespace.as_str())
                 != Some(&storage)
         {
-            return Err("source storage is not the installed World definition".into());
+            return Err("source storage is not the installed World definition");
         }
-        let table = TABLES
-            .iter()
-            .find(|table| table.namespace() == descriptor.namespace)
-            .ok_or("no SCCP projection for source table")?;
-        table
-            .project(&self.network, key, value)
-            .map_err(|error| match error {
-                MigrationError::Source(cause) | MigrationError::Target(cause) => {
-                    canonical_decode_attempt_error(cause, |error| error.to_string())
-                }
-                other => other.to_string().into(),
-            })
+        Ok(&descriptor.namespace)
     }
 }
 
@@ -162,7 +182,7 @@ mod tests {
     };
     use norito::{codec::encode_bare_with_layout, core::WireLayout};
 
-    fn state(world: World) -> State {
+    fn test_state(world: World) -> State {
         State::new_for_testing(
             world,
             Kura::blank_kura_for_testing(),
@@ -183,13 +203,13 @@ mod tests {
         let mut block = world.block();
         block.runtime_definitions.insert(storage, descriptor);
         block.commit();
-        let state = state(world);
+        let state = test_state(world);
         assert!(InstalledSource::bind(&state.view()).is_err());
     }
 
     #[test]
     fn preflight_never_relabels_a_replacement_payload_or_crosses_interfaces() {
-        let state = state(World::default());
+        let state = test_state(World::default());
         let view = state.view();
         let source = InstalledSource::bind(&view).unwrap();
         let wire = "iroha.instruction.v1::sccp::RecordSccpMessage";
@@ -235,11 +255,42 @@ mod tests {
                 Err(Rejected(_))
             ));
         }
+
+        let extension = source.catalog.ironwood.as_ref().unwrap();
+        let world = World::default();
+        let mut block = world.block();
+        for &added in &extension.definitions {
+            block
+                .runtime_definitions
+                .insert(added, source.catalog.definitions[&added].clone());
+        }
+        *block.runtime_selection.get_mut() = extension.selection.clone();
+        block.commit();
+        let ironwood = test_state(world);
+        let ironwood_view = ironwood.view();
+        let selected = InstalledSource::bind(&ironwood_view).unwrap();
+        let new_id = selected
+            .selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == wire)
+            .unwrap()
+            .interface;
+        assert_ne!(id, new_id);
+        selected.check_instruction(new_id, wire, &frame).unwrap();
+        assert!(matches!(
+            selected.check_instruction(id, wire, &frame),
+            Err(Rejected(_))
+        ));
+        assert!(matches!(
+            selected.check_instruction(new_id, wire, &replacement),
+            Err(Rejected(_))
+        ));
     }
 
     #[test]
     fn preflight_checks_the_selected_table_and_preserves_enclosing_refusals() {
-        let state = state(World::default());
+        let state = test_state(World::default());
         let view = state.view();
         let source = InstalledSource::bind(&view).unwrap();
         let storage = source.catalog.world_storage["world.sccp_pending_counts"];

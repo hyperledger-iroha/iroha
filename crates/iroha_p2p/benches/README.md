@@ -104,9 +104,9 @@ batch respectively. Timing excludes application input preparation. Both
 warm-up rounds exchange real requests and grants, so timed samples exercise
 the established stream's compression policy. Cold starts can differ.
 Two consecutive Low grant waits of at least 20 ms lower the minimum frame
-size for compression to 4 KiB. Two consecutive waits that are both at most
-1 ms or both at least 20 ms allow requests for up to four repeated public
-gossip frames up to 16 KiB each including framing. With spare receiver capacity,
+size for compression to 4 KiB. Two isolated ordinary requests for equal-size
+public gossip up to 16 KiB including framing qualify the next matching
+request for a run of up to four messages. With spare receiver capacity,
 single batches numbered 0, 4, 8, … can obtain a grant for the next three
 as well. Use a multiple of four for `--samples` to cover whole runs.
 A length change, a heartbeat, a backlog or a smaller grant can interrupt

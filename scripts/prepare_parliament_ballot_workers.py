@@ -19,7 +19,6 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
-import tomllib
 
 if __package__:
     from . import (check_parliament_ballot_canonical_resources as probe, check_parliament_ballot_cold as cold,
@@ -35,7 +34,7 @@ WORKER = "canonical_resource_probe"
 GENERATOR = "canonical_resource_fixtures"
 BALLOT = "iroha_parliament_ballot"
 PROOF = "iroha_parliament_ballot_proof"
-TARGET = "aarch64-apple-darwin"
+TARGET = ledger.TARGET
 COUNTER = "site_counter.dylib"
 GATES = ("parliament_ballot_worker_obligations", "check_parliament_ballot_resource_accounting",
          "parliament_ballot_context_owners", "parliament_ballot_diagnostic_accounting")
@@ -47,7 +46,7 @@ require = ledger.require
 def idle() -> None:
     """Refuse to start over another build. Inspect executable names only."""
     names = {"cargo", "cargo-clippy", "rustc", "clippy-driver", "clang", "clang++", "cc1", "cc1plus",
-             "lean", "lake", "swift", "swiftc", "swift-frontend", "xcodebuild", "gradle", "kotlinc"}
+             "lean", "leanchecker", "lake", "swift", "swiftc", "swift-frontend", "xcodebuild", "gradle", "kotlinc"}
     listing = subprocess.check_output(["ps", "-axo", "comm="], text=True)
     busy = {Path(line.strip()).name for line in listing.splitlines()} & names
     require(not busy, f"build in progress ({', '.join(sorted(busy))}), wait for an idle host")
@@ -56,13 +55,14 @@ def idle() -> None:
 def run(log: Path, command: list, *, observer: dict | None = None, expected: int = 0) -> Path:
     """Record one exact argv and its exit. Only the native self-test needs an observer."""
     idle()
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME",
-                                       "DEVELOPER_DIR") if k in os.environ}
-    env.update(CARGO_BUILD_JOBS="1", CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR=str(log.parent / "target"),
-               RUSTUP_AUTO_INSTALL="0")
+    env = ledger.build_environment(log.parent, os.environ)
     if observer:
         env.update(observer)
     argv = list(map(str, command))
+    for suffix in (".command.json", ".out", ".err", ".exit"):
+        member = log.with_suffix(suffix)
+        if member.exists() or member.is_symlink():
+            raise FileExistsError(member)
     print(log.name, flush=True)
     probe.save_json(log.with_suffix(".command.json"), {"argv": argv, "cwd": str(ROOT), "env": env})
     out = log.with_suffix(".out")
@@ -70,27 +70,14 @@ def run(log: Path, command: list, *, observer: dict | None = None, expected: int
         try:
             result = subprocess.run(argv, cwd=ROOT, stdout=stdout, stderr=stderr, env=env, check=False)
         except OSError:
-            log.with_suffix(".exit").write_text("launch failed\n")
+            with log.with_suffix(".exit").open("x") as status:
+                status.write("launch failed\n")
             raise
-    log.with_suffix(".exit").write_text(f"{result.returncode}\n")
+    with log.with_suffix(".exit").open("x") as status:
+        status.write(f"{result.returncode}\n")
     if result.returncode != expected:
         raise subprocess.CalledProcessError(result.returncode, argv)
     return out
-
-
-def package_roots(tree: str) -> set[Path]:
-    """Collect Cargo's local path packages, including patched providers."""
-    roots = set()
-    for line in tree.splitlines():
-        _, sep, tail = line.removesuffix(" (*)").partition(f" ({ROOT}/")
-        if sep:
-            require(tail.endswith(")"), "malformed local cargo tree entry")
-            path = ROOT / tail[:-1]
-            require(path.resolve() == path and path.is_relative_to(ROOT), "ambiguous package path")
-            roots.add(path)
-    require({ROOT / "crates" / name for name in (BALLOT, PROOF, "iroha_zkp_vole",
-            "iroha_data_model", "norito")} | {ROOT / "vendor/aes"} <= roots, "incomplete local cargo tree")
-    return roots
 
 
 def source_manifest(packages: set[Path]) -> bytes:
@@ -114,52 +101,20 @@ def source_manifest(packages: set[Path]) -> bytes:
 
 def compile_command(mode: str) -> list[str]:
     """Use the actual command accepted by the worker ledger."""
-    require(mode in ledger.MODES, "unknown mode")
-    command = ledger.BUILD.split()
-    require(command[2:4] == ["--jobs", "1"] and command[-2:] == ["--message-format", "json"],
-            "expected a serial build with Cargo artifact messages")
-    return command + (["--features", "accel"] if mode == "accel" else [])
+    return ledger.build_commands(mode)[f"build-{mode}"]
 
 
 def artifacts(output: Path, mode: str, packages: set[Path]) -> tuple[list[dict], dict[str, Path]]:
     """Read feature selection and both executable paths from this build's Cargo stream."""
-    features, binaries = [], {}
-    finished = False
-    with output.open() as stream:
-        for line in stream:
-            event = probe.strict_json(line)
-            require(not finished, "Cargo output after build-finished")
-            if event["reason"] == "build-finished":
-                require(event["success"] is True, "unsuccessful Cargo build")
-                finished = True
-            if event["reason"] != "compiler-artifact":
-                continue
-            path = Path(event["manifest_path"])
-            manifest = None
-            if path.is_relative_to(ROOT):
-                require(path.parent in packages and path.name == "Cargo.toml", f"unrecorded dependency {path}")
-                manifest = path.relative_to(ROOT).as_posix()
-            else:
-                require(event["package_id"].startswith("registry+"), "external path or git dependency")
-            name = event["target"]["name"]
-            features.append({"package": event["package_id"], "manifest": manifest, "target": name,
-                             "features": event["features"]})
-            if name in (WORKER, GENERATOR):
-                require(name not in binaries and event["target"]["kind"] == ["example"] and
-                        event["fresh"] is False, f"missing fresh example {name}")
-                binaries[name] = Path(event["executable"])
-    require(finished and binaries.keys() == {WORKER, GENERATOR}, "incomplete Cargo output")
-    ledger.check_features(mode, features)
-    return features, binaries
+    return ledger.build_artifacts(output.read_bytes(), output.parent, ROOT, mode, packages)
 
 
 def compiler_identity(root: Path) -> str:
     """Record the installed tools and require the reviewed compiler and target."""
-    compiler = run(root / "rustc", ["rustc", "-vV"]).read_text()
-    channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
-    require({f"host: {TARGET}", f"release: {channel}", f"commit-hash: {ledger.model.RUST_REVISION}"} <=
-            set(compiler.splitlines()), "compiler differs from the reviewed Rust target or revision")
-    run(root / "cargo", ["cargo", "-Vv"])
+    commands = ledger.build_commands(ledger.MODES[0])
+    compiler = run(root / "rustc", commands["rustc"]).read_text()
+    cargo = run(root / "cargo", commands["cargo"]).read_text()
+    ledger.checked_compiler(ROOT, compiler, cargo)
     return compiler
 
 
@@ -168,10 +123,8 @@ def build(root: Path) -> None:
     compiler = compiler_identity(root)
     trees = {}
     for mode in ledger.MODES:
-        flags = ["--features", "accel"] if mode == "accel" else []
-        tree = run(root / f"tree-{mode}", ["cargo", "tree", "--locked", "-p", BALLOT, "--prefix", "none",
-                                           "--format", "{p}", *flags])
-        trees[mode] = package_roots(tree.read_text())
+        tree = run(root / f"tree-{mode}", ledger.build_commands(mode)[f"tree-{mode}"])
+        trees[mode] = ledger.tree_packages(ROOT, tree.read_text())
     packages = set.union(*trees.values())
     before = source_manifest(packages)
     for mode in ledger.MODES:
@@ -180,6 +133,10 @@ def build(root: Path) -> None:
         command = compile_command(mode)
         log = run(root / f"build-{mode}", command)
         features, binaries = artifacts(log, mode, trees[mode])
+        transcript, outputs = ledger.build_transcript(root, ROOT, mode)
+        require(outputs["rustc"].decode() == compiler and
+                ledger.tree_packages(ROOT, outputs[f"tree-{mode}"].decode()) == trees[mode],
+                "compiler or dependency list changed during build")
         require(before == source_manifest(packages), "source changed during build")
         (folder / "source.sha256").write_bytes(before)
         probe.save_json(folder / "features.json", features)
@@ -196,40 +153,56 @@ def build(root: Path) -> None:
             "mode": mode, "build": command, "profile": "release", "compiler": compiler, "target": TARGET,
             "qualification": False, "worker_sha256": hashes[WORKER], "generator_sha256": hashes[GENERATOR],
             "features_sha256": probe.digest((folder / "features.json").read_bytes()),
-            "source_manifest_sha256": probe.digest(before), "cargo_output_sha256": probe.digest(log.read_bytes()),
+            "source_manifest_sha256": probe.digest(before), "cargo_output_sha256": transcript[log.name],
+            "build_inputs_sha256": transcript,
         })
 
 
 def counter(root: Path) -> None:
-    """Compile the observer, then verify all six counters and reject a stale control page."""
-    run(root / "clang", ["xcrun", "clang", "--version"])
-    clang = ["xcrun", "clang", "-arch", "arm64", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2"]
+    """Verify all six counters, stale-page refusal and the single-step successor check."""
+    commands = ledger.counter_commands(root, ROOT)
+
+    def execute(name: str) -> Path:
+        command, observer, status = commands[name]
+        return run(root / name, command, observer=observer or None, expected=status)
+
     source = ROOT / ledger.WORKER
     library, test = root / COUNTER, root / "site_counter_test"
     inputs = {source / name: probe.digest((source / name).read_bytes())
               for name in ("site_counter.c", "site_counter_test.c")}
     require(not library.exists() and not test.exists(), "existing native helper")
-    run(root / "compile-counter", [*clang, "-dynamiclib", source / "site_counter.c", "-o", library])
-    run(root / "compile-test", [*clang, source / "site_counter_test.c", "-o", test])
-    start = int(run(root / "test-address", [test]).read_text(), 16)
+    execute("clang")
+    execute("compile-counter")
+    execute("compile-test")
+    inputs.update({path: probe.digest(path.read_bytes()) for path in (library, test)})
+    start = int(execute("test-address").read_text(), 16)
     addresses = [start + 4 * i for i in range(sites.SLOTS)]
     page = root / "counter-test.bin"
     page.write_bytes(sites.page(addresses))
     page.chmod(0o600)
-    env = {"SITE_COUNTER_FILE": str(page), "DYLD_INSERT_LIBRARIES": str(library)}
-    run(root / "counter-test", [test], observer=env)
+    execute("counter-test")
     found = sites.read_page(page.read_bytes(), addresses)
     require(found == dict.fromkeys(addresses, 9), f"wrong self-test counts: {found}")
-    run(root / "reject-stale", [test], observer=env, expected=75)
-    require(cold.unchanged(inputs), "native counter source changed during compilation or self-test")
-    probe.save_json(root / "counter.json", {"counter_sha256": probe.digest(library.read_bytes()),
-                    "source_sha256": probe.digest((source / "site_counter.c").read_bytes()),
-                    "test_sha256": probe.digest(test.read_bytes()), "counts": found})
+    execute("reject-stale")
+    branch = root / "counter-branch.bin"
+    address = start + 4 * sites.SLOTS
+    branch.write_bytes(sites.page([address]))
+    branch.chmod(0o600)
+    execute("reject-branch")
+    require(sites.read_page(branch.read_bytes(), [address]) == {address: 0},
+            "counter credited a non-fall-through step")
+    transcript = ledger.counter_transcript(root, ROOT)
+    require(cold.unchanged(inputs), "native counter inputs changed during compilation or self-test")
+    probe.save_json(root / "counter.json", {"counter_sha256": inputs[library],
+                    "source_sha256": inputs[source / "site_counter.c"],
+                    "test_source_sha256": inputs[source / "site_counter_test.c"], "transcript_sha256": transcript,
+                    "test_sha256": inputs[test], "counts": found})
+    ledger.checked_counter(root, ROOT)
 
 
 def bound_inputs(root: Path) -> dict[Path, str]:
     """Verify all build inputs again before running local code."""
-    originals = {}
+    originals, dependencies = {}, set()
     for mode in ledger.MODES:
         folder = root / mode
         record = folder / "build-record.json"
@@ -239,14 +212,22 @@ def bound_inputs(root: Path) -> dict[Path, str]:
         originals[record] = probe.digest(record.read_bytes())
         originals[folder / WORKER] = data["worker_sha256"]
         originals[folder / GENERATOR] = data["generator_sha256"]
-        originals[root / f"build-{mode}.out"] = data["cargo_output_sha256"]
+        hashes, outputs = ledger.build_transcript(root, ROOT, mode)
+        require(data["build_inputs_sha256"] == hashes and data["compiler"] == outputs["rustc"].decode()
+                and hashes[f"build-{mode}.out"] == data["cargo_output_sha256"], "changed build transcript")
+        originals.update({root / name: digest for name, digest in hashes.items()})
         files = cold.build_inputs(record, data, originals)
-        ledger.check_features(mode, probe.strict_json(files["features.json"].decode()))
+        packages = ledger.tree_packages(ROOT, outputs[f"tree-{mode}"].decode())
+        dependencies.update(packages)
+        features, _ = ledger.build_artifacts(outputs[f"build-{mode}"], root, ROOT, mode, packages)
+        require(features == probe.strict_json(files["features.json"].decode()), "Cargo feature table changed")
         require(data["target"] == TARGET and data["profile"] == "release" and
                 f"commit-hash: {ledger.model.RUST_REVISION}" in data["compiler"].splitlines(),
                 "wrong compiler or profile")
     require(len({originals[root / mode / "source.sha256"] for mode in ledger.MODES}) == 1,
             "worker source inventories differ")
+    require(probe.digest(source_manifest(dependencies)) == originals[root / ledger.MODES[0] / "source.sha256"],
+            "worker source inventory changed or incomplete")
     require(cold.unchanged(originals), "worker, generator or build output changed")
     require(len({originals[root / mode / WORKER] for mode in ledger.MODES}) == len(ledger.MODES),
             "modes use the same worker")
@@ -290,6 +271,7 @@ def collect(root: Path, samples: int | None) -> int:
             jobs.extend([
                 (f"campaign-{mode}", ["scripts/check_parliament_ballot_canonical_resources.py", *common,
                                       "--output", folder / "campaign"]),
+                (f"refusals-{mode}", ["scripts/parliament_ballot_worker_refusals.py", *worker]),
                 (f"shapes-{mode}", ["scripts/parliament_ballot_worker_shapes.py", *worker,
                                     "--fixture", root / "fixtures/s3-valid", "--output", folder / "shapes.json"]),
                 (f"sites-{mode}", ["scripts/parliament_ballot_site_counts.py", *worker, "--mode", mode,
@@ -299,9 +281,8 @@ def collect(root: Path, samples: int | None) -> int:
     for name, command in jobs:
         try:
             if name.startswith("sites-"):
-                observer = probe.strict_json((root / "counter.json").read_text())
-                originals[root / COUNTER] = observer["counter_sha256"]
-                originals[ROOT / ledger.WORKER / "site_counter.c"] = observer["source_sha256"]
+                digest = ledger.checked_counter(root, ROOT)
+                require(originals.setdefault(root / COUNTER, digest) == digest, "observer changed between modes")
             require(cold.unchanged(originals), "input drift before " + name)
             run(root / name, [*PYTHON, *command])
         except (FileNotFoundError, subprocess.CalledProcessError) as error:

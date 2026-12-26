@@ -13,14 +13,22 @@ use iroha_data_model::{
     soracloud,
 };
 use iroha_model_base::peer::PeerId;
+use norito::core::WireLayout;
 
 fn frame(value: &impl NoritoSerialize) -> Vec<u8> {
     norito::encode_canonical(value).unwrap()
 }
 
-#[test]
-fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_inputs() {
-    let row = cloud::SoraServiceDeploymentStateV1 {
+fn leaf(value: &impl NoritoSerialize) -> Vec<u8> {
+    norito::codec::encode_bare_with_layout(value, WireLayout::Compact).unwrap()
+}
+
+fn payload<T: NoritoSerialize>(frame: &[u8]) -> &[u8] {
+    norito::canonical_frame_payload::<T>(frame, WireLayout::Compact.code()).unwrap()
+}
+
+fn deployment() -> cloud::SoraServiceDeploymentStateV1 {
+    cloud::SoraServiceDeploymentStateV1 {
         schema_version: soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
         service_name: "portal".parse().unwrap(),
         current_service_version: "2026.4".into(),
@@ -38,10 +46,59 @@ fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_in
         last_rollout: None,
         service_lease: None,
         lease_volume_states: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn suspended_lease_requires_resolution_in_both_inspection_and_copy() {
+    let mut row = deployment();
+    let economics = soracloud::SoraHttpServiceEconomicsV1::default();
+    row.service_lease = Some(cloud::SoraServiceLeaseStateV1 {
+        schema_version: soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
+        economic_clock: soracloud::SoraServiceLeaseClockV1::CanonicalBlockHeight,
+        status: cloud::SoraServiceLeaseStatusV1::Suspended,
+        quota_class: economics.quota_class,
+        replica_count: std::num::NonZeroU16::new(2).unwrap(),
+        deployment_deposit: economics.deployment_deposit,
+        prepaid_runtime_balance: economics.prepaid_runtime_balance,
+        runtime_price_per_block: economics.runtime_price_per_block,
+        storage_price_per_gib_block: economics.storage_price_per_gib_block,
+        egress_price_per_mib: economics.egress_price_per_mib,
+        lease_started_height: 10,
+        lease_expires_height: 15,
+        reporting_epoch: 2,
+        settled_egress_bytes: 42,
+        egress_reporter_checkpoints: vec![],
+        accounted_egress_bytes: 42,
+        last_status_reason: Some("policy hold".into()),
+    });
+    let key = frame(&row.service_name);
+    let value = frame(&row);
+    assert!(matches!(
+        check(DEPLOYMENTS, &leaf(&row.service_name), &leaf(&row)),
+        Err(Attempt::Rejected(MigrationError::DrainRequired))
+    ));
+    assert_eq!(
+        migrate(DEPLOYMENTS, &key, &value),
+        Err(MigrationError::DrainRequired)
+    );
+}
+
+#[test]
+fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_inputs() {
+    let row = deployment();
     let key = frame(&row.service_name);
     let value = frame(&row);
     let migrated = migrate(DEPLOYMENTS, &key, &value).unwrap();
+    let bare_key = leaf(&row.service_name);
+    let bare_value = leaf(&row);
+    check(DEPLOYMENTS, &bare_key, &bare_value).unwrap();
+    let limits = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+    assert!(matches!(
+        norito::with_decode_limits_scope(limits, || check(DEPLOYMENTS, &bare_key, &bare_value)),
+        Err(Attempt::Deferred(_))
+    ));
+    check(DEPLOYMENTS, &bare_key, &bare_value).unwrap();
     let expected = row.clone().migrate(&row.service_name).unwrap();
     assert_eq!(migrated, frame(&expected));
     let mut trailing = value.clone();
@@ -56,6 +113,17 @@ fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_in
         assert!(matches!(
             migrate(DEPLOYMENTS, key, value),
             Err(MigrationError::InvalidSource)
+        ));
+    }
+    for (key, value) in [
+        (&key[..], &bare_value[..]),
+        (&bare_key[..], &value[..]),
+        (payload::<Name>(&other), &bare_value[..]),
+        (&bare_key[..], &bare_value[..bare_value.len() - 1]),
+    ] {
+        assert!(matches!(
+            check(DEPLOYMENTS, key, value),
+            Err(Attempt::Rejected(MigrationError::InvalidSource))
         ));
     }
     assert!(matches!(
@@ -101,6 +169,22 @@ fn replica_slot_must_be_canonical_and_a_live_report_requires_drain() {
     assert!(matches!(
         migrate(REPLICAS, &key("1"), &value),
         Err(MigrationError::DrainRequired)
+    ));
+    assert!(matches!(
+        check(
+            REPLICAS,
+            payload::<(String, String, String)>(&key("01")),
+            &leaf(&row)
+        ),
+        Err(Attempt::Rejected(MigrationError::InvalidSource))
+    ));
+    assert!(matches!(
+        check(
+            REPLICAS,
+            payload::<(String, String, String)>(&key("1")),
+            &leaf(&row)
+        ),
+        Err(Attempt::Rejected(MigrationError::DrainRequired))
     ));
     assert!(matches!(
         cloud_error(cloud::MigrationError::SuspendedLease),
@@ -203,6 +287,16 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
         Err(MigrationError::InvalidSource)
     ));
     let migrated = migrate(RECEIPTS, &frame(&id), &original).unwrap();
+    let bare_receipt = leaf(&receipt);
+    assert_eq!(
+        payload::<PrivateSettlementReceiptV1>(&original),
+        bare_receipt
+    );
+    check(RECEIPTS, &leaf(&id), &bare_receipt).unwrap();
+    assert!(matches!(
+        check(RECEIPTS, &leaf(&id), &original),
+        Err(Attempt::Rejected(MigrationError::InvalidSource))
+    ));
     let PrivateSettlementReceiptRecordV1::Installed(retained) =
         norito::decode_canonical(&migrated).unwrap()
     else {
@@ -220,6 +314,10 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
     assert!(matches!(
         migrate(RECEIPTS, &frame(&id), &frame(&bad)),
         Err(MigrationError::InvalidSource)
+    ));
+    assert!(matches!(
+        check(RECEIPTS, &leaf(&id), &leaf(&bad)),
+        Err(Attempt::Rejected(MigrationError::InvalidSource))
     ));
 
     let prepared_bundle_digest = receipt.legs[0].commit.body.prepared_bundle_digest;
@@ -249,6 +347,14 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
             migrate(LOCKS, key, value),
             Err(MigrationError::DrainRequired)
         ));
+        assert!(matches!(
+            check(
+                LOCKS,
+                payload::<PrivateSettlementStagedLockKeyV1>(key),
+                payload::<PrivateSettlementStagedLockRecordV1>(value)
+            ),
+            Err(Attempt::Rejected(MigrationError::DrainRequired))
+        ));
     }
     let other_key = frame(&PrivateSettlementStagedLockKeyV1::Bundle(other));
     for (key, value) in [
@@ -259,6 +365,14 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
         assert!(matches!(
             migrate(LOCKS, key, value),
             Err(MigrationError::InvalidSource)
+        ));
+        assert!(matches!(
+            check(
+                LOCKS,
+                payload::<PrivateSettlementStagedLockKeyV1>(key),
+                payload::<PrivateSettlementStagedLockRecordV1>(value)
+            ),
+            Err(Attempt::Rejected(MigrationError::InvalidSource))
         ));
     }
 }

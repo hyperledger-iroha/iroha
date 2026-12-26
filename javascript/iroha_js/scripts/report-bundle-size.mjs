@@ -40,18 +40,17 @@ export function buildBundleSummary(packInfo, options = {}) {
     throw new TypeError("packInfo must be an object");
   }
 
-  const files = Array.isArray(packInfo.files) ? packInfo.files : [];
+  const files = (Array.isArray(packInfo.files) ? packInfo.files : []).map((file) => ({
+    path: file.path,
+    bytes: Number(file.size) || 0,
+  }));
   const totalBytes =
     typeof packInfo.unpackedSize === "number"
       ? packInfo.unpackedSize
-      : files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
+      : files.reduce((sum, file) => sum + file.bytes, 0);
   const topFiles = files
-    .map((file) => ({
-      path: file.path,
-      bytes: Number(file.size) || 0,
-    }))
     .sort((a, b) => b.bytes - a.bytes)
-    .slice(0, Math.min(files.length, 10))
+    .slice(0, 10)
     .map((entry) => ({
       ...entry,
       percent: totalBytes > 0 ? Number(((entry.bytes / totalBytes) * 100).toFixed(2)) : 0,
@@ -84,37 +83,23 @@ export function buildBundleSummary(packInfo, options = {}) {
 async function run() {
   const options = parseArgs(process.argv.slice(2));
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "iroha-js-bundle-"));
-  let shouldCleanup = !options.keepTarball;
 
   try {
-    const packResult = await runNpmPack({
+    const summary = await packBundleSummary({
       destDir: tempDir,
       cacheDir: options.cacheDir ?? DEFAULT_CACHE_DIR,
     });
-
-    const summary = buildBundleSummary(packResult.packInfo, {
-      tarballBytes: packResult.tarballBytes,
-      tarballSha256: packResult.tarballSha256,
-      tarballPath: path.relative(REPO_ROOT, packResult.tarballPath),
-    });
-
     const reportPath = await writeReport(summary, options.outPath);
     printSummary(summary, reportPath);
 
     if (options.keepTarball) {
-      console.log(
-        `[bundle-size] Tarball retained at ${path.relative(
-          REPO_ROOT,
-          packResult.tarballPath,
-        )}`,
-      );
-      shouldCleanup = false;
+      console.log(`[bundle-size] Tarball retained at ${summary.tarball.path}`);
     }
   } catch (error) {
     console.error(`[bundle-size] ${error.message}`);
     process.exitCode = 1;
   } finally {
-    if (shouldCleanup) {
+    if (!options.keepTarball) {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   }
@@ -179,7 +164,7 @@ async function writeReport(summary, maybeOutPath) {
   return outPath;
 }
 
-async function runNpmPack({ destDir, cacheDir }) {
+async function packBundleSummary({ destDir, cacheDir }) {
   await fs.mkdir(cacheDir, { recursive: true });
   const { stdout } = await execFileAsync(
     ...npmCommand(["pack", "--json", "--pack-destination", destDir]),
@@ -206,12 +191,11 @@ async function runNpmPack({ destDir, cacheDir }) {
   const tarballStat = await fs.stat(tarballPath);
   const tarballSha256 = await hashFile(tarballPath);
 
-  return {
-    packInfo,
-    tarballPath,
+  return buildBundleSummary(packInfo, {
+    tarballPath: path.relative(REPO_ROOT, tarballPath),
     tarballBytes: tarballStat.size,
     tarballSha256,
-  };
+  });
 }
 
 function printSummary(summary, reportPath) {

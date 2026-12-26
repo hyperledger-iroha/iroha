@@ -34,12 +34,73 @@ fn the_baseline_resolves_every_baseline_instruction() {
         .iter()
         .map(|binding| binding.wire_id.as_str())
         .collect();
-    let baseline_instructions: std::collections::BTreeSet<&str> =
+    let strict_transport: std::collections::BTreeSet<&str> =
         iroha_data_model::isi::registry::built_in_instruction_schemas()
             .filter(|schema| !schema.tolerant)
             .map(|schema| schema.wire_id)
             .collect();
-    assert_eq!(bound, baseline_instructions);
+    assert!(bound.is_subset(&strict_transport));
+    assert_eq!(
+        strict_transport
+            .difference(&bound)
+            .copied()
+            .collect::<Vec<_>>(),
+        ["soracloud::SetSoracloudRuntimeState"],
+        "the retained service report is the only strict transport without a foundation binding"
+    );
+}
+
+#[test]
+fn a_canonical_retained_service_report_never_authorizes_a_write() {
+    use iroha_data_model::{
+        isi::{
+            decode_instruction_envelope, framed_instruction_payload,
+            soracloud::SetSoracloudRuntimeState,
+        },
+        soracloud::{
+            SORA_SERVICE_RUNTIME_STATE_VERSION_V1, SoraServiceHealthStatusV1,
+            SoraServiceRuntimeStateV1,
+        },
+    };
+    let report: InstructionBox = SetSoracloudRuntimeState {
+        state: SoraServiceRuntimeStateV1 {
+            schema_version: SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
+            service_name: "retained_report".parse().unwrap(),
+            active_service_version: "1.0.0".into(),
+            health_status: SoraServiceHealthStatusV1::Healthy,
+            load_factor_bps: 100,
+            materialized_bundle_hash: iroha_crypto::Hash::new(b"service bundle"),
+        },
+    }
+    .into();
+    let (wire, frame) = framed_instruction_payload(&report).unwrap();
+    assert_eq!(wire, "soracloud::SetSoracloudRuntimeState");
+    let decoded = decode_instruction_envelope(wire, &frame).unwrap();
+    assert_eq!(decoded, report);
+    let catalog = release_catalog().unwrap();
+    let (_, scoped, _) = catalog::parliament_runtime_enactment::tests::candidate_scoped(catalog);
+    for root in [
+        &catalog.baseline,
+        &catalog.lifecycle,
+        &catalog.ironwood.as_ref().unwrap().selection,
+        &scoped,
+    ] {
+        let refusal = || {
+            InstructionExecutionError::Runtime(RuntimeRejectionV1::DefinitionInactive {
+                wire_id: wire.to_owned(),
+            })
+        };
+        assert_eq!(
+            envelope::refuse_unexecutable_envelope(root, 1, &decoded),
+            Err(refusal())
+        );
+        assert_eq!(
+            envelope::resolve_envelope(root, 1, &decoded, || panic!(
+                "inactive wire checked obligations"
+            )),
+            Err(refusal())
+        );
+    }
 }
 
 #[test]

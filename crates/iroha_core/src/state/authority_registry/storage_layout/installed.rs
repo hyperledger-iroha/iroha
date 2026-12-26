@@ -5,10 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iroha_data_model::{
-    bridge::SccpNetworkV1,
-    isi::{installed_sccp, installed_settlement, installed_soracloud},
-};
+use iroha_data_model::{bridge::SccpNetworkV1, isi::installed_sccp};
 use iroha_schema::{IntoSchema, Metadata};
 use sha2::{Digest, Sha256};
 
@@ -126,55 +123,23 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
 }
 
 #[test]
-fn installed_storage_codecs_match_the_original_recursive_graphs() {
-    // Reproduce the installed lock shape only to check the retained barrier
-    // against the frozen digest. Live locks must drain before any cutover.
-    #[derive(IntoSchema)]
-    #[expect(
-        dead_code,
-        clippy::large_enum_variant,
-        reason = "structural evidence for the complete installed lock, never constructed"
-    )]
-    enum PrivateSettlementStagedLockRecordV1 {
-        Bundle {
-            barrier: installed_settlement::PrivateSettlementPrepareBarrierV1,
-            registered_at_height: u64,
-            pinned_locks: Vec<iroha_data_model::escrow::EscrowId>,
-        },
-        Resource {
-            bundle_id: iroha_crypto::Hash,
-            prepared_bundle_digest: iroha_crypto::Hash,
-            leg_ordinal: u8,
-        },
+fn bare_sccp_preflight_matches_the_governed_stage_and_barrier_codecs() {
+    // The Stage API takes complete frames and the World preflight takes bare
+    // leaves. Both must select the same original and destination types.
+    let mut framed = BTreeMap::new();
+    for (name, _, side, _, source, target) in crate::runtime::layout_upgrade::schema_pairs() {
+        if name.starts_with("world.sccp_") {
+            assert!(framed.insert((name, side), (source, target)).is_none());
+        }
     }
-    let positions = pinned_positions();
-    for (name, graph) in [
-        (
-            "world.contract_manifests",
-            installed_sccp::ContractManifest::schema(),
-        ),
-        (
-            "world.private_settlement_receipts",
-            installed_settlement::PrivateSettlementReceiptV1::schema(),
-        ),
-        (
-            "world.private_settlement_staged_locks",
-            PrivateSettlementStagedLockRecordV1::schema(),
-        ),
-        (
-            "world.soracloud_service_deployments",
-            installed_soracloud::SoraServiceDeploymentStateV1::schema(),
-        ),
-        (
-            "world.soracloud_inrou_replica_runtime",
-            installed_soracloud::SoraInrouReplicaRuntimeStateV1::schema(),
-        ),
-    ] {
-        let prefix = format!("{name}\tvalue\t");
-        let (_, expected) = positions
-            .iter()
-            .find(|(line, _)| line.starts_with(&prefix))
-            .unwrap();
-        assert_eq!(structure::digest(graph), *expected, "{name}");
+    for table in installed_sccp::storage::TABLES {
+        let name = table.namespace();
+        let (old_key, old_value) = table.installed_layouts();
+        let (new_key, new_value) = table.expanded_layouts();
+        for (side, source, target) in [("key", old_key, new_key), ("value", old_value, new_value)] {
+            let pair = framed.remove(&(name, side)).expect("missing framed table");
+            assert_eq!(pair, (source, target), "{name} {side}");
+        }
     }
+    assert!(framed.is_empty(), "an SCCP table bypasses preflight");
 }

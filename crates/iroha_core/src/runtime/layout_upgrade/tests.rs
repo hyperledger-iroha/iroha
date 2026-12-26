@@ -138,6 +138,57 @@ fn mirror_keeps_writes_and_deletions_through_faults_and_completion() {
 }
 
 #[test]
+fn replica_tombstones_and_cursors_require_the_storage_owners_key() {
+    const REPLICAS: &str = "world.soracloud_inrou_replica_runtime";
+    let key = |service: &str, version: &str, slot: &str| {
+        norito::encode_canonical(&(service.to_owned(), version.to_owned(), slot.to_owned()))
+            .unwrap()
+    };
+    let valid = key("portal", "2026.4", "10");
+    let mut record = MigrationRecordV1::started(1);
+    for malformed in [
+        key("", "2026.4", "1"),
+        key("portal", "bad version", "1"),
+        key("portal", "2026.4", ""),
+        key("portal", "2026.4", "0"),
+        key("portal", "2026.4", "+1"),
+        key("portal", "2026.4", "01"),
+        key("portal", "2026.4", "65536"),
+    ] {
+        record.cursor = malformed.clone();
+        assert_eq!(
+            stage(REPLICAS, &record, &[]),
+            Err(MigrationError::InvalidSource)
+        );
+        assert_eq!(
+            barrier(REPLICAS, &record, &valid, None),
+            Err(MigrationError::InvalidSource)
+        );
+        record.cursor.clear();
+        record.status = MigrationStatusV1::Complete(3);
+        assert_eq!(
+            barrier(REPLICAS, &record, &malformed, None),
+            Err(MigrationError::InvalidSource)
+        );
+        record.status = MigrationStatusV1::CutOver(4);
+        let row = Row {
+            key: &malformed,
+            value: &[],
+        };
+        assert_eq!(
+            stage(REPLICAS, &record, &[row]),
+            Err(MigrationError::InvalidSource)
+        );
+        record.status = MigrationStatusV1::Running;
+    }
+    // "10" precedes "2" in the installed storage order.
+    record.cursor = key("portal", "2026.4", "2");
+    let deletion = barrier(REPLICAS, &record, &valid, None).unwrap().unwrap();
+    assert_eq!(deletion.key, valid);
+    assert!(deletion.value.is_none());
+}
+
+#[test]
 fn every_table_rejects_a_noncanonical_key_before_emitting_an_effect() {
     let record = MigrationRecordV1::started(1);
     let mut namespaces = std::collections::BTreeSet::new();

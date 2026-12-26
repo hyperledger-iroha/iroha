@@ -10,6 +10,7 @@ import pytest
 
 import parliament_ballot_exception_coverage_independent_test as fixture
 import parliament_ballot_worker_exceptions as analyzer
+from parliament_ballot_measurement import measured_tool_digest
 
 
 @pytest.mark.parametrize("word,op,args,kind", [
@@ -180,9 +181,7 @@ def test_retained_exception_graphs_are_for_the_measured_workers():
                  "complete_workspace_certificate", "complete_native_cost_certificate",
                  "profile_qualified", "production_qualified", "independent_review"):
         assert report[flag] is False
-    assert report["tool_sha256"] == {
-        name: hashlib.sha256((root / "scripts" / name).read_bytes()).hexdigest() for name in analyzer.TOOLS
-    }
+    assert report["tool_sha256"] == {name: measured_tool_digest(name) for name in analyzer.TOOLS}
     expected = {
         # Landing-pad seeds, added instructions, added functions, added native call/branch sites.
         "canonical/accel": (873, 5629, 48, 199), "canonical/portable": (878, 5541, 47, 198),

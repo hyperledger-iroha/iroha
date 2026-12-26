@@ -224,14 +224,30 @@ of 2.5~B per~A. The trade has two possible outcomes. Either Alice
 receives 250~B and Bob receives 100~A, or each keeps the original
 principal. An outage can leave funds locked while the banks settle.
 
-Bank~A checks Alice's signature and sets aside her 100~A. Then Bank~B
-stops answering. Can Bank~A safely give Alice her money back?
+Bank~A checks Alice's authorization and sets aside her 100~A. Then Bank~B
+stops answering (Figure~\ref{fig:missing-reply}). Can Bank~A safely
+give Alice her money back?
 
 Bob's bank may already have approved the trade. If the exchange went
 through and only the reply was lost, refunding Alice would leave Bob
 without the 100~A he paid for. Bank~A needs a record it can check
 independently. Where it finds that record depends on which ledger holds
 each balance (Section~\ref{sec:atomic}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[nxevent/.style={nxbox,inner sep=4pt,minimum width=4.7cm}]
+  \node[nxevent] (early) at (0,.49) {Bank B goes offline before approval};
+  \node[nxevent] (late) at (0,-.49) {Bank B approves, then goes offline};
+  \node[nxaccent,minimum width=4.85cm] (silent) at (8.7,0)
+    {\textbf{Bank A sees no reply}\\100 A remains in escrow};
+  \foreach \source/\offset in {early/2.6mm,late/-2.6mm}
+    \draw[nxarrow] (\source.east) -- ++(1.35,0) -- ([yshift=\offset]silent.west);
+\end{tikzpicture}
+\caption{The same silence can follow either sequence. Bank A needs
+evidence of the outcome before it can release Alice's funds.}
+\label{fig:missing-reply}
+\end{figure}
 
 \section{Data Spaces and Ledgers}
 \subsection{Data Spaces, Lanes, and Accounts}
@@ -453,7 +469,8 @@ another fee~\cite{nexusatomic}.
 
 In the four-validator test in Table~\ref{tab:invoice}, the payer sends
 250,000 units under the reference \texttt{invoice-250000} and pays a fee
-of one unit in a different asset~\cite{paymenttest}.
+of one unit in a different asset~\cite{paymenttest}. Figure~\ref{fig:invoice-replay}
+compares two possible retries after settlement.
 
 \begin{table}[htbp]
 \centering
@@ -471,6 +488,30 @@ receipt leaves all three balances unchanged.}
 \label{tab:invoice}
 \end{table}
 
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[nxcase/.style={nxbox,inner sep=5pt,minimum width=4cm}]
+  \node[nxnote] at (0,1.7) {\textbf{Settled invoice}};
+  \node[nxnote] at (5.4,1.7) {\textbf{Later request}};
+  \node[nxnote] at (10.6,1.7) {\textbf{Ledger response}};
+  \node[nxcase] (paid) at (0,0) {\texttt{invoice-250000}\\250,000 units};
+  \node[nxcase] (same) at (5.4,.76) {\textbf{Same terms}\\250,000 units};
+  \node[nxcase] (other) at (5.4,-.76) {\textbf{Amount changed}\\250,001 units};
+  \node[nxcase,fill=white] (dup) at (10.6,.76) {Duplicate\\\texttt{AlreadySettled}};
+  \node[nxcase,draw=nexusred!65,fill=nexusred!4] (conflict) at (10.6,-.76)
+    {Conflict\\\texttt{ConflictingIntent}};
+  \foreach \request/\outcome in {same/dup,other/conflict} {
+    \draw[nxarrow] (paid.east) -- ++(.68,0) |- (\request.west);
+    \draw[nxarrow] (\request) -- (\outcome);
+  }
+\end{tikzpicture}
+\caption{Each retry uses a new signed transaction with the original
+network, payer and reference. Changing the amount by one unit changes
+the reason for rejection. Neither retry of this direct payment moves
+funds or incurs a second fee~\cite{nexusatomic}.}
+\label{fig:invoice-replay}
+\end{figure}
+
 The merchant's bank looks up the receipt by payer account and reference.
 It needs permission to read that payer's account data or the full ledger.
 An empty result leaves the payment unresolved because a queued transaction
@@ -481,6 +522,29 @@ bank verifies the committee history and block certificate. It compares the signe
 the successful transfer and the fee with the invoice and payment
 instructions. The bank can credit the merchant as soon as it verifies
 that block, even if the chain then sits idle~\cite{nexusatomic,paymentverify}.
+The payer can recover the original transaction hash through a different
+gateway (Figure~\ref{fig:receipt-recovery}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[nxinput/.style={nxbox,minimum width=4.5cm,inner sep=5pt}]
+  \node[nxinput] (gateway) at (0,0) {\textbf{Second gateway}\\Transaction and result};
+  \node[nxinput] (request) at (5,0) {\textbf{Retained instruction}\\Complete payment terms};
+  \node[nxinput] (genesis) at (10,0) {\textbf{Trusted genesis}\\Initial committee};
+  \node[nxbox,minimum width=14.5cm,inner sep=5pt] (verify) at (5,-1.95)
+    {\textbf{Payer's client}\\Check committee history, block certificate, inclusion, payment terms, result and fee};
+  \foreach \source in {gateway,request,genesis}
+    \draw[nxarrow] (\source.south) -- (\source.south |- verify.north);
+  \node[nxaccent,inner sep=5pt,minimum width=8.8cm] (receipt) at (5,-3.67)
+    {\textbf{Verified receipt and original transaction hash}};
+  \draw[nxarrow] (verify) -- (receipt);
+\end{tikzpicture}
+\caption{After all four validators restart, a second gateway supplies
+evidence for the invoice. The payer's client independently verifies
+the payment at its original height. Recovery needs no later block%
+~\cite{paymenttest,paymentverify}.}
+\label{fig:receipt-recovery}
+\end{figure}
 
 In the test, the bank records the credit and a pending notification
 in one durable inbox entry. A retry finds that entry by payment
@@ -601,7 +665,7 @@ stays in the data space of the bank that issued it
 \centering
 \begin{tikzpicture}
   \node[nxaccent,text width=13.55cm,minimum height=1.05cm] (begin) at (0,0)
-    {\textbf{Global Begin}\\Exchange 100 A for 250 B by height $d$ and before time $t$};
+    {\textbf{Global Begin}\\100 A for 250 B. Commit requires height $h\le d$ and ledger time $\tau<t$.};
   \node[nxbox,text width=6.15cm,minimum height=1.25cm] (a) at (-3.7,-2.25)
     {\textbf{Bank A prepares}\\Lock Alice's 100 A and certify Yes};
   \node[nxbox,text width=6.15cm,minimum height=1.25cm] (b) at (3.7,-2.25)
@@ -639,7 +703,33 @@ determines the only permitted transfer out of escrow~\cite{amxrelay}.
 Every step preserves $P+E+C=a$. If Bank~A applies Commit first,
 the two triples are $(0,0,100)$ in A and $(0,250,0)$ in B.
 Bob has received his 100~A. Bank~B still owes Alice 250~B and cannot
-refund Bob, even if it receives the decision after expiry.
+refund Bob, even if it receives the decision after expiry
+(Figure~\ref{fig:escrow-delay}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \foreach \x/\what in {0/Both prepare,3.4/Global Commit,6.85/Bank A settles,11.55/Bank B settles} {
+    \node[nxnote] at (\x,.99) {\textbf{\what}};
+    \draw[coverline,dashed] (\x,.59) -- (\x,-1.98);
+  }
+  \foreach \y/\bank/\value/\settle/\payee in {0/A/100/6.85/Bob,-1.3/B/250/11.55/Alice} {
+    \node[nxnote,anchor=east] at (-.2,\y) {Bank \bank};
+    \fill[nexuslight] (0,\y-.38) rectangle (\settle,\y+.38);
+    \node[nxnote] at (1.7,\y) {\value\ \bank\ in escrow};
+    \draw[nxarrow] (3.4,\y) -- (\settle-.2,\y);
+    \fill[nexusred] (\settle,\y) circle (3.4pt);
+    \node[nxnote,anchor=west,text=nexusred] at (\settle+.09,\y) {To \payee};
+  }
+  \draw[nexusgray] (6.85,-2) |- (11.55,-2.22) -- (11.55,-2);
+  \node[nxnote] at (9.2,-2.55) {Only Bank B's escrow remains open};
+\end{tikzpicture}
+\caption{One certified Commit binds both banks. While delivery to
+Bank B is delayed, Bob has his 100~A and Alice's 250~B remains in
+escrow. Bank B pays Alice when it applies the same decision%
+~\cite{amxrelay,amxtest}.}
+\label{fig:escrow-delay}
+\end{figure}
 
 Conservation alone would also allow a refund at one bank and a payout
 at the other. Two rules exclude that outcome. The global root records
@@ -653,7 +743,8 @@ and progress at each bank~\cite{sumeragi,amxrelay}.
 \textbf{Capacity for either outcome.}
 When Bank~B reserves Bob's 250~B, it also makes room for the credit
 to Alice if the trade settles, or the refund to Bob if it aborts.
-Suppose a balance of $b$ has a holding limit $L$. Let $J$ contain the
+Assume no fees in this example. A balance of $b$ has a holding limit
+$L$. Let $J$ contain the
 open Yes escrows that could credit this balance on Commit or refund it
 on Abort, each for amount $a_j$. An ordinary incoming payment of $x$
 must satisfy
@@ -661,9 +752,34 @@ must satisfy
   b+x+\sum_{j\in J} a_j\le L .
 \]
 For example, with a limit of 300~B and 250~B reserved for Alice, her
-initially empty balance can accept only 50~B more. A later reduction of
+initially empty balance can accept only 50~B more
+(Figure~\ref{fig:holding-limit}). A later reduction of
 the limit still leaves the bank obliged to honor the certified decision%
 ~\cite{amxrelay,sumeragi}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.035cm,y=1cm]
+  \node[nxnote,anchor=east] at (-3,0) {Incoming 50 B};
+  \node[nxnote,anchor=east] at (-3,-1.26) {Incoming 51 B};
+  \foreach \y/\amount in {0/50,-1.26/51} {
+    \fill[nexusgray] (0,\y-.38) rectangle (250,\y+.38);
+    \node[nxnote,text=white] at (125,\y) {250 B reserved for Alice};
+    \fill[nexuslight] (250,\y-.38) rectangle (250+\amount,\y+.38);
+    \node[nxnote] at (275,\y) {\amount\ B};
+  }
+  \draw[nexusgray,dashed] (300,.56) -- (300,-1.94);
+  \draw[nexusred,very thick] (301,-1.64) -- (301,-.88);
+  \node[nxnote,anchor=east] at (300,.87) {\textbf{Holding limit 300 B}};
+  \node[nxnote,anchor=west] at (304,0) {Fits};
+  \node[nxnote,anchor=west,text=nexusred] at (304,-1.26) {Refused};
+\end{tikzpicture}
+\caption{Two alternative deposits into the same empty account.
+Accepting 51~B would leave room for only 249~B of the promised
+250~B. The bank must preserve capacity for the full credit%
+~\cite{amxrelay,sumeragi}.}
+\label{fig:holding-limit}
+\end{figure}
 
 \subsection{Failure and Recovery}
 Suppose the global deadline is height $d=100$. If the global root verifies
@@ -810,13 +926,35 @@ from genesis.
 \subsection{Universal Account Identifiers}
 An account can have one Universal Account Identifier (UAID). It points
 to one live account and indexes its portfolio and Space Directory records
-across data spaces. The UAID is a 32-byte value written as \texttt{uaid:}
+across data spaces (Figure~\ref{fig:merchant-lookups}). The UAID is a
+32-byte value written as \texttt{uaid:}
 followed by 64 lowercase hexadecimal digits. The low bit of the final
 byte is always one~\cite{uaidportfolio}.
 
 Identifier services resolve opaque handles using claims that bind both
 the UAID and \texttt{AccountId}. The service checks the issuer's authority,
 expiry and revocation status. The account controller authorizes spending.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[nxlookup/.style={nxbox,inner sep=4pt,minimum width=4.8cm}]
+  \node[nxlookup] (domain) at (0,.63)
+    {\textbf{Domain alias}\\\texttt{merchant@banka.paynet}};
+  \node[nxlookup] (space) at (0,-.63)
+    {\textbf{Data space alias}\\\texttt{merchant@paynet}};
+  \node[nxaccent,minimum width=3.45cm] (account) at (5.65,0)
+    {\textbf{One merchant}\\50-byte \texttt{AccountId}};
+  \node[nxbox,minimum width=3.85cm,inner sep=5pt] (portfolio) at (10.6,0)
+    {\textbf{Optional UAID}\\Portfolio lookup};
+  \draw[nxarrow] (domain.east) -- ([yshift=2.8mm]account.west);
+  \draw[nxarrow] (space.east) -- ([yshift=-2.8mm]account.west);
+  \draw[nxarrow,dashed] (portfolio.west) -- (account.east);
+\end{tikzpicture}
+\caption{Two separately leased names resolve to the same account.
+Its UAID lets a client find holdings across data spaces%
+~\cite{snsregistry,accountid,uaidportfolio}.}
+\label{fig:merchant-lookups}
+\end{figure}
 
 \newpage
 \subsection{Changing the Account Controller}
@@ -986,10 +1124,30 @@ with
 \[
   n=3f+1,\qquad 1\leq f\leq 10,\qquad q=n-f=2f+1.
 \]
-A Prepare, Commit or Timeout certificate carries exactly $q$ votes.
-Stake can affect who wins a seat. Once seated, each validator has one
-vote. A seven-member committee requires five distinct voters. The
-verifier rejects certificates with either four or six.
+A Prepare, Commit or Timeout certificate carries exactly $q$ votes
+(Figure~\ref{fig:signer-count}). Stake can affect who wins a seat.
+Each seated validator has one vote.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.53cm]
+  \foreach \base/\votes/\outcome in {0/4/Too few,10/5/Exact quorum,20/6/Too many} {
+    \foreach \i in {1,...,7} {
+      \ifnum\i>\votes
+        \draw[nexusgray] (\base+\i,0) circle (4.3pt);
+      \else
+        \fill[nexusgray] (\base+\i,0) circle (4.3pt);
+      \fi
+    }
+    \node[nxnote] at (\base+4,-.62) {\textbf{\votes\ votes}\quad\outcome};
+  }
+  \draw[nexusred,rounded corners=3pt] (9.75,-.98) rectangle (18.25,.36);
+\end{tikzpicture}
+\caption{In a seven-seat committee, a certificate must contain exactly
+five distinct votes. A sixth vote may arrive, but it cannot be added
+to the certificate.}
+\label{fig:signer-count}
+\end{figure}
 
 Genesis specifies the initial signature scheme. Each validator proves
 possession of its key on joining the committee. The $q$ votes appear
@@ -1035,10 +1193,10 @@ The quorum stays the same (Figure~\ref{fig:vote-routing})~\cite{sumeragi}.
     \end{scope}
   }
 \end{tikzpicture}
-\caption{Vote paths for one phase in a four-seat committee. Collector C
-counts its own vote locally. D joins at stage 1. At stage 2 any member
-can assemble the certificate. Each node changes stage locally, and each
-certificate contains exactly three matching votes.}
+\caption{Collector C counts its own vote. D joins at stage 1. At stage 2
+any member can assemble three matching votes. Each node advances
+independently when a timer fires or qualifying votes or certificates
+arrive~\cite{sumeragi}.}
 \label{fig:vote-routing}
 \end{figure}
 \clearpage
@@ -1081,11 +1239,11 @@ certificate, the leader can propose a fresh block.
 \begin{figure}[htbp]
 \centering
 \begin{tikzpicture}[
-    report/.style={nxbox,minimum width=3.75cm,minimum height=.79cm,inner sep=3pt}]
+    report/.style={nxbox,minimum width=4.2cm,minimum height=.79cm,inner sep=3pt}]
   \node[nxnote] at (0,1.65) {\textbf{View 2 reports}};
   \node[report] (none) at (0,1.05) {No Prepare certificate};
-  \node[report] (zero) at (0,0) {Prepared in view 0};
-  \node[report,draw=nexusred!65,fill=nexusred!4] (one) at (0,-1.05) {Prepared in view 1};
+  \node[report] (zero) at (0,0) {Prepare certificate, view 0};
+  \node[report,draw=nexusred!65,fill=nexusred!4] (one) at (0,-1.05) {Prepare certificate, view 1};
   \node[nxbox,minimum width=4.25cm,minimum height=1.8cm,inner sep=4pt] (tc) at (5.25,0)
     {\textbf{Timeout certificate}\\Highest prepared view\\among the signers is 1};
   \node[nxaccent,minimum width=3.85cm,minimum height=1.8cm,inner sep=4pt] (leader) at (10.65,0)
@@ -1266,11 +1424,62 @@ $q$ reachable members of the original committee,
   |L\cap H|\ge |L|+|H|-n\ge (2f+1)+(f+1)-(3f+1)=1 .
 \]
 In a seven-seat committee at least three honest members stored the
-body. Any five members include at least one of those three. With intact
+body. Any five members include at least one of those three
+(Figure~\ref{fig:prepare-holders}). With intact
 storage and signing records, those Prepare signers keep the committed
 body until local application. A node may then retire its temporary copy.
 Later recovery requires readable history and a peer able to deliver it%
 ~\cite{sumeragi,bodycustody,irohaformal}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1.41cm,y=1cm]
+  \foreach \i/\member in {0/A,1/B,2/C,3/D,4/E,5/F,6/G}
+    \node[nxnote] at (\i,.95) {\textbf{\member}};
+  \foreach \y/\group in {0/Honest Prepare signers,-1.13/Reachable members} {
+    \node[nxnote,anchor=east] at (-.49,\y) {\group};
+    \foreach \i in {0,...,6}
+      \draw[coverline] (\i,\y) circle (6.5pt);
+  }
+  \foreach \i in {0,1,2} \fill[nexusgray] (\i,0) circle (6.5pt);
+  \foreach \i in {2,...,6} \fill[nexusgray] (\i,-1.13) circle (6.5pt);
+  \draw[nexusred,rounded corners=4pt,thick] (1.68,.45) rectangle (2.32,-1.58);
+  \node[nxnote,text=nexusred] at (2,-2) {\textbf{C belongs to both sets}};
+\end{tikzpicture}
+\caption{The smallest possible overlap for seven members. A and B
+are unreachable. Of the three honest Prepare signers, C alone can
+answer a request for the stored body in this example.}
+\label{fig:prepare-holders}
+\end{figure}
+
+Before replaying a Prepare after a restart, the node verifies its saved
+signature and checks for a nonempty body record with the same height
+and block hash (Figure~\ref{fig:prepare-replay})~\cite{preparereplay}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=4.85cm,y=.96cm,
+    nxrecord/.style={nxbox,minimum width=3.85cm,inner sep=4pt},
+    nxabsent/.style={nxrecord,draw=coverline,dashed,fill=white}]
+  \foreach \x/\heading in {0/Verified signature,1/Matching body record,2/Replay request}
+    \node[nxnote] at (\x,.94) {\textbf{\heading}};
+  \foreach \y in {0,-1,-2} {
+    \draw[nxarrow] (1.43,\y) -- (1.57,\y);
+    \node[nxnote] at (.5,\y) {$+$};
+  }
+  \node[nxrecord] at (0,0) {Present};
+  \node[nxabsent] at (1,0) {Missing};
+  \node[nxabsent] at (0,-1) {Missing};
+  \node[nxrecord] at (1,-1) {Present};
+  \foreach \y in {0,-1} \node[nxnote] at (2,\y) {No vote sent};
+  \foreach \x in {0,1} \node[nxrecord] at (\x,-2) {Present};
+  \node[nxrecord,fill=nexusgray,text=white] at (2,-2) {Send original vote};
+\end{tikzpicture}
+\caption{In the restart test the node resumes in view 2 at height 1.
+Only the last case lets it resend the Prepare it signed in view 0.
+The vote retains its original view~\cite{preparerestart}.}
+\label{fig:prepare-replay}
+\end{figure}
 
 \subsection{Signed RS16 Payloads}
 The \texttt{PayloadManifest} carries the block header and the original
@@ -1341,7 +1550,8 @@ the requested key and proof against the block's \texttt{world\_state\_root}
 
 A snapshot restores state after the node finishes its bookkeeping.
 The next block authenticates that state through its parent root. The
-snapshot alone cannot supply a row proof for the restored height%
+snapshot alone cannot supply a row proof for the restored height
+(Figure~\ref{fig:snapshot-successor})%
 ~\cite{keyedrestore}.
 
 \begin{figure}[htbp]
@@ -1371,6 +1581,31 @@ Its omission from the latest write set says nothing about its value.
 An authorized reader can verify the row against the current certified
 state root without finding the block that last changed it.}
 \label{fig:untouched-row}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=5.15cm,
+    nxheight/.style={nxbox,minimum width=4.15cm,minimum height=1.26cm,inner sep=4pt}]
+  \foreach \i/\height in {0/2,1/3,2/4}
+    \node[nxnote] at (\i,1.2) {\textbf{Height \height}};
+  \node[nxheight] (snap) at (0,0) {Decode snapshot\\Rebuild published state};
+  \node[nxheight] (parent) at (1,0) {Check parent root\\in certified block 3};
+  \node[nxheight] (tip) at (2,0) {Replay blocks 3 and 4\\Check restored tip};
+  \draw[nxarrow] (snap) -- (parent);
+  \draw[nxarrow] (parent) -- (tip);
+  \node[nxnote,align=center,text=nexusred] (old) at (0,-1.65)
+    {No row proof from\\the snapshot alone};
+  \node[nxnote,align=center] (new) at (2,-1.65)
+    {Row proof available for\\\texttt{state.network\_id}};
+  \draw[coverline] (snap) -- (old);
+  \draw[coverline] (tip) -- (new);
+\end{tikzpicture}
+\caption{The node checks that the state rebuilt at height 2 matches
+the parent root in block 3 before resuming execution. In the recovery
+test it serves a proof for the network identifier at height 4%
+~\cite{snapshotreplay}.}
+\label{fig:snapshot-successor}
 \end{figure}
 \FloatBarrier
 
@@ -1488,6 +1723,8 @@ to durable storage before sending its vote~\cite{nexusprivate}.
   \draw[dashed,nexusred!65] (-2.9,-4.75) -- (10.75,-4.75);
   \node[nxnote,fill=white,inner sep=3pt] at (3.925,-4.75) {\textbf{Public settlement}};
   \draw[nxarrow] (sponsor.east) -- (11.55,0) |- (global.east);
+  \node[nxnote,rotate=-90,fill=white,inner sep=2pt] at (11.55,-3.15)
+    {Register, then Finalize};
 \end{tikzpicture}
 \caption{The proof and audit capsule travel through the sponsor's client
 to the committee. Both stay off the public ledger.}
@@ -1529,8 +1766,36 @@ still needs the other legs' certificates and the global checks must pass.
 
 One compromised auditor can disclose the contents of a capsule it can
 read. Substituting approvals requires enough distinct auditors to meet
-the pool's threshold, one by default. Auditor keys confer neither
+the pool's threshold, one by default. Figure~\ref{fig:audit-restart}
+shows a pool that requires two approvals. Auditor keys confer neither
 spending authority nor committee votes~\cite{nexusprivate,nexusprivatethreat}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=3.6cm,y=1cm]
+  \foreach \x/\event in {0/A approves,1/Store reopens,2/B approves,3/B retries}
+    \node[nxnote] at (\x,.99) {\textbf{\event}};
+  \draw[nxarrow] (-.4,.28) -- (3.42,.28);
+  \foreach \x/\height in {0/12,1/13,2/13,3/13} {
+    \fill[nexusgray] (\x,.28) circle (2.5pt);
+    \node[nxnote] at (\x,-.22) {Height \height};
+    \node[nxseat] at (\x-.13,-1.13) {A};
+  }
+  \foreach \x in {0,1} {
+    \node[nxseat,fill=white,draw=coverline,dashed] at (\x+.13,-1.13) {};
+    \node[nxnote] at (\x,-1.96) {1 of 2};
+  }
+  \foreach \x in {2,3} {
+    \node[nxseat,fill=nexusred] at (\x+.13,-1.13) {B};
+    \node[nxnote] at (\x,-1.96) {\textbf{2 of 2}};
+  }
+\end{tikzpicture}
+\caption{A committee node retains auditor A's approval across a
+restart. Auditor B supplies the second approval. Repeating it leaves
+the count unchanged. The node still has to complete its other Prepare
+checks~\cite{auditcollection,nexusprivate}.}
+\label{fig:audit-restart}
+\end{figure}
 
 The public ledger exposes the sponsor, fee terms, routes, timing, pool
 identifiers, roots, nullifiers, commitments and ciphertexts. Capsule
@@ -1552,7 +1817,35 @@ chain before the expiry height. Registration reserves nullifiers, outputs,
 recipient identifiers and room for each append. The pool can still advance.
 Two bundles can spend different notes against the same anchor. If both
 finalize, validators append their outputs in transaction order, starting
-the second append from the root produced by the first.
+the second append from the root produced by the first
+(Figure~\ref{fig:append-order}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=3.54cm,y=1cm]
+  \foreach \x/\event in {0/Register A,1/Register B,2/Finalize B,3/Finalize A} {
+    \node[nxnote] at (\x,1.12) {\textbf{\event}};
+    \draw[coverline,dashed] (\x,.7) -- (\x,-2.81);
+  }
+  \node[nxnote,anchor=east] at (-.1,.14) {Bundle A};
+  \node[nxnote,anchor=east] at (-.1,-.87) {Bundle B};
+  \foreach \leftx/\rightx/\y/\tone in {0/3/.14/nexusgray,1/2/-.87/nexusred} {
+    \fill[\tone,rounded corners=2pt] (\leftx,\y-.34) rectangle (\rightx,\y+.34);
+    \node[nxnote,text=white] at ({(\leftx+\rightx)/2},\y) {Reserved};
+  }
+  \node[nxnote,anchor=east] at (-.1,-2.06) {Pool size};
+  \draw[nexusgray,thick] (0,-2.48) -- (2,-2.48) -- (2,-2.04) -- (3,-2.04) -- (3,-1.6);
+  \foreach \x/\y/\total in {0/-2.48/L,1/-2.48/L,2/-2.04/L+3,3/-1.6/L+6} {
+    \fill[nexusgray] (\x,\y) circle (2.6pt);
+    \node[nxnote,below,fill=white,inner sep=2pt] at (\x,-2.61) {$\total$};
+  }
+\end{tikzpicture}
+\caption{Two wallets spend different notes against the same anchor.
+In this pool, bundle B settles first and adds three leaves. A's
+reservation survives. Wallets replay the receipts in order B, A even
+though A registered first~\cite{nexusprivate}.}
+\label{fig:append-order}
+\end{figure}
 
 Each leg needs room for three leaves. Let $L$ count leaves already in
 the pool and $R$ count unfinished registered legs, including the
@@ -1611,7 +1904,36 @@ Finalize advances all pools, records the spent nullifiers, publishes the
 encrypted outputs and receipt, and clears the reservations~\cite{nexusprivate}.
 The recipient's wallet verifies the receipt, decrypts its output and
 checks the amount and pool membership. A zero-value output fills an
-unused slot and creates no spendable note~\cite{receivednote}.
+unused slot and creates no spendable note
+(Figure~\ref{fig:output-positions})~\cite{receivednote}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=2.73cm,y=1cm,
+    nxleaf/.style={nxbox,minimum width=2.53cm,minimum height=1cm,inner sep=4pt}]
+  \draw[nexusgray] (-.46,.75) |- (1.46,.95) -- (1.46,.75);
+  \node[nxnote] at (.5,1.34) {\textbf{Existing pool}};
+  \draw[nexusgray] (1.54,.75) |- (4.46,.95) -- (4.46,.75);
+  \node[nxnote] at (3,1.34) {\textbf{One finalized leg}};
+  \foreach \x in {0,1}
+    \node[nxleaf,fill=nexusgray,text=white] at (\x,0) {Prior leaf};
+  \node[nxleaf] at (2,0) {Payment\\42 units};
+  \node[nxleaf,fill=white,dashed,draw=nexusgray] at (3,0) {Change\\0 units};
+  \node[nxleaf] at (4,0) {Sponsor\\5 units};
+  \foreach \i in {0,...,4}
+    \node[nxnote] at (\i,-.96) {Position \i};
+  \foreach \x in {2,4} {
+    \draw[nxarrow] (\x,-1.32) -- (\x,-1.89);
+    \node[nxnote,text=nexusred] at (\x,-2.25) {\textbf{Positive note}};
+  }
+  \node[nxnote] at (3,-2.25) {No note};
+\end{tikzpicture}
+\caption{The pool in the wallet test grows from two leaves to five.
+The zero change in Figure~\ref{fig:note-values} takes position 3, so
+the sponsor's output occupies position 4. Each append updates the
+membership paths of earlier notes~\cite{receivednote,privatenotes}.}
+\label{fig:output-positions}
+\end{figure}
 
 Even after every committee signs Commit, the sponsor can abort until
 Finalize succeeds. Counterparties need an independent sponsor because a
@@ -1648,9 +1970,9 @@ or rejected transaction leaves them reserved~\cite{nexusprivate,iroha3source}.
     \node[held,minimum width=3.9cm] at (\x,-2) {Inputs reserved};
   \node[free,minimum width=3.9cm] at (8.2,-2) {Inputs reusable};
 \end{tikzpicture}
-\caption{A registered bundle reaches its last eligible block without
-settling. At the start of block~101 the ledger clears the reservations.
-The wallet releases its inputs once it verifies the sponsor's Abort.}
+\caption{The bundle can settle through height~100. If it remains open,
+block~101 clears the ledger reservations. The wallet waits for a verified
+successful Abort with reason \texttt{Expired} before reusing the inputs.}
 \label{fig:bundle-expiry}
 \end{figure}
 
@@ -1677,7 +1999,8 @@ Each ML-DSA-65 leg therefore needs at least $2\cdot3\cdot3{,}309
 $\lfloor4{,}194{,}304/19{,}854\rfloor=211$ such legs could fit.
 With 255 ML-DSA-65 legs, signatures alone occupy 5,062,770 bytes. The actual
 limit depends partly on how many committees participate. A shared
-roster appears only once, though every leg needs its own certificates.
+roster appears only once, though every leg needs its own certificates
+(Figure~\ref{fig:receipt-bytes}).
 
 \begin{table}[htbp]
 \centering
@@ -1698,6 +2021,37 @@ oversized examples to locate the boundary. For the two ML-DSA-65 cases,
 adding one more leg to the last column exceeds 4~MiB~\cite{receiptsizes}.}
 \label{tab:receipt-size}
 \end{table}
+
+\begin{figure}[htbp]
+\centering
+% Widths in MiB, from the 255-leg encodings in Table tab:receipt-size.
+\begin{tikzpicture}[x=.93cm,y=.85cm]
+  \fill[nexusgray] (-4.65,1.24) rectangle ++(.42,.4);
+  \node[nxnote,anchor=west] at (-4.15,1.44) {Prepare and Commit signatures};
+  \filldraw[fill=nexuslight,draw=coverline] (3.1,1.24) rectangle ++(.42,.4);
+  \node[nxnote,anchor=west] at (3.62,1.44) {All other receipt bytes};
+  \foreach \y/\scheme/\rosters/\sig/\total in {
+      0/BLS/shared/.046692/1.425769,
+      -1/BLS/separate/.046692/1.645476,
+      -2/ML-DSA-65/shared/4.828234/6.236765,
+      -3/ML-DSA-65/separate/4.828234/10.046129} {
+    \node[nxnote,anchor=east] at (-.12,\y) {\scheme, \rosters};
+    \filldraw[fill=nexuslight,draw=coverline] (0,\y-.32) rectangle (\total,\y+.32);
+    \fill[nexusgray] (0,\y-.32) rectangle (\sig,\y+.32);
+  }
+  \draw[nexusred,dashed,thick] (4,.59) -- (4,-3.58);
+  \node[nxnote,text=nexusred] at (4,.83) {\textbf{4 MiB limit}};
+  \draw[nexusgray] (0,-3.58) -- (10.3,-3.58);
+  \foreach \x in {0,2,...,10}
+    \draw[nexusgray] (\x,-3.58) -- ++(0,-.12) node[nxnote,below] {\x};
+  \node[nxnote,anchor=east] at (-.12,-3.97) {\textbf{Receipt size (MiB)}};
+\end{tikzpicture}
+\caption{At 255 legs, sharing a roster saves about 3.81~MiB for
+ML-DSA-65. The signatures alone still take 4.83~MiB. For BLS, the
+two aggregates per leg total just 48,960 bytes across all 255 legs%
+~\cite{receiptsizes}.}
+\label{fig:receipt-bytes}
+\end{figure}
 
 Table~\ref{tab:receipt-size} counts only the receipt. Registration also
 reserves space for up to sixteen transaction signatures on Finalize or
@@ -1867,9 +2221,9 @@ any balance of the same asset definition.}
   \node[nxnote,anchor=west,text=nexusred] at (.48,-1.52)
     {Permission for Alice's X balance alone};
 \end{tikzpicture}
-\caption{Two alternative grants to a contract acting on customer
-balances. The outlined grant covers just one balance. The shaded
-grant covers both holders of X and leaves Y outside its scope.
+\caption{Two alternative grants for balances shown in one scope.
+The red outline marks Alice's X balance alone. The shaded grant
+covers both holders of X and leaves Y outside its scope.
 The executor still checks the contract's identity~\cite{ivmtransfer}.}
 \label{fig:transfer-scope}
 \end{figure}
@@ -2052,9 +2406,9 @@ the client can try another eligible provider
     {\textbf{Complete file}\\Check payload digest};
   \draw[nxarrow] (file3) -- (whole);
 \end{tikzpicture}
-\caption{A client keeps the two verified chunks and replaces the failed
-one. Even if all three chunks pass individually, the client rejects a
-plan whose file digest disagrees with the assembled bytes%
+\caption{With one request per chunk, the client keeps chunks 1 and 3
+and retries chunk 2 with provider B. Even if all three pass individually,
+the assembled file must match the plan's payload digest%
 ~\cite{sorafsretrieval}.}
 \label{fig:chunk-retry}
 \end{figure}
@@ -2122,9 +2476,9 @@ Observers at both ends can also correlate timing and volume%
   \draw[nxarrow] (fetchexit.south |- fetchpins.north) -- node[nxnote,left] {Local copy}
     (fetchexit.south);
 \end{tikzpicture}
-\caption{One range request in a SoraNet private read. The exit serves
-the range from a verified local copy. The reply follows the same path
-back. The client returns the file only after verifying the complete object.}
+\caption{One SoraNet range request in a local loopback test. The exit
+serves a verified local copy. The reply retraces the circuit. The client
+returns the file only after verifying the complete object~\cite{soranetreads}.}
 \label{fig:storage-relay-retrieval}
 \end{minipage}
 \end{center}
@@ -2176,10 +2530,28 @@ whole MiB of traffic $M$ the quota $Q$ can cover%
  F=T\left(r+s\left\lceil\frac{D}{2^{30}}\right\rceil\right),
  \qquad Q\ge F+e,\qquad M=\left\lfloor\frac{Q-F}{e}\right\rfloor .
 \]
-The middle condition reserves at least one MiB for the whole service.
-For example, three replicas with 512~MiB each reserve 1.5~GiB together,
-rounded up to 2~GiB. Rounding each replica separately would overcount
-storage by 1~GiB per block.
+After storage (Figure~\ref{fig:storage-rounding}) and runtime, at least
+one MiB of traffic must fit.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=3.35cm]
+  \foreach \i in {1,2,3} {
+    \fill[nexusgray] (\i-1,0) rectangle (\i,.73);
+    \node[nxnote,text=white] at (\i-.5,.365) {512 MiB};
+  }
+  \filldraw[fill=nexuslight,draw=coverline,dashed] (3,0) rectangle (4,.73);
+  \node[nxnote] at (3.5,.365) {Rounding};
+  \foreach \x in {1,2,3} \draw[white,thick] (\x,0) -- (\x,.73);
+  \foreach \startx/\labeltext in {0/First GiB,2/Second GiB} {
+    \draw[nexusgray] (\startx,-.08) |- (\startx+2,-.21) -- (\startx+2,-.08);
+    \node[nxnote] at (\startx+1,-.52) {\labeltext};
+  }
+\end{tikzpicture}
+\caption{Rounding the three reservations together bills 2~GiB per
+block. Rounding them separately would bill 3~GiB~\cite{leaseaccounting}.}
+\label{fig:storage-rounding}
+\end{figure}
 
 \newpage
 \textbf{Dividing the traffic allowance.}
@@ -2226,7 +2598,9 @@ The test leaves ten bytes for three slots. Each gets three bytes.
 A slot that served two bytes before a software update can serve one
 more afterward. Once all three slots use their shares, the lease is
 exhausted even though one byte remains unassigned
-(Figure~\ref{fig:replica-allowance})~\cite{leaseexamples}.
+(Figure~\ref{fig:replica-allowance})~\cite{leaseexamples}. The service
+keeps its route and host reservations until expiry
+(Figure~\ref{fig:lease-exhaustion}).
 
 \begin{figure}[htbp]
 \centering
@@ -2254,6 +2628,29 @@ the reporting epoch. In slot~1 the old revision serves two bytes and
 the new revision serves the third. Changing software preserves the
 slot's usage. Slots~2 and~3 still have their full allowances.}
 \label{fig:replica-allowance}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  \foreach \x/\event in {0/Lease starts,5.4/Traffic exhausted,10.6/Lease expires} {
+    \node[nxnote] at (\x,1) {\textbf{\event}};
+    \draw[coverline,dashed] (\x,.6) -- (\x,-1.7);
+  }
+  \node[nxnote,anchor=east] at (-.1,0) {Requests};
+  \node[nxnote,anchor=east] at (-.1,-1.12) {Route and hosts};
+  \fill[nexusgray] (0,-.37) rectangle (5.4,.37);
+  \node[nxnote,text=white] at (2.7,0) {Serving};
+  \filldraw[draw=nexusred!65,fill=nexusred!5] (5.4,-.37) rectangle (10.6,.37);
+  \node[nxnote,text=nexusred] at (8,0) {\textbf{HTTP 503}};
+  \fill[nexuslight] (0,-1.49) rectangle (10.6,-.75);
+  \node[nxnote] at (5.3,-1.12) {Reserved for the same service};
+\end{tikzpicture}
+\caption{A service uses its traffic allowance before the lease ends.
+Reissuing the same terms leaves it unavailable. At expiry, the hosts
+release their reservations and another service can claim the route%
+~\cite{soracloudmanifests,soracloudcontrol}.}
+\label{fig:lease-exhaustion}
 \end{figure}
 \clearpage
 \subsection{SNS, SoraDNS and Browser Access}
@@ -2297,7 +2694,7 @@ fixed (Figure~\ref{fig:release-route})~\cite{soracloudcontrol}.
     \draw[nxarrow] ([yshift=\shift]alias.east) -- ++(.55,0) |- (\version.west);
 \end{tikzpicture}
 \caption{Both clients reach the same service through different hostnames.
-After the release, the same request path selects revision B for both.}
+Once revision B is active and ready, both clients reach it at the same path.}
 \label{fig:release-route}
 \end{figure}
 
@@ -2397,8 +2794,23 @@ For a video call, Kaigi records membership, host-authorized usage and relay
 selection on the ledger. Media travels outside consensus~\cite{kaigicode}.
 For broadcasts, Taikai links each segment to a data-availability manifest,
 CAR commitment and playback metadata. The ingest service verifies a signed
-receipt for the exact upload. Recording a ledger transaction requires
-separate authorization~\cite{taikaicode}.
+receipt for the exact upload (Figure~\ref{fig:anchor-receipt}).
+Recording a ledger transaction requires separate authorization%
+~\cite{taikaicode}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[nxcheck/.style={nxbox,inner sep=5pt,minimum width=4cm}]
+  \node[nxcheck] (id) at (0,0) {Match the artifact ID};
+  \node[nxcheck] (digest) at (5.1,0) {Match the upload digest};
+  \node[nxcheck] (signature) at (10.2,0) {Verify the signature};
+  \draw[nxarrow] (id) -- (digest);
+  \draw[nxarrow] (digest) -- (signature);
+\end{tikzpicture}
+\caption{Taikai rejects a receipt for different upload bytes even
+when the artifact identifier matches~\cite{taikaicode}.}
+\label{fig:anchor-receipt}
+\end{figure}
 
 \clearpage
 \section{Capacity and Transaction Costs}
@@ -2626,11 +3038,28 @@ It bills the work performed and releases the rest. A routing or admission
 failure costs nothing. A transaction that reaches execution can incur a
 fee even if the transfer fails~\cite{nexusfees,feereserve}.
 
-Consider a batch of two native instructions and one contract call.
-The authority's key is already registered. Only the two native
-instructions count toward $I$. The 1,950-byte payload and 50-byte
-witness give $B=2{,}000$ even though the signed envelope occupies
-2,145 bytes.
+Consider two native instructions and one contract call. Only the native
+instructions count toward $I$. Suppose the payload frame occupies 1,950
+bytes and the authority signs with one registered Ed25519 key. Its
+50-byte witness brings the billed size to $B=2{,}000$ bytes
+(Figure~\ref{fig:fee-bytes})~\cite{feewitness}.
+
+\begin{figure}[htbp]
+\centering
+% Areas show byte counts, not field positions in the wire format.
+\begin{tikzpicture}[x=.006cm]
+  \fill[nexusgray] (0,0) rectangle (1950,.72);
+  \fill[nexusred] (1950,0) rectangle (2000,.72);
+  \filldraw[fill=nexuslight,draw=coverline] (2000,0) rectangle (2145,.72);
+  \node[nxnote,text=white] at (770,.36) {\textbf{Payload frame}\quad 1,950 bytes};
+  \draw[nexusred] (1975,.72) |- (1900,1.14);
+  \node[nxnote,text=nexusred,anchor=east] at (1900,1.14) {Witness\quad 50 bytes};
+  \node[nxnote,inner sep=0pt] at (2072.5,.36) {145};
+\end{tikzpicture}
+\caption{The byte charge covers the payload and witness. The remaining
+145 bytes of this 2,145-byte envelope carry no byte fee~\cite{feemeter}.}
+\label{fig:fee-bytes}
+\end{figure}
 
 Suppose the base fee is $0.01$ XOR, plus $0.000001$ XOR per byte,
 $0.001$ XOR per instruction and $0.0000001$ XOR per gas unit. The batch
@@ -2702,7 +3131,7 @@ fees~\cite{nexusfees}.
   \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payGas) at (-4.7,-2.8)
     {Transaction authority\\or sponsor program};
   \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payTech) at (4.7,-2.8)
-    {Designated technical account};
+    {Designated\\technical account};
   \draw[nxarrow] (payGas.east) -- node[nxnote,above,align=center]
     {Optional PipelineGas fee} (payTech.west);
   \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payTransfer) at (-4.7,-4.2)
@@ -2719,8 +3148,8 @@ fees~\cite{nexusfees}.
     {Recorded reward shares} (payRecipients.west);
 \end{tikzpicture}
 \caption{Principal, fees and rewards on the global chain. Each row shows a
-distinct flow. The Nexus fee reduces XOR supply. Reward claims draw on
-separately reserved funds.}
+distinct flow. The Nexus fee reduces XOR supply. Converting collected
+validation fees to XOR funds the reward reserve~\cite{rewardreserve}.}
 \label{fig:fee-flows}
 \end{figure}
 \FloatBarrier
@@ -2967,7 +3396,7 @@ to an active definition or limit its use to completing
 existing work. Neither panel can install code or restrict governance,
 parameter changes or the runtime lifecycle.
 
-Each order opens a Parliament review. For a term of $T$ milliseconds,
+Each order opens a Parliament review. For a lease of $T$ milliseconds,
 renewal opens after $\lfloor T/2\rfloor$ milliseconds. It requires
 fresh endorsements and recorded progress on
 the review. At expiry the root restores the prior rules wherever Parliament
@@ -3131,20 +3560,23 @@ The protocol requires the phone to preserve each acknowledged debit
 across restarts. Until the stock-phone provider can guarantee this,
 it blocks both new Sends and retries~\cite{kagemushagoals}.
 
-The receiver signs a request. The payer's wallet checks the terms, policy,
+The receiver signs a Request. The payer's wallet checks the terms, policy,
 balance and local capacity. When it commits a Send, it permanently debits
 the amount plus any fee and saves the exact Payment bytes before transmitting
 them. If the connection breaks, it resends those bytes to the same receiver.
 No timeout reverses the debit.
 
-The receiving wallet verifies the Payment against the payer's
-credential and issuer certificate. It saves the credit, its identifier
+Each delivery includes a PayerCompanion containing the payer's credential
+and issuer certificate~\cite{offlinewire}. The receiving wallet checks
+the Payment against both. It saves the credit, its identifier
 and the Payment digest together. Once the wallet incorporates the credit
 into the proof of its current state, the recipient can spend the funds
 offline.
 
-If the acknowledgment is lost, an exact retry lets the receiver confirm
-the original credit. The wallet rejects different Payment bytes under
+The receiver can return a \emph{Credited} message with its Receive
+package or a later proof of credit. If that reply is lost, an exact retry
+lets the receiver confirm the original credit. The wallet rejects
+different Payment bytes under
 the same credit identifier (Figure~\ref{fig:offline-retry}). Losing
 every copy of an undelivered Payment strands the funds%
 ~\cite{kagemusha,offlinecredit}.
@@ -3184,7 +3616,7 @@ $(0,0,0,0)$, even if the payer still holds a copy of the Payment
 \caption{A wallet starts with ten units and sends six. In this example
 the fee is one unit, earned at Send and still awaiting payout.
 Receive moves the six units into the receiver's balance. The final row
-is unchanged if the acknowledgment goes missing.}
+is unchanged if the Credited reply goes missing.}
 \label{fig:offline-value}
 \end{figure}
 
@@ -3195,26 +3627,27 @@ is unchanged if the acknowledgment goes missing.}
   \node[nxbox,minimum width=3.9cm] (receiver) at (7,0) {\textbf{Receiving wallet}};
   \draw[nexusgray!50] (payer.south) -- (0,-6.2)
                       (receiver.south) -- (7,-6.2);
-  \draw[nxarrow] (7,-1.15) -- node[nxnote,above] {Signed request} (0,-1.15);
+  \draw[nxarrow] (7,-1.15) -- node[nxnote,above] {Signed Request and destination \texttt{AccountId}} (0,-1.15);
   \fill[nexusred] (0,-1.8) circle (2.5pt);
   \node[nxnote,left,align=right] at (-.15,-1.8)
     {\textbf{Commit Send}\\Debit once};
-  \draw[nxarrow] (0,-2.45) -- node[nxnote,above] {Payment, credential and certificate} (7,-2.45);
+  \draw[nxarrow] (0,-2.45) -- node[nxnote,above] {Payment and PayerCompanion} (7,-2.45);
   \fill[nexusred] (7,-3.05) circle (2.5pt);
   \node[nxnote,right] at (7.15,-3.05)
     {\textbf{Record credit}\\Save ID and digest};
   \draw[nexusred,dashed,line width=.7pt] (7,-3.85) --
-    node[nxnote,above,text=nexusred] {Confirmation lost} (.85,-3.85);
+    node[nxnote,above,text=nexusred] {Credited reply lost} (.85,-3.85);
   \draw[nexusred,line width=1.2pt] (.61,-3.97) -- (.85,-3.73)
                                   (.61,-3.73) -- (.85,-3.97);
-  \draw[nxarrow] (0,-4.85) -- node[nxnote,above] {Same Payment bytes} (7,-4.85);
+  \draw[nxarrow] (0,-4.85) -- node[nxnote,above] {Same Payment and PayerCompanion} (7,-4.85);
   \node[nxnote,left] at (-.15,-4.85) {No second debit};
   \node[nxnote,right] at (7.15,-4.85) {No second credit};
-  \draw[nxarrow] (7,-5.85) -- node[nxnote,above] {Proof of credit} (0,-5.85);
+  \draw[nxarrow] (7,-5.85) -- node[nxnote,above] {Credited evidence} (0,-5.85);
 \end{tikzpicture}
-\caption{After a lost confirmation, the payer resends the saved Payment
-to the same wallet. The receiver matches both the credit identifier
-and the Payment digest before confirming the original credit.}
+\caption{The protocol allows the payer to resend identical Payment bytes
+to the same wallet. The receiver checks the credit identifier and Payment
+digest before confirming the original credit. The stock-phone provider
+currently blocks these sends and retries~\cite{kagemushagoals,offlinewire}.}
 \label{fig:offline-retry}
 \end{figure}
 \clearpage
@@ -3227,6 +3660,39 @@ that record. In the iOS crash model, losing two acknowledged Keychain
 writes and restoring older files let the wallet authorize two different
 updates from the same state. This is a modeled failure schedule.
 Its occurrence on a physical iPhone remains unverified~\cite{kagemushagoals}.
+
+With the records intact, a wallet can restart with a credit already
+in its balance and one step still to include in its cumulative
+lineage proof (Figure~\ref{fig:wallet-proof}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=3.65cm,y=1cm]
+  \foreach \x/\event in {0/Before Receive,1/Credit saved,2/After restart,3/Proof complete}
+    \node[nxnote] at (\x,1.07) {\textbf{\event}};
+  \fill[nexuslight,rounded corners=2pt] (1,-2.47) rectangle (3,-.54);
+  \foreach \x/\amount in {0/0,1/6,2/6,3/6}
+    \node[nxnote] at (\x,.39) {\amount\ units};
+  \draw[nexusgray,dashed] (1.5,.04) -- (1.5,-2.82);
+  \node[nxnote,anchor=east] at (-.13,-.85) {Step $k+1$};
+  \node[nxnote,anchor=east] at (-.13,-2.18) {Step $k$};
+  \draw[nexusgray,very thick] (0,-2.18) -| (1,-.85) -- (3,-.85);
+  \draw[nexusred,thick,dashed] (0,-2.18) -- (3,-2.18) -- (3,-.85);
+  \foreach \x/\head/\proof in {0/-2.18/-2.18,1/-.85/-2.18,2/-.85/-2.18,3/-.85/-.85} {
+    \fill[nexusgray] (\x,\head) circle (4.2pt);
+    \filldraw[fill=white,draw=nexusred,line width=.9pt]
+      ([xshift=-2.3pt,yshift=-2.3pt]\x,\proof) rectangle ++(4.6pt,4.6pt);
+  }
+  \node[nxnote,below] at (2.46,-.88) {Wallet state};
+  \node[nxnote,text=nexusred,above] at (2.46,-2.15) {Lineage proof};
+  \draw[nxarrow,nexusred] (3,-1.95) -- (3,-1.08);
+\end{tikzpicture}
+\caption{The receiver in Figure~\ref{fig:offline-value} starts with
+an empty wallet and a proof through step $k$. The six units survive
+the restart. Completing the proof through $k+1$ lets the wallet use
+that credit for Unload without adding it again~\cite{kagemusha,offlinecredit}.}
+\label{fig:wallet-proof}
+\end{figure}
 
 Once the proof covers its current state, the wallet can debit a chosen
 amount and create an Unload claim. The ledger checks the proof and
@@ -3257,10 +3723,10 @@ without a second payout~\cite{kagemusha}.
     {\textbf{Original payout record}\\Balances unchanged};
   \draw[nxarrow,dashed] (retry) -- node[above,nxnote] {Look up claim ID} (result);
 \end{tikzpicture}
-\caption{One charged Unload in the ledger test. The ledger records
-both transfers and the claim together. After the reply is lost, the
-wallet recovers the recorded result even though the reserve is now
-empty~\cite{unloadvectors,unloadrecovery}.}
+\caption{The ledger test uses a fixture proof for a 700-unit Unload.
+It records both transfers and the claim together. After the reply is
+lost, the wallet recovers the original result even though the reserve
+is now empty~\cite{unloadvectors,unloadrecovery}.}
 \label{fig:unload-payout}
 \end{figure}
 
@@ -3351,7 +3817,36 @@ ML-DSA may send a payment to a committee that uses BLS.
 The distinction also applies across epochs. A verifier starting from a
 BLS-signed checkpoint relies on that signature even after the committee
 adopts ML-DSA-65. Under nominated proof of stake (NPoS), a threshold BLS
-beacon supplies the randomness for elections~\cite{sumeragi}.
+beacon supplies the randomness for elections. Only candidates using
+the selected voting algorithm count toward committee size
+(Figure~\ref{fig:election-pool})~\cite{sumeragi}.
+
+\begin{figure}[htbp]
+\centering
+% Sumeragi HC1000, election_ranks_only_the_incumbent_suite_before_committee_sizing.
+\begin{tikzpicture}[x=.53cm,y=.63cm]
+  \node[nxnote] at (2.5,1) {\textbf{BLS candidates}};
+  \node[nxnote] at (13.5,1) {\textbf{ML-DSA-65 candidates}};
+  \node[nxnote] at (23,1) {\textbf{Proposed seats}};
+  \foreach \y/\eligible/\chosen/\result in {0/3/0/None,-1/4/4/4,-2/8/7/7} {
+    \foreach \i in {1,...,4}
+      \draw[coverline] (\i,\y) circle (4pt);
+    \foreach \i in {1,...,\eligible} {
+      \ifnum\i>\chosen
+        \draw[nexusgray] (13.5+\i-.5*\eligible-.5,\y) circle (4pt);
+      \else
+        \fill[nexusgray] (13.5+\i-.5*\eligible-.5,\y) circle (4pt);
+      \fi
+    }
+    \node[nxnote] at (23,\y) {\textbf{\result}};
+  }
+  \draw[coverline] (7.1,.4) -- (7.1,-2.4);
+\end{tikzpicture}
+\caption{Only ML-DSA-65 candidates enter this draw. Filled circles
+show the largest eligible committee of size $3f+1$, with $f\ge 1$%
+~\cite{sumeragi}.}
+\label{fig:election-pool}
+\end{figure}
 
 Nodes and services can hold signing keys in software, with permissions,
 rotation, revocation and durable replay protection. An offline wallet
@@ -3395,10 +3890,11 @@ durable state without rollback, valid proofs and funded reserves. \\
 \subsection{Payment and Recovery Tests}
 \label{sec:evidence}
 The tests in Table~\ref{tab:local-evidence} follow the money across
-restarts, loss of quorum and changes of committee. In the two-bank
-tests, the banks moved the principal on their own ledgers. The global
-root certified the decision. Figure~\ref{fig:rotation-history} follows
-the delayed settlement in the last test.
+restarts, loss of quorum and changes of committee. The two-bank tests
+use 125 and 250 units~\cite{amxfixture}. The opening example uses 100
+and 250. Each bank moves principal on its own ledger. The global root
+certifies the decision. Figure~\ref{fig:rotation-history} follows the
+delayed settlement in the last test.
 
 \begin{table}[htbp]
 \centering
@@ -3444,12 +3940,12 @@ paid replay.\\
     \node[nxnote,below,text=nexusred] at (\x,-.60) {Height \height};
   }
   \draw[nexusgray] (0,-1.23) |- (3,-1.42) -- (3,-1.23);
-  \node[nxnote] at (1.5,-1.81) {Relay retains Bank B's signed Settle across all three handoffs};
+  \node[nxnote] at (1.5,-1.81) {The relay keeps its signed Settle for Bank B across all three handoffs};
 \end{tikzpicture}
 \caption{Both banks verify the three handoffs in order. The first
 keeps four seats, the second expands the committee to seven and the
 third restores it to four. The new committee certifies block~193.
-Bank~B can still verify the decision from epoch~0~\cite{amxtest}.}
+Bank~B can still verify the decision from epoch~0~\cite{amxtest,amxrotation}.}
 \label{fig:rotation-history}
 \end{figure}
 \FloatBarrier
@@ -3465,10 +3961,10 @@ verification~\cite{nexusprivate,iroharoadmap}.
 \textbf{Payload recovery.} Two earlier release builds ran the same test.
 Four validators certified eight account registrations, each with a
 17,925-byte payload. A restarted observer recovered all eight in each run.
-After certification the sender withheld the last required shard for at
-least two seconds. Timing began just before the sender released the
-shard and ended when a poll showed that the observer had applied the
-block. Both tests ran on a shared 16-core Apple M4 Max with
+Once the observer had admitted three data shards, the sender waited at
+least two seconds before releasing the first parity shard. Timing began
+just before that release and ended when a poll showed that the observer
+had applied the block. Both tests ran on a shared 16-core Apple M4 Max with
 128~GiB of memory%
 ~\cite{rs16recovery}.
 
@@ -3478,7 +3974,26 @@ $t_{\lceil0.95\cdot8\rceil}=t_8$, the slowest recovery. The build
 from a frozen source snapshot had a
 median of 0.263~s and a maximum of 0.406~s. The second build had a
 lower median of 0.220~s, but a single recovery at height~7 took
-2.558~s (Figure~\ref{fig:observer-recovery}).
+2.558~s (Figures~\ref{fig:recovery-clock} and~\ref{fig:observer-recovery}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+  \draw[nexusgray,dashed,line width=1pt] (0,0) -- (4.75,0);
+  \draw[nexusred,line width=1.5pt] (4.75,0) -- (11.85,0);
+  \foreach \x/\event in {0/Three shards admitted,4.75/Parity shard released,11.85/Application observed} {
+    \node[nxnote] at (\x,.92) {\textbf{\event}};
+    \draw[coverline] (\x,.53) -- (\x,.09);
+    \fill[nexusgray] (\x,0) circle (3pt);
+  }
+  \node[nxnote] at (2.375,-.53) {Held for at least 2 s};
+  \node[nxnote,text=nexusred] at (8.3,-.53) {\textbf{2.558 s measured at height 7}};
+\end{tikzpicture}
+\caption{Only the solid interval counts toward recovery time. It includes
+delivery, reconstruction, application and the wait for a status poll.
+The intervals are schematic~\cite{rs16clock,rs16recovery}.}
+\label{fig:recovery-clock}
+\end{figure}
 
 \begin{figure}[htbp]
 \centering
@@ -3506,7 +4021,7 @@ lower median of 0.220~s, but a single recovery at height~7 took
     \node[release] at (\h+.09,{ln(8*\second)/ln(2)}) {};
   }
   \node[nxnote,right,text=nexusred] at (7.2,4.35) {2.558 s};
-  \node[nxnote,above] at (8.91,1.84) {0.406 s};
+  \node[nxnote,above] at (8.91,2.02) {0.406 s};
   \node[nxnote] at (6.5,-.87) {Block height};
 \end{tikzpicture}
 \caption{Time from sending the last required shard to observing local
@@ -3692,7 +4207,28 @@ chunk limit of at most 1,024~\cite{rs16layout}.
 For example, with $k=16$, $m=8$ and $c=256$~KiB, an 8~MiB payload fills
 two stripes and yields 12~MiB. A 5~MiB payload fills the first stripe
 and leaves 1~MiB for the second. The last 24 shards each occupy 64~KiB,
-giving 7.5~MiB in total~\cite{sumeragi}.
+giving 7.5~MiB in total (Figure~\ref{fig:stripe-cap})~\cite{sumeragi}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1.12cm,y=.84cm]
+  \foreach \y/\limit/\messages in {0/256/48,-1/128/72} {
+    \node[nxnote,anchor=east] at (-.1,\y) {$c=\limit$ KiB};
+    \node[nxnote,anchor=west] at (7.62,\y) {\messages\ messages};
+    \fill[nexuslight] (6,\y-.39) rectangle (7.5,\y+.39);
+    \node[nxnote] at (6.75,\y) {1.5 MiB};
+  }
+  \foreach \y/\leftx/\rightx/\size in {0/0/6/6,-1/0/3/3,-1/3/6/3} {
+    \fill[nexusgray] (\leftx,\y-.39) rectangle (\rightx,\y+.39);
+    \node[nxnote,text=white] at ({(\leftx+\rightx)/2},\y) {\size\ MiB};
+  }
+  \draw[white,very thick] (3,-1.4) -- (3,-.6);
+\end{tikzpicture}
+\caption{Each stripe carries 24 shard messages. Halving the shard
+limit splits the first stripe in two. Both layouts encode the same
+5~MiB payload in 7.5~MiB before framing and signatures.}
+\label{fig:stripe-cap}
+\end{figure}
 
 For the 17,925-byte payload in Section~\ref{sec:evidence}, the $4+2$
 layout uses one stripe. Each shard holds $2\lceil17{,}925/8\rceil
@@ -4016,6 +4552,7 @@ combine when we take $\beta=2$ for illustration.
     \fi
   }
   \node[nxnote] at (5.48,1) {\textbf{Weighted sum}};
+  \node[nxnote] at (7.38,1) {\textbf{Term of $g$}};
   \foreach \y in {0,-1} \draw[nxarrow] (3.6,\y) -- (4.26,\y);
   \node[nxnote] at (5.48,0) {$1+2\cdot2=5$};
   \node[nxnote] at (5.48,-1) {$3+4\cdot8=35$};
@@ -4103,21 +4640,43 @@ $b_i+1{,}024n_i\le s c_i$. Summing over these batches gives
 \[
   \sum_i(b_i+1{,}024n_i)\le s\sum_i c_i\le sC\le M .
 \]
-Direct transactions can only reduce the slots left for these batches.
-This calculation covers the merged inputs and their framing. At the
-cited revision, FASTPQ transfer transcripts and AXT envelopes still
-require separate accounting~\cite{nexusmerge}.
+Rounding can leave bytes unused even when all slots are taken
+(Figure~\ref{fig:slot-rounding}). Direct transactions consume slots too.
+The bound covers merged inputs and framing. FASTPQ transfer transcripts
+and AXT envelopes require separate accounting~\cite{nexusmerge}.
 
-More generally, consider an additive budget. Let
-$\mathbf r_j=(b_j,g_j,v_j,s_j)$ give the amounts charged for bytes,
-execution gas, verification work and storage for transaction $j$.
-After shared costs, a batch fits the remaining budget $\mathbf R$
-exactly when $\sum_j\mathbf r_j\preceq\mathbf R$, meaning that each
-component fits. If the vectors are only upper bounds, this inequality
-is sufficient for the modeled work to fit. If the upper bounds exceed
-the budget, actual usage may still fit. Spare bytes
-cannot cover a shortfall in gas
-(Figure~\ref{fig:resource-bounds}).
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.82cm]
+  \foreach \x/\i in {2/1,6/2,10/3,14/4}
+    \node[nxnote] at (\x,1.35) {\textbf{Slot \i}};
+  \foreach \leftx/\rightx/\size in {0/4/4,4/8/4,12/15/3} {
+    \fill[nexusgray] (\leftx,0) rectangle (\rightx,.86);
+    \node[nxnote,text=white] at ({(\leftx+\rightx)/2},.43) {\size\ KiB};
+  }
+  \foreach \leftx/\rightx/\size in {8/10/2,15/16/1} {
+    \filldraw[fill=nexuslight,draw=coverline] (\leftx,0) rectangle (\rightx,.86);
+    \node[nxnote] at ({(\leftx+\rightx)/2},.43) {\size};
+  }
+  \filldraw[fill=nexusred!5,draw=nexusred,dashed] (10,0) rectangle (12,.86);
+  \node[nxnote,text=nexusred] at (11,.43) {Idle};
+  \draw[white,thick] (4,0) -- (4,.86) (8,0) -- (8,.86) (15,0) -- (15,.86);
+  \foreach \leftx/\rightx/\batch in {0/12/First batch,12/16/Second batch} {
+    \draw[nexusgray] (\leftx,-.1) |- (\rightx,-.27) -- (\rightx,-.1);
+    \node[nxnote] at ({(\leftx+\rightx)/2},-.62) {\batch};
+  }
+\end{tikzpicture}
+\caption{Payload (dark) and framing (light) use $8+2$~KiB in the first
+batch and $3+1$~KiB in the second. The first batch leaves 2~KiB idle.}
+\label{fig:slot-rounding}
+\end{figure}
+
+Let $\mathbf r_j=(b_j,g_j,v_j,s_j)$ record transaction $j$'s byte,
+gas, verification and storage charges. A batch fits the budget
+$\mathbf R$ left after shared costs exactly when
+$\sum_j\mathbf r_j\preceq\mathbf R$ component by component. With upper
+estimates this test is sufficient but may reject a batch that would fit.
+Spare bytes cannot cover a gas shortfall (Figure~\ref{fig:resource-bounds}).
 
 \begin{figure}[htbp]
 \centering
@@ -4142,10 +4701,8 @@ cannot cover a shortfall in gas
   \node[nxnote,anchor=west,text=nexusred] at (85,117)
     {\textbf{Proposed batch}\\80\% bytes, 115\% gas};
 \end{tikzpicture}
-\caption{An illustrative batch with enough verification and storage
-capacity. The second transaction adds 25\% of the byte budget and
-45\% of the gas budget. The batch exceeds the gas limit by 15\%
-while leaving 20\% of the byte budget unused.}
+\caption{The second transaction adds 25\% of the byte budget and 45\% of
+the gas budget. Gas exceeds the limit by 15\% with 20\% of bytes unused.}
 \label{fig:resource-bounds}
 \end{figure}
 
@@ -4168,9 +4725,10 @@ the public inputs must reproduce the proof and the observer's access
 to the same oracles. We construct it for classical proof requests and
 both classical and quantum oracle queries. The public statement, including
 any intermediate roots, remains visible. We assume exact field operations,
-canonical injective framing and fresh independent randomness. We consider
-the proof bytes and a single failure symbol, excluding timing, memory
-and device observations.
+injective framing and independent uniform 64-bit draws for the masks.
+We model admitted attempts with sufficient memory and a working entropy
+source. The observer sees the proof bytes or a single sampling failure
+symbol. Timing and device observations lie outside this experiment.
 
 \textbf{Model.} Put $F=\mathrm{GF}(p)$, $k=|K|=p^4$, $N=65{,}536$,
 $L=128N$, $d=2N$. The evaluation coset $D$ has $L$ elements of $F$,
@@ -4186,7 +4744,7 @@ for the analysis and a requested missing symbol causes rejection.
 \toprule
 \textbf{Tape} & \textbf{Decoded challenge} & \textbf{What the prover fixes next}\\
 \midrule
-1 & Empty challenge & Private row word $A$ \\
+1 & 32 bytes, no field challenge & Private row word $A$ \\
 2 & $\alpha\in K^{923}$ & Joined word $(\widetilde Q_0,\widetilde Q_1,R)$ \\
 3 & $z\in K\setminus F$ & The 604 claimed evaluations \\
 4 & $\lambda\in K$ & Initial composition word $f_0$ \\
@@ -4196,12 +4754,11 @@ for the analysis and a requested missing symbol causes rejection.
 \end{tabularx}
 \end{center}
 
-We model the digest and tape functions as independent random oracles
-on the profile's bounded input spaces. All initial advice is independent
-of their tables. Section~\ref{sec:fastpq-results} gives bounds at a
-specified query budget. Applying them to SHA3-256 and SHAKE256 or
-equating the AIR with the intended ledger operation requires separate
-evidence~\cite{fastpqparams,fastpqready,irohaformal}.
+The digest and tape functions are independent random oracles on
+bounded inputs. Initial advice is independent of their tables.
+Section~\ref{sec:fastpq-results} evaluates the bounds for $2^{40}$ calls.
+Applying them to SHA3-256 and SHAKE256 or identifying the AIR with the
+ledger rules requires separate evidence~\cite{fastpqparams,fastpqready,irohaformal}.
 
 \newpage
 \subsection{Soundness with Independent Challenges}
@@ -4214,15 +4771,16 @@ any fixed prefix with no earlier exception.
 
 \textbf{A tool for testing several words at once.}
 Consider one line of Table~\ref{tab:fri} with $n$ points and exclusive
-degree bound $b$. Give each point mass at most $1/n$, with total at
-most one. Fix $\tau=1/6$. Suppose the word $\sum_{j=0}^m t^j u_j$
+degree bound $b$. Give each point $x$ mass $0\le\mu(x)\le1/n$.
+Fix $\tau=1/6$. Suppose the word $\sum_{j=0}^m t^j u_j$
 agrees with some polynomial of degree below $b$ on mass at least
 $\tau$ for more than $mB$ values of $t\in K$. Then all the $u_j$
 agree with respective polynomials of degree below $b$ on \emph{one
 common set} of mass at least $\tau$.
 
-This is weighted correlated agreement~\cite[Theorem~4.2 and
-Corollary~4.4]{rsproximity}. In that result the reduced rate is
+Apply weighted correlated agreement over $K$ with weights
+$w(x)=n\mu(x)\in[0,1]$ and inclusive degree limit $b-1$%
+~\cite[Theorem~4.2 and Corollary~4.4]{rsproximity}. The reduced rate is
 $\rho=(b-1)/n\in[1/128,1/64)$ and the distance threshold is
 $\gamma=1-\tau$. Thus $\sqrt\rho<\tau$ and
 $\max(3,\lceil\sqrt\rho/(\tau-\sqrt\rho)\rceil)=3$. Taking $u=3+1/2$ gives
@@ -4248,7 +4806,7 @@ would then give
  \le (\mathrm{E}[J])^2-\mathrm{E}[J]
  \le \mathrm{E}[J(J-1)] < \frac{13\cdot12}{64},
 \]
-which is impossible. Each candidate row polynomial has coefficients
+which is impossible. Each private trace polynomial has coefficients
 in $F$. Applying the $p$th power to its coefficients preserves its
 values on the matching points, since both points and row values lie in
 $F$. More than $d$ matches force equality of the two polynomials.
@@ -4257,7 +4815,8 @@ $F$. More than $d$ matches force equality of the two polynomials.
 \textbf{Testing the trace and quotient.}
 Before $\alpha$ is drawn, each candidate trace has a row in $H$ with
 a nonzero vector of constraint values, by falsity of the statement.
-Choose one such row per candidate. Conditional on all the other
+Choose the first such row in trace order for each candidate.
+Conditional on all the other
 coefficients, exactly one value of a coefficient with nonzero multiplier
 makes the sum vanish there. The first exception costs at most $12/k$.
 
@@ -4278,8 +4837,10 @@ $d-1+N-1$. The subtracted term has degree at most $2N+d-1$%
 is a root of any listed residual with probability at most $60N/(k-p)$.
 
 \textbf{Why the verifier can check one combination.}
-Reject if the claimed evaluations fail the identity at $z$. Otherwise
-fix these claims before $\lambda$. Use the words from
+The prover fixes the 604 claims before $\lambda$. The verifier checks
+the identity at $z$ after deriving the query positions. Since the check
+uses only this prefix, we can treat failure as immediate rejection%
+~\cite{fastpqengine,fastpqgeometry}. Use the words from
 Appendix~\ref{sec:fri} to define $g_\lambda=R+\sum_{i=1}^{606}\lambda^iU_i$
 pointwise on $D$. If more than $606\cdot2^{43}$ scalars gave agreement
 at least $\tau$ with degree below $d$, the common-set result would give
@@ -4354,7 +4915,7 @@ determined at a verifier challenge, before the next prover word.\hfill\rule{.52e
 preprocessing, retries and the verifier's calls. Initial advice is
 independent of the tables. The final proof and context are classical,
 but the prover may choose them adaptively. With
-$\delta=\min(1,\varepsilon+3(t-1)2^{-256})$ and $V=8{,}877$, the
+$\delta=\min(1,\varepsilon+3(t-1)2^{-256})$ and $V=5{,}993$, the
 probability of accepting a false AIR statement is at most
 \[
  \begin{array}{ll}
@@ -4374,10 +4935,11 @@ schedule the chain is
  \sigma_0=0^{256},\qquad w_i=G_i(c,\sigma_{i-1}),\qquad
  \sigma_i=\mathcal H(\mathrm{chain},c,i,w_i,r_i)\quad(i\le9).
 \]
-Tape 10 uses $\sigma_9$. Commitments are typed tree roots except
-$r_3$, the digest of the 604 answers. The tape lengths in bytes are
-$32$, $29{,}584$, seven tapes of $80$ and finally $744$. The chain
-retains every raw byte, including unused and rejected words%
+Each of the first nine links binds the entire raw tape, including
+unused and rejected words. The $r_i$ are typed tree roots except
+for $r_3$, the digest of the 604 answers. Tapes 1 and 2 contain 32 and
+29,584 bytes. Tapes 3 through 9 contain 80 bytes each. The final
+744-byte tape uses $\sigma_9$ and has no successor%
 ~\cite{q77binding,q77tapes}.
 
 Accepting only 64-bit words below $p$ gives independent uniform field
@@ -4390,11 +4952,15 @@ distinct discoveries. Thus the sorted subset is uniform on success.
 Exhaustion rejects, so each unconditional exceptional fraction is at
 most its bound in Theorem~1.
 
-\textbf{Counting verification calls.} The seven trees above the terminal
-have heights $23,23,19,15,12,9,7$. Counting each path separately costs
-at most $77(24+24+20+16+13+10+8)$ calls. Add the terminal leaf and its
-duplicate-child parent, nine chain hashes, one answer hash and ten tapes.
-Shared paths can only reduce this total~\cite{fastpqparams,fastpqengine}.
+\textbf{Counting verification calls.}
+The verifier hashes each shared parent once. A tree of height $h$ has
+at most 77 opened leaves and at most $\min(2^j,77)$ parents at depth
+$j<h$ from the root. For the two private trees and five FRI trees,
+$h=23,23,19,15,12,9,7$. Summing $77+\sum_{j=0}^{h-1}\min(2^j,77)$
+over these heights gives 5,971 calls. The terminal leaf and its
+duplicate-child parent, nine links and one answer digest bring the
+total to 5,983 hashes. Ten tapes give $V=5{,}993$%
+~\cite{fastpqengine,q77frontier}.
 
 \newpage
 \textbf{Recovering a prefix from oracle entries.}
@@ -4487,21 +5053,26 @@ $Q$ has rank one. With alphabet sizes $s_i\ge2^{256}$,
  QJ_*Q=\prod_i(1-1/s_i)Q,\qquad
  \|QJ_*(I-Q)\|^2=1-\prod_i(1-1/s_i)^2\le2V\,2^{-256}.
 \]
-Other cells commute with $Q$. The records are orthogonal, so their
-direct sum costs the largest such norm. Adding it to the flagged norm
-and squaring proves Theorem~2.\hfill\rule{.52em}{.52em}
+The actual table agrees with the record on every selected cell.
+Split the compressed state into its $Q$ and $I-Q$ components before
+applying $J_*$. The first lies in the flagged subspace, and only the
+displayed norm can pass from the second into $Q$. Orthogonal records
+take the maximum of these bounds. Adding the two amplitudes and
+squaring proves Theorem~2.\hfill\rule{.52em}{.52em}
 
 \newpage
 \subsection{Simulating the Openings}
 \label{sec:fastpq-simulation}
-\textbf{Lemma 3.} Fix successful independent verifier tapes. For any
-valid witness, a simulator given only the public statement and these
-tapes can sample the exact joint distribution of the algebraic answers,
-including the entire polynomial entering FRI.
+\textbf{Lemma 3.} Fix any successfully decoded independent verifier
+tapes and condition on successful mask sampling. For any valid witness,
+a simulator given only the public statement and these tapes can sample
+the exact joint law of the algebraic answers and the initial FRI polynomial.
 
 \textbf{Rows.} Let $E\subset D$ be the 77 query points, $U=E\cup\{z\}$
 and $\mathcal O(a)=\{a,a^p,a^{p^2},a^{p^3}\}$. To compute the
-quotient answers we also need the next rows. Use the set
+quotient answers the simulator also needs the next rows. The proof
+discloses rows at $E$, $z$ and $\omega z$. The simulator uses the
+additional rows at $\omega E\setminus E$ internally. Use the set
 \[
  S=E\cup\omega E\cup\mathcal O(z)\cup\mathcal O(\omega z),
  \qquad |S|\le 2\cdot77+8=162.
@@ -4540,10 +5111,12 @@ These three conditional sampling steps prove the lemma%
 For the two private trees we must also bound the probability of guessing
 an unopened leaf. Work in the experiment with independent tapes and
 random node labels. Retain the disclosed algebraic data and even $f$,
-but discard the simulator's auxiliary next rows. The independent
-high-piece and composition translations leave only the current rows,
-the out-of-domain rows and the totals $q(E)$ as constraints on the
-trace pads. The totals at $z$ already follow from those rows.
+but discard the simulator's auxiliary next rows.
+Fix $\alpha,z,E$, the rows at $E,z,\omega z$ and the totals $q(E)$.
+These rows already determine $q(z)$. For each compatible choice of
+trace pads, the same high answers $b(U)$ and polynomial $f$ determine
+unique masks $T$ and $R$ by Lemma~3. Thus retaining $b(U)$ and $f$
+does not bias the conditional distribution of the trace pads.
 
 Fix $x\in D\setminus E$. If $x\in\omega E$ take $y=x$, otherwise
 choose any $y\in\omega E\setminus E$. Such a point exists because
@@ -4594,10 +5167,11 @@ give five independent such elements, yet $\dim W^\perp\le4$. Thus at
 most four orbits are bad, accounting for at most $4\cdot4\cdot2=32$
 values of $\lambda$.
 
-Average over uniform $\lambda$, fixing the other coins and row
-constraints first. This order is valid because the sampled high
-answers and $f$ are independent, and $R(E)$ follows from the retained
-data. The guess itself may depend on $\lambda$. For degrees $1,2,4$
+Lemma~3 holds for each fixed $\lambda$. For the guessing bound,
+draw $\lambda$ uniformly \emph{after} fixing the row constraints,
+$b(U)$ and $f$. Their joint law is independent of $\lambda$, and
+$R(E)$ then follows from the retained data. The guess may depend
+on $\lambda$. For degrees $1,2,4$
 there are at most $2p,2p^2,k$ choices of $\lambda$, respectively.
 The average maximum probability for the joined leaf is at most
 \[
@@ -4654,17 +5228,21 @@ The simulator needs no witness. Its work is polynomial in the explicit
 trace and domain sizes.
 
 \textbf{First comparison.}
-For one reply, initially keep the witness. Replace each batch of honest
-oracle reads by fresh uniform answers written at those inputs and then
-read back. Use dependency order, with one batch per tree level. The
+For one reply, initially keep the witness. The prover streams the
+trees, regenerates openings and verifies its own proof. With no
+intervening observer, we can reuse repeated reads and group distinct
+addresses in dependency order. All actual reads still count toward
+$t$. Replace each batch by fresh uniform answers written at those
+addresses and then read back. With one batch per tree level, the
 eight trees take $24+24+20+16+13+10+8+2=117$ batches. Add one for the
 604 answers, nine for chain digests and nine for the remaining tapes.
-The 136 batches use disjoint address types. Repeated computations at
-one address reuse its answer~\cite{q77binding,fastpqparams}.
+The 136 batches use disjoint address types within one reply%
+~\cite{q77binding,q77producer}.
 
-Fix the pre-reply classical request, witness and first tape. With earlier
-batches replaced, any particular address belongs to the next batch with
-probability at most $1/k$. For row leaves the 301 masked cells are
+Fix the request, witness and first tape. Average over all fresh coins
+of this reply, including the labels from earlier replacement batches.
+Any fixed address belongs to the next batch with probability at most
+$1/k$. For row leaves the 301 masked cells are
 uniform. Joined leaves contain a uniform $R(x)$. At a non-base $z$
 even two independent column answers supply at least four base-field
 coordinates. Every address specifies the node position.
@@ -4689,10 +5267,14 @@ cells. Equivalently keep their writes in a separate table. Their
 addresses and fresh outputs reveal nothing further about the original
 table given the pre-reply branch~\cite{qromreprogram}.
 
-Project onto the subspace where all cells targeted in the next batch
-are uniform. Averaged over its addresses, the squared norm outside
-this subspace is at most $t/k$, by the preceding address bound applied
-to each basis vector. Swapping in fresh uniform cells and retaining the
+Let $\psi_S$ be the component of the pre-reply state with nonzero
+frequencies exactly on $S$. For the next batch $B$, let $P_B$ project
+onto frequency zero at all its addresses. By the union bound,
+\[
+ \mathrm{E}_B\|(I-P_B)\psi\|^2
+ \le \sum_S\|\psi_S\|^2\sum_{x\in S}\Pr[x\in B]\le t/k .
+\]
+Swapping in fresh uniform cells and retaining the
 old cells privately acts identically on the projected subspace. On
 the complement the difference of the two operations has norm at most
 two. Thus the change in distinguishing probability is at most
@@ -4708,7 +5290,8 @@ expected squared amplitude on the omitted addresses is at most $\eta$.
 Two XOR oracles differing only there change a query state by at most
 twice that restricted norm. Telescoping the query operations, with the
 execution without hidden writes first on each prefix, costs at most
-$2t\sqrt\eta$. Later simulated writes can only replace existing
+$2t\sqrt\eta$. Record later simulated writes in a common overlay
+in both executions. For any given history they can only remove
 differences. This reasoning never conditions on a missed guess.
 
 Lemma~3 now supplies exactly the retained law on success. Dropping
@@ -4722,8 +5305,10 @@ triangle inequality proves Theorem~4.\hfill\rule{.52em}{.52em}
 \label{sec:fastpq-results}
 \textbf{Honest sampling.}
 Let $a=p/2^{64}$ and $B(n,r)=\Pr[\mathrm{Binomial}(n,a)\ge r]$.
-Each of $301\cdot162+4(78+131{,}072)=573{,}362$ independent mask
-coordinates gets at most five draws. Its first accepted value is
+The prover samples $301\cdot162+4(78+131{,}072)=573{,}362$ independent
+mask coordinates. It allows $\lceil(128+20)/32\rceil=5$ draws per
+coordinate since $\lceil\log_2 573{,}362\rceil=20$ and $1-a<2^{-32}$.
+The first accepted value is
 uniform, conditional on success. The chance that any exhausts its
 draws is at most $573{,}362(1-a)^5<2^{-140}$~\cite{q77entropy}.
 
@@ -4740,7 +5325,8 @@ second excludes repeats. Hence independent tape success is
 The seven short field tapes give $z,\lambda$ and the five folding
 challenges. The factor $1-p^{-3}$ excludes $z\in F$. Evaluating this
 recurrence gives $1-P_{\rm tape}\approx6.51\cdot10^{-46}$. We may use
-$\epsilon_{\rm abort}=2^{-139}$ for both sources of sampling failure.
+$\epsilon_{\rm abort}=2^{-139}$ for the combined failure probability
+in the independent sampling experiment.
 
 \textbf{Worked example.}
 For $t=2^{40}$ total calls and one proof, substitution gives the
@@ -4765,10 +5351,66 @@ verify. A false conjunction needs at least one false accepted segment.
 For several outputs one may sum per-output bounds at the full shared
 budget. For simulation, count each child and retry in $m$. None of
 these bounds measures processor work, proves knowledge extraction
-or authenticates a state root. The new reductions are paper proofs.
-The existing Lean results establish algebraic completeness, path
-consistency and equality of fixed-view counts under their hypotheses%
-~\cite{irohaformal,q77fixed,q77paths}.
+or authenticates a state root.
+
+\newpage
+\subsection{Checking the Proofs in Lean}
+\label{sec:fastpq-lean}
+
+The source archive contains the proofs in the
+\texttt{Fastpq.Security} namespace. The four bounds in
+Section~\ref{sec:fastpq-results} follow from the same challenge
+schedule and field parameters that the Rust verifier uses.
+
+\textbf{Theorem 1.}
+\texttt{Verifier.interactive} starts with the assertion that no
+base-field trace satisfies all 923 equations. It counts the first
+exception at each of the ten challenges. If several starts reach
+the same FRI position, the proof carries their combined weight
+into the next round. Weighted correlated agreement is the external
+coding theorem~\cite{rsproximity}. Lean checks its rate, degree convention
+and numerical threshold for each of the six domains.
+
+\textbf{Theorem 2.}
+\texttt{Verifier.classical} and \texttt{Verifier.quantum} use the
+same test on a partial oracle table. The proof follows nine links
+back to the zero anchor and recovers authenticated openings.
+It counts the two reflections in each quantum read and the
+distinct cells in the verifier's record. For example, the 77
+positions in the reference transcript require 5,630 calls. The
+prover's maximum-size example reaches the bound of 5,993. Both
+counts include the ten tapes~\cite{q77binding,q77frontier,q77paths}.
+
+\textbf{Lemma 3.}
+For fixed challenges, \texttt{compiledSimulation} proves that
+each observable event occurs equally often for the prover and the
+simulator. Once the third tape yields four canonical limbs, its
+base-field test rejects exactly the fixed points of $x\mapsto x^p$.
+Points of degree two and four both pass. The $39/k$ guessing
+bound averages over $\lambda$ and allows the observer's guess
+to depend on it~\cite{q77fixed}.
+
+\textbf{Theorem 4.}
+\texttt{ZeroKnowledge.sequential} sums the changes across 136
+batches and the observer's later queries for each reply.
+\texttt{SimulatorLaw.stream\_bound} counts sampling failures when
+the next coordinate starts with the first unread word. It also
+checks the final tape's quota of 87 canonical candidates, even
+when 77 distinct positions appear earlier~\cite{q77entropy,q77tapes}.
+
+\textbf{From Rust to the model.}
+The replay tests compare the challenge decoder, public columns,
+degree calculations and transforms with Rust. On the reference
+transcript the two decoders agree on all 3,720 field limbs and
+77 query positions~\cite{fastpqengine,q77tapes}.
+
+The Lean kernel checks the deductions from explicit hypotheses.
+The verifier's records must describe legal continuations of the
+interactive proof. The quantum argument requires a decomposition
+into query blocks and orthogonal records. The simulation argument
+requires the conditional distributions of the programmed addresses
+and disclosed answers. The source archive lists these hypotheses
+alongside the theorem statements~\cite{irohaformal}.
 
 \clearpage
 \setstretch{1.08}
@@ -4844,7 +5486,7 @@ security proofs~\cite{fastpqgeometry,q77binding,q77hiding,rsproximity}. \\
 \setstretch{1.0}
 \small
 \bibliographystyle{IEEEtran}
-\newcommand{\BIBdecl}{\setlength{\itemsep}{3pt}\setlength{\parsep}{0pt}}
+\newcommand{\BIBdecl}{\setlength{\itemsep}{2pt}\setlength{\parsep}{0pt}}
 \interlinepenalty=10000
 \bibliography{sora_nexus_refs}
 \end{document}

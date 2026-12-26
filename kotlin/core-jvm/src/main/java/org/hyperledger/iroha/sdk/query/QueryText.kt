@@ -119,14 +119,17 @@ internal object QueryText {
         }
     }
 
-    private fun isBareSegment(segment: String, first: Boolean): Boolean {
-        if (segment.isEmpty()) return false
-        val head = segment[0]
-        val startsWell = head in 'a'..'z' || head in 'A'..'Z' || head == '_'
-        return startsWell &&
-            segment.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' } &&
+    private fun isDigit(ch: Char?) = ch != null && ch in '0'..'9'
+
+    private fun isAlpha(ch: Char?) = ch != null && (ch in 'a'..'z' || ch in 'A'..'Z')
+
+    private fun isWordStart(ch: Char?) = isAlpha(ch) || ch == '_'
+
+    private fun isWordPart(ch: Char) = isWordStart(ch) || isDigit(ch)
+
+    private fun isBareSegment(segment: String, first: Boolean): Boolean =
+        isWordStart(segment.firstOrNull()) && segment.all(::isWordPart) &&
             !(first && KEYWORDS.any { it.equals(segment, ignoreCase = true) })
-    }
 
     // ---------------------------------------------------------------- parsing
 
@@ -248,12 +251,6 @@ internal object QueryText {
 
         private fun peekChar(ahead: Int): Char? = input.getOrNull(position + ahead)
 
-        private fun isDigit(ch: Char?) = ch != null && ch in '0'..'9'
-
-        private fun isAlpha(ch: Char?) = ch != null && (ch in 'a'..'z' || ch in 'A'..'Z')
-
-        private fun isAlnum(ch: Char?) = isAlpha(ch) || isDigit(ch)
-
         private fun single(kind: Kind, start: Int): Token {
             position += 1
             return Token(kind, start)
@@ -320,7 +317,7 @@ internal object QueryText {
                         "unexpected `:`; compare values with `=`, e.g. `status = \"active\"`"
                     },
                 )
-                else -> if (isAlpha(ch) || ch == '_') word(start) else throw error(
+                else -> if (isWordStart(ch)) word(start) else throw error(
                     start,
                     "unexpected character `${String(Character.toChars(input.codePointAt(start)))}`",
                 )
@@ -329,11 +326,11 @@ internal object QueryText {
 
         private fun word(start: Int): Token {
             var end = start + 1
-            while (end < input.length && (isAlnum(input[end]) || input[end] == '_')) end++
+            while (end < input.length && isWordPart(input[end])) end++
             position = end
             if (peekChar(0) == '-' && isAlpha(peekChar(1))) {
                 var wordEnd = end
-                while (wordEnd < input.length && (isAlnum(input[wordEnd]) || input[wordEnd] == '_' || input[wordEnd] == '-')) {
+                while (wordEnd < input.length && (isWordPart(input[wordEnd]) || input[wordEnd] == '-')) {
                     wordEnd++
                 }
                 throw error(start, "wrap field names containing `-` in backticks, e.g. `${input.substring(start, wordEnd)}`")
@@ -360,7 +357,7 @@ internal object QueryText {
             if (following == 'e' || following == 'E') {
                 throw error(start, "exponent notation is not supported; write the full decimal value")
             }
-            if (isAlpha(following) || following == '_') {
+            if (isWordStart(following)) {
                 throw error(start, "a number cannot be followed directly by letters; quote text values")
             }
             position = end
@@ -483,26 +480,19 @@ internal object QueryText {
             if (nesting > PARSE_MAX_NESTING) throw errorAt(token, "filter nests too deeply")
         }
 
-        fun filter(): Filter {
-            val first = and()
-            if (!peek().isKeyword("or")) return first
-            val operands = arrayListOf(first)
-            while (peek().isKeyword("or")) {
-                advance()
-                operands.add(and())
-            }
-            return Filter.Or(operands)
-        }
+        fun filter(): Filter = junction("or", ::and, Filter::Or)
 
-        private fun and(): Filter {
-            val first = unary()
-            if (!peek().isKeyword("and")) return first
+        private fun and(): Filter = junction("and", ::unary, Filter::And)
+
+        private inline fun junction(keyword: String, operand: () -> Filter, group: (List<Filter>) -> Filter): Filter {
+            val first = operand()
+            if (!peek().isKeyword(keyword)) return first
             val operands = arrayListOf(first)
-            while (peek().isKeyword("and")) {
+            do {
                 advance()
-                operands.add(unary())
-            }
-            return Filter.And(operands)
+                operands.add(operand())
+            } while (peek().isKeyword(keyword))
+            return group(operands)
         }
 
         private fun unary(): Filter {

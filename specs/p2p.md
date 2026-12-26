@@ -16,6 +16,10 @@ retain the same strong PeerId partitions and exact byte/count reservations.
 Pending replacements never hold another reader. Stale Connected/Terminated
 notices cannot publish or retire a different connection generation. The physical
 release channel is independent of the service mailbox and dispatch-worker drain.
+The permit closes its individual release channel before waking the actor.
+One shared notification can cover several closes. The actor checks the
+individual channels in connection order, carrying any remaining work across
+service budgets. Admission still checks the candidate's identity directly.
 
 Identity, permission wait, `peer/receive_credit/negotiation.rs` geometry exchange
 and the Connected handoff share the original authentication deadline. Geometry
@@ -120,20 +124,20 @@ message is independent. Restricted gossip, DA proposals, consensus traffic,
 Connect and proxy traffic stay raw.
 
 The sender starts each stream with a 16 KiB minimum. At 128 KiB and above,
-it uses zstd level −1 regardless of the timing hint. This reduces synchronous
+it uses zstd level −7 regardless of the timing hint. This reduces synchronous
 compression and expansion work when local scheduling delays inflate grant
 waits. It can increase wire bytes on bandwidth-limited links.
 It times one Low Request from scheduling until its exact authenticated
 Grant. The next Request scheduled after the measured Grant starts a new
 sample, even when older messages are still queued. Overlapping Requests
 cannot count the same wait twice. Scheduling and admission delay contribute
-to the interval. It guides compression and credit requests on this stream.
+to the interval. It guides compression and idle tail markers on this stream.
 
 | Consecutive Low grant waits on this stream | Minimum frame | zstd level |
 |---|---:|---|
-| Two of at least 20 ms | 4 KiB | −1 from 128 KiB, otherwise 1 |
-| Two of at most 4 ms | 16 KiB | −1 from 64 KiB, otherwise 1 |
-| All other cases | 16 KiB | −1 from 128 KiB, otherwise 1 |
+| Two of at least 20 ms | 4 KiB | −7 from 128 KiB, otherwise 1 |
+| Two of at most 4 ms | 16 KiB | −7 from 64 KiB, otherwise 1 |
+| All other cases | 16 KiB | −7 from 128 KiB, otherwise 1 |
 
 A single observation outside the active range restores the default.
 Short waits favor lower codec CPU cost on large frames and can increase
@@ -165,13 +169,14 @@ codec state survives a call.
 
 ### Credit for a run of isolated messages
 
-The sender may request credit for the current message and up to three
-successors when two consecutive Low grant waits are both at most 1 ms
-or both at least 20 ms. The 1 ms threshold avoids extra control records
-and wakeups on fast local links. A pair of 2–4 ms waits can select faster
-compression without reserving extra credits. The current and previous
-Low posts must be public `TxGossip` with the same canonical length `L ≤ 16 KiB`.
-The sender must have no other Low post queued or flushing. A backlog that
+After two isolated ordinary requests for public `TxGossip` of the same
+canonical length `L ≤ 16 KiB`, the sender may request credit for the next
+matching post and up to three successors. This rule keeps renewal points
+independent of grant timing. A run request and its advances do not add
+to the count. A Low backlog, a change of length, an ineligible Low post
+or a new local heartbeat resets it.
+
+An isolated post has no other Low post queued or flushing. A backlog that
 forms before scheduling restores an ordinary Request. No message waits for
 a partner. A cold stream starts with ordinary requests.
 
@@ -236,6 +241,11 @@ four ready fragments per turn. After the first fragment, a pending read
 immediately returns control to the scheduler. The parser retains at most
 16 KiB of body storage between records.
 
+When both halves are ready, the stream alternates read and write turns.
+A blocked half lets the other proceed immediately. A stream waiting only
+for remote grants skips the weighted scan until a queue head becomes
+granted, a new post arrives or a control needs service.
+
 The reader sends admitted messages directly to the network actor while the
 class queue has space. On the first full queue it starts a FIFO worker for
 that class and directs its later messages through the same worker for the rest
@@ -245,7 +255,10 @@ the workers before closing the connection's delivery producer fence.
 The actor can process up to four consecutive ready Low messages between
 explicit yields, capped by the peer post queue capacity. It still checks
 shutdown, drains priority queues and runs the fair selection for each
-message. A broadcast, higher-priority drain or empty Low queues end the run.
+message. A broadcast or higher-priority drain ends the run. Parking in the
+select also starts a fresh count, so a prior burst cannot force a yield in
+the middle of a later one. Control and shutdown waits stay registered
+across unrelated turns.
 
 The actor reuses the authenticated source encoding and process-local reply
 source key for deliveries on the same connection. Each delivery still binds

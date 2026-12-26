@@ -1,0 +1,282 @@
+//! Selection and compact leaf checks for the non-SCCP table owners.
+
+use super::*;
+use crate::{
+    execution_attempt::ExecutionAttemptError::{Deferred, Rejected},
+    kura::Kura,
+    query::store::LiveQueryStore,
+    runtime::{layout_upgrade::tables::TABLES, release_catalog},
+    smartcontracts::isi::triggers::{
+        owned_data_trigger_scope_metadata_for_testing,
+        set::{LoadedActionDto, Set, SetReadOnly},
+        specialized::{SpecializedAction, SpecializedTrigger},
+    },
+    state::{GovernanceProposalRecord, GovernanceProposalStatus, State, StateReadOnly, World},
+};
+use iroha_crypto::{Algorithm, Hash, KeyPair};
+use iroha_data_model::{
+    NetworkId,
+    account::AccountId,
+    bridge::SccpNetworkV1,
+    events::{
+        EventFilterBox,
+        data::prelude::{DataEventFilter, SccpEventFilter},
+    },
+    governance::types::{ProposalKind, SccpRouteGovernanceProposal},
+    sccp::governance::{
+        SccpGovernanceActionV1, SccpGovernanceProposalV1, SccpRouteRevisionActionV1,
+    },
+    smart_contract::{
+        ContractArtifactId,
+        manifest::{
+            ContractManifest, EntryPointKind, EntrypointAuthorizationV1, EntrypointDescriptor,
+            TriggerCallback, TriggerDescriptor,
+        },
+    },
+    transaction::Executable,
+    trigger::{TriggerId, action::Repeats},
+};
+use iroha_model_base::topology::DataSpaceId;
+use iroha_primitives::const_vec::ConstVec;
+use mv::storage::StorageReadOnly as _;
+
+fn state() -> State {
+    State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    )
+}
+
+fn authority() -> AccountId {
+    let key = KeyPair::from_seed(vec![23; 32], Algorithm::Ed25519);
+    AccountId::new(key.public_key().clone())
+}
+
+fn leaf(value: &impl NoritoSerialize) -> Vec<u8> {
+    codec::encode_bare_with_layout(value, WireLayout::Compact).unwrap()
+}
+
+#[test]
+fn selection_admits_exactly_seven_retained_programs_and_no_replacement_owner() {
+    let state = state();
+    let view = state.view();
+    let source = InstalledSource::bind(&view).unwrap();
+    let catalog = release_catalog().unwrap();
+    let mut admitted = Vec::new();
+    for table in TABLES {
+        let id = catalog.world_storage[table.source];
+        match source.check_retained_row(id, b"key", b"value") {
+            Err(Rejected(MigrationError::InvalidSource)) => admitted.push(table.source),
+            Err(Rejected(MigrationError::UnknownTable)) => {
+                assert!(table.source.starts_with("world.sccp_"));
+            }
+            other => panic!("unexpected result for {}: {other:?}", table.source),
+        }
+    }
+    admitted.sort_unstable();
+    assert_eq!(
+        admitted,
+        [
+            "triggers.data",
+            "world.contract_manifests",
+            "world.governance_proposals",
+            "world.private_settlement_receipts",
+            "world.private_settlement_staged_locks",
+            "world.soracloud_inrou_replica_runtime",
+            "world.soracloud_service_deployments",
+        ]
+    );
+    for id in [
+        catalog.baseline.kernel,
+        catalog.world_storage["world.game_sessions"],
+        catalog.world_storage["world.replay_game_sessions"],
+        catalog.ironwood.as_ref().unwrap().world_storage["triggers.data"],
+    ] {
+        assert!(matches!(
+            source.check_retained_row(id, b"key", b"value"),
+            Err(Rejected(MigrationError::UnknownTable))
+        ));
+    }
+}
+
+fn trigger_row(network: SccpNetworkV1) -> (Vec<u8>, Vec<u8>) {
+    let id: TriggerId = "retained_event".parse().unwrap();
+    let mut action = SpecializedAction::new(
+        Executable::Instructions(ConstVec::new_empty()),
+        Repeats::Indefinitely,
+        authority(),
+        DataEventFilter::Sccp(SccpEventFilter::new().for_network(network)),
+    )
+    .unwrap();
+    action.metadata = owned_data_trigger_scope_metadata_for_testing();
+    let set = Set::default();
+    let mut block = set.block();
+    let mut tx = block.transaction();
+    assert!(
+        tx.add_data_trigger(SpecializedTrigger::new(id.clone(), action))
+            .unwrap()
+    );
+    let stored = tx.data_triggers().get(&id).unwrap();
+    (leaf(&id), leaf(&LoadedActionDto::from(stored)))
+}
+
+fn proposal_row(network_id: NetworkId, network: SccpNetworkV1) -> (Vec<u8>, Vec<u8>) {
+    let action = SccpGovernanceActionV1::ActivateRevision(SccpRouteRevisionActionV1 {
+        network,
+        revision: 1,
+    });
+    let record = GovernanceProposalRecord {
+        proposer: authority(),
+        kind: ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
+            proposal: Box::new(SccpGovernanceProposalV1 {
+                network_id,
+                base_revisions: vec![(action.subject(), 0_u64).into()],
+                actions: vec![action],
+            }),
+        }),
+        created_height: 2,
+        status: GovernanceProposalStatus::Proposed,
+    };
+    (leaf(&[23_u8; 32]), leaf(&record))
+}
+
+#[test]
+fn installed_filters_and_proposals_reject_the_successor_only_network() {
+    let state = state();
+    let view = state.view();
+    let source = InstalledSource::bind(&view).unwrap();
+    let catalog = release_catalog().unwrap();
+    for network in [SccpNetworkV1::TonTestnet, SccpNetworkV1::TonTestnetKusd] {
+        for (name, (key, value)) in [
+            ("triggers.data", trigger_row(network)),
+            (
+                "world.governance_proposals",
+                proposal_row(*view.network_id(), network),
+            ),
+        ] {
+            let id = catalog.world_storage[name];
+            let result = source.check_retained_row(id, &key, &value);
+            if network == SccpNetworkV1::TonTestnet {
+                result.unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Rejected(MigrationError::InvalidSource))
+                ));
+            }
+        }
+    }
+}
+
+fn manifest(code_hash: Hash, network: SccpNetworkV1) -> ContractManifest {
+    ContractManifest {
+        seiyaku_name: Some("Retained".into()),
+        code_hash: Some(code_hash),
+        abi_hash: Some(Hash::new(b"declared ABI")),
+        compiler_fingerprint: None,
+        features_bitmap: Some(0),
+        access_set_hints: None,
+        permissions: vec![],
+        events: vec![],
+        entrypoints: Some(vec![EntrypointDescriptor {
+            name: "record".into(),
+            kind: EntryPointKind::Kotoage,
+            params: vec![],
+            argument_schema: None,
+            return_type: None,
+            return_schema: None,
+            authorization: EntrypointAuthorizationV1::Anyone,
+            read_keys: vec![],
+            write_keys: vec![],
+            access_hints_complete: None,
+            access_hints_skipped: vec![],
+            triggers: vec![TriggerDescriptor {
+                id: "route_event".parse().unwrap(),
+                repeats: Repeats::Indefinitely,
+                filter: EventFilterBox::Data(DataEventFilter::Sccp(
+                    SccpEventFilter::new().for_network(network),
+                )),
+                authority: None,
+                metadata: Default::default(),
+                callback: TriggerCallback {
+                    namespace: None,
+                    entrypoint: "record".into(),
+                },
+            }],
+        }]),
+        states: None,
+        error_types: None,
+        enum_types: vec![],
+        error_messages: None,
+        kotoba: None,
+        provenance: None,
+    }
+}
+
+#[test]
+fn canonical_manifest_and_key_are_both_required_and_local_refusals_are_retryable() {
+    let state = state();
+    let view = state.view();
+    let source = InstalledSource::bind(&view).unwrap();
+    let name = "world.contract_manifests";
+    let id = release_catalog().unwrap().world_storage[name];
+    let code_hash = Hash::new(b"declared artifact");
+    let artifact = ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash);
+    let key = leaf(&artifact);
+    let mut installed = manifest(code_hash, SccpNetworkV1::TonTestnet);
+    let value = leaf(&installed);
+    let inspect = |key: &[u8], value: &[u8]| source.check_retained_row(id, key, value);
+    inspect(&key, &value).unwrap();
+    let limits = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+    assert!(matches!(
+        norito::with_decode_limits_scope(limits, || inspect(&key, &value)),
+        Err(Deferred(_))
+    ));
+    inspect(&key, &value).unwrap();
+    let mut trailing = value.clone();
+    trailing.push(0);
+    let other = leaf(&ContractArtifactId::new(
+        DataSpaceId::UNIVERSAL,
+        Hash::new(b"unrelated"),
+    ));
+    let successor = leaf(&manifest(code_hash, SccpNetworkV1::TonTestnetKusd));
+    let framed_key = norito::encode_canonical(&artifact).unwrap();
+    let framed_value = norito::encode_canonical(&installed).unwrap();
+    let fixed = codec::encode_bare_with_layout(&installed, WireLayout::Fixed).unwrap();
+    let transform = table(name).unwrap().transform;
+    assert_eq!(
+        transform(name, &framed_key, &framed_value).unwrap(),
+        framed_value
+    );
+    assert_eq!(
+        transform(name, &key, &value),
+        Err(MigrationError::InvalidSource)
+    );
+    installed.abi_hash = None;
+    let missing_abi = leaf(&installed);
+    assert_eq!(
+        transform(
+            name,
+            &framed_key,
+            &norito::encode_canonical(&installed).unwrap()
+        ),
+        Err(MigrationError::InvalidSource),
+    );
+    for (key, value) in [
+        (&key[..], &trailing[..]),
+        (&key[1..], &value[..]),
+        (&value[..], &key[..]),
+        (&other[..], &value[..]),
+        (&key[..], &successor[..]),
+        (&key[..], &missing_abi[..]),
+        (&framed_key[..], &value[..]),
+        (&key[..], &framed_value[..]),
+        (&key[..], &fixed[..]),
+    ] {
+        assert!(matches!(
+            inspect(key, value),
+            Err(Rejected(MigrationError::InvalidSource))
+        ));
+    }
+}

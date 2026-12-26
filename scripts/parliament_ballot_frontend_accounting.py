@@ -21,7 +21,9 @@ else:
     import check_parliament_ballot_resource_accounting as model
 
 ROOT = Path(__file__).resolve().parents[1]
-REVIEWED_SOURCE_SHA256 = "a1d8cbdbd08dcf952c7c6d7652288127dd88b89b6d517913b6a796ac74a6c4dd"
+# The preparation boundary ends before relation evaluation. The inline AES
+# schedule, batched selector and field work are charged in the backend.
+REVIEWED_SOURCE_SHA256 = "d235a1bed6e85d3eae438612ae8c926b0ca41cd9ba180b390bfc52e62a79c03d"
 ROWS = {"candidate": (33, 10538), "comparator": (22, 10463)}
 PROOF_BYTES = {("candidate", "registration"): 160148, ("candidate", "vote"): 233012,
                ("comparator", "registration"): 109498, ("comparator", "vote"): 158074}

@@ -8,7 +8,7 @@ use iroha_data_model::{
     account::AccountId,
     bridge::SccpNetworkV1,
     events::data::prelude::DataEventFilter,
-    isi::installed_sccp as old,
+    isi::{installed_sccp as old, installed_soracloud},
     sccp,
     smart_contract::{ContractArtifactId, manifest::ContractManifest},
     trigger::TriggerId,
@@ -16,7 +16,10 @@ use iroha_data_model::{
 use iroha_model_base::name::Name;
 use norito::{NoritoDeserialize, NoritoSerialize};
 
-use super::{MigrationError, evidence};
+use super::{
+    MigrationError, evidence,
+    preflight::{Attempt, manifest_bound, verify_pair},
+};
 use crate::{
     private_settlement::global_state::PrivateSettlementStagedLockKeyV1,
     smartcontracts::isi::triggers::set::LoadedActionDto,
@@ -45,9 +48,6 @@ fn target<T: NoritoSerialize + for<'de> NoritoDeserialize<'de>>(
     norito::decode_canonical(bytes).map_err(|_| MigrationError::InvalidTarget)
 }
 
-// The two-sided check is deliberate. Checking only the destination would
-// admit tag 70 into the predecessor, including in a proposal or trigger.
-// decode_canonical authenticates the layout and re-encodes the entire frame.
 fn unchanged<K, V, NewK, NewV>(_: &str, key: &[u8], value: &[u8]) -> Result<Vec<u8>, MigrationError>
 where
     K: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
@@ -94,7 +94,26 @@ fn compare<K: Ord + NoritoSerialize + for<'de> NoritoDeserialize<'de>>(
     Ok(source::<K>(key)?.cmp(&source::<K>(other)?))
 }
 
+// The storage owner orders the string tuple lexically, including the slot.
+// Deletions and cursors have no replica value to validate the key against.
+fn compare_replica_keys(key: &[u8], other: &[u8]) -> Result<Ordering, MigrationError> {
+    let read = |bytes: &[u8]| {
+        let tuple = source::<(String, String, String)>(bytes)?;
+        norito::core::reserve_decode_allocation(Name::canonical_validation_scratch_bytes(&tuple.0))
+            .map_err(|_| MigrationError::InvalidSource)?;
+        installed_soracloud::SoraInrouReplicaRuntimeStateV1::validate_storage_key(&tuple)
+            .map_err(|_| MigrationError::InvalidSource)?;
+        Ok::<_, MigrationError>(tuple)
+    };
+    let left = read(key)?;
+    if key == other {
+        return Ok(Ordering::Equal);
+    }
+    Ok(left.cmp(&read(other)?))
+}
+
 type Transform = fn(&str, &[u8], &[u8]) -> Result<Vec<u8>, MigrationError>;
+type Preflight = fn(&str, &[u8], &[u8]) -> Result<(), Attempt>;
 type Compare = fn(&[u8], &[u8]) -> Result<Ordering, MigrationError>;
 #[cfg(test)]
 type SchemaPair = fn() -> (iroha_schema::MetaMap, iroha_schema::MetaMap);
@@ -107,6 +126,7 @@ pub(super) struct Table {
     pub(super) target_key: fn() -> std::borrow::Cow<'static, str>,
     pub(super) target_value: fn() -> std::borrow::Cow<'static, str>,
     pub(super) transform: Transform,
+    pub(super) preflight: Option<Preflight>,
     pub(super) compare: Compare,
     #[cfg(test)]
     pub(super) key: SchemaPair,
@@ -121,10 +141,24 @@ fn pair<S: iroha_schema::IntoSchema, T: iroha_schema::IntoSchema>()
 }
 
 macro_rules! table {
+    ($name:literal, $key:literal, $value:literal, $k:ty => $new_k:ty, $v:ty => $new_v:ty, retained) => {
+        table!($name, $key, $value, $k => $new_k, $v => $new_v, retained, |_, _| true)
+    };
+    ($name:literal, $key:literal, $value:literal, $k:ty => $new_k:ty, $v:ty => $new_v:ty, retained, $bound:expr) => {
+        table!($name, $key, $value, $k => $new_k, $v => $new_v,
+            |_, key, value| {
+                verify_pair::<$k,$v,$new_k,$new_v,MigrationError>(key, value, $bound)?;
+                Ok(value.to_vec())
+            },
+            Some(|_, key, value| verify_pair::<$k,$v,$new_k,$new_v,Attempt>(key, value, $bound)))
+    };
     ($name:literal, $key:literal, $value:literal, $k:ty => $new_k:ty, $v:ty => $new_v:ty) => {
         table!($name, $key, $value, $k => $new_k, $v => $new_v, unchanged::<$k,$v,$new_k,$new_v>)
     };
     ($name:literal, $key:literal, $value:literal, $k:ty => $new_k:ty, $v:ty => $new_v:ty, $transform:expr) => {
+        table!($name, $key, $value, $k => $new_k, $v => $new_v, $transform, None)
+    };
+    ($name:literal, $key:literal, $value:literal, $k:ty => $new_k:ty, $v:ty => $new_v:ty, $transform:expr, $preflight:expr) => {
         Table {
             source: $name,
             destination: concat!($name, "_governed_v1"),
@@ -132,6 +166,7 @@ macro_rules! table {
             target_key:norito::schema::identity::nominal_name::<$new_k>,
             target_value:norito::schema::identity::nominal_name::<$new_v>,
             transform: $transform,
+            preflight: $preflight,
             compare: compare::<$k>,
             #[cfg(test)]
             key: pair::<$k, $new_k>,
@@ -147,6 +182,7 @@ macro_rules! table {
             target_key:norito::schema::identity::nominal_name::<$k>,
             target_value:norito::schema::identity::nominal_name::<$v>,
             transform: evidence::migrate,
+            preflight: Some(evidence::check),
             compare: compare::<$k>,
             #[cfg(test)]
             key: pair::<$k,$k>,
@@ -157,9 +193,9 @@ macro_rules! table {
 }
 
 pub(super) static TABLES: &[Table] = &[
-    table!("triggers.data", false, true, TriggerId => TriggerId, LoadedActionDto<old::DataEventFilter> => LoadedActionDto<DataEventFilter>),
-    table!("world.contract_manifests", false, true, ContractArtifactId => ContractArtifactId, old::ContractManifest => ContractManifest),
-    table!("world.governance_proposals", false, true, [u8;32] => [u8;32], GovernanceProposalRecord => state::GovernanceProposalRecord),
+    table!("triggers.data", false, true, TriggerId => TriggerId, LoadedActionDto<old::DataEventFilter> => LoadedActionDto<DataEventFilter>, retained),
+    table!("world.contract_manifests", false, true, ContractArtifactId => ContractArtifactId, old::ContractManifest => ContractManifest, retained, manifest_bound),
+    table!("world.governance_proposals", false, true, [u8;32] => [u8;32], GovernanceProposalRecord => state::GovernanceProposalRecord, retained),
     table!(
         "world.private_settlement_receipts",
         iroha_crypto::Hash,
@@ -190,11 +226,14 @@ pub(super) static TABLES: &[Table] = &[
     table!("world.sccp_reconciliation_proven", true, false, (old::SccpNetworkV1, u32, [u8; 32]) => (SccpNetworkV1, u32, [u8; 32]), u128 => u128),
     table!("world.sccp_reconciliations", true, false, (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), sccp::reconciliation::SccpReconciliationStateV1 => sccp::reconciliation::SccpReconciliationStateV1),
     table!("world.sccp_routes", true, true, old::SccpNetworkV1 => SccpNetworkV1, old::SccpRouteV1 => sccp::registry::SccpRouteV1, route),
-    table!(
-        "world.soracloud_inrou_replica_runtime",
-        (String, String, String),
-        iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1
-    ),
+    Table {
+        compare: compare_replica_keys,
+        ..table!(
+            "world.soracloud_inrou_replica_runtime",
+            (String, String, String),
+            iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1
+        )
+    },
     table!(
         "world.soracloud_service_deployments",
         Name,

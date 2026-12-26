@@ -3,11 +3,14 @@
 
 package org.hyperledger.iroha.sdk.client
 
+import java.io.IOException
 import java.net.URI
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import org.hyperledger.iroha.sdk.client.transport.BoundedResponseBodyReader
 import org.hyperledger.iroha.sdk.client.transport.HttpTransportScope
+import org.hyperledger.iroha.sdk.client.transport.OkHttpTransportExecutor
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 
@@ -120,7 +123,7 @@ object AnonymousBallotApiV1 {
  * returns the board and attempt records as raw canonical Norito bytes.
  *
  * **Submission privacy.** [submitAnonymousBallot] sends the envelope frame with
- * `Content-Type: application/x-norito` and nothing else this SDK controls. It never carries the
+ * `Content-Type: application/x-norito` and `Accept-Encoding: identity`. It never carries the
  * configured default headers (an API token, `Authorization`, cookies, correlation, request-id or
  * tracing headers), canonical account authentication (`X-Iroha-Account`, `X-Iroha-Signature`,
  * `X-Iroha-Timestamp-Ms`, `X-Iroha-Nonce`, `X-Iroha-Public-Key`), a witness, or a client-wide
@@ -132,8 +135,8 @@ object AnonymousBallotApiV1 {
  * which this client does not provide: the node and the network path still see the connection's
  * address (design section 6).
  *
- * **Reads.** The client requests the whole board or attempt with only the Norito media
- * type in `Accept`. The two reads share the submission policy for headers and HTTPS.
+ * **Reads.** The client requests the whole board or attempt with the Norito media
+ * type in `Accept` and identity encoding. The two reads share the submission policy for HTTPS.
  * Neither takes a credential, assignment or nullifier as a selector.
  *
  * Input validation fails synchronously with [IllegalArgumentException] before any dispatch.
@@ -142,8 +145,10 @@ object AnonymousBallotApiV1 {
  * transport failure completes it with a [RuntimeException] whose cause is the executor failure.
  */
 class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoCloseable {
-    private val executor: HttpTransportExecutor = HttpTransportScope.create(builder.executor)
     private val baseUri: URI = requireBaseUri(builder.baseUri)
+    private val executor: HttpTransportExecutor = HttpTransportScope.create(
+        builder.executor.also { (it as? OkHttpTransportExecutor)?.requireCredentialFree() },
+    )
     private val allowLocalDevelopmentHttp: Boolean = builder.allowLocalDevelopmentHttp
     private val timeout: Duration? = builder.timeout
 
@@ -181,7 +186,9 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
             .setMethod("POST")
             .setBody(envelope)
             .addHeader("Content-Type", AnonymousBallotApiV1.MEDIA_TYPE)
-            .setMaximumResponseBytes(SUBMIT_RESPONSE_MAX_BYTES.toLong())
+            .addHeader("Accept-Encoding", "identity")
+            .setMaximumResponseBytes(ERROR_BODY_MAX_BYTES)
+            .setMaximumErrorResponseBytes(ERROR_BODY_MAX_BYTES)
             .setTimeout(timeout)
             .build()
         return execute<Void?>(request, SUBMIT_CONTEXT) { response ->
@@ -191,7 +198,7 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
             if (status != AnonymousBallotApiV1.SUBMIT_HANDLED_STATUS) {
                 throw ToriiProtocolException(status, "$SUBMIT_CONTEXT response status must be 202")
             }
-            if (response.body.isNotEmpty()) {
+            if (response.body.isNotEmpty() || !validFraming(response.headers, 0)) {
                 throw ToriiProtocolException(status, "$SUBMIT_CONTEXT response must have an empty body")
             }
             null
@@ -266,7 +273,9 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
             .setUri(resolve(path))
             .setMethod("GET")
             .addHeader("Accept", AnonymousBallotApiV1.MEDIA_TYPE)
+            .addHeader("Accept-Encoding", "identity")
             .setMaximumResponseBytes(maximumBytes.toLong())
+            .setMaximumErrorResponseBytes(ERROR_BODY_MAX_BYTES)
             .setTimeout(timeout)
             .build()
         return execute(request, context) { response ->
@@ -278,6 +287,9 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
             if (body.isEmpty()) throw ToriiProtocolException(status, "$context response must not be empty")
             if (body.size > maximumBytes) {
                 throw ToriiProtocolException(status, "$context response exceeds $maximumBytes bytes")
+            }
+            if (!validFraming(response.headers, body.size)) {
+                throw ToriiProtocolException(status, "$context response length or encoding is invalid")
             }
             requireNoritoBody(response.headers, status, context)
             body
@@ -312,7 +324,8 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
     }
 
     private fun resolve(path: String): URI {
-        require(TransportSecurity.isHttpEndpointAllowed(baseUri, allowLocalDevelopmentHttp)) {
+        require(baseUri.scheme.equals("https", ignoreCase = true) ||
+            (allowLocalDevelopmentHttp && localOrigin(baseUri.host))) {
             "anonymous ballot requests require an HTTPS Torii endpoint"
         }
         val normalized = path.removePrefix("/")
@@ -334,9 +347,8 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
         fun baseUri(baseUri: URI): Builder = apply { this.baseUri = baseUri }
 
         /**
-         * Allow plain HTTP to the same loopback or private IPv4 origin; disabled by default.
-         * See [ClientConfig.Builder.setAllowLocalDevelopmentHttp] for the admitted addresses.
-         * Without it all three routes require HTTPS.
+         * Allow HTTP only for exact localhost, a loopback literal or a private IPv4 literal.
+         * Without this explicit development opt-in all three routes require HTTPS.
          */
         fun setAllowLocalDevelopmentHttp(allow: Boolean): Builder = apply {
             this.allowLocalDevelopmentHttp = allow
@@ -353,14 +365,23 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
         private const val SUBMIT_CONTEXT = "anonymous ballot submission"
         private const val BOARD_CONTEXT = "anonymous-ballot board read"
         private const val ATTEMPT_CONTEXT = "anonymous Parliament attempt read"
-        private const val SUBMIT_RESPONSE_MAX_BYTES = 64 * 1024
-        private const val ERROR_BODY_MAX_BYTES = 64 * 1024
+        private const val ERROR_BODY_MAX_BYTES = 64L * 1024
         private const val RETRY_AFTER_MAX_DIGITS = 9
         private val STABLE_CODE = Regex("^[A-Za-z0-9_.:-]{1,128}$")
 
         /** Create a client builder. */
         @JvmStatic
         fun builder(): Builder = Builder()
+
+        /** Restrict the shared development policy to exact localhost and numeric literals. */
+        private fun localOrigin(host: String): Boolean {
+            if (host.equals("localhost", ignoreCase = true)) return true
+            if (':' !in host) {
+                val octets = host.split('.')
+                if (octets.size != 4 || octets.any { it.toIntOrNull()?.toString() != it }) return false
+            }
+            return TransportSecurity.isLocalDevelopmentHost(host)
+        }
 
         private fun requireBaseUri(uri: URI): URI {
             require(uri.scheme.equals("http", true) || uri.scheme.equals("https", true)) {
@@ -394,7 +415,7 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
         /** An SDK-authored refusal: the status, a validated stable code and `Retry-After`. */
         private fun refusal(response: TransportResponse, context: String): AnonymousBallotToriiExceptionV1 {
             val status = response.statusCode
-            val code = stableCode(response.body)
+            val code = stableCode(response.body, response.headers)
             val message = if (code == null) {
                 "$context was refused with HTTP $status"
             } else {
@@ -404,10 +425,17 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
         }
 
         /** The `ErrorEnvelope` code (JSON or Norito) when it is one stable token, else `null`. */
-        private fun stableCode(body: ByteArray): String? {
-            if (body.isEmpty() || body.size > ERROR_BODY_MAX_BYTES) return null
+        private fun stableCode(body: ByteArray, headers: Map<String, List<String>>): String? {
+            if (body.isEmpty() || body.size > ERROR_BODY_MAX_BYTES || !validFraming(headers, body.size)) return null
+            val types = headerValues(headers, "Content-Type")
+            val media = types.singleOrNull()?.substringBefore(';')?.trim()
             val code = try {
-                ToriiErrorEnvelope.decode(body)?.code
+                when {
+                    media.equals("application/json", ignoreCase = true) -> ToriiErrorEnvelope.decodeJson(body)?.code
+                    types.isEmpty() || media.equals(AnonymousBallotApiV1.MEDIA_TYPE, ignoreCase = true) ->
+                        HttpErrorMessageExtractor.decodeNoritoEnvelope(body)?.first
+                    else -> null
+                }
             } catch (_: RuntimeException) {
                 null
             }
@@ -438,11 +466,19 @@ class AnonymousBallotToriiClientV1 private constructor(builder: Builder) : AutoC
                     "$context response Content-Type must be exactly ${AnonymousBallotApiV1.MEDIA_TYPE}",
                 )
             }
+        }
+
+        /** Enforce the same framing checks after an application-supplied executor returns. */
+        private fun validFraming(headers: Map<String, List<String>>, size: Int): Boolean {
             val encodings = headerValues(headers, "Content-Encoding")
-            if (encodings.isNotEmpty() &&
-                !(encodings.size == 1 && encodings.single().trim().equals("identity", ignoreCase = true))
-            ) {
-                throw ToriiProtocolException(status, "$context response Content-Encoding must be absent or identity")
+            if (headers.containsKey("Content-Encoding") &&
+                !encodings.singleOrNull()?.trim().equals("identity", ignoreCase = true)) return false
+            return try {
+                val declared = BoundedResponseBodyReader.canonicalContentLength(headers)
+                BoundedResponseBodyReader.rejectAmbiguousFraming(headers, declared)
+                declared == null || declared == size.toLong()
+            } catch (_: IOException) {
+                false
             }
         }
 

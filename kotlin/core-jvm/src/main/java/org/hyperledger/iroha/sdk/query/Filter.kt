@@ -164,19 +164,38 @@ sealed class Filter {
 
         /** Conjunction of [filters], or `null` when there are none. */
         @JvmStatic
-        fun all(filters: Iterable<Filter>): Filter? = filters.reduceOrNull { left, right -> left and right }
+        fun all(filters: Iterable<Filter>): Filter? = filters.iterator().run {
+            if (hasNext()) combine(next(), this, ::andOperands, ::And) else null
+        }
 
         /** Conjunction of [filters]. */
         @JvmStatic
-        fun all(first: Filter, vararg rest: Filter): Filter = rest.fold(first) { left, right -> left and right }
+        fun all(first: Filter, vararg rest: Filter): Filter =
+            combine(first, rest.iterator(), ::andOperands, ::And)
 
         /** Disjunction of [filters], or `null` when there are none. */
         @JvmStatic
-        fun any(filters: Iterable<Filter>): Filter? = filters.reduceOrNull { left, right -> left or right }
+        fun any(filters: Iterable<Filter>): Filter? = filters.iterator().run {
+            if (hasNext()) combine(next(), this, ::orOperands, ::Or) else null
+        }
 
         /** Disjunction of [filters]. */
         @JvmStatic
-        fun any(first: Filter, vararg rest: Filter): Filter = rest.fold(first) { left, right -> left or right }
+        fun any(first: Filter, vararg rest: Filter): Filter =
+            combine(first, rest.iterator(), ::orOperands, ::Or)
+
+        // Flatten only matching outer groups, without rebuilding every prefix of the list.
+        private inline fun combine(
+            first: Filter,
+            rest: Iterator<Filter>,
+            operands: (Filter) -> List<Filter>,
+            group: (List<Filter>) -> Filter,
+        ): Filter {
+            if (!rest.hasNext()) return first
+            val items = ArrayList(operands(first))
+            for (filter in rest) items.addAll(operands(filter))
+            return group(items)
+        }
 
         private fun andOperands(filter: Filter): List<Filter> =
             if (filter is And) filter.operands else listOf(filter)
@@ -305,12 +324,12 @@ class Field internal constructor(
     override fun hashCode(): Int = path.hashCode()
 
     private fun compare(operator: ComparisonOperator, value: Json): Filter {
-        FilterValidation.comparisonError(path, operator, value)?.let { throw it }
+        FilterValidation.checkComparison(path, operator, value)
         return Filter.Comparison(path, operator, value)
     }
 
     private fun member(operator: MembershipOperator, values: List<Json>): Filter {
-        FilterValidation.membershipError(path, values)?.let { throw it }
+        FilterValidation.checkMembership(path, values)
         return Filter.Membership(path, operator, values)
     }
 }

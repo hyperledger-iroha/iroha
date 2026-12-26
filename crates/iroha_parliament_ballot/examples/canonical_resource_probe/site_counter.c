@@ -24,6 +24,8 @@
 #include <unistd.h>
 
 enum { SLOTS = 6 };
+/* ESR_EL1.EC for a hardware breakpoint and a software step from EL0. */
+enum { BREAKPOINT_EL0 = 0x30, STEP_EL0 = 0x32 };
 struct page {
     uint64_t magic, count;
     struct {
@@ -66,12 +68,18 @@ static boolean_t count_hit(mach_msg_header_t *in, mach_msg_header_t *out) {
             request->task.name == mach_task_self());
     thread_t thread = request->thread.name;
     require(mach_port_deallocate(mach_task_self(), request->task.name) == KERN_SUCCESS);
+    arm_thread_state64_t state;
+    mach_msg_type_number_t words = ARM_THREAD_STATE64_COUNT;
+    require(thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state,
+                             &words) == KERN_SUCCESS && words == ARM_THREAD_STATE64_COUNT);
+    uintptr_t pc = arm_thread_state64_get_pc(state);
+    arm_exception_state64_t exception;
+    words = ARM_EXCEPTION_STATE64_COUNT;
+    require(thread_get_state(thread, ARM_EXCEPTION_STATE64, (thread_state_t)&exception,
+                             &words) == KERN_SUCCESS && words == ARM_EXCEPTION_STATE64_COUNT);
+    uint32_t reason = exception.__esr >> 26;
     if (stepping == MACH_PORT_NULL) {
-        arm_thread_state64_t state;
-        mach_msg_type_number_t words = ARM_THREAD_STATE64_COUNT;
-        require(thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state,
-                                 &words) == KERN_SUCCESS && words == ARM_THREAD_STATE64_COUNT);
-        uintptr_t pc = arm_thread_state64_get_pc(state);
+        require(reason == BREAKPOINT_EL0);
         for (site = 0; site < slots && points.__bvr[site] != pc; ++site) {}
         require(site < slots);
         stepping = thread;
@@ -80,7 +88,12 @@ static boolean_t count_hit(mach_msg_header_t *in, mach_msg_header_t *out) {
         arm_debug_state64_t step = { .__mdscr_el1 = 1 };
         set_points(thread, &step);
     } else {
-        require(thread == stepping && control->sites[site].hits != UINT64_MAX);
+        require(thread == stepping && reason == STEP_EL0 && control->sites[site].hits != UINT64_MAX);
+        /* Only fall-through instructions are supported. A separate control
+         * exercises this refusal with a taken branch and no credited hit. */
+        if (pc != points.__bvr[site] + 4) {
+            _exit(76);
+        }
         set_points(thread, &points);
         ++control->sites[site].hits;
         require(mach_port_deallocate(mach_task_self(), stepping) == KERN_SUCCESS);

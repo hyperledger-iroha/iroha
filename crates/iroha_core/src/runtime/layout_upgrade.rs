@@ -14,6 +14,7 @@ use iroha_data_model::runtime::obligation::{MigrationRecordV1, MigrationStatusV1
 
 mod definitions;
 mod evidence;
+mod preflight;
 mod tables;
 pub use definitions::draft;
 

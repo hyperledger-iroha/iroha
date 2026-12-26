@@ -1,6 +1,7 @@
 //! Governed row transforms for installed private settlement and SoraCloud evidence.
 //!
-//! Each input is a canonical key or value frame from the selected source table.
+//! Each caller fixes its representation before reading the row. The selected
+//! State view supplies bare compact leaves. Offline programs take full frames.
 //! A row carries no authority to recreate missing attestations or release a lock.
 
 use iroha_crypto::Hash;
@@ -21,7 +22,10 @@ use norito::{
     derive::{JsonDeserialize, JsonSerialize},
 };
 
-use super::MigrationError;
+use super::{
+    MigrationError,
+    preflight::{Attempt, RowCodec},
+};
 use crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1;
 
 const RECEIPTS: &str = "world.private_settlement_receipts";
@@ -65,26 +69,17 @@ enum PrivateSettlementStagedLockRecordV1 {
     },
 }
 
-// Norito's canonical decoder compares the complete re-encoded frame to its
-// input, including the header, declared layout, nested fields and final byte.
-fn source<T>(frame: &[u8]) -> Result<T, MigrationError>
-where
-    T: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-{
-    norito::decode_canonical(frame).map_err(|_| MigrationError::InvalidSource)
-}
-
-fn target<T>(value: &T) -> Result<Vec<u8>, MigrationError>
+// Round-trip the projected value under the caller's declared codec.
+fn target<T, E: RowCodec>(value: &T) -> Result<Vec<u8>, E>
 where
     T: NoritoSerialize + for<'de> NoritoDeserialize<'de> + PartialEq,
 {
-    let frame = norito::encode_canonical(value).map_err(|_| MigrationError::InvalidTarget)?;
-    let restored =
-        norito::decode_canonical::<T>(&frame).map_err(|_| MigrationError::InvalidTarget)?;
+    let bytes = E::write(value)?;
+    let restored = E::read::<T>(&bytes, MigrationError::InvalidTarget)?;
     if &restored != value {
-        return Err(MigrationError::InvalidTarget);
+        return Err(MigrationError::InvalidTarget.into());
     }
-    Ok(frame)
+    Ok(bytes)
 }
 
 fn cloud_error(error: cloud::MigrationError) -> MigrationError {
@@ -153,37 +148,47 @@ pub(super) fn migrate(
     key: &[u8],
     value: &[u8],
 ) -> Result<Vec<u8>, MigrationError> {
+    project(namespace, key, value)
+}
+
+pub(super) fn check(namespace: &str, key: &[u8], value: &[u8]) -> Result<(), Attempt> {
+    project::<Attempt>(namespace, key, value).map(drop)
+}
+
+fn project<E: RowCodec>(namespace: &str, key: &[u8], value: &[u8]) -> Result<Vec<u8>, E> {
+    use MigrationError::InvalidSource;
+
     match namespace {
         RECEIPTS => {
             if value.len() > iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 {
-                return Err(MigrationError::InvalidSource);
+                return Err(InvalidSource.into());
             }
-            let id = source::<Hash>(key)?;
-            let receipt = source::<PrivateSettlementReceiptV1>(value)?;
+            let id = E::read::<Hash>(key, InvalidSource)?;
+            let receipt = E::read::<PrivateSettlementReceiptV1>(value, InvalidSource)?;
             let retained = receipt
                 .migrate(&id)
                 .map_err(|_| MigrationError::InvalidSource)?;
-            match &retained {
-                PrivateSettlementReceiptRecordV1::Installed(frame)
-                    if frame.canonical_bytes() == value =>
-                {
-                    target(&retained)
-                }
-                _ => Err(MigrationError::InvalidTarget),
+            let PrivateSettlementReceiptRecordV1::Installed(frame) = &retained else {
+                return Err(MigrationError::InvalidTarget.into());
+            };
+            if E::receipt_source::<PrivateSettlementReceiptV1>(frame.canonical_bytes())? != value {
+                return Err(MigrationError::InvalidTarget.into());
             }
+            target(&retained)
         }
-        LOCKS => staged_lock(source(key)?, source(value)?),
+        LOCKS => staged_lock(E::read(key, InvalidSource)?, E::read(value, InvalidSource)?)
+            .map_err(E::from),
         DEPLOYMENTS => {
-            let name = source::<Name>(key)?;
-            let service = source::<cloud::SoraServiceDeploymentStateV1>(value)?;
+            let name = E::read::<Name>(key, InvalidSource)?;
+            let service = E::read::<cloud::SoraServiceDeploymentStateV1>(value, InvalidSource)?;
             target(&service.migrate(&name).map_err(cloud_error)?)
         }
         REPLICAS => {
-            let slot = source::<(String, String, String)>(key)?;
-            let replica = source::<cloud::SoraInrouReplicaRuntimeStateV1>(value)?;
+            let slot = E::read::<(String, String, String)>(key, InvalidSource)?;
+            let replica = E::read::<cloud::SoraInrouReplicaRuntimeStateV1>(value, InvalidSource)?;
             target(&replica.migrate(&slot).map_err(cloud_error)?)
         }
-        _ => Err(MigrationError::UnknownTable),
+        _ => Err(MigrationError::UnknownTable.into()),
     }
 }
 

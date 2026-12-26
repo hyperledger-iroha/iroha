@@ -197,6 +197,9 @@ pub(crate) fn selected(selection: &RootSelectionV1) -> Result<bool, String> {
 }
 
 #[cfg(test)]
+mod retained;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
 
@@ -608,19 +611,24 @@ pub(crate) mod tests {
     fn parliament_registration_preserves_the_candidate_foundation_and_scoped_owners() {
         let catalog = release_catalog().expect("release catalog");
         let (_, scoped, _) = candidate_scoped(catalog);
-        // Baseline selection and implementation from runtime_baseline_catalog.json.
-        // The merged lifecycle verifier independently checks the second owner.
+        // The current foundation binds 409 wires. The SDK authenticates the
+        // scoped owner AND every ordered binding under its service profile.
         assert_eq!(
             hex::encode(catalog.baseline.id().unwrap().0),
             "03f1f14261ae3b6bd156e578ea2c4476cb5a28ca4bcef228affe71be5bb46eff"
         );
-        for (selection, pinned) in [
+        // The older two owner IDs belong to the strict 410-wire roster.
+        // Keep checking them against that exact archived composition.
+        let [foundation, lifecycle] = retained::historical_owners(catalog, &scoped);
+        for (selection, historical, pinned) in [
             (
                 &catalog.baseline,
+                foundation,
                 "0626be0b2c5b186b2a58d7ec114efb88c4882fa00659a0b7d472ca31fc633e37",
             ),
             (
                 &scoped,
+                lifecycle,
                 "195ebc2c41c7fa9f9bf38d4e7c9bad8a39ac3e6f435e35ea0e16ea5885cf22f7",
             ),
         ] {
@@ -629,7 +637,8 @@ pub(crate) mod tests {
                 .first()
                 .expect("candidate bindings")
                 .implementation;
-            assert_eq!(hex::encode(owner.0), pinned);
+            assert_eq!(hex::encode(historical.0), pinned);
+            assert_ne!(owner, historical);
             assert!(
                 selection
                     .bindings

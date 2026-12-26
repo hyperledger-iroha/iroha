@@ -105,6 +105,11 @@ internal class ToriiErrorEnvelope(
             HttpErrorMessageExtractor.decodeNoritoEnvelope(body)?.let { (code, message, rejectCode) ->
                 return ToriiErrorEnvelope(code, message, null, rejectCode)
             }
+            return decodeJson(body)
+        }
+
+        /** Decode only a strict UTF-8 JSON envelope when the route declares that media type. */
+        fun decodeJson(body: ByteArray): ToriiErrorEnvelope? {
             val parsed = try {
                 Json.parse(body)
             } catch (_: IllegalArgumentException) {

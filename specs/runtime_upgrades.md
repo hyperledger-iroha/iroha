@@ -151,25 +151,6 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   release. A layout change requires the existing codec to remain or a governed storage successor
   and migration; regenerating this fixture does not authorize it.
 
-  The read-only [installed source preflight](../crates/iroha_core/src/runtime/migration/installed.rs)
-  binds to one State view. It checks closure, release support and exact published
-  descriptors before inspecting bytes supplied by the authenticated source owner.
-  It checks the original interface and wire ID of each of the 19 retained frame
-  types. A successor envelope cannot substitute for one of those frames.
-  The [SCCP row projection](../crates/iroha_data_model/src/isi/installed_sccp/storage.rs)
-  covers the 20 direct tables whose keys or values reach the network selector.
-  Both codecs must reproduce each key and value in bare compact Norito.
-  This preserves the TON testnet XOR route, its escrow
-  and the shared chain client. It refuses an installed row carrying the new KUSD
-  profile. The [layout checks](../crates/iroha_core/src/state/authority_registry/storage_layout/installed.rs)
-  compare the source graphs with the frozen evidence and the targets with the
-  World registry. Trigger actions, manifests and stored proposals have separate
-  owners. The projection grants no storage or route authority. A governed
-  cutover still needs distinct destination definitions, bounded staging, a
-  write barrier, obligation checks and retirement. Neither the projection nor
-  the [successor instruction envelopes](../crates/iroha_data_model/src/isi/layout_successors.rs)
-  enables a launch gate.
-
   This release declares the following additions, in activation order:
   `iroha.runtime.endorsed_change_set_proposal.v1`, and `iroha.game_partition.v1`, which adds the
   six `iroha.game_partition.*.v1` instructions and the `world.game_partitions` table. Operator
@@ -261,6 +242,37 @@ The candidate is available for offline qualification. It grants no support
 attestation and cannot be activated by the current dispatcher. The release
 guards for the installed registry and State remain mandatory.
 
+The current foundation binds 409 wires. The strict transport registry also
+recognizes `soracloud::SetSoracloudRuntimeState`. A frame with that ID has no
+binding on this foundation and execution rejects it as inactive. The
+[archived roster test](../crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment/retained.rs)
+reconstructs the distinct 410-wire foundation and its Ironwood and lifecycle
+owners for comparison with the original identities. This check cannot establish
+which roots installed or retired those definitions. A root still selecting an
+unsupported owner must keep its supporting release.
+
+The [installed source preflight](../crates/iroha_core/src/runtime/migration/installed.rs)
+binds to one State view. It checks closure, release support and exact published
+descriptors before inspecting authenticated bytes supplied by the caller.
+The [SCCP projection](../crates/iroha_data_model/src/isi/installed_sccp/storage.rs)
+checks bare compact Norito keys and values of 20 direct tables, including each
+route's ID and genesis-derived escrow and each light client's chain and parameters.
+For the seven other tables, [retained row inspection](../crates/iroha_core/src/runtime/layout_upgrade/preflight.rs)
+requires the exact selected baseline storage ID and bare compact V1 leaves.
+It checks the source and successor types for the owned trigger action, contract manifest
+and governance proposal. Manifest inspection and copy require the artifact key's
+code hash and the presence of the ABI hash. Artifact verification remains with
+the contract owner. For settlement and SoraCloud rows inspection shares the
+offline program's typed checks and discards the projected leaf. It compares a
+retained signed receipt's canonical payload with the exact source leaf. A live obligation still requires the original
+owner. A local refusal from the leaf codec remains retryable. In particular, the
+Ironwood trigger table has its own storage identity and cannot use this baseline
+projection. These checks do not establish row membership, authority or readiness
+for cutover.
+The offline copy and mirror programs take complete canonical frames.
+[Layout checks](../crates/iroha_core/src/state/authority_registry/storage_layout/installed.rs)
+require both APIs to use identical source and destination types.
+
 - [Instruction pairs](../crates/iroha_data_model/src/isi/layout_successors.rs)
   assign 19 distinct IDs. An unsigned successor envelope takes a fresh signature.
   A source frame is checked only with its assigned installed codec. The five-network
@@ -281,7 +293,8 @@ guards for the installed registry and State remain mandatory.
 - Settlement receipts retain their exact signed frames. Roster membership and
   historical finality still depend on the authenticated source State. Staged locks
   must drain under their original owner. A live replica observation or suspended
-  lease requires resolution before migration. No process generation, assignment,
+  lease requires resolution before migration. Cutover and retirement drafts also
+  check the original lock and replica tables for emptiness. No process generation, assignment,
   proof or permission is synthesized.
 - Cutover requires every copy complete. The draft replaces affected native
   dependencies and bindings together, preserving invocation limits and permissions.
