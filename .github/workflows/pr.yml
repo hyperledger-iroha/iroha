@@ -14,6 +14,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The Norito build script compares bindings against the first parent of the PR merge.
+  BASE_REF: ${{ github.event.pull_request.base.sha }}
   TEST_NETWORK_TMP_DIR: /tmp
   NEXTEST_PROFILE: ci
 
@@ -22,7 +24,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - &rust_checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - &bindings_jdk
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
@@ -73,7 +83,8 @@ jobs:
   norito_rpc_verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *rust_checkout
+      - *bindings_jdk
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
@@ -99,7 +110,8 @@ jobs:
     container:
       image: hyperledger/iroha2-ci:nightly-2025-05-08
     steps:
-      - uses: actions/checkout@v4
+      - *rust_checkout
+      - *bindings_jdk
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
@@ -118,7 +130,8 @@ jobs:
     container:
       image: hyperledger/iroha2-ci:nightly-2025-05-08
     steps:
-      - uses: actions/checkout@v4
+      - *rust_checkout
+      - *bindings_jdk
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
@@ -135,7 +148,8 @@ jobs:
       TEST_NETWORK_BIN_IROHAD: bins/iroha3d
       TEST_NETWORK_BIN_IROHA: bins/iroha
     steps:
-      - uses: actions/checkout@v4
+      - *rust_checkout
+      - *bindings_jdk
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
@@ -323,7 +337,8 @@ jobs:
   test_smart_contracts:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - *rust_checkout
+      - *bindings_jdk
       - uses: Swatinem/rust-cache@v2
       - name: Test the native smart contract crates
         run: cargo test -p iroha_smart_contract -p iroha_smart_contract_utils --features iroha_smart_contract/trybuild-tests --release --tests --no-fail-fast
@@ -367,7 +382,8 @@ jobs:
       image: hyperledger/iroha2-ci:nightly-2025-05-08
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - *rust_checkout
+      - *bindings_jdk
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
@@ -380,7 +396,8 @@ jobs:
       image: hyperledger/iroha2-ci:nightly-2025-05-08
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - *rust_checkout
+      - *bindings_jdk
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
