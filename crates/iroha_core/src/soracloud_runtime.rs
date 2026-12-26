@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -760,6 +760,28 @@ pub struct SoracloudApartmentAutonomyWorkflowStepSummaryV1 {
     #[norito(default)]
     #[norito(skip_serializing_if = "Option::is_none")]
     pub response_text: Option<String>,
+}
+
+/// Stable directory name for an apartment or run. The original identifier is
+/// hashed before encoding so case, punctuation and dot segments stay distinct.
+pub fn agent_storage_component(identifier: &str) -> String {
+    format!(
+        "agent-{}",
+        hex::encode(Hash::new(identifier.as_bytes()).as_ref())
+    )
+}
+
+/// Directory shared by the execution writer and the Torii summary reader.
+pub fn apartment_autonomy_run_root(
+    state_dir: &Path,
+    apartment_name: &str,
+    run_id: &str,
+) -> PathBuf {
+    state_dir
+        .join("apartments")
+        .join(agent_storage_component(apartment_name))
+        .join("runs")
+        .join(agent_storage_component(run_id))
 }
 
 /// Node-local execution summary for one approved apartment autonomy run.
@@ -1535,6 +1557,24 @@ mod tests {
             service_version,
             source_id.to_string(),
         )
+    }
+
+    #[test]
+    fn apartment_and_run_paths_preserve_identifier_boundaries() {
+        let root = Path::new("runtime");
+        let ids = ["", ".", "_", "..", "__", "a/b", "a?b", "A", "a"];
+        let mut paths = BTreeSet::new();
+        for name in ids {
+            for run in ids {
+                let path = apartment_autonomy_run_root(root, name, run);
+                assert_eq!(path, apartment_autonomy_run_root(root, name, run));
+                assert_eq!(path.strip_prefix(root).unwrap().components().count(), 4);
+                assert!(
+                    path.starts_with(root.join("apartments").join(agent_storage_component(name)))
+                );
+                assert!(paths.insert(path));
+            }
+        }
     }
 
     #[test]
