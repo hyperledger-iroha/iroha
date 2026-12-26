@@ -1266,6 +1266,7 @@ mod tests {
         app: &crate::SharedAppState,
         bundle_id: Hash,
         path: &str,
+        headers: HeaderMap,
     ) -> axum::response::Response {
         let bundle_hex = hex::encode(<[u8; Hash::LENGTH]>::from(bundle_id));
         let uri: Uri = format!("/v1/content/{bundle_hex}/{path}")
@@ -1275,7 +1276,7 @@ mod tests {
             axum::extract::State(app.clone()),
             axum::extract::Path((bundle_hex, path.to_string())),
             ConnectInfo("127.0.0.1:4000".parse().expect("remote addr")),
-            HeaderMap::new(),
+            headers,
             Method::GET,
             uri,
         )
@@ -1297,7 +1298,7 @@ mod tests {
         let bundle_id = Hash::new(&tarball);
         publish_bundle(&app.state, &authority, tarball);
 
-        let response = serve(&app, bundle_id, "xss.html").await;
+        let response = serve(&app, bundle_id, "xss.html", HeaderMap::new()).await;
         let headers = response.headers();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -1335,6 +1336,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handler_keeps_partial_markup_isolated() {
+        let key_pair = KeyPair::random();
+        let authority = AccountId::new(key_pair.public_key().clone());
+        let app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world(
+            crate::test_utils::world_with_authority(&authority),
+        );
+        let tarball = tar_archive(&[("page.html", b"<p>hello</p>")]);
+        let bundle_id = Hash::new(&tarball);
+        publish_bundle(&app.state, &authority, tarball);
+
+        let mut request = HeaderMap::new();
+        request.insert(header::RANGE, HeaderValue::from_static("bytes=3-7"));
+        let response = serve(&app, bundle_id, "page.html", request).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let headers = response.headers();
+        assert_eq!(headers[header::CONTENT_RANGE], "bytes 3-7/12");
+        assert_eq!(headers[header::CONTENT_LENGTH], "5");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(headers[header::CONTENT_DISPOSITION], "attachment");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            CONTENT_SECURITY_POLICY_VALUE
+        );
+
+        let body = axum::body::to_bytes(response.into_body(), 5)
+            .await
+            .expect("partial body");
+        assert_eq!(body.as_ref(), b"hello");
+    }
+
+    #[tokio::test]
     async fn handler_keeps_allowlisted_images_inline() {
         let key_pair = KeyPair::random();
         let authority = AccountId::new(key_pair.public_key().clone());
@@ -1347,7 +1380,7 @@ mod tests {
         let bundle_id = Hash::new(&tarball);
         publish_bundle(&app.state, &authority, tarball);
 
-        let response = serve(&app, bundle_id, "logo.png").await;
+        let response = serve(&app, bundle_id, "logo.png", HeaderMap::new()).await;
         let headers = response.headers();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
