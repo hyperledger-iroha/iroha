@@ -16,6 +16,9 @@ use iroha_core::{
 use norito::json;
 use tower::ServiceExt as _; // for Router::oneshot
 
+#[path = "common/protected_namespace_draft.rs"]
+mod protected_namespace_draft;
+
 #[tokio::test]
 async fn protected_namespaces_endpoints_work() {
     if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
@@ -39,7 +42,13 @@ async fn protected_namespaces_endpoints_work() {
         .post({
             let state = state.clone();
             move |req: iroha_torii::NoritoJson<iroha_torii::ProtectedNamespacesDto>| async move {
-                iroha_torii::handle_gov_protected_set(state, req).await
+                iroha_torii::handle_gov_protected_set(
+                    Arc::new(iroha_data_model::ChainId::from("test-chain")),
+                    state,
+                    iroha_torii::MaybeTelemetry::disabled(),
+                    req,
+                )
+                .await
             }
         }),
     );
@@ -56,7 +65,7 @@ async fn protected_namespaces_endpoints_work() {
     let v0: norito::json::Value = norito::json::from_slice(&body0).unwrap();
     assert_eq!(v0.get("found").and_then(|x| x.as_bool()), Some(false));
 
-    // POST apply namespaces
+    // POST drafts a transaction for the proposed namespaces.
     let body_value = iroha_torii::json_object(vec![iroha_torii::json_entry(
         "namespaces",
         iroha_torii::json_array(vec!["apps", "system"]),
@@ -71,7 +80,11 @@ async fn protected_namespaces_endpoints_work() {
     let resp1 = app.clone().oneshot(req_post).await.unwrap();
     assert_eq!(resp1.status(), http::StatusCode::OK);
 
-    // GET now returns found=true with namespaces
+    let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    let v1: norito::json::Value = norito::json::from_slice(&body1).unwrap();
+    protected_namespace_draft::assert_namespace_draft(&v1);
+
+    // The draft alone must leave the committed parameter unchanged.
     let req_get1 = http::Request::builder()
         .method("GET")
         .uri("/v1/gov/protected-namespaces")
@@ -81,18 +94,11 @@ async fn protected_namespaces_endpoints_work() {
     assert_eq!(resp2.status(), http::StatusCode::OK);
     let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
     let v2: norito::json::Value = norito::json::from_slice(&body2).unwrap();
-    assert_eq!(v2.get("found").and_then(|x| x.as_bool()), Some(true));
-    let arr = v2
-        .get("namespaces")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let set: std::collections::BTreeSet<String> = arr
-        .into_iter()
-        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-        .collect();
-    let exp: std::collections::BTreeSet<String> = ["apps".to_string(), "system".to_string()]
-        .into_iter()
-        .collect();
-    assert_eq!(set, exp);
+    assert_eq!(v2["found"].as_bool(), Some(false));
+    assert!(
+        v2["namespaces"]
+            .as_array()
+            .expect("namespace list")
+            .is_empty()
+    );
 }

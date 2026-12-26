@@ -349,6 +349,7 @@ pub use utils::{
 mod account_literal;
 mod app_auth;
 mod block;
+mod bounded_replay_cache;
 #[cfg(feature = "connect")]
 mod connect;
 #[cfg(feature = "app_api")]
@@ -33968,7 +33969,8 @@ impl Torii {
         ));
         crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::from(
             &config.app_api,
-        ));
+        ))
+        .unwrap_or_else(|err| panic!("invalid torii.app_api request signature config: {err}"));
         crate::data_dir::set_base_dir(config.data_dir.clone());
         #[cfg(feature = "push")]
         let (push_bridge, push_rate_limiter) = {
@@ -34249,12 +34251,15 @@ impl Torii {
             )
             .unwrap_or_else(|err| panic!("invalid torii.operator_auth configuration: {err}")),
         );
-        let operator_signatures = Arc::new(operator_signatures::OperatorSignatures::new(
-            config.operator_signatures.clone(),
-            da_receipt_signer.public_key().clone(),
-            config.max_content_len.get(),
-            telemetry.clone(),
-        ));
+        let operator_signatures = Arc::new(
+            operator_signatures::OperatorSignatures::new(
+                config.operator_signatures.clone(),
+                da_receipt_signer.public_key().clone(),
+                config.max_content_len.get(),
+                telemetry.clone(),
+            )
+            .unwrap_or_else(|err| panic!("invalid torii.operator_signatures configuration: {err}")),
+        );
 
         #[cfg(all(feature = "app_api", feature = "telemetry"))]
         let peer_telemetry_urls = config
@@ -37117,22 +37122,28 @@ pub(crate) mod tests_runtime_handlers {
         Arc::new(inner)
     }
 
+    /// Every test using the singleton app-auth policy must share this lock, including
+    /// content, VPN and router tests that only need the default policy.
+    pub(crate) static APP_AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     pub(crate) fn app_auth_test_guard(
         config: crate::app_auth::CanonicalRequestAuthConfig,
     ) -> impl Drop {
-        static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-        struct Guard(MutexGuard<'static, ()>);
+        struct Guard {
+            _lock: MutexGuard<'static, ()>,
+        }
         impl Drop for Guard {
             fn drop(&mut self) {
-                crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::default());
+                crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::default())
+                    .expect("default app-auth config");
             }
         }
 
-        let guard = TEST_LOCK
+        let guard = APP_AUTH_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        crate::app_auth::configure(config);
-        Guard(guard)
+        crate::app_auth::configure(config).expect("valid app-auth test config");
+        Guard { _lock: guard }
     }
 
     pub(crate) fn world_with_account(account_id: &AccountId) -> World {
@@ -38255,7 +38266,7 @@ pub(crate) mod tests_runtime_handlers {
         let mut headers = HeaderMap::new();
         headers.insert(
             crate::HEADER_ACCOUNT,
-            account.to_string().parse().expect("account header"),
+            HeaderValue::from_bytes(account.to_string().as_bytes()).expect("account header"),
         );
         headers.insert(
             crate::HEADER_SIGNATURE,
@@ -38421,12 +38432,15 @@ pub(crate) mod tests_runtime_handlers {
             )
             .expect("operator auth defaults should be valid"),
         );
-        let operator_signatures = Arc::new(operator_signatures::OperatorSignatures::new(
-            iroha_config::parameters::actual::ToriiOperatorSignatures::default(),
-            da_receipt_signer.public_key().clone(),
-            defaults::torii::MAX_CONTENT_LEN.get(),
-            telemetry.clone(),
-        ));
+        let operator_signatures = Arc::new(
+            operator_signatures::OperatorSignatures::new(
+                iroha_config::parameters::actual::ToriiOperatorSignatures::default(),
+                da_receipt_signer.public_key().clone(),
+                defaults::torii::MAX_CONTENT_LEN.get(),
+                telemetry.clone(),
+            )
+            .expect("operator signature defaults should be valid"),
+        );
 
         let zk_ivm_prove_jobs = Arc::new(DashMap::new());
         let soracloud_public_inflight_total = defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get();
@@ -54431,6 +54445,7 @@ mod tests {
 
     #[tokio::test]
     async fn alias_resolve_returns_route_unavailable_when_authoritative_route_is_offline() {
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
         let authority_keypair = KeyPair::random();
         let authority = AccountId::new(authority_keypair.public_key().clone());
         let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::alias-resolve-offline"));
@@ -54801,6 +54816,7 @@ mod tests {
 
     #[tokio::test]
     async fn alias_lookup_by_account_merges_cross_dataspace_aliases_and_recomputes_total() {
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
         let authority_keypair = KeyPair::random();
         let authority = AccountId::new(authority_keypair.public_key().clone());
         let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::alias-lookup-fanout"));
@@ -54977,6 +54993,7 @@ mod tests {
     #[tokio::test]
     async fn alias_lookup_by_account_returns_empty_fanout_result_when_offline_route_has_no_reachable_aliases()
      {
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
         let authority_keypair = KeyPair::random();
         let authority = AccountId::new(authority_keypair.public_key().clone());
         let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::alias-lookup-offline"));
@@ -58644,6 +58661,7 @@ mod tests {
     #[tokio::test]
     async fn alias_resolve_index_returns_permission_denied_when_denied_routes_block_miss_fallback()
     {
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
         let authority_keypair = KeyPair::random();
         let authority = AccountId::new(authority_keypair.public_key().clone());
         let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::alias-index-miss-offline"));

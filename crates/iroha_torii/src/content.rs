@@ -633,10 +633,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::tests_runtime_handlers::{app_auth_test_guard, signed_app_headers};
     use base64::Engine;
     use iroha_config::parameters::actual::ContentPow;
     use iroha_core::{kura::Kura, query::store::LiveQueryStore, state::World};
-    use iroha_crypto::{KeyPair, Signature};
+    use iroha_crypto::KeyPair;
     use iroha_data_model::{
         Registrable,
         account::Account,
@@ -685,54 +686,17 @@ mod tests {
         ))
     }
 
-    fn app_auth_test_guard(config: crate::app_auth::CanonicalRequestAuthConfig) -> impl Drop {
-        static TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        struct Guard(std::sync::MutexGuard<'static, ()>);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::default());
-            }
-        }
-
-        let guard = TEST_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        crate::app_auth::configure(config);
-        Guard(guard)
-    }
-
-    fn signed_headers(
-        account: &AccountId,
-        key_pair: &KeyPair,
-        method: &Method,
-        uri: &Uri,
-    ) -> HeaderMap {
-        let timestamp_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock")
-            .as_millis() as u64;
-        let nonce = format!("content-test-{timestamp_ms}-{}", uri.path());
-        let message =
-            crate::canonical_request_signature_message(method, uri, &[], timestamp_ms, &nonce);
-        let signature = Signature::new(key_pair.private_key(), &message);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            crate::HEADER_ACCOUNT,
-            account.to_string().parse().expect("account header"),
+    #[test]
+    fn signed_content_requests_preserve_account_header_bytes() {
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+        let key_pair = KeyPair::random();
+        let account = AccountId::new(key_pair.public_key().clone());
+        let uri = "/v1/content/abc/index.html".parse().expect("uri");
+        let headers = signed_app_headers(&account, &key_pair, &Method::GET, &uri, &[]);
+        assert_eq!(
+            headers[crate::HEADER_ACCOUNT].as_bytes(),
+            account.to_string().as_bytes()
         );
-        headers.insert(
-            crate::HEADER_SIGNATURE,
-            crate::signature_header_value(&signature)
-                .parse()
-                .expect("signature header"),
-        );
-        headers.insert(
-            crate::HEADER_TIMESTAMP_MS,
-            timestamp_ms.to_string().parse().expect("timestamp header"),
-        );
-        headers.insert(crate::HEADER_NONCE, nonce.parse().expect("nonce header"));
-        headers
     }
 
     #[test]
@@ -943,7 +907,7 @@ mod tests {
             ContentAuthMode::RoleGate(RoleId::new("auditor".parse().expect("role name")));
         let method = Method::GET;
         let uri: Uri = "/v1/content/abc/index.html".parse().expect("uri");
-        let headers = signed_headers(&account_id, &key_pair, &method, &uri);
+        let headers = signed_app_headers(&account_id, &key_pair, &method, &uri, &[]);
 
         let err =
             enforce_auth(&manifest, &state, &headers, &method, &uri).expect_err("missing role");
@@ -961,7 +925,7 @@ mod tests {
             ContentAuthMode::RoleGate(RoleId::new("auditor".parse().expect("role name")));
         let method = Method::GET;
         let uri: Uri = "/v1/content/abc/index.html".parse().expect("uri");
-        let headers = signed_headers(&account_id, &key_pair, &method, &uri);
+        let headers = signed_app_headers(&account_id, &key_pair, &method, &uri, &[]);
 
         let first = enforce_auth(&manifest, &state, &headers, &method, &uri)
             .expect_err("unsigned role membership should still be forbidden");
@@ -986,7 +950,7 @@ mod tests {
         manifest.auth = ContentAuthMode::Sponsor(uaid);
         let method = Method::GET;
         let uri: Uri = "/v1/content/abc/index.html".parse().expect("uri");
-        let headers = signed_headers(&account_id, &key_pair, &method, &uri);
+        let headers = signed_app_headers(&account_id, &key_pair, &method, &uri, &[]);
 
         enforce_auth(&manifest, &state, &headers, &method, &uri).expect("authorized");
     }
@@ -1008,7 +972,7 @@ mod tests {
         );
         let method = Method::GET;
         let uri: Uri = "/v1/content/abc/index.html".parse().expect("uri");
-        let headers = signed_headers(&account_id, &key_pair, &method, &uri);
+        let headers = signed_app_headers(&account_id, &key_pair, &method, &uri, &[]);
 
         let err =
             enforce_auth(&manifest, &state, &headers, &method, &uri).expect_err("uaid mismatch");

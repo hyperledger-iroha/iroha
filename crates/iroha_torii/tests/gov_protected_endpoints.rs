@@ -11,6 +11,9 @@ use iroha_core::{
     state::{State, World},
 };
 
+#[path = "common/protected_namespace_draft.rs"]
+mod protected_namespace_draft;
+
 #[tokio::test]
 async fn protected_namespaces_get_post_cycle() {
     if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
@@ -20,7 +23,7 @@ async fn protected_namespaces_get_post_cycle() {
         return;
     }
     let state = std::sync::Arc::new(State::new_for_testing(
-        World::new(),
+        World::default(),
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     ));
@@ -39,14 +42,20 @@ async fn protected_namespaces_get_post_cycle() {
     let v0: norito::json::Value = norito::json::from_slice(&body0).expect("json parse");
     assert_eq!(v0.get("found").and_then(|x| x.as_bool()), Some(false));
 
-    // POST to set namespaces
+    // POST drafts a transaction. No operation has been submitted.
     let req = iroha_torii::ProtectedNamespacesDto {
         namespaces: vec!["apps".to_string(), "system".to_string()],
+        authority: None,
     };
-    let resp1 = iroha_torii::handle_gov_protected_set(state.clone(), iroha_torii::NoritoJson(req))
-        .await
-        .expect("ok")
-        .into_response();
+    let resp1 = iroha_torii::handle_gov_protected_set(
+        std::sync::Arc::new(iroha_data_model::ChainId::from("test-chain")),
+        state.clone(),
+        iroha_torii::MaybeTelemetry::disabled(),
+        iroha_torii::NoritoJson(req),
+    )
+    .await
+    .expect("ok")
+    .into_response();
     let body1 = resp1
         .into_body()
         .collect()
@@ -54,9 +63,9 @@ async fn protected_namespaces_get_post_cycle() {
         .expect("read body")
         .to_bytes();
     let v1: norito::json::Value = norito::json::from_slice(&body1).expect("json parse");
-    assert_eq!(v1.get("ok").and_then(|x| x.as_bool()), Some(true));
+    protected_namespace_draft::assert_namespace_draft(&v1);
 
-    // GET after setting: found=true and includes both namespaces
+    // The draft alone must leave the committed parameter unchanged.
     let resp2 = iroha_torii::handle_gov_protected_get(state)
         .await
         .expect("ok")
@@ -68,18 +77,11 @@ async fn protected_namespaces_get_post_cycle() {
         .expect("read body")
         .to_bytes();
     let v2: norito::json::Value = norito::json::from_slice(&body2).expect("json parse");
-    assert_eq!(v2.get("found").and_then(|x| x.as_bool()), Some(true));
-    let arr = v2
-        .get("namespaces")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let vals: std::collections::BTreeSet<String> = arr
-        .into_iter()
-        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-        .collect();
-    let expected: std::collections::BTreeSet<String> = ["apps".to_string(), "system".to_string()]
-        .into_iter()
-        .collect();
-    assert_eq!(vals, expected);
+    assert_eq!(v2["found"].as_bool(), Some(false));
+    assert!(
+        v2["namespaces"]
+            .as_array()
+            .expect("namespace list")
+            .is_empty()
+    );
 }
