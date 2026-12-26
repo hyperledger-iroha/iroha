@@ -241,6 +241,52 @@ fn baseline_storage_layouts_stay_frozen() {
 }
 
 #[test]
+fn governed_table_programs_cover_the_exact_source_and_target_positions() {
+    let pinned = std::fs::read_to_string(PINNED).unwrap();
+    let installed: BTreeMap<_, _> = pinned
+        .strip_prefix(HEADER)
+        .unwrap()
+        .lines()
+        .map(|row| {
+            let mut columns = row.split('\t');
+            (
+                (columns.next().unwrap(), columns.next().unwrap()),
+                columns.nth(1).unwrap(),
+            )
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut evidence = String::new();
+    for (source, destination, position, changed, before, after) in
+        crate::runtime::layout_upgrade::schema_pairs()
+    {
+        assert!(seen.insert((source, position)));
+        assert_ne!(source, destination);
+        assert!(!installed.contains_key(&(destination, position)));
+        let original = structure::digest(before);
+        let successor = structure::digest(after);
+        assert_eq!(
+            original,
+            installed[&(source, position)],
+            "{source} {position}"
+        );
+        assert_eq!(changed, original != successor, "{source} {position}");
+        if changed {
+            writeln!(evidence, "{destination}\t{position}\t{successor}").unwrap();
+        }
+    }
+    assert_eq!(seen.len(), 54);
+    assert_eq!(evidence.lines().count(), 29);
+    assert_eq!(
+        evidence,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../specs/runtime_successor_storage_layouts.tsv"
+        ))
+    );
+}
+
+#[test]
 fn stock_checkpoint_is_reachable_only_through_its_distinct_dormant_table() {
     use iroha_data_model::game::{SignedGameCheckpointV1, SignedStockCheckpointV1};
 

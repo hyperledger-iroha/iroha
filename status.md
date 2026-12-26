@@ -39,21 +39,15 @@ qualification and four-validator delivery remain open.
 
 ## Immediate blockers
 
-The compiled runtime baseline differs from the [frozen catalog](specs/runtime_baseline_catalog.json).
-The registry contains all 410 frozen instruction IDs, including
-`soracloud::SetSoracloudRuntimeState`. Payload layouts still differ for
-19 of them, including Parliament attempt creation and
-the private settlement instructions `iroha.private_settlement.register_atomic_prepare.v1`
-and `iroha.private_settlement.finalize_atomic_bundle.v1`. The latter two now
-carry suite-tagged committee signatures. Their installed wire IDs remain
-frozen on any root that selected the original encodings.
-The baseline and Parliament candidate selection checks fail. Of the 460 frozen
-storage positions, 36 differ. Seven match the reviewed
-[fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv).
-The other 16 keys and 13 values include the receipts and staged locks in
-`world.private_settlement_receipts` and `world.private_settlement_staged_locks`.
-Preserve installed definitions and publish replacements through
-[governed additions](specs/runtime_upgrades.md#release-additions).
+The [governed layout candidate](specs/runtime_upgrades.md#governed-layout-replacement-candidate)
+has distinct wire contracts for 19 instructions and bounded migration programs
+for 16 keys and 13 values across 27 tables. Its release support remains blocked
+on selection-bound instruction dispatch, typed State owners, snapshots and replay.
+The frozen transport retains 410 IDs. The [foundation catalog](specs/runtime_baseline_catalog.json)
+binds 409, excluding `soracloud::SetSoracloudRuntimeState`. The live registry and
+storage guards still require qualification. Seven separate
+[fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv) confer no
+authority to migrate retained State.
 Disposable Parliament activation establishes no retained-network compatibility.
 
 SCCP uses native finality, original committee/staking custody and the 199-byte

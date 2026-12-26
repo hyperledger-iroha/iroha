@@ -737,6 +737,27 @@ mod addition_tests {
     }
 
     #[test]
+    fn retained_service_report_cannot_gain_a_binding_from_transport_registration() {
+        let catalog = release_catalog().expect("release catalog");
+        let registry = iroha_data_model::isi::registry::default();
+        assert!(registry.contains(RETAINED_SERVICE_REPORT));
+        assert!(!registry.is_tolerant(RETAINED_SERVICE_REPORT));
+        assert!(
+            !catalog
+                .baseline
+                .bindings
+                .iter()
+                .any(|entry| entry.wire_id == RETAINED_SERVICE_REPORT)
+        );
+        assert!(
+            !catalog
+                .additions
+                .iter()
+                .any(|module| module.interfaces.contains_key(RETAINED_SERVICE_REPORT))
+        );
+    }
+
+    #[test]
     fn exactly_the_added_instructions_decode_tolerantly() {
         // A release that knows an added instruction must keep a frame its decoder refuses as
         // opaque, exactly as a release without it does (§5.2); baseline instructions, known to
@@ -752,7 +773,8 @@ mod addition_tests {
             assert_eq!(
                 registry.is_tolerant(instruction.wire_id),
                 added.contains(instruction.wire_id)
-                    || !is_baseline_instruction(instruction.wire_id),
+                    || (!is_baseline_instruction(instruction.wire_id)
+                        && instruction.wire_id != RETAINED_SERVICE_REPORT),
                 "{} must be registered tolerantly exactly when an addition adds it",
                 instruction.wire_id
             );
