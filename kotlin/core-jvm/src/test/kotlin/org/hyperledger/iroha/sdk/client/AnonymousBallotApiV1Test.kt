@@ -389,11 +389,17 @@ class AnonymousBallotApiV1Test {
             assertContentEquals(record, client.getAnonymousParliamentAttempt(attemptId).join())
             assertContentEquals(record, client.getAnonymousParliamentAttempt("5a".repeat(32)).join())
         }
+        assertEquals(4, executor.requests.size)
         val (board, boardHex, attempt, attemptHex) = executor.requests
+        val readHeaders = mapOf(
+            "Accept" to listOf("application/x-norito"),
+            "Accept-Encoding" to listOf("identity"),
+        )
         for (request in executor.requests) {
             assertEquals("GET", request.method)
             assertContentEquals(ByteArray(0), request.body)
-            assertEquals(mapOf("Accept" to listOf("application/x-norito")), request.headers)
+            assertEquals(readHeaders, request.headers)
+            assertEquals(65_536L, request.maximumErrorResponseBytes)
             assertEquals(RequestReplayPolicy.RETRY_SAFE, request.replayPolicy)
             assertFalse(request.headers.keys.any { it.startsWith("X-Iroha-", ignoreCase = true) })
         }
@@ -402,7 +408,9 @@ class AnonymousBallotApiV1Test {
         assertEquals("/api/v1/gov/anonymous-ballots/attempts/" + "5a".repeat(32), attempt.uri.rawPath)
         assertEquals(attempt.uri, attemptHex.uri)
         assertEquals(1_048_576L, board.maximumResponseBytes)
+        assertEquals(board.maximumResponseBytes, boardHex.maximumResponseBytes)
         assertEquals(16_777_216L, attempt.maximumResponseBytes)
+        assertEquals(attempt.maximumResponseBytes, attemptHex.maximumResponseBytes)
 
         // Records at their bound are returned; one byte above fails.
         val atBound = StubExecutor(noritoResponse(ByteArray(AnonymousBallotApiV1.BOARD_MAX_BYTES)))
