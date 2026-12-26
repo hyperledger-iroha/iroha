@@ -74,6 +74,7 @@ Telemetry redaction and integrity
 - Redaction is mandatory for `operator`, `extended`, and `full` profiles; startup rejects configs where `telemetry_redaction.mode` is not `strict` or the build lacks the `log-obfuscation` feature.
 - Field-name normalization is case-insensitive and splits punctuation/camelCase/acronyms into snake_case segments for taxonomy and allow-list checks.
 - Sensitive taxonomy is defined by explicit prefixes and keywords (kept in sync with guardrails below).
+- Keyword matching runs over normalized segments: a single-word keyword matches any segment, and a multi-word keyword such as `private_key` matches wherever its segment sequence appears, so `identity_private_key` and `operatorApiKey` are redacted alongside `private_key` and `api_key`.
 - Redacted values are replaced with `[REDACTED]`; string payloads longer than 2048 bytes are truncated and suffixed with `...(truncated)` for deterministic export.
 - `telemetry_redaction.mode` options: `strict` (always redact), `allowlist` (allow-listed entries bypass keyword redaction but explicit prefixes still redact), `disabled` (developer-only). `telemetry_redaction.allowlist` must be a subset of the approved policy below.
 

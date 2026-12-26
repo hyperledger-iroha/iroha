@@ -33,7 +33,9 @@ pub const MAX_FIELD_LENGTH: usize = 2048;
 
 // Keywords that signal sensitive payloads. The list intentionally errs on the
 // side of caution; matching fields are redacted even if that may hide
-// non-secret diagnostic data.
+// non-secret diagnostic data. Multi-word entries such as `private_key` match a
+// contiguous run of normalized segments anywhere in the field name, so
+// `identity_private_key` is classified like `private_key`.
 const SENSITIVE_FIELD_KEYWORDS: &[&str] = &[
     "password",
     "passwd",
@@ -441,32 +443,34 @@ fn classify_sensitive_field(field_name: &str) -> Option<RedactionReason> {
     if normalized.is_empty() {
         return None;
     }
-    let segments: Vec<&str> = normalized
-        .split('_')
-        .filter(|seg| !seg.is_empty())
-        .collect();
-
-    if let Some(first) = segments.first()
-        && EXPLICIT_REDACTION_PREFIXES.contains(first)
+    if let Some(first) = normalized.split('_').find(|segment| !segment.is_empty())
+        && EXPLICIT_REDACTION_PREFIXES.contains(&first)
     {
         return Some(RedactionReason::Explicit);
     }
 
     if SENSITIVE_FIELD_KEYWORDS
         .iter()
-        .any(|keyword| normalized == *keyword)
-    {
-        return Some(RedactionReason::Keyword);
-    }
-
-    if segments
-        .iter()
-        .any(|segment| SENSITIVE_FIELD_KEYWORDS.contains(segment))
+        .any(|keyword| contains_delimited_keyword(&normalized, keyword))
     {
         return Some(RedactionReason::Keyword);
     }
 
     None
+}
+
+/// Report whether `keyword` occurs as a contiguous run of normalized segments.
+///
+/// Single-word keywords match any segment, and multi-word keywords such as
+/// `api_key` match wherever their segment sequence appears, which keeps
+/// compound names like `operator_api_key` in the sensitive taxonomy.
+fn contains_delimited_keyword(normalized: &str, keyword: &str) -> bool {
+    !keyword.is_empty()
+        && normalized.match_indices(keyword).any(|(start, matched)| {
+            let end = start + matched.len();
+            (start == 0 || normalized.as_bytes()[start - 1] == b'_')
+                && (end == normalized.len() || normalized.as_bytes()[end] == b'_')
+        })
 }
 
 #[cfg(test)]
@@ -595,6 +599,68 @@ mod tests {
         assert_eq!(normalize_redaction_field("apiKeyHash"), "api_key_hash");
         assert_eq!(normalize_redaction_field("api_key_hash"), "api_key_hash");
         assert_eq!(normalize_redaction_field("APIKey"), "api_key");
+    }
+
+    #[test]
+    fn compound_names_match_multi_word_keywords() {
+        for field in [
+            "identity_private_key",
+            "genesis.private_key",
+            "peerPrivateKey",
+            "operatorApiKey",
+            "torii_api_key_hash",
+        ] {
+            assert_eq!(
+                classify_sensitive_field(field),
+                Some(RedactionReason::Keyword),
+                "expected keyword classification for {field}",
+            );
+        }
+    }
+
+    #[test]
+    fn compound_keywords_require_complete_adjacent_segments() {
+        for field in ["api_key", "api_key_id", "user_api_key", "user_api_key_id"] {
+            assert!(contains_delimited_keyword(field, "api_key"));
+        }
+        for field in ["myapi_key", "api_keyboard", "api_public_key", "api__key"] {
+            assert!(!contains_delimited_keyword(field, "api_key"));
+        }
+        assert!(!contains_delimited_keyword("api_key", ""));
+        assert_eq!(
+            classify_sensitive_field("..redact.api-key"),
+            Some(RedactionReason::Explicit)
+        );
+        assert_eq!(
+            classify_sensitive_field("user.api--key"),
+            Some(RedactionReason::Keyword)
+        );
+    }
+
+    #[test]
+    fn compound_names_are_redacted() {
+        with_test_lock(|| {
+            configure_policy(TelemetryRedactionMode::Strict, &[]);
+
+            let value = sanitize_value("identity_private_key", Value::from("802620DEADBEEF"));
+
+            if redaction_supported() {
+                assert_eq!(value, Value::from(REDACTED_PLACEHOLDER));
+            } else {
+                assert_eq!(value, Value::from("802620DEADBEEF"));
+            }
+        });
+    }
+
+    #[test]
+    fn unrelated_names_stay_visible() {
+        for field in ["monkey", "keyspace", "seeded_peers", "block_height"] {
+            assert_eq!(
+                classify_sensitive_field(field),
+                None,
+                "expected {field} to stay unclassified",
+            );
+        }
     }
 
     #[test]
