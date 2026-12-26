@@ -1466,11 +1466,12 @@ python3 -B scripts/formal/fastpq_decoder_refinement.py --check
 python3 -B scripts/formal/fastpq_schedule_refinement.py --check
 python3 -B scripts/formal/fastpq_merkle_refinement.py --check
 python3 -B scripts/formal/fastpq_walk_refinement.py --check
+python3 -B scripts/formal/fastpq_payload_refinement.py --check
 python3 -B scripts/formal/fastpq_transform_replay.py
 python3 -B scripts/formal/amx_reservation_replay.py
 python3 -B scripts/formal/amx_decision_replay.py
 python3 -B scripts/formal/amx_relay_replay.py
-pytest -q pytests/scripts/fastpq_amx_contract_test.py pytests/scripts/fastpq_*_refinement_test.py
+pytest -q pytests/scripts/fastpq_amx_contract_test.py pytests/scripts/fastpq_*_refinement_test.py pytests/scripts/fastpq_export_test.py
 ```
 
 Each target audits its theorems' transitive axiom dependencies. The source checker follows imports from the two targets, checks every proof module is included, and pins the Rust items listed in its `-- Rust:` comments. After a relevant change, review the model and its assumptions, then record the review with `python3 -B scripts/formal/fastpq_amx_contract.py --refresh`.
@@ -1640,7 +1641,12 @@ account for collisions.
 
 [`DeepPayload.Codec.exact`](Fastpq/Security/DeepPayload.lean) proves
 that a payload label decodes to a value exactly when it is the value's
-canonical encoding. The row, quotient and mask, out-of-domain answers
+canonical encoding. The [byte-level proof](Fastpq/Security/PayloadBytes.lean)
+also shows that every string of the prescribed length whose little-endian
+words are below the modulus has a unique typed interpretation. The
+[payload checker](../../scripts/formal/fastpq_payload_refinement.py)
+compares the field order and width calculations with the Rust routines.
+The row, quotient and mask, out-of-domain answers
 and terminal vector occupy 2,408, 96, 19,328 and 4,096 bytes respectively.
 A group of arity $a$ occupies $32a$ bytes. [`DeepWire.logged`](Fastpq/Security/WireReceipt.lean)
 uses the unique reading of the transcript, public position labels, the

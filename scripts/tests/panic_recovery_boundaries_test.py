@@ -2027,6 +2027,7 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
     "crates/iroha_core/src/executor_stream_token_gateway_permission_tests.rs",
     "crates/iroha_core/src/executor_stream_token_gateway_check_permission_tests.rs",
     "crates/iroha_core/src/executor/root_fees.rs",
+    "crates/iroha_core/src/executor/kotodama_settlement.rs",
 ])
 def test_current_core_recovery_children_are_explicit_finite_support_paths(tmp_path: Path, relative: str) -> None:
     module = load_guard_module()

@@ -7,6 +7,7 @@ This gate covers the named scenarios only. It does not attest release packaging.
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 import hashlib
 import json
 import os
@@ -23,7 +24,8 @@ TEST_ARGS = ("test --locked --no-fail-fast -p iroha_core -p integration_tests "
              "--test iroha_core_group_03 --test core_api --test sumeragi --no-run")
 SCENARIOS = {
     "kotodama_lang": ("verify::tests::progress::", "verify::tests::ledger::"),
-    "koto": ("gas::", "gas_bound_gates_verification_and_publication_on_the_same_image"),
+    "koto": ("gas::", "gas_bound_gates_verification_and_publication_on_the_same_image",
+             "gas_limits_distinguish_normal_return_from_traps_in_verify_and_build"),
     "iroha_core": (
         "network::contract_events::kotodama_settlement::",
         "network::contract_events::actual_", "network::nexus_receipts::", "network::fees::",
@@ -44,6 +46,7 @@ SCENARIOS = {
     "sumeragi": ("four_validators_commit_a_transaction", "validators_restart_one_and_all",
                  "a_crashed_leader_is_replaced"),
 }
+GAS_LIMIT = 10_000_000
 PAID = "threshold_escrow::settlement::paid_progress_and_escrow_settle_on_four_validators"
 CHARGES = [("hajimari", "Applied"), ("tick", "Applied"), ("tick", "Applied"),
            ("tick", "Rejected"), ("open_escrow", "Applied"), ("deposit", "Applied"),
@@ -93,7 +96,46 @@ def programs(cargo: list[str], args: str, target: Path, required: set[str]) -> d
     return selection
 
 
-def validate(name: str, planned: set[str], log: str) -> None:
+def driver_proof(document: dict) -> str:
+    """Require the strict source, Lean and bytecode checks, plus a scoped return bound."""
+    subject = document["subject"]
+    if (not document["proved"] or not subject["require_coverage"] or subject["name"] != "Drain"
+            or not re.fullmatch("[0-9a-f]{64}", subject["image_hash"])):
+        raise ValueError("missing verified Drain image")
+    checks = {row["name"]: row for row in document["checkers"]}
+    if (set(checks) != {"kotodama-kernel", "lean", "ivm-bytecode", "ivm-return-gas"}
+            or len(checks) != len(document["checkers"])
+            or any(row["status"] != "checked" for row in checks.values())
+            or checks["ivm-bytecode"]["functions"] != {"total": 2, "validated": 2}):
+        raise ValueError("incomplete proof or bytecode comparison")
+    gas = checks["ivm-return-gas"]
+    if (gas["scope"] != "prepared_root_return" or gas["outcomes"] != "normal_return_including_err"
+            or gas["limit"] != GAS_LIMIT or not re.fullmatch("[0-9a-f]{64}", gas["schedule_hash"])
+            or gas["state_value_codec_base"] != 32 or gas["native_transfer_gas"] != 180
+            or sorted(row["name"] for row in gas["entries"]) != ["hajimari", "tick"]
+            or any(row["status"] != "checked" or not 0 < row["upper_bound"] <= GAS_LIMIT
+                   for row in gas["entries"])):
+        raise ValueError("missing prepared-call return bound")
+    return subject["image_hash"]
+
+
+def prove(koto: Path, output: Path, env: dict[str, str]) -> str:
+    project = ROOT / "formal/lean"
+    report = output / "driver.proof.json"
+    with (output / "proof.log").open("x") as stream:
+        for command in [["lake", "build", "Kotodama"], ["lake", "env", "leanchecker", "Kotodama"]]:
+            subprocess.run(command, cwd=project, env=env, check=True,
+                           stdout=stream, stderr=subprocess.STDOUT)
+        subprocess.run(
+            [koto, "verify", "--bytecode", "--require-coverage", "--max-ivm-return-gas",
+             str(GAS_LIMIT), "--lean", project, "--report", report, "drain.ko"],
+            cwd=ROOT / "integration_tests/tests/threshold_escrow", env=env, check=True,
+            stdout=stream, stderr=subprocess.STDOUT,
+        )
+    return driver_proof(json.loads(report.read_text()))
+
+
+def validate(name: str, planned: set[str], log: str, driver: str | None = None) -> None:
     """A skipped process or missing observation must never count as acceptance."""
     observed = re.findall(r"^test (\S+) \.\.\. ok$", log, re.M)
     if not planned or len(observed) != len(planned) or set(observed) != planned:
@@ -105,21 +147,37 @@ def validate(name: str, planned: set[str], log: str) -> None:
         if sorted(exits) != ["4", "4", "9"]:
             raise ValueError("missing validator process closure")
     if name == "core_api":
-        rows = re.findall(r"^KOTODAMA_SETTLED method=(\w+) tx=(\S+) height=(\d+) "
-                          r"status=(\w+) validators=4 fee=1$", log, re.M)
+        images = re.findall(r"^KOTODAMA_DRIVER image_hash=([a-f0-9]{64}) gas_limit=(\d+)$", log, re.M)
+        if not driver or images != [(driver, str(GAS_LIMIT))]:
+            raise ValueError("deployed driver differs from the proof")
+        rows = re.findall(r"^KOTODAMA_SETTLED method=(\w+) tx=([a-f0-9]{64}) height=(\d+) "
+                          r"status=(\w+) validators=4 fee=(\d+(?:\.\d+)?) gas=(\d+)$", log, re.M)
         if PAID not in planned or [(r[0], r[3]) for r in rows] != CHARGES:
             raise ValueError("missing authenticated paid call")
+        for *_, fee, gas in rows:
+            if not 0 < int(gas) < 2**64 or Decimal(fee) != 1 + int(gas) * Decimal("0.00005"):
+                raise ValueError("fee inconsistent with certified gas")
         heights = [int(r[2]) for r in rows]
         if len({r[1] for r in rows}) != len(rows) or heights != sorted(set(heights)) or min(heights) <= 1:
             raise ValueError("duplicate or out-of-order paid transaction")
+        replay = re.findall(r"^KOTODAMA_REPLAYED method=deposit tx=([a-f0-9]{64}) height=(\d+) "
+                            r"tip=(\d+) principal=10 fee=(\d+(?:\.\d+)?)$", log, re.M)
+        deposit = next(row for row in rows if row[0] == "deposit")
+        if replay != [(deposit[1], deposit[2], rows[-1][2], deposit[4])]:
+            raise ValueError("ledger replay must reconcile the exact certified deposit and tip")
 
 
-def suite(name: str, binary: Path, env: dict[str, str], output: Path) -> int:
+def suite(name: str, binary: Path, env: dict[str, str], output: Path,
+          driver: str | None = None) -> int:
     cwd = ROOT / ({"iroha_core": "crates/iroha_core", "iroha_core_group_03": "crates/iroha_core",
                    "kotodama_lang": "crates/kotodama_lang", "koto": "crates/kotodama_toolchain"}
                   .get(name, "integration_tests"))
     selectors = SCENARIOS[name]
-    discovery = subprocess.check_output([binary, "--list", *selectors], env=env, cwd=cwd, text=True)
+    # The IvmProved refusal test requires a mandatory real network, so it is
+    # intentionally ignored during ordinary cargo test runs.
+    include = ["--include-ignored"] if name == "core_api" else []
+    discovery = subprocess.check_output([binary, "--list", *include, *selectors],
+                                        env=env, cwd=cwd, text=True)
     planned = set(re.findall(r"^(\S+): test$", discovery, re.M))
     for selector in selectors:
         if not any(selector in test for test in planned):
@@ -127,9 +185,9 @@ def suite(name: str, binary: Path, env: dict[str, str], output: Path) -> int:
     log = output / f"{name}.log"
     print(f"Running {len(planned)} {name} checks", flush=True)
     with log.open("x") as stream:
-        subprocess.run([binary, "--show-output", "--test-threads=1", *selectors],
+        subprocess.run([binary, "--show-output", "--test-threads=1", *include, *selectors],
                        env=env, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    validate(name, planned, log.read_text())
+    validate(name, planned, log.read_text(), driver)
     return len(planned)
 
 
@@ -145,8 +203,10 @@ def main() -> int:
     cargo = ["cargo"]
     if args.cargo_config:
         cargo += ["--config", str(args.cargo_config.resolve(strict=True))]
-    record = {"passed": False, "sources": sources(), "checks": {}, "failures": []}
-    bins = programs(cargo, BIN_ARGS, args.bin_target.resolve(), {"iroha3d", "koto"})
+    record = {"passed": False, "sources": sources(), "checks": {}, "failures": [],
+              "cargo_config_sha256": digest(args.cargo_config) if args.cargo_config else None,
+              "rustc": subprocess.check_output(["rustc", "-Vv"], cwd=ROOT, text=True).strip()}
+    bins = programs(cargo, BIN_ARGS, args.bin_target.resolve(), {"iroha3d", "kagami", "koto"})
     tests = programs(cargo, TEST_ARGS, args.test_target.resolve(), set(SCENARIOS))
     def identities():
         return {str(program): digest(program) for program in [*bins.values(), *tests.values()]}
@@ -154,15 +214,27 @@ def main() -> int:
     if record["sources"] != sources():
         raise ValueError("source changed during build")
     env = dict(os.environ, TEST_NETWORK_BIN_IROHAD=str(bins["iroha3d"]), KOTO_BIN=str(bins["koto"]),
+               KAGAMI_BIN=str(bins["kagami"]),
                IROHA_TEST_REQUIRE_NETWORK="1", IROHA_TEST_NETWORK_START_ATTEMPTS="1",
                CARGO_TARGET_DIR=str(args.test_target.resolve()))
+    # Match the existing four-validator native genesis construction stack.
+    env["RUST_MIN_STACK"] = str(max(int(env.get("RUST_MIN_STACK", "0")), 64 * 1024 * 1024))
     env.pop("RUST_TEST_NOCAPTURE", None)
+    driver = None
+    try:
+        driver = prove(bins["koto"], output, env)
+        record["driver_image_hash"] = driver
+        record["proof_sha256"] = digest(output / "driver.proof.json")
+    except (KeyError, ValueError, subprocess.CalledProcessError) as error:
+        record["failures"].append("proof")
+        print(f"proof failed. {error}", file=sys.stderr, flush=True)
     for name in SCENARIOS:
         try:
-            record["checks"][name] = suite(name, tests[name], env, output)
+            record["checks"][name] = suite(name, tests[name], env, output, driver)
         except (ValueError, subprocess.CalledProcessError) as error:
             record["failures"].append(name)
             print(f"{name} failed. {error}", file=sys.stderr, flush=True)
+        (output / "qualification.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     if record["sources"] != sources() or identities() != record["binaries"]:
         record["failures"].append("candidate changed")
     record["passed"] = not record["failures"]

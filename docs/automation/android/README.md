@@ -17,6 +17,10 @@ layout referenced by
 | Canonical SDK publication | `scripts/publish_android_sdk.sh --version <version> --repo-dir <new-external-maven> [--repo-url <https>]` | Three same-version Kotlin publications, signed runtime SBOMs, and external publication hashes/receipt | Requires clean pinned source, JDK21, authenticated native build inputs and cosign. Source/provenance checks and signed SBOMs remain mandatory; the required JVM, Android managed and host-JNI unit suites run before SBOM signing and publication. Lint remains an optional development diagnostic. Java consumers retain Kotlin JDK8 API checks. Remote credentials use runtime environment inputs and never enter project arguments or receipts. Component publication is not native/device/release qualification. |
 | Parity dashboard feed | `python3 scripts/check_android_fixtures.py … --json-out artifacts/android/parity/<stamp>/summary.json` followed by `python3 scripts/android_parity_metrics.py --summary <summary> --output artifacts/android/parity/<stamp>/metrics.prom` | Copy the `metrics.prom` snapshot or the Grafana export JSON into `docs/automation/android/parity/<stamp>-metrics.prom` | Feeds the dashboard plan so AND5/AND7 governance can verify invalid submission counters and telemetry adoption. |
 
+The Android parity and Swift sample exporters share the
+[Prometheus textfile formatter](../../../scripts/telemetry/sdk_metrics.py).
+Both preserve label order and escape quotes, backslashes and newlines in label values.
+
 ## Evidence Capture
 
 1. **Timestamp everything.** Name files using UTC timestamps

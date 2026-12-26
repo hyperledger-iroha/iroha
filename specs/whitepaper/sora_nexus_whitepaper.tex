@@ -5374,66 +5374,60 @@ or authenticates a state root.
 \subsection{Checking the Proofs in Lean}
 \label{sec:fastpq-lean}
 
-The source archive includes the Lean proofs, the Rust comparisons
-and the inputs to each theorem. The proofs use the Goldilocks prime
-and the quartic field defined by $X^4-7$.
+The archive includes the Lean proofs and Rust comparisons. The proofs use
+the Goldilocks field and its quartic extension defined by $X^4-7$.
 
 \textbf{Theorem 1.}
 \texttt{Verified.interactive} bounds acceptance for every adaptive
-prover when no base-field trace satisfies the 923 equations. It
-counts each start, even when paths merge. Interpolation handles the
-two smallest domains. On the other four, ArkLib's curve theorem%
-~\cite{arkcurves} with slack $1/24$ applies because
-$\sqrt\rho+1/24<1/6$. It gives one exceptional set of size at most
-$m(8/3)n(7/2)^3/\rho\le m2^{14}n$. This fits the budget $mB$ in
+prover if no base-field trace satisfies the 923 equations. It counts
+each start even where paths merge. Interpolation covers the two
+smallest domains. On the other four, $\sqrt\rho+1/24<1/6$, so
+ArkLib's curve theorem~\cite{arkcurves} bounds the exceptional set
+by $m(8/3)n(7/2)^3/\rho\le m2^{14}n$, within the budget $mB$ of
 Section~\ref{sec:fastpq-iop}.
 
 \textbf{Theorem 2.}
-\texttt{Verified.classical} allows the player to select the statement
-after its queries. \texttt{Verified.quantum} uses finite circuits with
-real amplitudes. Both follow nine links back to the zero anchor.
-The verifier counts each shared Merkle parent once. The reference
-transcript takes 5,630 calls. The largest opening plan takes 5,993.
-Both counts include the ten tapes~\cite{q77binding,q77frontier,q77paths}.
+\texttt{Verified.classical} lets the player choose the statement after
+its queries. \texttt{Verified.quantum} uses finite circuits with real
+amplitudes. Both trace nine links to the zero anchor. Counting shared
+Merkle parents once and including all ten tapes gives 5,630 calls
+on the reference transcript and at most 5,993 for any opening plan%
+~\cite{q77binding,q77frontier,q77paths}.
 
 \textbf{Lemma 3.}
-\texttt{Concrete.simulation} counts every raw draw, including
-rejections. The prover and simulator give equal counts for every
-event on the public tapes, algebraic answers and six FRI coefficient
-lists. The $39/k$ bound averages over $\lambda$ and allows the
-observer to change its guess with $\lambda$~\cite{q77fixed}.
+\texttt{Concrete.simulation} counts raw draws, including rejections.
+The prover and simulator give equal counts for every event on the
+public tapes, algebraic answers and six FRI coefficient lists.
+The $39/k$ bound averages over $\lambda$ and allows guesses to
+depend on $\lambda$~\cite{q77fixed}.
 
 \textbf{Theorem 4.}
-For one reply, \texttt{Verified.privacy} bounds the change in
-acceptance by $b=2^{-72}$ at $t=2^{40}$. The proof uses the same
-random draws throughout the 136 batches and subsequent reads.
-It includes sampling failure~\cite{q77entropy,q77tapes}.
+At $t=2^{40}$, \texttt{Verified.privacy} bounds the change in acceptance
+for one reply by $b=2^{-72}$. The proof uses the same draws throughout the 136 batches
+and later reads. The bound includes sampling failure~\cite{q77entropy,q77tapes}.
 
-For a test $f$ with values in $[0,1]$, let $Rf(h)$ and $Sf(h)$
-be its expectations after a real or simulated reply to history $h$.
-The next request may depend on that history. Applying the bound
-to the simulated continuation $g$ gives
+Let $f,g$ be tests valued in $[0,1]$. Write $R$ and $S$ for expectation
+after a real or simulated reply to history $h$. The bound for $g$ gives
 \[
  |Rf(h)-Sg(h)|\le
  \mathrm{E}_{h'\sim R(h)}|f(h')-g(h')|+b .
 \]
-Starting with the same final test, \texttt{Verified.adaptive}
-gives $\min(1,mb)$ for $m$ requests. Each retry counts once.
+For $m$ adaptive requests including retries, \texttt{Verified.adaptive}
+gives $\min(1,mb)$.
 
 \textbf{From Rust to the model.}
-Lean proves the translated challenge decoder correct for every byte
-string. On the reference transcript Rust and Lean agree on all 3,720
-field limbs and 77 positions~\cite{fastpqengine,q77tapes}. The source
-checks cover the verifier schedule, Merkle traversal, five folds and
-the terminal degree test on 128 evaluations.
+Lean checks the translated challenge decoder on every byte string.
+Rust and Lean agree on all 3,720 field limbs and 77 positions in the
+reference transcript~\cite{fastpqengine,q77tapes}. Each typed payload
+has a unique decoding if and only if its length is correct and each
+little-endian word is below $p$. Source checks cover field order,
+scheduling, Merkle traversal, five folds and the terminal degree test.
 
-An accepted receipt fixes a unique sequence of challenges. When
-tagged outputs are distinct, Lean proves that the logged calls and
-decoded openings reproduce the verifier's decision. Applying this
-result to Rust requires matching its callback trace, encodings and
-field operations to the model. Simulation uses the conditional sampling
-laws and circuit operations of Section~\ref{sec:fastpq-zk} for each
-request and continuation.
+An accepted receipt fixes the challenges. Distinct tagged outputs let
+Lean replay the decision from the logged calls and decoded openings.
+Rust must supply the modeled callback trace, encodings and field
+operations. Each simulated reply uses the conditional sampling laws
+and circuit operations of Section~\ref{sec:fastpq-zk}.
 
 \clearpage
 \setstretch{1.08}

@@ -53,7 +53,7 @@ SOURCES = (
     "crates/norito_derive_syntax/src/rename.rs",
 )
 # Review the corresponding field layout and admission rule before updating.
-REVIEWED_SOURCE_SHA256 = "0b29e4e3fc4b71bb5afd46cf14023e2c677e1121ecf3849443d5b4441a367445"
+REVIEWED_SOURCE_SHA256 = "ab20dd8e1bd87c077a5dba1581a179a06cd14ec5c0676e149e19659805df0ed7"
 HEADER = 40
 COUNT = 8
 ENUM = 4

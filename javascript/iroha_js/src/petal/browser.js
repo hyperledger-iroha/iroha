@@ -116,39 +116,35 @@ function nativePathType(context) {
 // Appending a rotated ellipse can transform the entire path built so far.
 // Build short runs to bound that cost, then fill once per colour so that
 // overlapping marks share the same antialiasing and winding rule.
-function fillMarks(context, Path, marks, select, add) {
-  if (Path === null) {
-    context.beginPath();
-    for (const mark of marks) {
-      if (select(mark)) add(context, mark);
-    }
-    context.fill();
-    return;
-  }
-  const compound = new Path();
-  let part = new Path();
+function fillMarks(context, color, marks, add, { Path, select } = {}) {
+  context.fillStyle = css(color);
+  const compound = Path ? new Path() : null;
+  let part = Path ? new Path() : context;
+  if (!compound) context.beginPath();
   let count = 0;
   for (const mark of marks) {
-    if (!select(mark)) continue;
+    if (select && !select(mark)) continue;
     add(part, mark);
-    count += 1;
-    if (count === 8) {
+    if (compound && ++count === 8) {
       compound.addPath(part);
       part = new Path();
       count = 0;
     }
   }
-  if (count > 0) compound.addPath(part);
-  context.fill(compound);
+  if (compound) {
+    if (count > 0) compound.addPath(part);
+    context.fill(compound);
+  } else {
+    context.fill();
+  }
 }
 
 /** Fill light tiles, then stroke the glyphs with round caps and joins in their row colours or ink. */
 function drawTiles(context, drawList, Path) {
   const { palette, tile: shape } = drawList;
-  context.fillStyle = css(palette.light);
-  fillMarks(context, Path, drawList.kanaTiles,
-    (tile) => tile.light,
-    (path, tile) => addRoundedSquare(path, tile.x, tile.y, shape.side, shape.corner));
+  fillMarks(context, palette.light, drawList.kanaTiles,
+    (path, tile) => addRoundedSquare(path, tile.x, tile.y, shape.side, shape.corner),
+    { Path, select: (tile) => tile.light });
   context.lineWidth = shape.strokeWidth;
   context.lineCap = "round";
   context.lineJoin = "round";
@@ -209,47 +205,32 @@ export function drawPetalFrame(context, drawList, options = {}) {
   context.beginPath();
   addCircle(context, backdrop);
   context.clip();
-  context.fillStyle = css(palette.backdrop);
-  context.beginPath();
-  for (const cell of backdrop.cells) context.rect(cell.x, cell.y, cell.size, cell.size);
-  context.fill();
+  fillMarks(context, palette.backdrop, backdrop.cells,
+    (path, cell) => path.rect(cell.x, cell.y, cell.size, cell.size));
   context.restore();
   // lit petals: the light ones inside the 天, then the pink ones
   const shape = drawList.petal;
   const outline = notchOutline(shape);
   for (const light of [true, false]) {
-    context.fillStyle = css(light ? palette.light : palette.pink);
-    fillMarks(context, Path, drawList.petals,
-      (petal) => petal.light === light,
-      (path, petal) => addPetal(path, petal, shape, outline));
+    fillMarks(context, light ? palette.light : palette.pink, drawList.petals,
+      (path, petal) => addPetal(path, petal, shape, outline),
+      { Path, select: (petal) => petal.light === light });
   }
   // lit ring dots, one path per ring
   for (const [fill, dots] of colorGroups(drawList.dots, "fill")) {
-    context.fillStyle = css(fill);
-    context.beginPath();
-    for (const dot of dots) addCircle(context, dot);
-    context.fill();
+    fillMarks(context, fill, dots, addCircle);
   }
   // finders: core and petals in the light colour, then the petal notches and accents
-  context.fillStyle = css(palette.light);
-  context.beginPath();
-  for (const finder of drawList.finders) {
-    addCircle(context, finder.core);
-    for (const petal of finder.petals) addCircle(context, petal);
-  }
-  context.fill();
-  context.fillStyle = css(palette.background);
-  context.beginPath();
-  for (const finder of drawList.finders) {
-    for (const notch of finder.notches) addCircle(context, notch);
-  }
-  context.fill();
-  context.fillStyle = css(palette.pink);
-  context.beginPath();
-  for (const finder of drawList.finders) {
-    for (const accent of finder.accents) addCircle(context, accent);
-  }
-  context.fill();
+  fillMarks(context, palette.light, drawList.finders, (path, finder) => {
+    addCircle(path, finder.core);
+    for (const petal of finder.petals) addCircle(path, petal);
+  });
+  fillMarks(context, palette.background, drawList.finders, (path, finder) => {
+    for (const notch of finder.notches) addCircle(path, notch);
+  });
+  fillMarks(context, palette.pink, drawList.finders, (path, finder) => {
+    for (const accent of finder.accents) addCircle(path, accent);
+  });
   // the katakana bands above and below the square
   drawTiles(context, drawList, Path);
   context.restore();

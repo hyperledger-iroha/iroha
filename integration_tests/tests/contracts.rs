@@ -1614,9 +1614,63 @@ pub(super) async fn verify_contract_finality_everywhere(
     height: u64,
     transaction_hash: Option<Hash>,
 ) -> Result<()> {
-    verify_contract_outcome_everywhere(network, height, transaction_hash.map(|hash| (hash, true)))
-        .await
-        .map(|_| ())
+    verify_contract_outcome_everywhere(
+        network,
+        height,
+        transaction_hash.map(|hash| (hash, ExpectedCall::Applied)),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Expected application disposition of an exact signed invocation.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ExpectedCall {
+    Applied,
+    Rejected {
+        contract: &'static str,
+        variant: &'static str,
+        code: u32,
+    },
+}
+
+impl ExpectedCall {
+    fn matches(
+        self,
+        result: iroha_data_model::block::execution_output::TransactionResultRef<'_>,
+    ) -> bool {
+        use iroha_data_model::{
+            ValidationFail,
+            block::execution_output::TransactionRejectionRef,
+            ivm_c10::{TransactionRejectionReasonC10V1, ValidationFailC10V1},
+            transaction::error::TransactionRejectionReason,
+        };
+        match (self, result.as_ref()) {
+            (Self::Applied, Ok(_)) => true,
+            (
+                Self::Rejected {
+                    contract,
+                    variant,
+                    code,
+                },
+                Err(reason),
+            ) => {
+                let rejection = match reason {
+                    TransactionRejectionRef::Baseline(TransactionRejectionReason::Validation(
+                        ValidationFail::ContractRejected(rejection),
+                    ))
+                    | TransactionRejectionRef::C10(TransactionRejectionReasonC10V1::Validation(
+                        ValidationFailC10V1::ContractRejected(rejection),
+                    )) => rejection,
+                    _ => return false,
+                };
+                rejection.contract.as_ref() == contract
+                    && rejection.name == variant
+                    && rejection.code == code
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Verify the exact transaction and outcome against each validator's certified tip.
@@ -1624,7 +1678,7 @@ pub(super) async fn verify_contract_finality_everywhere(
 pub(super) async fn verify_contract_outcome_everywhere(
     network: &sandbox::SerializedNetwork,
     height: u64,
-    transaction: Option<(Hash, bool)>,
+    transaction: Option<(Hash, ExpectedCall)>,
 ) -> Result<Option<iroha_data_model::block::consensus::NexusFeeReceipt>> {
     use iroha_data_model::sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier};
     let genesis = network.genesis().0;
@@ -1659,15 +1713,16 @@ pub(super) async fn verify_contract_outcome_everywhere(
                 }
                 let tip = tip.ok_or_else(|| eyre!("finality height must be positive"))?;
                 let mut receipt = None;
-                if let Some((hash, applied)) = transaction {
+                if let Some((hash, expected)) = transaction {
                     let details =
                         client.get_transaction_details(HashOf::from_untyped_unchecked(hash))?;
                     let committed = &details.transaction;
                     tip.verify_transaction_execution(client.network_id(), committed)?;
                     eyre::ensure!(
                         Hash::from(*committed.entrypoint_hash()) == hash
-                            && committed.result().is_ok() == applied,
-                        "unexpected committed transaction or outcome for {hash}"
+                            && expected.matches(committed.result()),
+                        "expected {expected:?} for {hash}, got {:?}",
+                        committed.result().as_ref().err()
                     );
                     if let Some(fee) = committed.result().nexus_fee_receipt() {
                         fee.validate_for_network_input(committed.entrypoint(), height)

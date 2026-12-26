@@ -210,7 +210,8 @@ fn assert_lines_within_target(name: &str, formatted: &str) {
                     SyntaxKind::Ident
                     | SyntaxKind::String
                     | SyntaxKind::Bytes
-                    | SyntaxKind::Number => {
+                    | SyntaxKind::Number
+                    | SyntaxKind::Decimal => {
                         long_literal |= formatted[start..end].chars().count() >= 40;
                     }
                     _ => {}

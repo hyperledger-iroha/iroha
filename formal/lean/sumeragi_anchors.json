@@ -1262,7 +1262,7 @@
   },
   "Sumeragi.KuraAppend": {
     "crates/iroha_core/src/block.rs::fn execute_and_record_canonical_outputs_in_context(": "49fb78476981d4a12a51f574c428e33c583319f91021125cc841e346ffce1c46",
-    "crates/iroha_core/src/block.rs::fn validate_with_profile<'state>(": "0cee2b9e7c0636766161b160e74959538636d805a51084f38033ecb49cb37ca1",
+    "crates/iroha_core/src/block.rs::fn validate_with_profile<'state>(": "4ed02d867ed6dac79a119d839ed09b7b51df62cac4d7f75b1e6f06bff7fc4eca",
     "crates/iroha_core/src/block.rs::impl AsRef<SignedBlock> for ValidBlock {": "fe8743f7b73c9313ea02037ef20a39f3ebca0ac8ab38acc523dd2d6c22f267bc",
     "crates/iroha_core/src/block.rs::impl Clone for ValidBlock {": "8052fbc49296dff12b7d01685944ce3b4e67fab7f8ecff04cbd859e840c2465a",
     "crates/iroha_core/src/block.rs::impl From<ValidBlock> for SignedBlock {": "2a6fd619db9d3ea5dc2aaddc2e1c8015bac433d91fb85e827793da5679bbde99",

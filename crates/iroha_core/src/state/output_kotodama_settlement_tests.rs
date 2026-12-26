@@ -118,6 +118,95 @@ fn sponsor_fixture(
     id
 }
 
+// Price a direct call at one base unit plus one per unit of work.
+// The first-use controller is part of the quote outside the VM limit.
+fn price_gas(
+    tx: &mut StateTransaction<'_, '_>,
+    asset: &AssetDefinitionId,
+    gas_limit: u64,
+) -> Quantity {
+    let mut fees = tx.world.parameters().root_fees().unwrap().clone();
+    fees.per_gas_unit_fee = Quantity::one();
+    tx.world
+        .set_parameter_for_testing(Parameter::Custom(fees.into_custom_parameter().unwrap()))
+        .unwrap();
+    let maximum = Quantity::from(1 + gas_limit + alice_controller_record_gas(&tx.world));
+    Mint::asset_quantity(
+        maximum.clone(),
+        AssetId::of(asset.clone(), ALICE_ID.clone()),
+    )
+    .execute(&ALICE_ID, tx)
+    .unwrap();
+    maximum
+}
+
+fn fund(
+    state: &State,
+    address: &ContractAddress,
+    hash: Hash,
+    asset: &AssetDefinitionId,
+    gas_limit: u64,
+    sponsor_revision: Option<u64>,
+) -> (Quantity, FeePaymentIntent) {
+    let (mut setup, _recording) = output_fixture_setup(state);
+    let mut tx = setup.transaction_for_callback_testing();
+    Mint::asset_quantity(10_u32, AssetId::of(asset.clone(), address.subject_id()))
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap();
+    let gas = NonZeroU64::new(gas_limit);
+    let cap = |maximum: &Quantity| {
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            asset.clone(),
+            maximum.clone(),
+        )]
+    };
+    let pair = if let Some(revision) = sponsor_revision {
+        // Sponsors use the flat one-unit schedule and a four-unit reservation.
+        let maximum = Quantity::from(4_u32);
+        let id = sponsor_fixture(&mut tx, address, hash, asset);
+        let payment = FeePaymentIntent::sponsor(id, revision, cap(&maximum), gas);
+        (maximum, payment)
+    } else {
+        let maximum = price_gas(&mut tx, asset, gas_limit);
+        let payment = FeePaymentIntent::authority(cap(&maximum), gas);
+        (maximum, payment)
+    };
+    tx.apply();
+    setup.commit_world_overlay_for_testing().unwrap();
+    pair
+}
+
+fn metered_charge(
+    source: &SignedBlock,
+    before: &impl WorldReadOnly,
+    gas_limit: u64,
+    block_gas: u64,
+) -> Quantity {
+    let (_, output) = source.network_execution_output_at(0).unwrap();
+    let receipt = output.result().nexus_fee_receipt().unwrap();
+    // Independent completed block counter on this single-input carrier.
+    assert_eq!(receipt.schedule.gas_used, block_gas);
+    assert_eq!(receipt.schedule.per_gas_unit_fee, Quantity::one());
+    if gas_limit == 1 {
+        use iroha_data_model::{
+            ValidationFail, executor::fault::IvmFaultKindV1,
+            transaction::error::TransactionRejectionReason,
+        };
+        let result = output.result().baseline().expect("baseline output fixture");
+        assert!(matches!(
+            result.as_ref(),
+            Err(TransactionRejectionReason::Validation(ValidationFail::IvmFault(fault)))
+                if fault.kind == IvmFaultKindV1::OutOfGas
+        ));
+        let charged = result.nexus_fee_receipt().unwrap().schedule.gas_used;
+        let record = alice_controller_record_gas(before);
+        assert!(charged > gas_limit);
+        assert!(charged.checked_sub(record).unwrap() <= gas_limit);
+    }
+    Quantity::from(1 + block_gas)
+}
+
 #[inline(never)]
 fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expected: Outcome) {
     let asset = AssetDefinitionId::parse_address_literal(
@@ -126,29 +215,7 @@ fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expecte
     .unwrap();
     let state = Box::new(fixture_with_fee_asset(65_536, None, Some(asset.clone())));
     let (address, hash) = install(&state, &PAYMENT.replace("@XOR@", &asset.to_string()));
-    let principal = AssetId::of(asset.clone(), address.subject_id());
-    let sponsor = {
-        let (mut setup, _recording) = output_fixture_setup(&state);
-        let mut tx = setup.transaction_for_callback_testing();
-        Mint::asset_quantity(10_u32, principal.clone())
-            .execute(&ALICE_ID, &mut tx)
-            .unwrap();
-        let id = sponsor_revision
-            .map(|revision| (sponsor_fixture(&mut tx, &address, hash, &asset), revision));
-        tx.apply();
-        setup.commit_world_overlay_for_testing().unwrap();
-        id
-    };
-    let cap = vec![FeeChargeLimit::new(
-        FeeChargeKind::Nexus,
-        asset.clone(),
-        4_u32.into(),
-    )];
-    let gas = NonZeroU64::new(gas_limit);
-    let payment = match sponsor {
-        Some((id, revision)) => FeePaymentIntent::sponsor(id, revision, cap, gas),
-        None => FeePaymentIntent::authority(cap, gas),
-    };
+    let (maximum, payment) = fund(&state, &address, hash, &asset, gas_limit, sponsor_revision);
     let mut builder = TransactionBuilder::new(state.network_id, ALICE_ID.clone(), payment);
     builder.set_creation_time(output_fixture_input_time(&state));
     let input = TransactionEntrypoint::External(
@@ -169,7 +236,7 @@ fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expecte
                 .unwrap(),
         ),
         route: RoutingDecision::default(),
-        source: principal,
+        source: AssetId::of(asset.clone(), address.subject_id()),
         destination: AssetId::of(asset.clone(), ALICE_ID.clone()),
         amount: 3_u32.into(),
     };
@@ -187,28 +254,11 @@ fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expecte
         "{:?}",
         source.network_execution_output_at(0)
     );
-    if gas_limit == 1 {
-        use iroha_data_model::{
-            ValidationFail, executor::fault::IvmFaultKindV1,
-            transaction::error::TransactionRejectionReason,
-        };
-        let (_, output) = source.network_execution_output_at(0).unwrap();
-        let result = output.result().baseline().expect("baseline output fixture");
-        assert!(matches!(
-            result.as_ref(),
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmFault(fault)))
-                if fault.kind == IvmFaultKindV1::OutOfGas
-        ));
-        let charged = result.nexus_fee_receipt().unwrap().schedule.gas_used;
-        let record = alice_controller_record_gas(&before);
-        assert!(charged > gas_limit);
-        assert!(charged.checked_sub(record).unwrap() <= gas_limit);
-    }
     assert!(verify_payment(&before, &block.world, &source, 1, &claim).is_err());
     if expected == Outcome::UnchargedRejection {
         assert_eq!(actual.payer, None);
         assert_eq!(actual.charge, Quantity::zero());
-        assert_eq!(actual.unused_limit, Quantity::from(4_u32));
+        assert_eq!(actual.unused_limit, maximum);
     } else {
         let payer = if sponsor_revision.is_some() {
             before
@@ -221,8 +271,16 @@ fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expecte
             ALICE_ID.clone()
         };
         assert_eq!(actual.payer, Some(AssetId::of(asset, payer)));
-        assert_eq!(actual.charge, Quantity::one());
-        assert_eq!(actual.unused_limit, Quantity::from(3_u32));
+        let charge = if sponsor_revision.is_some() {
+            Quantity::one()
+        } else {
+            metered_charge(&source, &before, gas_limit, block.gas_used_in_block)
+        };
+        assert_eq!(actual.charge, charge);
+        assert_eq!(actual.unused_limit, maximum.checked_sub(&charge).unwrap());
+        if gas_limit > 1 {
+            assert!(!actual.unused_limit.is_zero());
+        }
         // A valid receipt on its own must not confirm a payment or a burn.
         assert!(verify_payment(&before, &before, &source, 0, &claim).is_err());
     }

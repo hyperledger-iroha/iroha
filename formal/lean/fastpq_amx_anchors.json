@@ -1157,6 +1157,12 @@
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4"
   },
+  "Fastpq.Security.PayloadBytes": {
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn canonical_words(": "debe4b038286d8184e348e1cd05b9a79af53db4d64ab72ff59fe5058ba3352ee",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn hash_leaf(": "151104c754deb8ca15341d3d5b93a9ffe3e796ec34def8cf065be22bbb1e7fef",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn ood_bytes(": "255bef9202cdd28d3ccb26266c804ef7133cdabab924a1c4ed1fbcbc32556a62",
+    "crates/fastpq_prover/src/field.rs::fn to_le_bytes(self)": "7e03549a3ade59675b0e18bc226de3fd0714054524436ed2ba85f4a5a975eebf"
+  },
   "Fastpq.Security.Prior": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn tape_bytes(": "a0a066ff6bf8c2d59475dea2549ced7197935ac86566ebd835a744dd0bfedbc9",
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn chain(": "1f3f1eb4dbd186d368e3d721c0118fa6f1445ba0a98bee0abb9317370f33346f",

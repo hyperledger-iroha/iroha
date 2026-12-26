@@ -5,10 +5,11 @@ use super::{
     sample_asset_definition_id, setup_ledger_for_sample, submit_contract_call_once,
     threshold_escrow_network, trusted_call_intent, wait_for_tx_terminal_status,
 };
-use crate::contracts::{self, verify_contract_outcome_everywhere};
+use crate::contracts::{self, ExpectedCall, verify_contract_outcome_everywhere};
 use eyre::{Result, ensure, eyre};
 use integration_tests::sandbox::{self, SerializedNetwork};
 use iroha_data_model::{
+    Identifiable,
     asset::{AssetDefinitionId, AssetId},
     isi::{Grant, SetParameter},
     nexus::FeeDebitSource,
@@ -16,7 +17,7 @@ use iroha_data_model::{
     query::asset::FindAssetDefinitionById,
     smart_contract::{ContractAddress, ContractAlias},
 };
-use iroha_primitives::numeric::Quantity;
+use iroha_primitives::numeric::{Numeric, Quantity};
 use iroha_test_network::read_on_dedicated_thread;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, CARPENTER_ID, load_sample_ivm};
 use kotodama_lang::{
@@ -113,7 +114,7 @@ async fn paid_call(
     artifact: &[u8],
     method: &str,
     payload: Option<Value>,
-    applied: bool,
+    expected_call: ExpectedCall,
 ) -> Result<(u64, iroha_crypto::Hash)> {
     let asset = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
     let before = money(network, &asset).await?;
@@ -137,25 +138,38 @@ async fn paid_call(
     )
     .await?;
     ensure!(
-        kind == if applied { "Applied" } else { "Rejected" },
+        kind == if matches!(expected_call, ExpectedCall::Applied) {
+            "Applied"
+        } else {
+            "Rejected"
+        },
         "{method}: {detail}"
     );
     let height = height.ok_or_else(|| eyre!("{method} lacks committed height: {detail}"))?;
-    let receipt = verify_contract_outcome_everywhere(network, height, Some((hash.into(), applied)))
-        .await?
-        .ok_or_else(|| eyre!("{method} omitted the charged receipt"))?;
+    let receipt =
+        verify_contract_outcome_everywhere(network, height, Some((hash.into(), expected_call)))
+            .await?
+            .ok_or_else(|| eyre!("{method} omitted the charged receipt"))?;
     let after = money(network, &asset).await?;
+    let price: Quantity = "0.00005".parse()?;
+    let metered = price.try_mul_decimal(&Numeric::from(receipt.schedule.gas_used))?;
+    let expected = Quantity::one().checked_add(&metered)?;
     ensure!(
         receipt.fee_asset_id == asset
             && receipt.debit_source == FeeDebitSource::Account(ALICE_ID.clone())
-            && receipt.fee_amount == Quantity::one()
+            && receipt.schedule.gas_used > 0
+            && receipt.schedule.base_fee == Quantity::one()
+            && receipt.schedule.per_instruction_fee.is_zero()
+            && receipt.schedule.per_byte_fee.is_zero()
+            && receipt.schedule.per_gas_unit_fee == price
+            && receipt.fee_amount == expected
             && before.payer.checked_sub(&after.payer)? == receipt.fee_amount
             && before.supply.checked_sub(&after.supply)? == receipt.fee_amount
             && before.sink == after.sink,
-        "{method}: balance and supply do not match the signed unit charge"
+        "{method}: balance and supply do not match the metered charge"
     );
     eprintln!(
-        "KOTODAMA_SETTLED method={method} tx={hash} height={height} status={kind} validators=4 fee=1 gas={}",
+        "KOTODAMA_SETTLED method={method} tx={hash} height={height} status={kind} validators=4 fee={expected} gas={}",
         receipt.schedule.gas_used
     );
     Ok((height, hash.into()))
@@ -211,13 +225,22 @@ async fn exercise(network: &SerializedNetwork) -> Result<()> {
     contracts::verify_contract_finality_everywhere(network, height, Some(deployment.into()))
         .await?;
     let http = integration_tests::http::client();
-    for (method, rank, applied) in [
-        ("hajimari", "2", true),
-        ("tick", "1", true),
-        ("tick", "0", true),
-        ("tick", "0", false),
+    use ExpectedCall::{Applied, Rejected};
+    for (method, rank, expected_call) in [
+        ("hajimari", "2", Applied),
+        ("tick", "1", Applied),
+        ("tick", "0", Applied),
+        (
+            "tick",
+            "0",
+            Rejected {
+                contract: "Drain",
+                variant: "Empty",
+                code: 1,
+            },
+        ),
     ] {
-        paid_call(network, &drain, &driver, method, None, applied).await?;
+        paid_call(network, &drain, &driver, method, None, expected_call).await?;
         for peer in network.validators() {
             let state = contract_state_values(&http, &peer.client(), &drain, &["pending"]).await?;
             ensure!(
@@ -240,11 +263,25 @@ async fn exercise(network: &SerializedNetwork) -> Result<()> {
     check_principal(network, [20, 0, 0]).await?;
     let mut deposit = None;
     let mut final_height = status;
-    for (method, payload, applied, expected) in [
-        ("open_escrow", Some(open_escrow_args(10)), true, [20, 0, 0]),
-        ("deposit", Some(amount_args(10)), true, [10, 10, 0]),
-        ("release_if_ready", None, true, [10, 0, 10]),
-        ("release_if_ready", None, false, [10, 0, 10]),
+    for (method, payload, expected_call, expected) in [
+        (
+            "open_escrow",
+            Some(open_escrow_args(10)),
+            Applied,
+            [20, 0, 0],
+        ),
+        ("deposit", Some(amount_args(10)), Applied, [10, 10, 0]),
+        ("release_if_ready", None, Applied, [10, 0, 10]),
+        (
+            "release_if_ready",
+            None,
+            Rejected {
+                contract: "ThresholdEscrow",
+                variant: "NotOpen",
+                code: 4,
+            },
+            [10, 0, 10],
+        ),
     ] {
         let (height, hash) = paid_call(
             network,
@@ -252,7 +289,7 @@ async fn exercise(network: &SerializedNetwork) -> Result<()> {
             artifact.as_ref(),
             method,
             payload,
-            applied,
+            expected_call,
         )
         .await?;
         ensure!(height > final_height, "settlement height did not advance");
@@ -275,13 +312,28 @@ async fn paid_progress_and_escrow_settle_on_four_validators() -> Result<()> {
     fees.base_fee = Quantity::one();
     fees.per_instruction_fee = Quantity::zero();
     fees.per_byte_fee = Quantity::zero();
-    fees.per_gas_unit_fee = Quantity::zero();
+    fees.per_gas_unit_fee = "0.00005".parse()?;
     let builder = threshold_escrow_network()
         .with_peers(4)
         .with_permissioned_consensus()
         .with_auto_populated_trusted_peers()
         .with_config_layer(|layer| {
             layer.write(["nexus", "storage", "local_budget_bytes"], 1_i64 << 30);
+            // Same handshake work envelope as the native finality restart fixture.
+            // Keep PoW enabled at normal difficulty on this local full mesh.
+            for (key, amount) in [
+                (
+                    "memory_kib",
+                    i64::from(iroha_crypto::soranet::puzzle::MIN_MEMORY_KIB),
+                ),
+                ("time_cost", 1),
+                ("lanes", 1),
+            ] {
+                layer.write(
+                    ["network", "soranet_handshake", "pow", "puzzle", key],
+                    amount,
+                );
+            }
         })
         .with_genesis_instruction(SetParameter::new(
             contracts::contract_probe_block_gas_parameter(),

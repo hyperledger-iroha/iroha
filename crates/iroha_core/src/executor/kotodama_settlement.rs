@@ -411,9 +411,8 @@ fn check_sponsor(
     payer: &AssetId,
     charge: &Quantity,
 ) -> Result<(), &'static str> {
-    let mut charged = None;
     let mut retired = arrayvec::ArrayVec::<FeeSponsorBudgetCounterKey, 3>::new();
-    if let Some((program, revision)) = tx
+    let charged = if let Some((program, revision)) = tx
         .fee_payment_intent()
         .sponsor_program()
         .filter(|_| !charge.is_zero())
@@ -495,8 +494,10 @@ fn check_sponsor(
                 return Err("sponsor accounting disagrees with the charged budget");
             }
         }
-        charged = Some((key, windows));
-    }
+        Some((key, windows))
+    } else {
+        None
+    };
     let untouched_vault =
         |key: &FeeSponsorVaultKey| charged.as_ref().is_none_or(|(selected, _)| selected != key);
     let untouched_counter = |key: &FeeSponsorBudgetCounterKey| {
