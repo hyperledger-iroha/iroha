@@ -290,6 +290,7 @@ impl ReadinessNode {
             genesis_account,
             consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
             config: NodeConfig {
+                role: iroha_config::parameters::actual::NodeRole::Validator,
                 records_dir: directory.path().join("records"),
                 installation_log: directory.path().join("keys/installation.log"),
                 bodies_dir: directory.path().join("bodies"),

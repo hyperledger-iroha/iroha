@@ -2410,6 +2410,7 @@ fn sumeragi_node_config(
 ) -> iroha_core::sumeragi::node::NodeConfig {
     let store_dir = config.kura.store_dir.resolve_relative_path();
     iroha_core::sumeragi::node::NodeConfig {
+        role: config.sumeragi.role,
         records_dir: config.sumeragi.records_dir.clone(),
         installation_log: config.sumeragi.installation_log.clone(),
         bodies_dir: sumeragi_bodies_dir(&store_dir),

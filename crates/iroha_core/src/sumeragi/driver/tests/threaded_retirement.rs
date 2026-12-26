@@ -68,6 +68,7 @@ fn runner(
         attempts,
     ));
     LaneRunner::for_retirement_test(LaneRunnerInputs {
+        role: iroha_config::parameters::actual::NodeRole::Validator,
         state: Arc::clone(&state),
         queue: Arc::new(crate::queue::Queue::test(
             iroha_config::parameters::actual::Queue::default(),

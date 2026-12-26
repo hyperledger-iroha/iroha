@@ -396,6 +396,13 @@ into the output directory.
   scripts emit only exact mode-`0600` process records and reject legacy
   pidfiles; `kagami sora-network validate-beacon-launch` validates one isolated
   post-DKG Taira peer launch for them
+- For a fresh Taira rehearsal, `--peers 4 --taira-max-validators 7` signs a
+  seven-seat global election ceiling while generating four founding validators.
+  The ceiling defaults to four and accepts 4, 7, 10, …, 31. Three additional
+  operators must still register, bond XOR and complete committee preparation.
+  The existing committee must certify activation before the new seats vote.
+  The flag applies only at genesis. Never regenerate an occupied network to
+  change its election ceiling.
 - Names its files like `kagami localnet generate` (`peerN.toml` beside the
   signed genesis artifacts), so `kagami docker` accepts either. Its validator
   configs are flat: they keep inline identities and explicit state paths

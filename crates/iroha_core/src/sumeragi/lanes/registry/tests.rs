@@ -1521,6 +1521,7 @@ fn original_runtime_retirement_refunds_after_registry_and_runner_unlock() {
     let stores = Arc::new(stores);
     let (_, time) = iroha_primitives::time::TimeSource::new_mock(Duration::ZERO);
     let runner = Arc::new(RetirementControl::new(LaneRunnerInputs {
+        role: iroha_config::parameters::actual::NodeRole::Validator,
         state: state.clone(),
         queue: Arc::new(crate::queue::Queue::test(
             iroha_config::parameters::actual::Queue::default(),
@@ -1969,6 +1970,7 @@ fn retired_publication_runner(
     let state = Arc::clone(chain.state());
     let (_, time) = iroha_primitives::time::TimeSource::new_mock(Duration::ZERO);
     RetirementControl::new(LaneRunnerInputs {
+        role: iroha_config::parameters::actual::NodeRole::Validator,
         state: Arc::clone(&state),
         queue: Arc::new(crate::queue::Queue::test(
             iroha_config::parameters::actual::Queue::default(),

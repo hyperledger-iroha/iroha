@@ -160,6 +160,7 @@ pub(super) mod tests {
         let root = dir.path();
         let (_, time) = iroha_primitives::time::TimeSource::new_mock(std::time::Duration::ZERO);
         let inputs = LaneRunnerInputs {
+            role: iroha_config::parameters::actual::NodeRole::Validator,
             state: Arc::clone(replay.state()),
             queue: Arc::new(crate::queue::Queue::test(
                 iroha_config::parameters::actual::Queue::default(),

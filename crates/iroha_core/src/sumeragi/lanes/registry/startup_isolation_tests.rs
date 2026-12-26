@@ -333,6 +333,7 @@ fn startup_runner(
     key_pair: KeyPair,
 ) -> LaneRunner {
     LaneRunner::for_retirement_test(LaneRunnerInputs {
+        role: iroha_config::parameters::actual::NodeRole::Validator,
         state: Arc::clone(chain.state()),
         queue,
         watch: Arc::new(AppliedWatch::new(

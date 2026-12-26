@@ -528,6 +528,57 @@ fn canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs() {
     );
 }
 
+fn assert_signed_taira_election_ceiling(block: &iroha_data_model::block::SignedBlock, limit: u32) {
+    let mut ceilings = Vec::new();
+    for tx in block.external_transactions() {
+        if let Executable::Instructions(batch) = tx.instructions() {
+            for instruction in batch {
+                if let Some(set) = instruction.as_any().downcast_ref::<SetParameter>()
+                    && let Parameter::Custom(custom) = set.inner()
+                    && custom.id() == &SumeragiNposParameters::parameter_id()
+                {
+                    let npos = SumeragiNposParameters::from_custom_parameter(custom)
+                        .unwrap()
+                        .expect("signed NPoS parameters");
+                    ceilings.push(npos.max_validators());
+                }
+            }
+        }
+    }
+    assert_eq!(ceilings, [limit]);
+}
+
+#[test]
+fn taira_election_ceiling_permits_seven_with_four_genesis_voters() {
+    let temp = crate::sora_network::localnet_test_helpers::private_tempdir().unwrap();
+    let opts = canonical_taira_options(temp.path(), "taira-election-ceiling");
+    generate_network_with_faucet(
+        &opts,
+        &mut BufWriter::new(Vec::new()),
+        Some(PUBLIC_TAIRA_CHAIN_ID),
+        None,
+        FaucetSigner::NetworkDefault,
+        None,
+        NonZeroU16::new(7),
+    )
+    .expect("generate Taira with capacity for seven seats");
+    let signed = read_signed_genesis(&temp.path().join("genesis.signed.nrt")).unwrap();
+    assert_signed_taira_election_ceiling(&signed, 7);
+    let voters =
+        iroha_core::sumeragi::schedule::genesis_validators(&iroha_genesis::GenesisBlock(signed))
+            .unwrap();
+    assert_eq!(voters.len(), 4);
+    assert!(!temp.path().join("peer4.toml").exists());
+    for index in 0..4 {
+        let path = temp.path().join(format!("peer{index}.toml"));
+        let source = iroha_fs::read_private(&path, 1024 * 1024).unwrap();
+        let config =
+            parse_localnet_peer_config(std::str::from_utf8(&source).unwrap(), Some(&path)).unwrap();
+        assert!(config.nexus.staking.max_validators.get() >= 7);
+        assert!(config.network.max_total_connections.unwrap().get() >= 6 + 2);
+    }
+}
+
 #[test]
 fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
     let temp = crate::sora_network::localnet_test_helpers::private_tempdir()
@@ -912,6 +963,7 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
     // ValidBlock validation; require the persisted result to retain that success.
     let signed = read_signed_genesis(&temp.path().join("genesis.signed.nrt"))
         .expect("read native executed Taira genesis");
+    assert_signed_taira_election_ceiling(&signed, 4);
     signed
         .validate_output_merkle_cache()
         .expect("generated genesis has complete typed execution outputs");

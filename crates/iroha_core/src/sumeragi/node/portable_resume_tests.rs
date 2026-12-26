@@ -167,6 +167,7 @@ fn portable_resume_restored_state_replays_original_successor_and_reexports_check
                     key_pair: key,
                     beacon_signer: None,
                     config: NodeConfig {
+                        role: iroha_config::parameters::actual::NodeRole::Validator,
                         records_dir: fixture.directory.path().join("observer-records"),
                         installation_log: fixture.directory.path().join("observer-installation"),
                         bodies_dir: fixture.directory.path().join("observer-bodies"),

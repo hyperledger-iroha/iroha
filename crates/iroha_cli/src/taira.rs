@@ -48,6 +48,9 @@ mod doctor_accounts;
 #[cfg(unix)]
 #[path = "taira_guest_qualification.rs"]
 mod guest_qualification;
+#[cfg(unix)]
+#[path = "taira_join.rs"]
+pub mod join;
 #[path = "taira_onboarding.rs"]
 mod onboarding;
 #[path = "taira_parliament_seating.rs"]
@@ -202,6 +205,12 @@ const ROUTE_CHECKS: &[(&str, RouteCheckMethod, &str, &[u16])] = &[
 /// Taira public testnet helpers.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
+    /// Initialize a nonvoting public node from a signed Taira bootstrap bundle.
+    #[cfg(unix)]
+    Join(join::Join),
+    /// Sign a public Taira node bootstrap bundle for offline distribution.
+    #[cfg(unix)]
+    SignBootstrap(join::SignBootstrap),
     /// Prepare, submit, or recover ordinary account onboarding and faucet transactions.
     #[command(subcommand)]
     Account(onboarding::AccountCommand),
@@ -246,6 +255,10 @@ pub enum Command {
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            #[cfg(unix)]
+            Self::Join(_) | Self::SignBootstrap(_) => {
+                eyre::bail!("Taira node bootstrap must run before client configuration is loaded")
+            }
             Self::Account(cmd) => cmd.run(context),
             Self::Doctor(cmd) => cmd.run(context),
             Self::RamLfeAffine(cmd) => cmd.run(context),

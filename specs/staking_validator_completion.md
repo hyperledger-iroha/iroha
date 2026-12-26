@@ -397,9 +397,11 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   proceeds cannot supply available capacity for Nexus fees or pipeline gas.
 - The disposable scenarios in
   `integration_tests/tests/sumeragi_npos_committee_transition.rs` define pools of
-  five, eight and eleven candidates, missing incumbent keys, missing target
-  custody, real-XOR 4→7→4 transitions and a four-seat self-bond with a
-  separate gas asset. Run all seven with
+  five, seven, eight and eleven candidates, missing incumbent keys, missing target
+  custody, real-XOR 4→7 and 4→7→4 transitions and a four-seat self-bond with a
+  separate gas asset. The 4→7 case starts three observers after height five,
+  omits their addresses from the founders’ trusted peers and authenticates
+  the first paid seven-seat block through a newly admitted voter. Run all nine with
   `python3 scripts/validator_staking_network.py` from the chosen checkout.
   The runner builds the daemon, ceremony, broker and harness with the locked
   dependencies and requires an exact passing result for every named case.
