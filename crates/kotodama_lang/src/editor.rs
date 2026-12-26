@@ -1925,6 +1925,7 @@ impl EditorSnapshot {
             }
             if context::completion_site(&unit.tokens, offset)
                 == context::CompletionSite::Specification
+                && (namespace != "settlement" || context::settlement_position(&unit.tokens, offset))
             {
                 candidates.extend(context::specification_items(namespace));
             }
@@ -2121,7 +2122,7 @@ impl EditorSnapshot {
                 .map(|keyword| context::plain_keyword(keyword)),
         );
         match site {
-            context::CompletionSite::Statement => items.push(context::prove_item()),
+            context::CompletionSite::Statement => items.extend(context::proof_statement_items()),
             context::CompletionSite::Specification => {
                 items.extend(context::specification_items(""));
             }
@@ -2244,7 +2245,7 @@ fn validate_rename_name(name: &str) -> Result<(), String> {
     {
         return Err(format!("`{name}` is not a single Kotodama identifier."));
     }
-    if kotodama_surface::source_policy::is_reserved_source_declaration(name, false) {
+    if crate::policy::is_reserved_source_declaration(name, false) {
         return Err(format!(
             "`{name}` is reserved by the Kotodama V1 source surface; choose another name."
         ));
@@ -2295,9 +2296,11 @@ fn symbol_documentation(header: &str) -> String {
         {
             context::keyword_documentation(written).unwrap_or_default()
         }
-        None if written == "invariant" => context::specification_documentation(written)
-            .unwrap_or_default()
-            .to_owned(),
+        None if matches!(written, "invariant" | "transition") => {
+            context::specification_documentation(written)
+                .unwrap_or_default()
+                .to_owned()
+        }
         None => String::new(),
     }
 }
@@ -3377,6 +3380,7 @@ mod tests {
             ("言挙げ", "keyword `kotoage`/`言挙げ`"),
             ("kotoage", "keyword `kotoage`/`言挙げ`"),
             ("state", "is a Kotodama keyword"),
+            ("prove", "is reserved"),
             ("助ける", "identifiers are ASCII"),
             ("two words", "not a single Kotodama identifier"),
         ] {
@@ -4212,7 +4216,7 @@ mod tests {
     }
     #[test]
     fn specifications_complete_hover_navigate_and_rename_in_their_positions() {
-        let source = "seiyaku Savings { error enum E { Bad = 1 } state StateMap<AccountId, int> held; state int total; invariant backed(sum(held) == total); hajimari() { total = 0; } kotoage fn add(AccountId owner, int amount) authorize(anyone) requires(amount > 0, E::Bad) ensures(total == old(total) + amount) { prove(amount > 0); for i in range(2) invariant(i >= 0) { total = total + amount; } } }";
+        let source = "seiyaku Savings { error enum E { Bad = 1 } state StateMap<AccountId, int> held; state int total; invariant backed(sum(held) == total); transition progress(total >= old(total)); hajimari() { total = 0; } kotoage fn add(AccountId owner, int amount) authorize(anyone) requires(amount > 0, E::Bad) ensures(total == old(total) + amount) { ghost let before = old(total); prove(before == old(total)); prove(amount > 0); for i in range(2) invariant(i >= 0) { total = total + amount; } } }";
         let snapshot = EditorSnapshot::single("savings.ko", source, false);
         assert!(snapshot.is_complete(), "{source}");
         let hover = |fragment: &str, skip: usize| {
@@ -4224,6 +4228,15 @@ mod tests {
         assert!(hover("ensures(", 0).1.contains("normal return"));
         assert!(hover("prove(", 0).1.contains("reaches it"));
         assert!(hover("invariant(i", 0).1.contains("after every iteration"));
+        assert!(hover("ghost let", 0).1.contains("immutable"));
+        assert!(hover("transition progress", 0).1.contains("kotoage"));
+        assert!(
+            snapshot
+                .document_symbols(SourceId(0))
+                .iter()
+                .flat_map(|symbol| &symbol.children)
+                .any(|symbol| symbol.name == "progress" && symbol.detail == "transition")
+        );
         assert!(hover("old(total)", 0).1.contains("function entry"));
         assert!(hover("sum(held)", 0).1.contains("StateMap"));
         // A declared invariant shows its own header; names inside clauses keep their types.
@@ -4261,6 +4274,28 @@ mod tests {
         }
         let statement = labels("seiyaku A { fn f() { | } }");
         assert!(statement.iter().any(|label| label == "prove"));
+        assert!(statement.iter().any(|label| label == "ghost"));
+        assert!(
+            labels("seiyaku A { fn f() { ghost let before = | } }")
+                .iter()
+                .any(|label| label == "old")
+        );
+        assert!(
+            labels("seiyaku A { | }")
+                .iter()
+                .any(|label| label == "transition")
+        );
+        assert_eq!(
+            labels("seiyaku A { fn f() ensures(settlement::|) {} }"),
+            ["balance", "total_supply"]
+        );
+        for outside in [
+            "seiyaku A { fn f() { settlement::| } }",
+            "seiyaku A { fn f() { prove(settlement::|); } }",
+            "seiyaku A { fn f() ensures(old(settlement::|)) {} }",
+        ] {
+            assert!(labels(outside).is_empty(), "{outside}");
+        }
         assert!(statement.iter().all(|label| label != "old"));
         assert!(
             labels("seiyaku A { fn f(AssetDefinitionId d) ensures(ledger::asset::|) {} }")
@@ -4272,6 +4307,9 @@ mod tests {
                 .iter()
                 .any(|label| label == "invariant")
         );
-        assert_eq!(labels("seiyaku A { #[|] fn f() {} }"), ["test", "verified"]);
+        assert_eq!(
+            labels("seiyaku A { #[|] fn f() {} }"),
+            ["asset", "effects", "lemma", "test", "verified"]
+        );
     }
 }

@@ -211,7 +211,7 @@ seiyaku         = seiyaku-keyword identifier "{" seiyaku-item* "}" ;
 seiyaku-keyword = "seiyaku" | "誓約" ;
 module          = "module" identifier "{" module-item* "}" ;
 
-seiyaku-item    = struct | data-enum | error-enum | event | constant | state | invariant | function
+seiyaku-item    = struct | data-enum | error-enum | event | constant | state | invariant | transition | function
                 | kotoage | view | hajimari | kaizen | trigger | include | import ;
 module-item     = exported-item | include | import ;
 exported-item   = "export"? (struct | data-enum | error-enum | constant | function) ;
@@ -323,7 +323,8 @@ private helpers may emit; a view is rejected if any reachable helper emits.
 ## Declarations
 
 ```ebnf
-struct          = "struct" identifier "{" (field (("," | ";") field)* ("," | ";")?)? "}" ;
+asset-unit      = "#[" "asset" "(" string-literal ")" "]" ;
+struct          = asset-unit? "struct" identifier "{" (field (("," | ";") field)* ("," | ";")?)? "}" ;
 field           = type identifier ;
 
 data-enum       = "enum" identifier "{" variant (("," | ";") variant)* ("," | ";")? "}" ;
@@ -347,11 +348,14 @@ hajimari        = attribute* hajimari-keyword parameters clause* block ;
 hajimari-keyword = "hajimari" | "始まり" ;
 kaizen          = attribute* kaizen-keyword parameters clause* block ;
 kaizen-keyword  = "kaizen" | "改善" ;
-attribute       = "#[" ("verified" | "test" test-options?) "]" ;
+attribute       = "#[" ("verified" | "test" test-options? | effects | "lemma") "]" ;
+effects         = "effects" "(" (effect ("," effect)* ","?)? ")" ;
+effect          = "state" | "ledger" | "event" | "call" | "host" ;
 test-options    = "(" ("fixture" "=" (identifier | string-literal) ","?)? ")" ;
 clause          = "requires" "(" specification ("," expression)? ","? ")"
                 | "ensures" "(" specification ","? ")" ;
 invariant       = "invariant" identifier "(" specification ","? ")" ";" ;
+transition      = "transition" identifier "(" specification ","? ")" ";" ;
 authorization   = "authorize" "(" ("anyone" | identifier) ")" ;
 permission      = "permission" identifier ";" ;
 shared-permission = "import" "permission" string-literal "as" identifier ";" ;
@@ -568,6 +572,75 @@ for its ledger operations. Trigger metadata cannot provide a fixed
 selected callback and its schema before dispatch; no null pointer or numeric zero
 means “re-read JSON trigger arguments.”
 
+### Proof lemmas
+
+`#[lemma] fn reflexive(int x) -> bool { x == x }` defines a reusable proof
+predicate. It must be a private function declared directly in a seiyaku with no
+other attributes, clauses or statements. Scalar parameters may have type
+`bool`, `int`, `decimal` or `quantity`. Its single boolean expression may use
+these parameters, scalar literals, comparisons, boolean operators and arithmetic
+other than division and remainder. Calls, state reads and control flow are
+excluded. Every lemma must be proved for all admitted arguments, including
+implicit fault obligations, even if unused. Applications are permitted only
+in mathematical specifications, including `prove`. They are forbidden in both
+arguments of executable public `requires`. See [lemma verification](kotodama_verification.md#27-proof-lemmas).
+
+### Declared effects
+
+`#[effects(...)]` gives a function or lifecycle hook an optional upper bound.
+Each label may appear once. An empty `#[effects()]` forbids all five categories.
+Omitting the attribute leaves the usual authorization and view checks in force.
+The compiler checks both direct operations and all reachable helper bodies,
+including imports after linking. It checks both arms of a conditional even
+when only one will run. An unresolved helper prevents a linked build.
+
+| Label | Covered operations |
+| --- | --- |
+| `state` | Durable writes, including updates to a `StateMap` |
+| `ledger` | Ledger writes and instruction submissions, including asset mint, burn and transfer |
+| `event` | Native `emit` statements |
+| `call` | Invoking a method of another seiyaku, including a view |
+| `host` | Other effectful host builtins, including changes to a test host clock |
+
+A `call` crosses the boundary of this analysis. The external method can perform
+any operation its own policy allows. Reads, ordinary local computation,
+in-memory list operations, diagnostic `debug::info` and rejection are outside
+this set. An empty bound therefore gives no claim of mathematical purity or
+termination. The bound neither grants permission nor changes compiler-derived
+access metadata, gas charging or the ABI.
+
+### Asset-specific quantities
+
+A struct declared directly in a seiyaku may attach one canonical asset definition
+literal to a single `quantity value` field. Modules and included fragments
+cannot declare an asset unit. The following function accepts only `Rose` amounts.
+
+```ko
+seiyaku Rewards {
+    #[asset("62Fk4FPcMuLvW5QjDGNF2a4jAmjM")]
+    struct Rose { quantity value }
+    const AssetDefinitionId ROSE = AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
+    permission Issuer;
+    #[effects(ledger)]
+    kotoage fn reward(AccountId who, Rose funds) authorize(Issuer) {
+        ledger::asset::mint(account: who, asset_definition: ROSE, amount: funds);
+    }
+}
+```
+
+Nominal typing keeps distinct wrappers separate in assignments, parameters,
+returns and state. `ledger::asset::mint`, `burn` and `transfer` accept a wrapper
+as `amount` only when `asset_definition` is the matching typed literal or a
+constant expanding to that literal. A parameter, runtime local or other dynamic
+expression is insufficient. After checking the unit, the compiler projects
+`.value` in the original argument slot. This uses the existing record and
+quantity representations. The unit annotation adds no wire tag.
+
+Constructing a wrapper explicitly assigns a unit. Extracting `.value` produces a
+plain quantity and loses that guarantee. Arithmetic, unwrapped amounts, other
+ledger operations and external callers carry no inferred asset identity.
+This check does not establish provenance, available funds or asset precision.
+
 ## Bindings and assignment
 
 `let` creates an immutable local. `var` creates a mutable local. Struct and tuple
@@ -749,9 +822,9 @@ the work bound. A continuation may therefore lead to an empty page; continue
 until `next` is `Option::none`. A cursor is opaque and binds the contract
 instance, declared map, value schema, and key type. Page items are materialized
 before the loop body executes. `break` and `continue` are valid only inside an
-accepted bounded loop. The source attributes are `#[test]`, for local test
-functions, and `#[verified]`, for production functions whose implicit faults
-the verifier rules out; `#[message("...")]` belongs to error variants.
+accepted bounded loop. `#[test]` marks local test functions. `#[verified]` marks
+production functions whose implicit faults the verifier rules out.
+`#[message("...")]` belongs to error variants.
 
 `&&` and `||` short-circuit. The right operand is evaluated only when required.
 
@@ -759,7 +832,7 @@ the verifier rules out; `#[message("...")]` belongs to error variants.
 block           = "{" statement* tail-expression? "}" ;
 tail-expression = expression ;
 statement       = binding | assignment | expression ";" | return-statement
-                | if-statement | if-let-statement | for-statement | prove-statement
+                | if-statement | if-let-statement | for-statement | prove-statement | ghost-statement
                 | "break" ";" | "continue" ";" ;
 return-statement = "return" expression? ";" ;
 if-statement    = "if" expression block ("else" (block | if-statement))? ;
@@ -769,6 +842,7 @@ for-statement   = "for" identifier "in" "range" "(" expression ")" loop-invarian
                 | "for" binding-pattern "in" expression loop-invariant* block ;
 loop-invariant  = "invariant" "(" specification ","? ")" ;
 prove-statement = "prove" "(" specification ","? ")" ";" ;
+ghost-statement = "ghost" "let" identifier "=" specification ";" ;
 specification   = expression | quantified ;
 quantified      = ("forall" | "exists") "(" type identifier ("," type identifier)*
                   ":" specification ")" ;
@@ -861,8 +935,11 @@ registry spelling. Outside paths and argument labels, these tokens remain reserv
 be bindings, declarations, ordinary root namespaces, or compatibility aliases.
 
 Collection traversal materializes a `List` of at most 64 items. Integer `range`
-loops accept non-negative constant bounds; execution remains subject to the
-contract's gas budget. A page continuation supports traversing larger maps in
+loops accept non-negative constant bounds. The index of `for i in range(N)` is
+immutable throughout the body, including nested blocks and loops. Only the
+compiler-generated step advances it, including after `continue`. Assigning to
+the index is `E_IMMUTABLE_ASSIGNMENT`. A loop can still exhaust its gas budget.
+A page continuation supports traversing larger maps in
 separate bounded scans.
 
 ## Option and Result error bridges
@@ -1342,7 +1419,8 @@ Assertions intended only for local tests or diagnostics must not replace public 
 ## Specifications
 
 A source unit states what it guarantees with `requires` and `ensures` clauses,
-seiyaku `invariant` declarations, loop `invariant` clauses, `prove` statements
+seiyaku `invariant` and `transition` declarations, loop `invariant` clauses,
+`prove` statements, proof-only `ghost let` bindings, `#[lemma]` predicates
 and `#[verified]`. [Kotodama native verification](kotodama_verification.md) is
 normative for their meaning, for the obligations the compiler generates and for
 the trust boundary. This section fixes where they may be written.
@@ -1388,8 +1466,11 @@ cannot name the element, because it also holds before the first one.
 
 A public `requires` (`kotoage`/`言挙げ` fn, `view fn`, `hajimari`/`始まり`,
 `kaizen`/`改善`) names a nominal error (`E_REQUIRES_ERROR_MISSING`) and compiles
-to `require(condition, error)` at entry, in clause order. Its condition is
-executed code: `old`, quantifiers, `sum`, `implies`, `ledger::asset::total_supply`
+to `require(condition, error)` at entry, in clause order. Both arguments
+execute even when the condition holds. The same purity requirements apply to
+both arguments and the helpers they call. The compiler rejects assignments,
+early returns and postfix `?` in either expression. Both arguments must be
+executable. `old`, quantifiers, `sum`, `implies`, `ledger::asset::total_supply`
 and `ledger::nft::owner` are rejected there, and `ledger::asset::balance` is the
 ordinary ledger read. A private `requires` takes the condition alone
 (`E_REQUIRES_ERROR_PRIVATE`). Every other specification emits no code and no
@@ -1406,7 +1487,7 @@ with ordinary calls form no cycle (`K2006`).
 
 `result` is available in `ensures` of a function that returns a value
 (`E_RESULT_OUTSIDE_ENSURES`); inside a specification the name never refers to a
-binding. `old(e)` is available in `ensures`, loop invariants and `prove`
+binding. `old(e)` is available in `ensures`, `transition`, loop invariants, `ghost let` and `prove`
 (`E_OLD_OUTSIDE_POST`); it reads durable state and the ledger at entry, while
 parameters, locals and quantified variables keep their value, so `old` takes a
 value and never a whole `StateMap`. Quantified variables have a value type with
@@ -1415,6 +1496,18 @@ when called inside a specification, and the ledger forms take the labels
 `account:`, `asset_definition:`, `dataspace:` and `nft:` under the rule of
 [argument labels](#argument-labels).
 
+`settlement::balance(account:, payer:, asset_definition:, fee_asset:, applied:, charge:)`
+and `settlement::total_supply(asset_definition:, fee_asset:, applied:, charge:)`
+are available only in `ensures`, outside `old`. Their account and payer are
+`AccountId` values, both asset arguments are `AssetDefinitionId`, `applied`
+is a `bool` and `charge` is a `quantity`.
+
+A `transition name(condition);` declaration relates two durable states across
+each ordinary `kotoage`. A `ghost let name = expression;` statement captures a
+proof-only value in the enclosing block. `unchanged(state)` compares an entire
+state binding to its entry value. `unchanged_except(map, key)` or
+`unchanged_except(map, key, other)` exempts one or two map keys from that rule.
+
 An `invariant` declaration belongs to a seiyaku, directly or through an included
 fragment. Its name shares the seiyaku's declaration namespace. It may mention
 durable state and constants only, including through the functions it calls:
@@ -1422,8 +1515,10 @@ durable state and constants only, including through the functions it calls:
 (`E_SPEC_POSITION`). Modules declare no invariants, and test code carries no
 specification.
 
-A `prove(...)` statement is a specification unless the source declares a
-function named `prove`, in which case it is a call to that function.
+A `prove(...)` statement always generates a proof obligation. The compiler
+reserves `prove` for this syntax, including in modules and included fragments.
+Declaring a function named `prove` is `E_RESERVED_DECLARATION` even if the
+function is unused.
 
 ## Local test mode
 
@@ -1547,8 +1642,12 @@ harness stages an actual in-place replacement only when its fixture uses
 `upgrade_from("previous.to")`. Without that action no `kaizen`/`改善` transition
 is pending, so calling `kaizen` is rejected. A failed migration retains the
 pending transition and rolls back its state changes; a successful migration
-must initialize every added scalar state field. Durable state read directly by
-a test before `hajimari` is uninitialized.
+must initialize every added scalar state field. When a suite declares an
+`upgrade_from` fixture, including in a standalone test module, the compiler
+checks the runtime target's invariants on replacement. Without a `kaizen`
+they must hold for arbitrary typed retained state. The fixture's particular
+seed values provide no proof assumptions. Durable state read directly by a
+test before `hajimari` is uninitialized.
 
 `test::set_block_height(height:)`, `test::advance_blocks(count:)`, and
 `test::set_transaction_time_ms(time_ms:)` change the block height and
@@ -1893,10 +1992,12 @@ deterministically.
 
 ### Reserved names
 
-`requires`, `ensures`, `invariant`, `prove`, `verified`, `forall`, `exists`,
-`old`, `result`, `sum` and `implies` are not reserved. They have their
+`requires`, `ensures`, `invariant`, `transition`, `ghost`, `lemma`, `verified`,
+`forall`, `exists`, `old`, `result`, `unchanged`, `unchanged_except`, `sum` and
+`implies` are contextual names. They have their
 specification meaning only in the positions of
 [Specifications](#specifications) and are ordinary identifiers everywhere else.
+Declarations and bindings cannot use the name `prove`.
 
 Only names that source can refer to are reserved for declarations. Compiler
 lowering names such as `min`, `authority`, `chain_id` or `mint_asset` are not

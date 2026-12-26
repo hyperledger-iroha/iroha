@@ -85,6 +85,19 @@ pub(super) fn validate(
         }
         out.units.push(unit);
     }
+    if let Ok(image) = image {
+        let mut source: BTreeSet<_> = out.units.iter().map(|u| u.name.clone()).collect();
+        for descriptor in &image.interface.entrypoints {
+            if !source.remove(&descriptor.name) {
+                let mut unit = UnitReport::new(&descriptor.name, "bytecode");
+                unit.push(report::unsupported(&Unsupported::new(
+                    "the artifact exposes an additional or duplicate public entry",
+                )));
+                out.total += 1;
+                out.units.push(unit);
+            }
+        }
+    }
     out
 }
 

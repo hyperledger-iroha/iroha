@@ -2080,3 +2080,31 @@ fn comments_stay_with_their_clause() {
         assert!(formatted.contains(line), "{line:?} in\n{formatted}");
     }
 }
+
+#[test]
+fn effect_sets_and_asset_attributes_format_without_changing_their_targets() {
+    let source = r#"seiyaku Funds{#[asset("62Fk4FPcMuLvW5QjDGNF2a4jAmjM")]struct Rose{quantity value}#[effects(state,event,ledger)]fn credit(){}#[effects()]fn read(){}}"#;
+    let output = format(source);
+    assert_eq!(preserved_tokens(source), preserved_tokens(&output));
+    assert!(
+        output.contains("#[effects(state, event, ledger)]"),
+        "{output}"
+    );
+    assert!(output.contains("#[effects()]"), "{output}");
+    assert_eq!(format(&output), output);
+}
+
+#[test]
+fn ghost_snapshots_and_transitions_format_as_proof_declarations() {
+    let source = "seiyaku Progress{state int n;transition grows(n>=old(n));#[lemma]fn reflexive(int x)->bool{x==x}kotoage fn run()authorize(anyone){ghost let before=old(n);prove(reflexive(before));}}";
+    let output = format(source);
+    assert_eq!(preserved_tokens(source), preserved_tokens(&output));
+    for text in [
+        "transition grows(n >= old(n));",
+        "ghost let before = old(n);",
+        "prove(reflexive(before));",
+    ] {
+        assert!(output.contains(text), "{output}");
+    }
+    assert_eq!(format(&output), output);
+}

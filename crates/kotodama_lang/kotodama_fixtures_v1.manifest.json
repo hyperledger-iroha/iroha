@@ -4589,6 +4589,8 @@
         "exact_literals_inherit_decimal_and_quantity_expression_context",
         "ternary_literals_inherit_the_enclosing_numeric_context",
         "raw_semantic_analysis_does_not_leak_range_iterators",
+        "range_index_writes_are_reserved_for_the_compiler_step",
+        "raw_analysis_rejects_a_function_named_prove_even_without_a_call",
         "rounded_decimal_division_supports_every_v1_rounding_mode",
         "unknown_rounding_spellings_are_rejected",
         "rounded_numeric_methods_reject_noncanonical_signatures",
@@ -4729,6 +4731,7 @@
         "raw_namespaced_host_bridges_are_not_builtins",
         "noncanonical_crypto_aliases_are_rejected",
         "truncated_scalar_crypto_and_ephemeral_nullifier_calls_are_rejected_from_source",
+        "parameter_queries_require_a_name_while_instance_queries_also_accept_addresses",
         "branded_feature_diagnostics_never_leak_compiler_internal_english_names",
         "language_feature_diagnostics_use_only_branded_terms",
         "public_valcom_operands_are_rejected_in_favour_of_typed_secrets",
@@ -4813,7 +4816,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "621b834330c60fa9a26aa8bf2ca8eb90fbd4072c77de705b1ba1d7668999a0ef"
+      "test_names_sha256": "ab201b06c1341372362b6c89a82144b674748deb925e96ad003a5db51fd8e286"
     },
     {
       "external_fixtures": [],
@@ -4942,5 +4945,5 @@
       "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "d48d61cee5d1f73e21560decaccc8fbce98109c0f78bbf9516457ef4c7642bbe"
+  "test_inventory_sha256": "ad9607a9e68ed30885c243d90147384a22a45becb0909ad5a19ad92cd5ab75ee"
 }

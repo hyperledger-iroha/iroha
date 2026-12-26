@@ -17,8 +17,9 @@ pub use exec::ObligationKind;
 pub use kotodama_verify::lean::HEADER as LEAN_HEADER;
 pub(crate) use report::diagnostics;
 pub use report::{
-    BytecodeCoverage, CertificateSummary, ObligationReport, ObligationStatus, PROOF_REPORT_SCHEMA,
-    SourcePosition, UnitReport, VerificationReport,
+    BytecodeCoverage, CertificateSummary, EntryCoverage, InvariantScope, ObligationReport,
+    ObligationStatus, PROOF_REPORT_SCHEMA, ReturnFeasibility, SourcePosition, UnitReport,
+    VerificationReport,
 };
 
 use crate::{
@@ -49,6 +50,11 @@ pub struct CalleeSpecification {
     /// Code hash of the artifact its source compiles to. A call uses its clauses only when the
     /// imported artifact has this hash, which the host checks before it enters the callee.
     pub(crate) code_hash: iroha_crypto::Hash,
+    /// Complete linked source inventory and compiled image, including non-code sections.
+    pub(crate) source_hash: iroha_crypto::Hash,
+    pub(crate) image_hash: iroha_crypto::Hash,
+    pub(crate) policy: iroha_crypto::Hash,
+    pub(crate) full_coverage: bool,
     /// Each verification owns a fresh typed program. Clones share this proof identity.
     pub(crate) program: Arc<TypedProgram>,
     /// The exact ordered proof inputs, including transitive dependencies. Different
@@ -74,6 +80,28 @@ impl CalleeSpecification {
     #[must_use]
     pub fn is_proved(&self) -> bool {
         self.proved
+    }
+
+    /// Exact dependency identity for a release report, including specification-only edits.
+    #[must_use]
+    pub fn identity(&self) -> norito::json::Value {
+        use norito::json::Value;
+        Value::Object(
+            [
+                ("name", Value::String(self.name.clone())),
+                ("source_hash", Value::String(self.source_hash.to_string())),
+                ("code_hash", Value::String(self.code_hash.to_string())),
+                ("image_hash", Value::String(self.image_hash.to_string())),
+                ("compiler_policy", Value::String(self.policy.to_string())),
+                ("proved", Value::Bool(self.proved)),
+                ("queued_ledger", Value::Bool(self.queued_ledger)),
+                ("bytecode", Value::Bool(self.bytecode)),
+                ("require_coverage", Value::Bool(self.full_coverage)),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+        )
     }
 
     fn matches_dependencies(&self, earlier: &[Self]) -> bool {
@@ -117,6 +145,11 @@ pub struct VerificationOptions {
     /// Prove public method contracts from any queued ledger prefix. The separate
     /// snapshot used for executable ledger reads is still nonnegative.
     pub queued_ledger: bool,
+    /// Also establish invariants on retained state if the root has no migration hook.
+    /// Artifact layout compatibility is checked separately against the predecessor.
+    pub upgrade: bool,
+    /// Require explicit postconditions, fault coverage and a return model on each entry.
+    pub require_coverage: bool,
     /// Proved specifications of seiyaku this one imports, in dependency order.
     pub callees: Vec<CalleeSpecification>,
 }
@@ -135,6 +168,8 @@ impl Default for VerificationOptions {
             emit_lean: false,
             bytecode: false,
             queued_ledger: false,
+            upgrade: false,
+            require_coverage: false,
             callees: Vec::new(),
         }
     }
@@ -277,11 +312,13 @@ fn needs_verification(
     callers: &BTreeSet<&str>,
     function: &TypedFunction,
 ) -> bool {
-    let preserves = !program.invariants.is_empty()
-        && matches!(
-            function.modifiers.kind,
-            FunctionKind::Kotoage | FunctionKind::Hajimari | FunctionKind::Kaizen
-        );
+    let preserves = match function.modifiers.kind {
+        FunctionKind::Kotoage => !program.invariants.is_empty(),
+        FunctionKind::Hajimari | FunctionKind::Kaizen => {
+            program.invariants.iter().any(|i| !i.transition)
+        }
+        _ => false,
+    };
     preserves
         || callers.contains(function.name.as_str())
         || function.spec.verified
@@ -290,10 +327,36 @@ fn needs_verification(
         || builtins::has_local_specification(&function.body)
 }
 
+/// Search for a model of a return path by testing whether the path entails false.
+/// Only a checked contradiction can reject a contract. A failed search says nothing
+/// about actual reachability. Keep this secondary search bounded on large proofs.
+fn return_feasibility(machine: &mut Machine<'_>, mut limits: Limits) -> ReturnFeasibility {
+    limits.steps = limits.steps.min(2_000);
+    limits.lemmas = limits.lemmas.min(512);
+    limits.depth = limits.depth.min(96);
+    let possible = |arena: &mut Arena, paths: &[FormulaId]| {
+        let goal = arena.falsity();
+        let assumptions = vec![arena.or(paths.to_vec())];
+        prove(arena, &Obligation { assumptions, goal }, limits)
+    };
+    match possible(&mut machine.arena, &machine.success_paths) {
+        Verdict::Refuted(model) if abstract_model(machine, &model, None).is_none() => {
+            ReturnFeasibility::Model
+        }
+        Verdict::Refuted(_) => ReturnFeasibility::Unknown,
+        Verdict::Unknown(_) => ReturnFeasibility::Unknown,
+        Verdict::Proved(_) => match possible(&mut machine.arena, &machine.rollback_paths) {
+            Verdict::Proved(_) => ReturnFeasibility::Unreachable,
+            Verdict::Refuted(_) => ReturnFeasibility::RollbackOnly,
+            Verdict::Unknown(_) => ReturnFeasibility::Unknown,
+        },
+    }
+}
+
 /// Discharge every obligation of a specified program.
 #[must_use]
 pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> VerificationReport {
-    let mut report = VerificationReport::new(program);
+    let mut report = VerificationReport::new(program, options.upgrade);
     // Library callers can rearrange or replace proofs after verifying a callee.
     // Check the entire chain before any machine can assume an imported clause.
     for (index, callee) in options.callees.iter().enumerate() {
@@ -302,6 +365,8 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
         }
         let problem = if callee.queued_ledger != options.queued_ledger {
             "was proved with a different ledger entry rule"
+        } else if options.require_coverage && (!callee.full_coverage || !callee.bytecode) {
+            "lacks required entry or bytecode coverage"
         } else if !callee.matches_dependencies(&options.callees[..index]) {
             "requires its original proof dependencies in order"
         } else {
@@ -334,16 +399,40 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
         ))));
         report.push(unit);
     }
-    if !program.invariants.is_empty() && !declares_hajimari {
+    if program.invariants.iter().any(|i| i.transition)
+        && !production_functions(program).any(|f| f.modifiers.kind == FunctionKind::Kotoage)
+    {
+        let mut unit = UnitReport::new(&report.subject, "transition");
+        unit.push(report::unsupported(&Unsupported::new(
+            "a transition property requires at least one kotoage",
+        )));
+        report.push(unit);
+    }
+    if report.invariant_scope != InvariantScope::None && !declares_hajimari {
         let mut machine = Machine::new(program, effectful.clone());
         machine.storage_only.clone_from(&storage_only);
         machine.callees.clone_from(&options.callees);
-        let outcome = machine.verify_initial_invariants();
+        let outcome = machine.verify_activation_invariants(false);
         let unit = discharge(
             program,
             &mut machine,
             "initial state",
             "hajimari",
+            outcome,
+            options,
+        );
+        report.push(unit);
+    }
+    if report.invariant_scope == InvariantScope::RetainedState {
+        // The previous artifact authenticates types, never a source predicate.
+        // A no-op replacement must work without assuming the new invariant.
+        let mut machine = Machine::new(program, effectful.clone());
+        let outcome = machine.verify_activation_invariants(true);
+        let unit = discharge(
+            program,
+            &mut machine,
+            "retained state without kaizen",
+            "upgrade",
             outcome,
             options,
         );
@@ -360,6 +449,13 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
             machine.queued_ledger = options.queued_ledger;
             machine.project_reads = project_reads;
             let outcome = machine.verify(function);
+            let success = if project_reads || function.modifiers.kind == FunctionKind::Private {
+                ReturnFeasibility::NotChecked
+            } else if outcome.is_err() {
+                ReturnFeasibility::Unknown
+            } else {
+                return_feasibility(&mut machine, options.limits)
+            };
             let unit = discharge(
                 program,
                 &mut machine,
@@ -368,9 +464,31 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
                 outcome,
                 options,
             );
-            (unit, machine.has_quantified_reads)
+            (unit, machine.has_quantified_reads, success)
         };
-        let (mut unit, reads) = check(false);
+        let (mut unit, reads, success) = check(false);
+        if let Some(entry) = report
+            .entries
+            .iter_mut()
+            .find(|entry| entry.name == function.name)
+        {
+            entry.success = success;
+        }
+        if success == ReturnFeasibility::Unreachable {
+            unit.push(report::unsupported(&Unsupported::new(
+                "vacuous specification: no return path is possible under the entry conditions",
+            )));
+        } else if success == ReturnFeasibility::RollbackOnly
+            && report.invariant_scope != InvariantScope::None
+            && matches!(
+                function.modifiers.kind,
+                FunctionKind::Kaizen | FunctionKind::Hajimari
+            )
+        {
+            unit.push(report::unsupported(&Unsupported::new(
+                "a lifecycle hook that always rolls back cannot establish the invariants",
+            )));
+        }
         // The ordinary encoding is more precise for presence and range queries.
         // Only fill unknowns, never replace a proof, refutation or diagnostic
         // with a verdict from the coarser zero-default projection.
@@ -380,7 +498,7 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
                 .iter()
                 .any(|o| o.status == ObligationStatus::Unknown)
         {
-            let (retry, _) = check(true);
+            let (retry, _, _) = check(true);
             for (item, alternative) in unit.obligations.iter_mut().zip(retry.obligations) {
                 if item.status == ObligationStatus::Unknown
                     && alternative.status == ObligationStatus::Proved
@@ -395,7 +513,29 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
         }
         report.push(unit);
     }
-    report.note_assumptions(program);
+    if options.require_coverage {
+        if report.entries.is_empty() || !options.bytecode {
+            let mut unit = UnitReport::new(&report.subject, "coverage");
+            unit.push(report::unsupported(&Unsupported::new(
+                "full coverage requires public entries and bytecode comparison",
+            )));
+            report.push(unit);
+        }
+        for entry in report.entries.clone() {
+            if entry.nontrivial_ensures == 0
+                || !entry.no_faults
+                || entry.success != ReturnFeasibility::Model
+            {
+                let mut unit = UnitReport::new(&entry.name, "coverage");
+                unit.push(report::unsupported(&Unsupported::new(format!(
+                    "full coverage requires a nontrivial ensures clause, #[verified] and a successful source return model (ensures {}, implicit faults {}, return {})",
+                    entry.ensures, entry.no_faults, entry.success.name()
+                ))));
+                report.push(unit);
+            }
+        }
+    }
+    report.note_assumptions();
     note_callees(program, options, &mut report);
     report
 }
@@ -434,6 +574,21 @@ fn note_callees(
     report: &mut VerificationReport,
 ) {
     let imported = called_artifacts(program, &options.callees);
+    if options.require_coverage {
+        for hash in &imported {
+            if !options
+                .callees
+                .iter()
+                .any(|callee| callee.code_hash == *hash && callee.proved)
+            {
+                let mut unit = UnitReport::new(&hash.to_string(), "callee");
+                unit.push(report::unsupported(&Unsupported::new(
+                    "full coverage requires a proved --callee source for every called artifact",
+                )));
+                report.push(unit);
+            }
+        }
+    }
     if options.queued_ledger {
         report.assumptions.push(
             "public method proofs allow arbitrary queued balances and totals at entry; executable reads use the nonnegative invocation snapshot".to_owned(),
@@ -500,6 +655,16 @@ fn abstraction(machine: &Machine<'_>, pending: &Pending, model: &Model) -> Optio
     if !pending.conclusive {
         return Some("the logic cannot express when this operation succeeds".to_owned());
     }
+    abstract_model(machine, model, pending.iteration.as_ref())
+}
+
+/// Do not advertise a candidate relying on a known abstraction as an example
+/// of a successful return or as a concrete counterexample.
+fn abstract_model(
+    machine: &Machine<'_>,
+    model: &Model,
+    own: Option<&std::ops::Range<u64>>,
+) -> Option<String> {
     // Ledger contents and references to other contracts are inputs, not computations.
     let inputs = ["restricted_balance.", "contract_at."];
     if let Some(function) = model
@@ -512,7 +677,28 @@ fn abstraction(machine: &Machine<'_>, pending: &Pending, model: &Model) -> Optio
             "no proof found, and a counterexample would depend on the value of `{function}`"
         ));
     }
-    let own = pending.iteration.as_ref();
+    // Free numeric inputs use a wider interval during proof search. Check
+    // candidate values only after refutation, without adding branches to a
+    // proof. Map keys are opaque and `elsewhere` is a sum across other keys.
+    let decimal = |name: &str| {
+        matches!(
+            machine.fresh.kind(name),
+            Some(value::Leaf::Decimal | value::Leaf::Quantity)
+        )
+    };
+    let invalid = |units: &kotodama_verify::rational::Rational| {
+        !units.is_zero() && !value::representable(units)
+    };
+    if model.constants.iter().any(|(term, units)| {
+        matches!(machine.arena.term(*term), TermNode::Var { name, .. } if decimal(name) && invalid(units))
+    }) || model.maps.iter().any(|(map, contents)| {
+        matches!(machine.arena.map(*map), MapNode::Var { name, .. }
+            if decimal(name) && contents.entries.values().any(invalid))
+    }) {
+        return Some(
+            "the candidate counterexample needs an unrepresentable decimal or quantity".to_owned(),
+        );
+    }
     let abstracted = |name: &str| machine.fresh.is_abstracted(name, own);
     let uses_abstraction = model.constants.keys().any(|term| {
         matches!(machine.arena.term(*term), TermNode::Var { name, .. } if abstracted(name))

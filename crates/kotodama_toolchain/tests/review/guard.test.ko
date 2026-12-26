@@ -1,0 +1,16 @@
+module GuardTests {
+    koto_test { target: "./guard.ko" }
+    fixture start {
+        actor("app");
+        grant_seiyaku_lifecycle_permission("app", "hajimari");
+    }
+    #[test(fixture = "start")]
+    fn successful_precondition_changes_state() {
+        test::invoke_kotoage_as(actor: "app", kotoage: "hajimari", arguments: {});
+        let before = test::invoke_kotoage(kotoage: "current", arguments: {});
+        test::invoke_kotoage(kotoage: "touch", arguments: {});
+        let after = test::invoke_kotoage(kotoage: "current", arguments: {});
+        test::assert_eq(actual: before, expected: 0);
+        test::assert_eq(actual: after, expected: 1);
+    }
+}

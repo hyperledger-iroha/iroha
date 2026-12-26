@@ -160,6 +160,8 @@ pub struct LinkedSourceGraph {
     pub program: TypedProgram,
     /// Domain-separated digest of source contents, logical paths, imports, and exports.
     pub fingerprint: Hash,
+    /// Whether an inline or standalone test fixture installs a prior instance.
+    has_upgrade_fixture: bool,
 }
 /// Successful canonical validation of one reusable package graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -645,10 +647,15 @@ impl ModuleBuildGraph {
                     error,
                 )
             })?;
+        let has_upgrade_fixture = crate::session::has_upgrade_fixture(resolved.root.ast())
+            || parsed_tests
+                .iter()
+                .any(source_bundle::ParsedTestUnit::has_upgrade_fixture);
         let program = TypedLinker::new(options).link_with_tests(resolved, parsed_tests)?;
         Ok(LinkedSourceGraph {
             program,
             fingerprint,
+            has_upgrade_fixture,
         })
     }
     /// Parse, resolve, type/effect-check, and validate one publishable package.
@@ -784,6 +791,10 @@ impl ModuleBuildGraph {
             runtime_options.mode = crate::compiler::CompilerMode::Production;
             Some(
                 crate::session::CompilerSession::new(runtime_options)
+                    .with_verification(crate::verify::VerificationOptions {
+                        upgrade: linked.has_upgrade_fixture,
+                        ..crate::verify::VerificationOptions::default()
+                    })
                     .build_typed_program(runtime_typed, Some(source_name))?,
             )
         } else {
@@ -2910,7 +2921,7 @@ fn resolve_imports(
 /// Package frontends use the same predicate as the typed linker so a manifest
 /// cannot accept an alias that will only fail later during seiyaku linking.
 pub fn is_reserved_import_alias(alias: &str) -> bool {
-    kotodama_surface::source_policy::is_reserved_source_declaration(alias, false)
+    crate::policy::is_reserved_source_declaration(alias, false)
         || Builtin::registry().any(|(builtin, spec)| {
             matches!(
                 spec.surface,
@@ -2967,9 +2978,9 @@ fn validate_program_symbols(module: &ModuleUnit) -> Result<(), LinkError> {
             });
         }
         let reserved = if is_type {
-            kotodama_surface::source_policy::is_reserved_source_type_declaration(name)
+            crate::policy::is_reserved_source_type_declaration(name)
         } else {
-            kotodama_surface::source_policy::is_reserved_source_declaration(name, is_function)
+            crate::policy::is_reserved_source_declaration(name, is_function)
         };
         if reserved {
             return Err(LinkError::ReservedSymbol {
@@ -3095,6 +3106,9 @@ fn rename_program_calls(
         rename_block_calls(&mut function.body, local_names, external_names);
         for clause in function.spec.clauses_mut() {
             rename_expr_calls(&mut clause.condition, local_names, external_names);
+            if let Some(error) = &mut clause.error {
+                rename_expr_calls(error, local_names, external_names);
+            }
         }
         if let Some(linked) = local_names.get(&original) {
             function.name = linked.clone();
@@ -3194,7 +3208,7 @@ fn rename_statement_calls(
             rename_expr_calls(key, local_names, external_names);
             rename_expr_calls(value, local_names, external_names);
         }
-        TypedStatement::Prove(clause) => {
+        TypedStatement::Prove(clause) | TypedStatement::Ghost { value: clause, .. } => {
             rename_expr_calls(&mut clause.condition, local_names, external_names);
         }
         TypedStatement::Return(None) | TypedStatement::Break | TypedStatement::Continue => {}

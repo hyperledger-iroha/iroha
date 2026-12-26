@@ -32,6 +32,9 @@ pub enum VerifyFormat {
 
 /// Arguments of `koto verify`.
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("compares_bytecode")
+    .args(["bytecode", "require_coverage", "upgrade_from", "max_ivm_gas"])
+    .multiple(true)))]
 pub struct VerifyArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t)]
@@ -46,21 +49,19 @@ pub struct VerifyArgs {
     /// pinned `lake` is run. Implies an export.
     #[arg(long, value_name = "PROJECT")]
     lean: Option<PathBuf>,
-    /// Also compile the seiyaku and compare the emitted bytecode with its source (Level 3).
-    #[arg(long)]
-    bytecode: bool,
+    /// Check retained-state invariants and layout against a prior artifact. Implies --bytecode.
+    #[arg(long, value_name = "PREVIOUS.to")]
+    upgrade_from: Option<PathBuf>,
     /// Include the complete compared image and compiled imports as hex in the JSON report.
-    #[arg(long, requires = "bytecode")]
+    #[arg(long, requires = "compares_bytecode")]
     include_artifacts: bool,
-    /// Prove public methods also for arbitrary queued balances and totals at entry.
-    /// Applies to the main source and every supplied callee.
-    #[arg(long)]
-    queued_ledger: bool,
-    /// Source of a seiyaku this one imports. It is verified first; when it compiles to the
-    /// imported artifact, calls to that artifact may rely on its proved `ensures` about the
-    /// parameters, result and ledger. Supply dependencies before their callers.
-    #[arg(long, value_name = "SOURCE")]
-    callee: Vec<PathBuf>,
+    #[command(flatten)]
+    proof: ProofArgs,
+    #[command(flatten)]
+    target: super::HostProfileArgs,
+    /// Trace cycle bound for a ZK-mode artifact.
+    #[arg(long, value_name = "COUNT", requires = "zk")]
+    zk_trace_cycles: Option<std::num::NonZeroU64>,
     #[command(flatten)]
     capabilities: CompileCapabilities,
     #[command(flatten)]
@@ -70,6 +71,59 @@ pub struct VerifyArgs {
     source: PathBuf,
 }
 
+/// Proof inputs shared by verification and publication.
+#[derive(Args, Debug)]
+pub(super) struct ProofArgs {
+    /// Bound execution gas for every public entry with prepared argument words. Implies --bytecode.
+    /// Limited to forward, call-free code with inline scalar tables. Excludes input preparation.
+    #[arg(long, value_name = "N")]
+    pub(super) max_ivm_gas: Option<u64>,
+    /// Also compile the seiyaku and compare the emitted bytecode with its source (Level 3).
+    #[arg(long)]
+    pub(super) bytecode: bool,
+    /// Prove public methods also for arbitrary queued balances and totals at entry.
+    /// Applies to the main source and every supplied callee.
+    #[arg(long)]
+    queued_ledger: bool,
+    /// Source of a seiyaku this one imports. It is verified first; when it compiles to the
+    /// imported artifact, calls to that artifact may rely on its proved `ensures` about the
+    /// parameters, result and ledger. Supply dependencies before their callers.
+    #[arg(long, value_name = "SOURCE")]
+    callee: Vec<PathBuf>,
+    /// Require postconditions, implicit-fault checking and a successful return model
+    /// on each public entry, and compare the emitted bytecode.
+    #[arg(long)]
+    require_coverage: bool,
+}
+
+impl ProofArgs {
+    pub(super) fn resolve(
+        &self,
+        driver: &BuildDriver,
+        source_root: Option<&Path>,
+        format: DiagnosticFormat,
+    ) -> Result<VerificationOptions, KotoError> {
+        let mut options = VerificationOptions {
+            bytecode: self.bytecode || self.require_coverage || self.max_ivm_gas.is_some(),
+            queued_ledger: self.queued_ledger,
+            require_coverage: self.require_coverage,
+            ..VerificationOptions::default()
+        };
+        for callee in &self.callee {
+            // A project-level source root also constrains the supplied dependencies.
+            // A nested caller may import an artifact elsewhere in the same project.
+            let root = source_root_for_input(callee, source_root).map_err(KotoError::Io)?;
+            let graph = discover_source_link_request(callee, &root, Vec::new(), Vec::new())
+                .map_err(|error| build_error(format, error))?;
+            let specification = driver
+                .verify_callee(graph, &options)
+                .map_err(|error| build_error(format, error))?;
+            options.callees.push(specification);
+        }
+        Ok(options)
+    }
+}
+
 /// Run `koto verify`.
 pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
     let VerifyArgs {
@@ -77,10 +131,11 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
         report: report_path,
         emit_lean,
         lean,
-        bytecode,
+        upgrade_from,
         include_artifacts,
-        queued_ledger,
-        callee,
+        mut proof,
+        target,
+        zk_trace_cycles,
         capabilities,
         selection,
         source,
@@ -90,30 +145,40 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
     let graph = discover_source_link_request(&source, &root, Vec::new(), Vec::new())
         .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
     let source_hash = iroha_crypto::Hash::new(graph.root.source.as_bytes()).to_string();
-    let session = CompilerSession::new(CompilerOptions {
+    let graph_hash = kotodama_lang::linker::ModuleBuildGraph::fingerprint(&graph)
+        .map_err(|error| {
+            build_error(
+                DiagnosticFormat::Human,
+                kotodama_lang::driver::BuildError::SourceGraph(error),
+            )
+        })?
+        .to_string();
+    let mut compiler = CompilerOptions {
         force_zk: capabilities.zk,
+        host_policy: target.profile().policy(),
         chain_discriminant: capabilities.chain_discriminant(),
         ..CompilerOptions::default()
-    });
-    let driver = BuildDriver::new(session, "koto-verify");
-    let mut options = VerificationOptions {
-        emit_lean: emit_lean.is_some() || lean.is_some(),
-        bytecode,
-        queued_ledger,
-        ..VerificationOptions::default()
     };
-    for callee in &callee {
-        // A project-level source root also constrains the supplied dependencies.
-        // A nested caller may import an artifact elsewhere in the same project.
-        let root = source_root_for_input(callee, selection.source_root.as_deref())
-            .map_err(KotoError::Io)?;
-        let graph = discover_source_link_request(callee, &root, Vec::new(), Vec::new())
-            .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
-        let specification = driver
-            .verify_callee(graph, &options)
-            .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
-        options.callees.push(specification);
+    if let Some(bound) = zk_trace_cycles {
+        compiler.zk_trace_cycles = bound;
     }
+    let session = CompilerSession::new(compiler);
+    let policy = session.policy_fingerprint();
+    let driver = BuildDriver::for_current_executable(session)
+        .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
+    let previous = upgrade_from
+        .as_deref()
+        .map(|path| super::read_upgrade_base(path, DiagnosticFormat::Human))
+        .transpose()?;
+    // Compare the linked implementations too. Only the root is being replaced.
+    proof.bytecode |= previous.is_some();
+    let mut options = proof.resolve(
+        &driver,
+        selection.source_root.as_deref(),
+        DiagnosticFormat::Human,
+    )?;
+    options.upgrade = previous.is_some();
+    options.emit_lean = emit_lean.is_some() || lean.is_some();
     // The linker consumes these exact buffers. Reading their paths again
     // after verification could select a different compilation.
     let imports = include_artifacts.then(|| graph.artifacts.clone());
@@ -121,7 +186,43 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
         .verify_project(graph, &options)
         .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
     let mut document = document(&report, &display_path(&source), &source_hash);
-    if let Some(imports) = imports {
+    if let Some(Value::Object(subject)) = document.get_mut("subject") {
+        subject.insert("graph_hash".into(), Value::String(graph_hash));
+        subject.insert("host_profile".into(), Value::String(target.host_profile));
+        subject.insert("compiler_policy".into(), Value::String(policy.to_string()));
+        subject.insert(
+            "compiler".into(),
+            Value::String(driver.toolchain_fingerprint().to_owned()),
+        );
+        subject.insert("queued_ledger".into(), Value::Bool(options.queued_ledger));
+        subject.insert(
+            "require_coverage".into(),
+            Value::Bool(options.require_coverage),
+        );
+        let dependencies = options
+            .callees
+            .iter()
+            .map(|callee| callee.identity())
+            .collect();
+        subject.insert("callees".into(), Value::Array(dependencies));
+        if let Some(image) = &report.compared_artifact {
+            subject.insert(
+                "image_hash".into(),
+                Value::String(iroha_crypto::Hash::new(image).to_string()),
+            );
+        }
+    }
+    if let Some(previous) = previous.as_ref() {
+        note_upgrade(&mut document, &report, previous)?;
+    }
+    let gas = proof
+        .max_ivm_gas
+        .map(|limit| super::gas::GasReport::check(report.compared_artifact.as_deref(), limit));
+    let passed = report.is_proved() && gas.as_ref().is_none_or(super::gas::GasReport::passed);
+    if let Some(check) = &gas {
+        check.attach(&mut document)?;
+    }
+    if let Some(imports) = imports.filter(|_| passed) {
         include_images(&mut document, &report, imports)?;
     }
     if let Some(directory) = &emit_lean {
@@ -132,8 +233,9 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
         let version = lean_version_of(project)?;
         let status = check_with_lean(project, &report)?;
         note_checker(&mut document, "lean", &version, status);
-        lean_version = Some(version);
-        if status != "checked" {
+        if status == "checked" {
+            lean_version = Some(version);
+        } else if status != "not_run" {
             return Err(KotoError::Failed(format!(
                 "Lean rejected a certificate of `{}`",
                 report.subject
@@ -148,13 +250,16 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
     match format {
         VerifyFormat::Human => {
             print!("{}", table(&report, &display_path(&source)));
+            if let Some(check) = &gas {
+                println!("{check}");
+            }
             if let Some(version) = lean_version {
                 println!("  Lean {version} accepted every certificate");
             }
         }
         VerifyFormat::Json => println!("{rendered}"),
     }
-    if report.is_proved() {
+    if passed {
         Ok(())
     } else {
         Err(KotoError::Failed(format!(
@@ -183,6 +288,35 @@ fn document(report: &VerificationReport, source: &str, source_hash: &str) -> Val
         );
     }
     document
+}
+
+/// Bind the replacement proof to the same admitted predecessor used for the layout check.
+fn note_upgrade(
+    document: &mut Value,
+    report: &VerificationReport,
+    previous: &ivm::VerifiedContractArtifact,
+) -> Result<(), KotoError> {
+    let Some(Value::Object(subject)) = document.get_mut("subject") else {
+        return Err(KotoError::Internal("missing proof subject".to_owned()));
+    };
+    subject.insert(
+        "upgrade_from_code_hash".to_owned(),
+        Value::String(previous.code_hash.to_string()),
+    );
+    // Keep proof diagnostics available even when a failed check withholds the image.
+    if !report.is_proved() {
+        return Ok(());
+    }
+    let replacement = report.compared_artifact.as_deref().ok_or_else(|| {
+        KotoError::Internal("upgrade verification requires the compared replacement".to_owned())
+    })?;
+    let added = super::check_upgrade_layout(previous, replacement)
+        .map_err(|error| build_error(DiagnosticFormat::Human, error))?;
+    subject.insert(
+        "upgrade_added_scalars".to_owned(),
+        Value::Array(added.into_iter().map(Value::String).collect()),
+    );
+    Ok(())
 }
 
 /// Attach the exact comparison input and the root's captured binary dependencies.
@@ -295,6 +429,9 @@ fn lean_batches(body: &str, target: usize) -> Vec<&str> {
 
 /// Check every exported certificate with the project's pinned Lean.
 fn check_with_lean(project: &Path, report: &VerificationReport) -> Result<&'static str, KotoError> {
+    if !report.obligations().any(|(_, item)| item.lean.is_some()) {
+        return Ok("not_run");
+    }
     let lake = |arguments: &[&std::ffi::OsStr]| {
         std::process::Command::new("lake")
             .current_dir(project)
@@ -378,19 +515,38 @@ fn table(report: &VerificationReport, source: &str) -> String {
     let proved = report.count(ObligationStatus::Proved);
     let total = report.obligations().count();
     let mut out = String::new();
-    if total == 0 {
+    if !report.specified {
         let _ = writeln!(
             out,
             "`{}` ({source}) states no specification",
             report.subject
         );
-        return out;
     }
     let _ = writeln!(
         out,
         "{} ({source}): {proved} of {total} obligations proved",
         report.subject
     );
+    if !report
+        .obligations()
+        .any(|(unit, _)| unit.kind != "bytecode")
+    {
+        let _ = writeln!(out, "  No source obligations were checked.");
+    }
+    for entry in &report.entries {
+        let _ = writeln!(
+            out,
+            "  {} {}  guards {}  postconditions {}  invariants {}  transitions {}  implicit faults {}  return {}",
+            entry.kind,
+            entry.name,
+            entry.requires,
+            entry.ensures,
+            entry.invariants,
+            entry.transitions,
+            entry.no_faults,
+            entry.success.name()
+        );
+    }
     for unit in &report.units {
         let done = unit
             .obligations
@@ -546,6 +702,200 @@ mod tests {
         assert!(source_only.compared_artifact.is_none());
         let mut value = document(&source_only, "gate.ko", "abc");
         assert!(include_images(&mut value, &source_only, Vec::new()).is_err());
+        crate::Cli::try_parse_from([
+            "koto",
+            "verify",
+            "--include-artifacts",
+            "--require-coverage",
+            "gate.ko",
+        ])
+        .expect("strict coverage implies a comparison");
+    }
+
+    #[test]
+    fn gas_bound_gates_verification_and_publication_on_the_same_image() {
+        let root = tempfile_directory().unwrap();
+        let source = root.join("flags.ko");
+        let report = root.join("proof.json");
+        let artifact = root.join("flags.to");
+        std::fs::write(
+            &source,
+            "seiyaku Flags {
+                #[verified]
+                view fn active() authorize(anyone) -> bool ensures(result) { true }
+            }",
+        )
+        .unwrap();
+        let check = |limit: &str| {
+            let cli = crate::Cli::try_parse_from([
+                "koto",
+                "verify",
+                "--max-ivm-gas",
+                limit,
+                "--include-artifacts",
+                "--report",
+                report.to_str().unwrap(),
+                source.to_str().unwrap(),
+            ])
+            .unwrap();
+            let crate::KotoCommand::Verify(options) = cli.command else {
+                unreachable!()
+            };
+            let outcome = run(options);
+            let json: Value = json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+            (outcome, json)
+        };
+        let build = |limit: &str| {
+            let cli = crate::Cli::try_parse_from([
+                "koto",
+                "build",
+                "--max-ivm-gas",
+                limit,
+                "--require-coverage",
+                "--out",
+                artifact.to_str().unwrap(),
+                source.to_str().unwrap(),
+            ])
+            .unwrap();
+            let crate::KotoCommand::Build(options) = cli.command else {
+                unreachable!()
+            };
+            crate::build(options)
+        };
+        let (outcome, success) = check("1000");
+        outcome.unwrap();
+        let gas = success["checkers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"].as_str() == Some("ivm-gas"))
+            .unwrap();
+        assert_eq!(gas["status"].as_str(), Some("checked"));
+        assert_eq!(
+            gas["schedule_hash"],
+            Value::String(ivm::gas::schedule_hash().to_string())
+        );
+        let entry = &gas["entries"].as_array().unwrap()[0];
+        assert_eq!(entry["name"].as_str(), Some("active"));
+        let upper = entry["upper_bound"].as_u64().unwrap();
+        let lower = (upper - 1).to_string();
+        let (outcome, failure) = check(&lower);
+        outcome.expect_err("a tighter cap requires a new check");
+        assert_eq!(failure["proved"], Value::Bool(false));
+        assert!(failure["subject"].get("artifact_hex").is_none());
+        assert!(
+            build(&lower)
+                .unwrap_err()
+                .to_string()
+                .contains("E_GAS_BOUND")
+        );
+        assert!(!artifact.exists());
+        build(&upper.to_string()).unwrap();
+        let bytes = std::fs::read(&artifact).unwrap();
+        assert_eq!(
+            success["subject"]["artifact_hex"],
+            Value::String(hex_lower(&bytes))
+        );
+        assert!(
+            build(&lower)
+                .unwrap_err()
+                .to_string()
+                .contains("E_GAS_BOUND")
+        );
+        assert_eq!(bytes, std::fs::read(&artifact).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn upgrade_reports_bind_the_predecessor_and_the_compared_replacement() {
+        let root = tempfile_directory().unwrap();
+        let previous = root.join("prior.to");
+        let source = root.join("settings.ko");
+        let output = root.join("proof.json");
+        let session = CompilerSession::default();
+        let prior = session
+            .build(CompileRequest {
+                source: "seiyaku Settings {
+                state bool enabled;
+                hajimari() { enabled = false; }
+                view fn active() authorize(anyone) -> bool { enabled }
+            }",
+                source_name: Some("old_rule.ko"),
+            })
+            .unwrap();
+        let prior_code_hash = crate::verify_build_contract_artifact(&prior.artifact)
+            .unwrap()
+            .code_hash
+            .to_string();
+        std::fs::write(&previous, prior.artifact).unwrap();
+        let check = || {
+            let cli = crate::Cli::try_parse_from([
+                "koto",
+                "verify",
+                "--upgrade-from",
+                previous.to_str().unwrap(),
+                "--include-artifacts",
+                "--report",
+                output.to_str().unwrap(),
+                source.to_str().unwrap(),
+            ])
+            .unwrap();
+            let crate::KotoCommand::Verify(options) = cli.command else {
+                unreachable!()
+            };
+            run(options)
+        };
+        let document =
+            || -> Value { json::from_str(&std::fs::read_to_string(&output).unwrap()).unwrap() };
+        let rule = "seiyaku Settings {
+            state bool enabled;
+            invariant live(enabled);
+            hajimari() { enabled = true; }
+            view fn active() authorize(anyone) -> bool ensures(result) { enabled }
+        }";
+        std::fs::write(&source, rule).unwrap();
+        check().expect_err("the old value may be false");
+        let failed = document();
+        let subject = &failed["subject"];
+        assert_eq!(failed["proved"], Value::Bool(false));
+        assert_eq!(subject["invariant_scope"].as_str(), Some("retained_state"));
+        assert_eq!(
+            subject["upgrade_from_code_hash"].as_str(),
+            Some(prior_code_hash.as_str())
+        );
+        assert!(subject.get("artifact_hex").is_none());
+        assert!(subject.get("upgrade_added_scalars").is_none());
+
+        let migration = rule.replace("view fn", "kaizen() { enabled = true; } view fn");
+        std::fs::write(&source, &migration).unwrap();
+        check().expect("a verified migration establishes the replacement invariant");
+        let replacement = session
+            .build(CompileRequest {
+                source: &migration,
+                source_name: Some("settings.ko"),
+            })
+            .unwrap();
+        let accepted = document();
+        let subject = &accepted["subject"];
+        assert_eq!(accepted["proved"], Value::Bool(true));
+        assert_eq!(subject["invariant_scope"].as_str(), Some("kaizen"));
+        assert_eq!(
+            subject["upgrade_from_code_hash"].as_str(),
+            Some(prior_code_hash.as_str())
+        );
+        assert_eq!(subject["upgrade_added_scalars"], Value::Array(vec![]));
+        assert_eq!(
+            subject["artifact_hex"],
+            Value::String(hex_lower(&replacement.artifact))
+        );
+
+        std::fs::write(&previous, replacement.artifact).unwrap();
+        let error = check().expect_err("identical code cannot trigger kaizen");
+        assert!(
+            error.to_string().contains("E_UPGRADE_INCOMPATIBLE"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn checked_subject(root: &Path, source: &Path, flags: &[&str]) -> Value {
@@ -605,7 +955,7 @@ mod tests {
             r#"seiyaku App {
                 import seiyaku "../../artifacts/compiled/dlmm/router.to" as Router;
                 import seiyaku "../../artifacts/compiled/dlmm/pool.to" as Pool;
-                view fn answer() authorize(anyone) -> int { 42 }
+                view fn answer() authorize(anyone) -> int ensures(result == 42) { 42 }
             }"#,
         )
         .unwrap();
@@ -624,7 +974,7 @@ mod tests {
         }
         std::fs::write(
             &app,
-            "seiyaku Solo { view fn one() authorize(anyone) -> int { 1 } }",
+            "seiyaku Solo { view fn one() authorize(anyone) -> int ensures(result == 1) { 1 } }",
         )
         .unwrap();
         let solo = checked_subject(&root, &app, &["--include-artifacts"]);
@@ -807,21 +1157,23 @@ mod tests {
 }"#;
         let (directory, leaf, caller) = callee_project_with(pool, outer);
         let relay = directory.join("middle.ko");
-        // The artifact is compiled without the dependency-specific contract.
-        let plain = middle
-            .lines()
-            .filter(|line| !line.contains("ensures("))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&relay, plain).expect("write the middle source");
+        std::fs::write(&relay, middle).expect("write the middle source");
         let graph = discover_source_link_request(&relay, &directory, Vec::new(), Vec::new())
             .expect("the middle source links");
         let driver = BuildDriver::new(CompilerSession::default(), "koto-verify-test");
+        let mut options = VerificationOptions {
+            queued_ledger: true,
+            ..VerificationOptions::default()
+        };
+        let dependency =
+            discover_source_link_request(&leaf, &directory, Vec::new(), Vec::new()).unwrap();
+        let proof = driver.verify_callee(dependency, &options).unwrap();
+        options.callees.push(proof);
+        let driver = driver.with_verification(options);
         let image = driver
             .compile_project(graph, "middle.ko")
             .expect("the middle source builds");
         std::fs::write(directory.join("middle.to"), image.artifact).expect("write middle artifact");
-        std::fs::write(&relay, middle).expect("restore the specification");
         (directory, leaf, relay, caller)
     }
 
@@ -901,12 +1253,18 @@ mod tests {
         chain.callees[1] = replacement;
         assert!(!check(&chain).is_proved());
 
-        // Removing the supply clause leaves an identical executable and a
+        // Weakening the supply clause leaves an identical executable and a
         // proved source. The old middle proof still needs the original clause.
         let source = std::fs::read_to_string(&leaf).expect("read the leaf");
         let plain = source
             .lines()
-            .filter(|line| !line.contains("ensures("))
+            .map(|line| {
+                if line.contains("ensures(") {
+                    "        ensures(true)"
+                } else {
+                    line
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(&leaf, plain).expect("remove the supply clause");
@@ -1008,24 +1366,25 @@ mod tests {
     }
 }";
 
-    const TOUCHER: &str = r#"seiyaku Toucher {
-    import seiyaku "./pool.to" as Minter;
-    kotoage fn poke(bytes address, AccountId account, AssetDefinitionId asset) authorize(anyone)
-        ensures(ledger::asset::total_supply(asset_definition: asset) == old(ledger::asset::total_supply(asset_definition: asset)))
-    {
-        let minter = Minter::at(address: address);
-        minter.touch(account: account, asset: asset);
-    }
-}
-"#;
-
     #[test]
-    fn a_callee_clause_with_old_is_not_used_after_effectful_entry_checks() {
-        // The check's error argument mints before the callee's `old` is taken, so the callee
-        // proves an unchanged total that is false of the caller's ledger before the call.
-        let (directory, minter, caller) = callee_project_with(MINTER, TOUCHER);
-        let report = verify_with_callees(&caller, &[&minter]);
-        assert!(!report.is_proved(), "{}", table(&report, "caller.ko"));
+    fn an_effectful_entry_check_is_rejected_before_a_callee_proof_can_be_used() {
+        let directory = tempfile_directory().expect("a private directory");
+        let minter = directory.join("minter.ko");
+        std::fs::write(&minter, MINTER).expect("write the callee");
+        let graph = discover_source_link_request(&minter, &directory, Vec::new(), Vec::new())
+            .expect("discover the callee source");
+        let driver = BuildDriver::new(CompilerSession::default(), "koto-verify-test");
+        let errors = driver
+            .verify_callee(graph, &VerificationOptions::default())
+            .err()
+            .expect("a mint in a requires error violates purity")
+            .into_diagnostics()
+            .expect("callee diagnostics");
+        assert!(
+            errors.diagnostics.iter().any(|d| d.code == "E_SPEC_IMPURE"),
+            "{}",
+            errors.render_human()
+        );
         std::fs::remove_dir_all(&directory).expect("remove the directory");
     }
 
@@ -1109,8 +1468,36 @@ mod tests {
     }
 
     #[test]
+    fn strict_coverage_does_not_silently_trust_an_unsupplied_import() {
+        let (directory, _, caller) = callee_project(POOL);
+        let graph = discover_source_link_request(&caller, &directory, vec![], vec![]).unwrap();
+        let driver = BuildDriver::new(CompilerSession::default(), "check-imports");
+        let report = driver
+            .verify_project(
+                graph,
+                &VerificationOptions {
+                    require_coverage: true,
+                    bytecode: true,
+                    ..VerificationOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(!report.is_proved());
+        assert!(
+            report
+                .obligations()
+                .any(|(unit, item)| unit.kind == "callee"
+                    && item.title.contains("every called artifact"))
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn an_unspecified_unit_says_so() {
         let source = "seiyaku Plain { view fn one() authorize(anyone) -> int { 1 } }";
-        assert!(table(&report(source), "plain.ko").contains("states no specification"));
+        let report = report(source);
+        assert!(!report.is_proved());
+        assert!(table(&report, "plain.ko").contains("states no specification"));
+        assert_eq!(check_with_lean(Path::new("."), &report).unwrap(), "not_run");
     }
 }

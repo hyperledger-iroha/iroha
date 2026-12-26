@@ -55,6 +55,8 @@ pub enum ObligationKind {
     Ensures,
     /// A seiyaku invariant.
     Invariant,
+    /// A two-state property of every ordinary state-changing entry.
+    Transition,
     /// A private callee's `requires`.
     Precondition,
     /// A loop invariant before the loop.
@@ -82,6 +84,7 @@ impl ObligationKind {
         match self {
             Self::Ensures => "ensures",
             Self::Invariant => "invariant",
+            Self::Transition => "transition",
             Self::Precondition => "precondition",
             Self::LoopEntry => "loop-entry",
             Self::LoopStep => "loop-step",
@@ -100,6 +103,7 @@ impl ObligationKind {
         match self {
             Self::Ensures => "a postcondition",
             Self::Invariant => "a seiyaku invariant",
+            Self::Transition => "a transition property",
             Self::Precondition => "a precondition",
             Self::LoopEntry => "a loop invariant at loop entry",
             Self::LoopStep => "a loop invariant after an iteration",
@@ -197,6 +201,9 @@ pub(super) struct Machine<'p> {
     pub(super) arena: Arena,
     pub(super) fresh: Fresh,
     pub(super) pending: Vec<Pending>,
+    /// Return paths before assuming any postcondition, separated by the outer Result.
+    pub(super) success_paths: Vec<FormulaId>,
+    pub(super) rollback_paths: Vec<FormulaId>,
     /// Type facts for fresh durable state after calls with abstract effects.
     pub(super) post_state_facts: BTreeSet<FormulaId>,
     level: Level,
@@ -278,6 +285,8 @@ impl<'p> Machine<'p> {
             arena,
             fresh,
             pending: Vec::new(),
+            success_paths: Vec::new(),
+            rollback_paths: Vec::new(),
             post_state_facts: BTreeSet::new(),
             level: Level::Contracts,
             migrating: false,
@@ -342,14 +351,26 @@ impl<'p> Machine<'p> {
 
     /// Report an operation that may fault for reasons the logic does not express.
     pub(super) fn may_fault(&mut self, state: &State, kind: ObligationKind, title: &str) {
+        let impossible = self.arena.falsity();
+        self.may_fault_unless(state, kind, title, impossible);
+    }
+
+    /// A sufficient condition for host acceptance. Failing to establish it
+    /// leaves the obligation open because the host inputs are abstract.
+    pub(super) fn may_fault_unless(
+        &mut self,
+        state: &State,
+        kind: ObligationKind,
+        title: &str,
+        condition: FormulaId,
+    ) {
         if self.level == Level::NoFaults {
-            let impossible = self.arena.falsity();
             self.pending.push(Pending {
                 kind,
                 title: title.to_owned(),
                 source: None,
                 assumptions: state.path.clone(),
-                goal: impossible,
+                goal: condition,
                 conclusive: false,
                 iteration: None,
             });
@@ -372,7 +393,7 @@ impl<'p> Machine<'p> {
         self.return_types = vec![function.ret_ty.clone().unwrap_or(Type::Unit)];
         if matches!(kind, FunctionKind::Kotoage | FunctionKind::View) {
             let program = self.program;
-            for invariant in &program.invariants {
+            for invariant in program.invariants.iter().filter(|i| !i.transition) {
                 let fact = self.clause(&invariant.clause, &state, None)?;
                 state.path.push(fact);
             }
@@ -403,7 +424,8 @@ impl<'p> Machine<'p> {
             }
             prefix = next;
         }
-        // The error of a check can leave the function before its body starts.
+        // The frontend excludes early returns in both arguments. Still check any
+        // such exit if an independently constructed typed program contains one.
         for (state, value) in self.returns.pop().unwrap_or_default() {
             self.entry = Some(origin.clone());
             self.exit(function, &origin, state, value)?;
@@ -594,18 +616,38 @@ impl<'p> Machine<'p> {
         } else {
             exits.push(state);
         }
-        for state in exits {
+        for (index, state) in exits.into_iter().enumerate() {
+            if public {
+                // Feasibility is about a source return. It does not assume that the
+                // host will authorize or settle any queued instructions.
+                let path = self.arena.and(state.path.clone());
+                if index == 0 {
+                    self.success_paths.push(path);
+                } else {
+                    self.rollback_paths.push(path);
+                }
+            }
             for clause in &function.spec.ensures {
                 self.goal(ObligationKind::Ensures, clause, &state, Some(&value), None)?;
             }
-            if matches!(
-                kind,
-                FunctionKind::Kotoage | FunctionKind::Hajimari | FunctionKind::Kaizen
-            ) {
+            // A failed activation leaves the hook pending and ordinary entries blocked.
+            // Its postconditions still see rollback above. Only a completed activation
+            // establishes the invariant for later calls.
+            if kind == FunctionKind::Kotoage
+                || (index == 0 && matches!(kind, FunctionKind::Hajimari | FunctionKind::Kaizen))
+            {
                 let program = self.program;
                 for invariant in &program.invariants {
+                    if invariant.transition && kind != FunctionKind::Kotoage {
+                        continue;
+                    }
+                    let property = if invariant.transition {
+                        ObligationKind::Transition
+                    } else {
+                        ObligationKind::Invariant
+                    };
                     self.goal(
-                        ObligationKind::Invariant,
+                        property,
                         &invariant.clause,
                         &state,
                         None,
@@ -617,10 +659,22 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
-    /// The invariants hold in the state before any code has run.
-    pub(super) fn verify_initial_invariants(&mut self) -> Modelled<()> {
+    /// Establish the invariants when activation runs no hook. A first deployment
+    /// starts empty. A replacement retains typed values, with no fact from the
+    /// previous program or the new program's fresh-deployment initializer.
+    pub(super) fn verify_activation_invariants(&mut self, retained: bool) -> Modelled<()> {
         let mut facts = Vec::new();
-        let durable = Durable::initial(&mut self.arena, &mut self.fresh, self.program, &mut facts)?;
+        let durable = if retained {
+            Durable::arbitrary(
+                &mut self.arena,
+                &mut self.fresh,
+                self.program,
+                &mut facts,
+                Ledger::arbitrary,
+            )?
+        } else {
+            Durable::initial(&mut self.arena, &mut self.fresh, self.program, &mut facts)?
+        };
         let state = State {
             locals: BTreeMap::new(),
             handles: BTreeMap::new(),
@@ -630,7 +684,7 @@ impl<'p> Machine<'p> {
             commit: Vec::new(),
         };
         let program = self.program;
-        for invariant in &program.invariants {
+        for invariant in program.invariants.iter().filter(|i| !i.transition) {
             self.goal(
                 ObligationKind::Invariant,
                 &invariant.clause,
@@ -676,7 +730,9 @@ impl<'p> Machine<'p> {
         let value = self.spec(&clause.condition, &mut context)?;
         let goal = value.boolean()?;
         let mut assumptions = state.path.clone();
-        assumptions.extend(state.commit.iter().copied());
+        if !context.settlement {
+            assumptions.extend(state.commit.iter().copied());
+        }
         assumptions.extend(context.into_facts());
         self.pending.push(Pending {
             kind,
@@ -948,7 +1004,19 @@ impl<'p> Machine<'p> {
                 }
                 Flow::normal(out)
             }
-            TypedStatement::Prove(_) if self.exact => Flow::normal(vec![state]),
+            TypedStatement::Prove(_) | TypedStatement::Ghost { .. } if self.exact => {
+                Flow::normal(vec![state])
+            }
+            TypedStatement::Ghost { name, value } => {
+                let mut state = state;
+                let entry = self.entry.clone().unwrap_or_else(|| state.clone());
+                let mut cx = SpecContext::new(&state, &entry, None);
+                let captured = self.spec(&value.condition, &mut cx)?;
+                let facts = cx.into_facts();
+                state.path.extend(facts);
+                state.locals.insert(name.clone(), captured);
+                Flow::normal(vec![state])
+            }
             TypedStatement::Prove(clause) => {
                 // The statement holds whenever execution reaches it, so it must not rest on facts
                 // that only hold when the queued effects apply.

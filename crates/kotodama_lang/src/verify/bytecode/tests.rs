@@ -4171,3 +4171,23 @@ seiyaku Release {
         }
     }
 }
+
+#[test]
+fn comparison_rejects_additional_public_entries_in_a_valid_artifact() {
+    let (program, _) = compiled(
+        "seiyaku Check { view fn get() authorize(anyone) -> int { 1 } }",
+        CompilerOptions::default(),
+    );
+    let (_, artifact) = compiled(
+        "seiyaku Check { view fn get() authorize(anyone) -> int { 1 } view fn extra() authorize(anyone) -> int { 2 } }",
+        CompilerOptions::default(),
+    );
+    let comparison = compare_with(&program, &artifact);
+    assert!(comparison.validated < comparison.total);
+    assert!(
+        comparison
+            .units
+            .iter()
+            .any(|u| u.name == "extra" && !u.is_proved())
+    );
+}

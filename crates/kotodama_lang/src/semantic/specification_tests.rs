@@ -276,8 +276,57 @@ fn every_specification_form_is_typed() {
 #[test]
 fn specifications_are_contextual_names_elsewhere() {
     typed(
-        "module Names { fn requires(int ensures) -> int { let invariant = ensures; invariant } fn old(int value) -> int { value } fn sum(int a, int b) -> int { a + b } fn implies(bool a) -> bool { a } fn forall(int value) -> int { value } fn exists(int result) -> int { let int total = sum(old(result), forall(1)); requires(total) } fn prove(int value) {} fn call() { prove(1); let _ = exists(1); let _ = implies(true); } }",
+        "module Names { fn requires(int ensures) -> int { let invariant = ensures; invariant } fn old(int value) -> int { value } fn sum(int a, int b) -> int { a + b } fn implies(bool a) -> bool { a } fn forall(int value) -> int { value } fn exists(int result) -> int { let int total = sum(old(result), forall(1)); requires(total) } fn call() { prove(true); let _ = exists(1); let _ = implies(true); } }",
     );
+}
+
+#[test]
+fn public_requires_rejects_impure_conditions_and_error_expressions() {
+    for (body, site) in [
+        (
+            "fn changed() -> bool { n += 1; true } kotoage fn f() authorize(P) requires(changed(), E::Bad) {}",
+            "changed()",
+        ),
+        (
+            "fn write() -> E { n += 1; E::Bad } fn pick() -> E { write() } kotoage fn f() authorize(P) requires(true, pick()) {}",
+            "pick()",
+        ),
+        (
+            "fn change(List<int, 2> values) -> E { var copy = values; let _ = copy.pop(); E::Bad } kotoage fn f(List<int, 2> data) authorize(P) requires(true, change(data)) {}",
+            "change(data)",
+        ),
+        (
+            "fn pick() -> E { require(true, E::Bad); E::Bad } kotoage fn f() authorize(P) requires(true, pick()) {}",
+            "pick()",
+        ),
+        (
+            "kotoage fn f() authorize(P) requires(true, if true { n = 1; E::Bad } else { E::Bad }) {}",
+            "n = 1;",
+        ),
+        (
+            "kotoage fn f() authorize(P) requires(false, if m.get_or_insert(1, 2) > 0 { E::Bad } else { E::Bad }) {}",
+            "m.get_or_insert(1, 2)",
+        ),
+        (
+            "view fn f(Option<E> e) authorize(P) requires(true, e.expect(E::Bad)) {}",
+            "e.expect(E::Bad)",
+        ),
+        (
+            "kaizen() requires(true, if true { return; } else { E::Bad }) {}",
+            "return;",
+        ),
+    ] {
+        rejects(&seiyaku(body), "E_SPEC_IMPURE", site);
+    }
+    rejects(
+        &seiyaku("kotoage fn f() authorize(P) requires(true, old(E::Bad)) {}"),
+        "E_OLD_OUTSIDE_POST",
+        "old(E::Bad)",
+    );
+    let ok = typed(&seiyaku(
+        "fn pick() -> E { E::Bad } kotoage fn f() authorize(P) requires(true, pick()) {}",
+    ));
+    assert_eq!(function(&ok, "f").spec.entry_checks, 1);
 }
 
 #[test]
@@ -679,4 +728,214 @@ fn names_mentioned_only_by_a_specification_count_as_used() {
         "state StateMap<int, int> seen;",
         "state StateMap<int, int> seen; error enum U { No = 1 }",
     ));
+}
+
+#[test]
+fn declared_effects_bound_every_reachable_operation_without_granting_authority() {
+    let body = r#"
+        event Moved { int count }
+        fn write() { m[1] = 2; }
+        fn credit(AccountId who, AssetDefinitionId asset) {
+            ledger::asset::mint(account: who, asset_definition: asset, amount: 1);
+        }
+        fn middle(AccountId who, AssetDefinitionId asset) {
+            write();
+            if n > 0 { credit(who, asset); }
+        }
+        #[effects(state, ledger, event)]
+        kotoage fn run(AccountId who, AssetDefinitionId asset) authorize(P) {
+            middle(who, asset);
+            emit Moved { count: n };
+        }
+        #[effects()] view fn read() authorize(anyone) -> int { n }
+    "#;
+    typed(&seiyaku(body));
+    for smaller in [
+        "ledger, event",
+        "state, event",
+        "state, ledger",
+        "host, call",
+        "",
+    ] {
+        rejects(
+            &seiyaku(&body.replace("state, ledger, event", smaller)),
+            "K2004",
+            "run",
+        );
+    }
+    let error = analyze_source(&seiyaku(
+        "#[effects(state)] view fn bad() authorize(P) { n = 1; }",
+    ))
+    .unwrap_err();
+    assert_eq!(error[0].0, "K2004");
+    let mut missing = typed(&seiyaku(body));
+    missing
+        .items
+        .retain(|TypedItem::Function(f)| f.name != "credit");
+    let unresolved = validate_linked_program(&missing, false).unwrap_err();
+    assert_eq!(unresolved.code(), "K2002");
+    assert!(unresolved.message.contains("credit"));
+}
+
+#[test]
+fn host_bound_is_distinct_from_ledger_writes() {
+    let source = "seiyaku Bounds { #[test] #[effects(host)] fn clock() { test::set_block_height(height: 10); } }";
+    for (effect, allowed) in [("host", true), ("ledger", false)] {
+        let program = crate::parser::parse(&source.replace("host", effect)).unwrap();
+        let result = SemanticContext::with_capabilities(false, true).analyze(&program);
+        if allowed {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().code(), "K2004");
+        }
+    }
+}
+
+const PAYMENTS: &str = r#"seiyaku Payments {
+    #[asset("62Fk4FPcMuLvW5QjDGNF2a4jAmjM")] struct Rose { quantity value }
+    const AssetDefinitionId ROSE = AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
+    #[effects(ledger)]
+    kotoage fn move_funds(AccountId payer, AccountId payee, Rose funds) authorize(anyone) {
+        ledger::asset::mint(account: payer, asset_definition: ROSE, amount: funds);
+        ledger::asset::transfer(amount: funds, source: payer, destination: payee, asset_definition: ROSE);
+        ledger::asset::burn(account: payee, asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: funds);
+    }
+}"#;
+#[test]
+fn nominal_quantity_projection_is_the_existing_field_access() {
+    let plain = PAYMENTS.replace("amount: funds", "amount: funds.value");
+    assert_eq!(compile(PAYMENTS), compile(&plain));
+    typed(&PAYMENTS.replace("Rose funds", "quantity funds"));
+    typed(&PAYMENTS.replace("amount: funds", "amount: Rose { value: funds.value }"));
+}
+
+#[test]
+fn nominal_quantity_requires_a_well_formed_unit_and_matching_static_definition() {
+    for malformed in ["int value", "quantity other", "quantity value, bool flag"] {
+        let source = PAYMENTS.replace("quantity value", malformed);
+        assert_eq!(analyze_source(&source).unwrap_err()[0].0, "K2003");
+    }
+    let invalid_id = PAYMENTS.replacen("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "invalid", 1);
+    assert_eq!(
+        analyze_source(&invalid_id).unwrap_err()[0].0,
+        "E_INVALID_ID_LITERAL"
+    );
+    for operation in ["mint", "transfer", "burn"] {
+        let source = PAYMENTS
+            .lines()
+            .filter(|line| !line.contains("ledger::asset::") || line.contains(operation))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let wrong_asset = source.replacen(
+            "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+            "61CtjvNd9T3THAR65GsMVHr82Bjc",
+            1,
+        );
+        let dynamic = source
+            .replace("Rose funds", "Rose funds, AssetDefinitionId asset")
+            .replace("asset_definition: ROSE", "asset_definition: asset")
+            .replace(
+                r#"asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM")"#,
+                "asset_definition: asset",
+            );
+        for invalid in [wrong_asset, dynamic] {
+            let error = SemanticContext::new()
+                .analyze(&crate::parser::parse(&invalid).unwrap())
+                .unwrap_err();
+            assert_eq!(error.code(), "K2003", "{invalid}");
+            assert!(
+                error.message.contains("matching literal or constant"),
+                "{invalid}\n{error}"
+            );
+        }
+    }
+    let mixed = r#"seiyaku Mixed {
+        #[asset("62Fk4FPcMuLvW5QjDGNF2a4jAmjM")] struct Rose { quantity value }
+        #[asset("61CtjvNd9T3THAR65GsMVHr82Bjc")] struct Lily { quantity value }
+        fn take(Rose _ funds) -> quantity { funds.value }
+        fn bad(Lily funds) -> quantity { take(funds) }
+    }"#;
+    assert_eq!(analyze_source(mixed).unwrap_err()[0].0, "K2003");
+}
+
+#[test]
+fn lemma_predicates_are_checked_without_assumptions_or_executable_references() {
+    for (invalid, code) in [
+        ("#[lemma] fn law(int x) -> int { x }", "E_SPEC_TYPE"),
+        (
+            "#[lemma] fn law(int x) -> bool { return x == x; }",
+            "E_SPEC_TYPE",
+        ),
+        (
+            "#[lemma] fn law(int x) -> bool requires(x > 0) { x > 0 }",
+            "E_SPEC_POSITION",
+        ),
+        (
+            "#[lemma] fn law(int x) -> bool ensures(true) { x == x }",
+            "E_SPEC_POSITION",
+        ),
+        (
+            "#[lemma] fn law(int x) -> bool { n = x; true }",
+            "E_SPEC_TYPE",
+        ),
+        ("#[lemma] fn law(int x) -> bool { n == x }", "E_SPEC_IMPURE"),
+        (
+            "#[lemma] fn law(int x) -> bool { x % 2 == 0 }",
+            "E_SPEC_TYPE",
+        ),
+        (
+            "fn helper() -> bool { true } #[lemma] fn law() -> bool { helper() }",
+            "E_SPEC_IMPURE",
+        ),
+        (
+            "#[lemma] fn law(AccountId a) -> bool { a == a }",
+            "E_SPEC_TYPE",
+        ),
+        (
+            "#[lemma] fn law() -> bool { true } fn run() -> bool { law() }",
+            "E_SPEC_POSITION",
+        ),
+        (
+            "#[lemma] fn law() -> bool { true } kotoage fn run() authorize(P) requires(law(), E::Bad) {}",
+            "E_SPEC_POSITION",
+        ),
+        (
+            "#[lemma] fn law() -> bool { true } kotoage fn run() authorize(P) requires(true, if law() { E::Bad } else { E::Bad }) {}",
+            "E_SPEC_POSITION",
+        ),
+    ] {
+        assert_eq!(
+            analyze_source(&seiyaku(invalid)).unwrap_err()[0].0,
+            code,
+            "{invalid}"
+        );
+    }
+    let law = typed(&seiyaku(
+        "#[lemma] fn law(int x) -> bool { x == x } fn run(int x) -> int ensures(law(x)) { prove(law(x)); x }",
+    ));
+    let predicate = function(&law, "law");
+    assert!(predicate.spec.verified && predicate.spec.requires.is_empty());
+    assert!(matches!(
+        predicate.spec.ensures[0].condition.kind(),
+        ExprKind::SpecResult
+    ));
+    assert!(
+        crate::ir::lower(&law)
+            .unwrap()
+            .functions
+            .iter()
+            .all(|function| function.name != "law")
+    );
+    let mut forged = typed(&seiyaku(
+        "fn law(int x) -> bool { x == x } fn run(int x) -> bool { law(x) }",
+    ));
+    for TypedItem::Function(f) in &mut forged.items {
+        if f.name == "law" {
+            *f = predicate.clone();
+        }
+    }
+    assert_eq!(
+        validate_linked_program(&forged, false).unwrap_err().code(),
+        "E_SPEC_POSITION"
+    );
 }
