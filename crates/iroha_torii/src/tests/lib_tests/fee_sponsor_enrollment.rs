@@ -116,6 +116,19 @@ async fn fee_enrollment_point_read_observes_native_revocation_and_exact_registra
             transaction.apply();
             block.commit_world_overlay_for_testing().unwrap();
         }
+        // Only this exact enrollment opens the private lifecycle view. A
+        // registrar grant alone permits enrollment reads, not program reads.
+        {
+            let world = app.state.world_view();
+            assert_eq!(
+                can_read_private_fee_sponsor_program(&world, &beneficiary, &program).unwrap(),
+                enrolled
+            );
+            assert!(
+                !can_read_private_fee_sponsor_program(&world, &beneficiary, &unrelated).unwrap()
+            );
+            assert!(!can_read_private_fee_sponsor_program(&world, &registrar, &program).unwrap());
+        }
         for (caller, keypair) in [(&sponsor, &sponsor_key), (&registrar, &registrar_key)] {
             let headers = signed_app_headers(caller, keypair, &method, &uri, &body);
             let response = handler_fee_sponsor_enrollment_by_id(
@@ -214,6 +227,75 @@ async fn fee_enrollment_point_read_observes_native_revocation_and_exact_registra
         .await
         .unwrap_or_else(IntoResponse::into_response);
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn private_program_lookup_checks_sponsor_scope_before_disclosing_existence() {
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let sponsor_key = checked_torii_test_ed25519_keypair(0xde, "program sponsor");
+    let reader_key = checked_torii_test_ed25519_keypair(0xdf, "program reader");
+    let sponsor = AccountId::new(sponsor_key.public_key().clone());
+    let reader = AccountId::new(reader_key.public_key().clone());
+    let program = FeeSponsorProgramId::new(sponsor.clone(), "private".parse().unwrap());
+    let method = axum::http::Method::POST;
+    let uri: axum::http::Uri = "/v1/fee-sponsor-programs/by-id".parse().unwrap();
+    let body = norito::json::to_vec(&FeeSponsorProgramByIdRequest::new(&program)).unwrap();
+    for private in [false, true] {
+        let accounts = [&sponsor, &reader]
+            .into_iter()
+            .map(|id| Account::new(id.clone()).build(id));
+        let world = iroha_core::state::World::with([], accounts, []);
+        let app =
+            crate::tests_runtime_handlers::app_with_root_scope_for_handler_test(world, private);
+        grant_account_permissions_for_test(
+            &app,
+            &reader,
+            [
+                Permission::from(CanReadAllLedgerData),
+                Permission::from(CanManageFeeSponsorProgram {
+                    sponsor: reader.clone(),
+                }),
+            ],
+        );
+        for (caller, key, manager) in [
+            (&reader, &reader_key, false),
+            (&sponsor, &sponsor_key, false),
+            (&reader, &reader_key, true),
+        ] {
+            if manager {
+                grant_account_permissions_for_test(
+                    &app,
+                    &reader,
+                    [Permission::from(CanManageFeeSponsorProgram {
+                        sponsor: sponsor.clone(),
+                    })],
+                );
+            }
+            let headers = crate::tests_runtime_handlers::signed_network_app_headers(
+                app.state.network_id_ref(),
+                caller,
+                key,
+                &method,
+                &uri,
+                &body,
+            );
+            let response = handler_fee_sponsor_program_by_id(
+                State(app.clone()),
+                method.clone(),
+                uri.clone(),
+                headers,
+                body.clone().into(),
+            )
+            .await
+            .unwrap();
+            let expected = if private && caller != &sponsor && !manager {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(response.status(), expected);
+        }
     }
 }
 

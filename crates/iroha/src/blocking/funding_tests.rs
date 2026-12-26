@@ -561,7 +561,7 @@ fn restricted_fee_routes_use_disjoint_buckets_and_never_borrow_other_scope_funds
 }
 
 #[test]
-fn global_fee_routes_share_one_bucket_and_restricted_sponsors_fail() {
+fn global_fee_routes_share_one_bucket_and_refuse_restricted_sponsors() {
     use iroha_model_base::topology::DataSpaceId;
     let config = fixture_config();
     let principal = BTreeMap::from([(
@@ -596,6 +596,52 @@ fn global_fee_routes_share_one_bucket_and_restricted_sponsors_fail() {
             .check_funding(&BTreeMap::new(), &[sponsored])
             .unwrap_err()
             .to_string()
-            .contains("registered global asset policy")
+            .contains("requires a private data space")
+    );
+}
+
+#[test]
+fn private_sponsor_funding_keeps_each_route_separate_and_bounds_one_draft() {
+    use iroha_model_base::topology::DataSpaceId;
+    use iroha_torii_shared::FeeQuoteCapacity;
+
+    let config = fixture_config();
+    let mut first = quote(&config.account, 4, true, 80);
+    first.observation.route_dataspace_id = DataSpaceId::new(u64::MAX);
+    let client = Client::with_http_transport(
+        config,
+        Arc::new(BalanceTransport {
+            policy: AssetBalancePolicy::DataspaceRestricted,
+            holdings: BTreeMap::new(),
+            ..BalanceTransport::default()
+        }),
+    )
+    .unwrap();
+    let principal = BTreeMap::new();
+    assert!(client.check_funding(&principal, &[first.clone()]).is_err());
+    first.capacities = FeeQuoteCapacity::for_private_quote(&first.components).unwrap();
+    let mut second = first.clone();
+    second.observation.route_dataspace_id = DataSpaceId::new(u64::MAX - 1);
+    let requirements = client
+        .check_funding(&principal, &[first.clone(), second.clone()])
+        .unwrap();
+    assert_eq!(requirements.len(), 2);
+    for quote in [&first, &second] {
+        let scope = AssetBalanceScope::Dataspace(quote.observation.route_dataspace_id);
+        let balance = requirements
+            .iter()
+            .find(|item| item.balance_scope == scope)
+            .unwrap();
+        assert!(matches!(
+            &balance.debit_source,
+            FeeDebitSource::SponsorProgram(_)
+        ));
+        assert_eq!(balance.available, Quantity::from(4_u32));
+        assert_eq!(balance.required, balance.available);
+    }
+    assert!(
+        client
+            .check_funding(&principal, &[first.clone(), first])
+            .is_err()
     );
 }

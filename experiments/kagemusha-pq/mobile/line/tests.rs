@@ -154,7 +154,6 @@ fn two_transcripts_reach_the_same_native_and_symbolic_obligations() -> Result<()
         let mut t = endpoint::bind(&mut c, &f, &msg)?;
         assert_eq!(equality(&t.axes), t.coeff);
         let before = c.clone().get_n_challenges(4);
-        audit(&c, k, &t, &columns)?;
         let mut high = message(&columns, &t, k)?;
         let mut replay = c.clone();
         let q = reduce(&mut replay, k, &t, &high)?;

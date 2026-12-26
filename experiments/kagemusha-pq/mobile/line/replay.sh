@@ -15,7 +15,7 @@ bin="$(lean --print-prefix)/bin"
 work=$(mktemp -d "${TMPDIR:-/tmp}/line-replay.XXXXXXXX")
 printf 'Replay directory %s\n' "$work"
 cp "$setup/Cube.lean" "$setup/Tensor.lean" "$pair/RankTwo.lean" "$pair/Packed.lean" "$pair/Translation.lean" "$work/"
-modules=(PowerRows RowProjection PowerLine NormalizedLine LineDomain FixedLine HighSplit LineInverse Conj Silent Residual Parity Coupling BasePair AdaptiveLine LineCounts Reference)
+modules=(PowerRows RowProjection PowerLine NormalizedLine LineDomain FixedLine HighSplit LineInverse Conj Silent Residual Parity Coupling BasePair AdaptiveLine LineCounts Reference Aggregate Frontier Transpose Chunks Prefix Orthogonal)
 for module in "${modules[@]}"; do
   cp "$here/$module.lean" "$work/"
 done

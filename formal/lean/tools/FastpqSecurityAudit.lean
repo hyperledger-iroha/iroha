@@ -289,3 +289,13 @@ open Fastpq.Security
 #print axioms AdaptiveReplies.success_bound
 #check AdaptiveReplies.success_sequential
 #print axioms AdaptiveReplies.success_sequential
+#check DeepPayload.Codec.parse_iff
+#print axioms DeepPayload.Codec.parse_iff
+#check DeepPayload.Codec.Complete.accepted
+#print axioms DeepPayload.Codec.Complete.accepted
+#check DeepPayload.complete_base
+#print axioms DeepPayload.complete_base
+#check DeepPayload.complete_quartic
+#print axioms DeepPayload.complete_quartic
+#check DeepPayload.payloads
+#print axioms DeepPayload.payloads

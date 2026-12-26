@@ -244,6 +244,7 @@ pub(super) fn private_spec() -> crate::sora_network::PrivateRootSpec {
                 .unwrap(),
         dataspace_id: iroha_model_base::topology::DataSpaceId::from_hash(&name_hash),
         dataspace_alias: alias.into(),
+        child_admin_policy: None,
     }
 }
 

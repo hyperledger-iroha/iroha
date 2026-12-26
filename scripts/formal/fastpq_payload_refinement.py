@@ -54,7 +54,7 @@ pub fn to_le_bytes(self) -> [u8; 32] {
     }
     bytes
 }"""),
-    "allocate": (BUFFER, "pub(super) fn zeroed(", "impl<T: Zeroize + Default> SecretPolynomial<T>",
+    "allocate": (BUFFER, "pub(super) fn zeroed(", "impl <T: Zeroize + Default> SecretPolynomial<T>",
                  """pub(super) fn zeroed(length: usize) -> Result<Self> {
     let bytes = length
         .checked_mul(core::mem::size_of::<T>())
@@ -188,7 +188,8 @@ def translate(files: dict[str, str]) -> str:
     base = width(HASH_AIR, "pub const COLUMN_COUNT: usize =")
     fixed(SMT_AIR, "smt", "pub const COLUMN_COUNT: usize = compact_blake2b_air::COLUMN_COUNT + 4 * 8;")
     public = width(PUBLIC, "pub(super) const PUBLIC_COLUMN_COUNT: usize =")
-    fixed(PUBLIC, "retained", "pub(super) const COMMITTED_COLUMN_COUNT: usize = COLUMN_COUNT - PUBLIC_COLUMN_COUNT;")
+    fixed(PUBLIC, "retained", "pub(super) const COMMITTED_COLUMN_COUNT: usize = "
+          "COLUMN_COUNT - PUBLIC_COLUMN_COUNT;")
     columns = base + 4 * 8 - public
     if columns <= 0:
         raise ValueError("expected positive retained column count")
@@ -234,16 +235,23 @@ def check(files: dict[str, str], lean: str) -> None:
     if lean.count("\ndef row ") != 1 or "\n" + program not in lean:
         raise ValueError("Rust payloads differ from DeepPayload.lean")
     for rule in (
-        "def encode (a : A) := label (c.put a)",
-        "  put b := c.put (pack b)",
-        "  put x := c.put x.1 ++ other.put x.2",
-        "  put x := (List.ofFn x).flatMap c.put",
-        "def base : Codec Base where\n  count := 1\n  put x := [FieldRealization.repr x]",
+        "def encode (a : A) := label (c.put a)\n",
+        "  put b := c.put (pack b)\n  get ws := unpack (c.get ws)",
+        "  put x := c.put x.1 ++ other.put x.2\n"
+        "  get ws := (c.get (ws.take c.count),other.get (ws.drop c.count))",
+        "  put x := (List.ofFn x).flatMap c.put\n"
+        "  get ws i := c.get ((ws.drop (i.val*c.count)).take c.count)",
+        "def base : Codec Base where\n  count := 1\n  put x := [FieldRealization.repr x]\n"
+        "  get ws := (ws.headD 0 : Base)",
         "def quartic : Codec Extension where\n  count := 4\n"
-        "  put x := [(limbs x).c0,(limbs x).c1,(limbs x).c2,(limbs x).c3]",
+        "  put x := [(limbs x).c0,(limbs x).c1,(limbs x).c2,(limbs x).c3]\n"
+        "  get ws := Tapes.fp4 g ws",
     ):
         if lean.count("\n" + rule + "\n") != 1:
             raise ValueError(f"unexpected DeepPayload encoding rule: {rule}")
+    sampler = (LEAN.parent.parent / "QuerySampler.lean").read_text(encoding="utf-8")
+    if sampler.count("\ndef modulus : Nat := 2^64 - 2^32 + 1\n") != 1:
+        raise ValueError("unexpected QuerySampler modulus")
     decoder = LEAN.with_name("DecoderRefinement.lean").read_text(encoding="utf-8")
     for rule in (
         "def little : List UInt8 → Nat\n  | [] => 0\n  | x :: xs => x.toNat + 256 * little xs",

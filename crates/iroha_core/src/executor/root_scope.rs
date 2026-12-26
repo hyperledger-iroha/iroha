@@ -366,6 +366,8 @@ fn review_private_instruction(
         return Ok(());
     }
     if target.dataspace == Some(dataspace)
+        || (crate::runtime::catalog::private_sponsorship::local_instruction(instruction)
+            && super::private_sponsorship_enabled(&*state.world))
         || is_reviewed_root_local_instruction(instruction)
         || is_selected_root_history_instruction(instruction, state)
     {

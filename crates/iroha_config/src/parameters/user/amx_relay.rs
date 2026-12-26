@@ -29,7 +29,7 @@ pub struct AmxRelay {
     /// Maximum authenticated destination proof reads in one observation.
     #[config(default = "defaults::MAX_FINALITY_PROOF_READS")]
     pub max_finality_proof_reads: usize,
-    /// Ordinary carrier custody reservations per destination, including their full bounded
+    /// Ordinary carrier custody reservations per destination signer, including their full bounded
     /// native checkpoint extent. Two additional slots always admit one authority handoff
     /// group. Full ordinary custody defers new carriers while admitted work can progress.
     #[config(default = "defaults::PENDING_FINALITY_WALKS")]
@@ -54,6 +54,12 @@ pub struct AmxRelayRoute {
     pub authority: AccountId,
     /// Explicit SDK account file; runtime checks its authority, network and chain.
     pub account_config: PathBuf,
+    /// Dedicated signer for Settle and Global handoffs on a private destination.
+    #[norito(default)]
+    pub recovery_authority: Option<AccountId>,
+    /// Explicit SDK account file for the separately funded recovery signer.
+    #[norito(default)]
+    pub recovery_account_config: Option<PathBuf>,
     /// Canonical signed genesis file, independently pinned below.
     pub signed_genesis: PathBuf,
     /// Lowercase SHA-256 digest of the exact canonical signed genesis file.
@@ -119,7 +125,7 @@ impl AmxRelay {
                 if !seen.insert(route.network_id) {
                     invalid(
                         emitter,
-                        "amx_relay.routes must contain only one authority per destination network",
+                        "amx_relay.routes must contain only one route per destination network",
                     );
                     continue;
                 }
@@ -185,26 +191,42 @@ impl AmxRelay {
                     );
                     continue;
                 };
-                if fee_payment.validate().is_err() {
-                    invalid(
-                        emitter,
-                        "amx_relay fee_payment_json must be an exact canonical fee authorization",
-                    );
-                    continue;
-                }
-                parsed.push(actual::AmxRelayRoute {
+                let recovery_account = match (
+                    route.recovery_authority,
+                    route.recovery_account_config,
+                ) {
+                    (None, None) => None,
+                    (Some(account), Some(path)) if !path.as_os_str().is_empty() => Some((
+                        account,
+                        WithOrigin::new(path, origin.clone()).resolve_relative_path(),
+                    )),
+                    _ => {
+                        invalid(
+                            emitter,
+                            "amx_relay requires both recovery_authority and recovery_account_config",
+                        );
+                        continue;
+                    }
+                };
+                let destination = actual::AmxRelayRoute {
                     network_id: route.network_id,
                     chain_id: route.chain_id,
                     scope,
                     authority: route.authority,
                     account_config: WithOrigin::new(route.account_config, origin.clone())
                         .resolve_relative_path(),
+                    recovery_account,
                     signed_genesis: WithOrigin::new(route.signed_genesis, origin.clone())
                         .resolve_relative_path(),
                     signed_genesis_sha256: digest,
                     genesis_public_key: route.genesis_public_key,
                     fee_payment,
-                });
+                };
+                if let Err(reason) = destination.validate_fee_authorization() {
+                    invalid(emitter, format!("amx_relay {reason}"));
+                    continue;
+                }
+                parsed.push(destination);
             }
         }
         actual::AmxRelay {
@@ -223,6 +245,10 @@ mod tests {
     use super::*;
     use iroha_config_base::read::ConfigReader;
     use iroha_crypto::{Hash, HashOf, KeyPair};
+    use iroha_data_model::{
+        nexus::FeeSponsorProgramId,
+        transaction::{FeeChargeKind, FeeChargeLimit},
+    };
 
     fn settings() -> AmxRelay {
         ConfigReader::new().read_and_complete::<AmxRelay>().unwrap()
@@ -238,12 +264,25 @@ mod tests {
             scope_json: norito::json::to_json(&SumeragiRootScope::Global).unwrap(),
             authority: AccountId::new(key.public_key().clone()),
             account_config: "account.toml".into(),
+            recovery_authority: None,
+            recovery_account_config: None,
             signed_genesis: "genesis.nrt".into(),
             signed_genesis_sha256: "ab".repeat(32),
             genesis_public_key: key.public_key().clone(),
             fee_payment_json: norito::json::to_json(&FeePaymentIntent::authority(Vec::new(), None))
                 .unwrap(),
         }
+    }
+
+    fn paid_intent() -> FeePaymentIntent {
+        FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                crate::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id,
+                100_u32.into(),
+            )],
+            None,
+        )
     }
 
     #[test]
@@ -302,6 +341,7 @@ mod tests {
     #[test]
     fn amx_relay_rejects_ambiguous_participant_lineages() {
         let mut first = route();
+        first.fee_payment_json = norito::json::to_json(&paid_intent()).unwrap();
         first.scope_json = norito::json::to_json(&SumeragiRootScope::Dataspace {
             parent_network_id: first.network_id,
             dataspace_id: iroha_model_base::topology::DataSpaceId::new(1),
@@ -345,7 +385,7 @@ mod tests {
 
     fn route_table(route: AmxRelayRoute) -> toml::Table {
         use iroha_config_base::toml::WriteExt as _;
-        toml::Table::new()
+        let mut table = toml::Table::new()
             .write("network_id", route.network_id.to_string())
             .write("chain_id", route.chain_id.to_string())
             .write("scope_json", route.scope_json)
@@ -360,7 +400,17 @@ mod tests {
             )
             .write("signed_genesis_sha256", route.signed_genesis_sha256)
             .write("genesis_public_key", route.genesis_public_key.to_string())
-            .write("fee_payment_json", route.fee_payment_json)
+            .write("fee_payment_json", route.fee_payment_json);
+        if let Some(account) = route.recovery_authority {
+            table = table.write("recovery_authority", account.to_string());
+        }
+        if let Some(path) = route.recovery_account_config {
+            table = table.write(
+                "recovery_account_config",
+                path.to_string_lossy().into_owned(),
+            );
+        }
+        table
     }
 
     fn read_file_route(
@@ -387,18 +437,80 @@ mod tests {
         ] {
             let mut selected = route();
             selected.scope_json = norito::json::to_json(&scope).unwrap();
+            let fee = if scope == SumeragiRootScope::Global {
+                FeePaymentIntent::authority(Vec::new(), None)
+            } else {
+                paid_intent()
+            };
+            selected.fee_payment_json = norito::json::to_json(&fee).unwrap();
             let user = read_file_route(route_table(selected)).unwrap();
             let mut errors = Emitter::new();
             let actual = user.parse(&mut errors);
             errors.into_result().unwrap();
             assert_eq!(actual.routes.len(), 1);
             assert_eq!(actual.routes[0].scope, scope);
-            assert_eq!(
-                actual.routes[0].fee_payment,
-                FeePaymentIntent::authority(Vec::new(), None)
-            );
+            assert_eq!(actual.routes[0].fee_payment, fee);
             assert_eq!(actual.routes[0].authority, route().authority);
         }
+    }
+
+    #[test]
+    fn private_amx_fee_is_independent_of_sponsor_programs_and_recovery_is_explicit() {
+        let mut selected = route();
+        let global = selected.scope_json.clone();
+        selected.scope_json = norito::json::to_json(&SumeragiRootScope::Dataspace {
+            parent_network_id: selected.network_id,
+            dataspace_id: iroha_model_base::topology::DataSpaceId::new(7),
+        })
+        .unwrap();
+        let parse = |candidate: AmxRelayRoute| {
+            let user = read_file_route(route_table(candidate)).unwrap();
+            let mut errors = Emitter::new();
+            let actual = user.parse(&mut errors);
+            errors.into_result().map(|()| actual)
+        };
+        assert!(
+            parse(selected.clone()).is_err(),
+            "private fees cannot be empty"
+        );
+        let sponsored = FeePaymentIntent::sponsor(
+            FeeSponsorProgramId::new(selected.authority.clone(), "customer".parse().unwrap()),
+            1,
+            paid_intent().charge_limits().to_vec(),
+            None,
+        );
+        selected.fee_payment_json = norito::json::to_json(&sponsored).unwrap();
+        assert!(parse(selected.clone()).is_err());
+        let mut public = selected.clone();
+        public.scope_json = global.clone();
+        assert_eq!(parse(public).unwrap().routes[0].fee_payment, sponsored);
+        selected.fee_payment_json = norito::json::to_json(&paid_intent()).unwrap();
+        let recovery = AccountId::new(
+            KeyPair::from_seed(vec![18; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        selected.recovery_authority = Some(recovery.clone());
+        assert!(parse(selected.clone()).is_err());
+        selected.recovery_account_config = Some("recovery.toml".into());
+        let route = parse(selected.clone()).unwrap().routes.remove(0);
+        let (account, file) = route.recovery_account.unwrap();
+        assert_eq!(account, recovery);
+        assert!(file.ends_with("recovery.toml"));
+        for mutate in [
+            |route: &mut AmxRelayRoute| route.recovery_authority = None,
+            |route: &mut AmxRelayRoute| route.recovery_authority = Some(route.authority.clone()),
+            |route: &mut AmxRelayRoute| {
+                route.recovery_account_config = Some(route.account_config.clone())
+            },
+            |route: &mut AmxRelayRoute| route.recovery_account_config = Some(PathBuf::new()),
+        ] {
+            let mut invalid = selected.clone();
+            mutate(&mut invalid);
+            assert!(parse(invalid).is_err());
+        }
+        selected.scope_json = global;
+        assert!(parse(selected).is_err());
     }
 
     #[test]

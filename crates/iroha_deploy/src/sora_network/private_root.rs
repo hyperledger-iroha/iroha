@@ -7,6 +7,7 @@ use iroha_data_model::{
     block::consensus::{RootFeeExemptions, RootFeePolicy, SumeragiRootScope},
     hijiri::HijiriParametersV1,
     parameter::{Parameter, Parameters},
+    runtime::child_admin::{ChildRuntimeAdminPolicyV1, foundation::ChildRuntimeFoundationV1},
     sns::{DATASPACE_ALIAS_SUFFIX_ID, NameSelectorV1},
 };
 use norito::{JsonDeserialize, JsonSerialize};
@@ -29,6 +30,10 @@ pub struct PrivateRootSpec {
     pub dataspace_id: DataSpaceId,
     /// Canonical namespace to reserve in parent SNS before registration.
     pub dataspace_alias: String,
+    /// Explicit initial governance of a fresh data space. This also provisions
+    /// empty, separate fee custody. Sponsorship requires later governed activation.
+    #[norito(default, skip_serializing_if = "Option::is_none")]
+    pub child_admin_policy: Option<ChildRuntimeAdminPolicyV1>,
 }
 
 impl PrivateRootSpec {
@@ -43,7 +48,19 @@ impl PrivateRootSpec {
         );
         DomainId::parse_fully_qualified(&format!("app.{}", self.dataspace_alias))?;
         self.scope().validate()?;
+        self.foundation_parameter()?;
         Ok(())
+    }
+
+    fn foundation_parameter(&self) -> Result<Option<CustomParameter>> {
+        let Some(policy) = &self.child_admin_policy else {
+            return Ok(None);
+        };
+        let recipe = ChildRuntimeFoundationV1 {
+            selection: iroha_core::runtime::child_foundation_selection_id()?,
+            policy: policy.clone(),
+        };
+        Ok(Some(recipe.to_custom_parameter()?))
     }
 
     fn name_hash(&self) -> Result<[u8; 32]> {
@@ -100,6 +117,25 @@ impl PreparedLocalnet {
         }
         retained.spec.validate().map_err(|_| invalid())?;
         verify_retained(root.path(), self, &retained.spec)?;
+        let registration = Self::inspect_private_genesis(&root, |state| {
+            Ok(iroha_core::sumeragi::private_dataspace_export::registration(&state.view())?)
+        })?;
+        if registration.scope != retained.spec.scope()
+            || registration.child_network_id.to_string() != self.context.network_id
+            || registration.child_chain_id.to_string() != self.context.chain_id
+        {
+            return Err(invalid());
+        }
+        root.revalidate()?;
+        Ok(registration)
+    }
+
+    /// Execute the signed bundle in isolated storage and inspect its resulting State.
+    fn inspect_private_genesis<T: Send>(
+        root: &iroha_fs::PrivateDirectory,
+        inspect: impl FnOnce(&iroha_core::state::State) -> Result<T> + Send,
+    ) -> crate::managed::Result<T> {
+        let invalid = || Error::Invalid("retained private registration binding is invalid".into());
         let manifest_bytes = root.read(
             "genesis.json",
             iroha_genesis::GENESIS_MANIFEST_JSON_MAX_BYTES_V1,
@@ -117,7 +153,7 @@ impl PreparedLocalnet {
             Some(&root.path().join("peer0.toml")),
         )
         .map_err(|_| invalid())?;
-        let registration = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("iroha-private-registration".into())
                 .stack_size(16 * 1024 * 1024)
@@ -144,11 +180,7 @@ impl PreparedLocalnet {
                         iroha_data_model::parameter::system::ConsensusMode::Permissioned,
                         None,
                     )?;
-                    Ok(
-                        iroha_core::sumeragi::private_dataspace_export::registration(
-                            &state.view(),
-                        )?,
-                    )
+                    inspect(&state)
                 })?
                 .join()
                 .map_err(|_| invalid())?
@@ -157,15 +189,7 @@ impl PreparedLocalnet {
                         "retained private genesis execution failed: {error:#}"
                     ))
                 })
-        })?;
-        if registration.scope != retained.spec.scope()
-            || registration.child_network_id.to_string() != self.context.network_id
-            || registration.child_chain_id.to_string() != self.context.chain_id
-        {
-            return Err(invalid());
-        }
-        root.revalidate()?;
-        Ok(registration)
+        })
     }
 }
 
@@ -323,6 +347,7 @@ pub fn verify_retained(
     let mut found_owner = false;
     let mut found_fees = false;
     let mut found_gas_custody = false;
+    let mut expected_foundation = spec.foundation_parameter().map_err(|_| invalid())?;
     // The signed child account literal belongs to its retained client profile, even when a
     // parent-network caller carries a different ambient I105 discriminant.
     let expected_gas = localnet_gas_account_id(client.key_pair.public_key())
@@ -336,6 +361,13 @@ pub fn verify_retained(
             return Err(invalid());
         }
         for instruction in transaction.instructions().explicit_instructions() {
+            if let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>()
+                && let Parameter::Custom(parameter) = set_parameter.inner()
+                && parameter.id() == ChildRuntimeFoundationV1::parameter_id()
+                && expected_foundation.take().as_ref() != Some(parameter)
+            {
+                return Err(invalid());
+            }
             if let Some(set_parameter) = instruction.as_any().downcast_ref::<SetParameter>()
                 && let Parameter::Custom(parameter) = set_parameter.inner()
                 && parameter.id() == &localnet_custom_parameter_id("ivm_gas_tech_account_id")
@@ -371,7 +403,7 @@ pub fn verify_retained(
             }
         }
     }
-    if !found_owner || !found_fees || !found_gas_custody {
+    if !found_owner || !found_fees || !found_gas_custody || expected_foundation.is_some() {
         return Err(invalid());
     }
     Ok(())
@@ -746,7 +778,20 @@ pub fn private_fee_policy(
     let policy = RootFeePolicy {
         fee_asset_id: private_fee_asset(spec)?,
         fee_sink_account_id: gas_account.clone(),
-        sponsor_vault_custody_account_id: gas_account.clone(),
+        sponsor_vault_custody_account_id: if spec.child_admin_policy.is_some() {
+            // The local deployment gas sink has one framed field. Its private
+            // sponsor vault uses three, bound to this sink and exact data space.
+            AccountId::protocol(
+                iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY,
+                &[
+                    b"private-fee-sponsor-vault-v1",
+                    gas_account.id_bytes().as_ref(),
+                    &spec.dataspace_id.as_u64().to_be_bytes(),
+                ],
+            )
+        } else {
+            gas_account.clone()
+        },
         successful_claim_fee_exempt_authorities: RootFeeExemptions::new(),
         base_fee: "0.001".parse()?,
         per_byte_fee: Quantity::zero(),
@@ -792,9 +837,11 @@ fn private_genesis(
     .with_sumeragi_context_parameters(context);
     let mut parameters = Parameters::default();
     parameters.set_parameter(localnet_gas_custody_parameter(gas));
-    parameters.set_parameter(Parameter::Custom(
-        private_fee_policy(spec, gas)?.into_custom_parameter()?,
-    ));
+    let fees = private_fee_policy(spec, gas)?;
+    parameters.set_parameter(Parameter::Custom(fees.clone().into_custom_parameter()?));
+    if let Some(foundation) = spec.foundation_parameter()? {
+        parameters.set_parameter(Parameter::Custom(foundation));
+    }
     parameters.set_parameter(Parameter::Custom(
         HijiriParametersV1::first_release_genesis().into_custom_parameter(),
     ));
@@ -803,6 +850,11 @@ fn private_genesis(
     }
     // The canonical initial genesis state already registers its signing authority.
     builder = builder.append_instruction(Register::account(Account::new(gas.clone())));
+    if spec.child_admin_policy.is_some() {
+        builder = builder.append_instruction(Register::account(Account::new(
+            fees.sponsor_vault_custody_account_id,
+        )));
+    }
     for peer in peers {
         builder = builder.append_instruction(Register::account(Account::new(
             peer.validator_account_id(false),
@@ -923,6 +975,7 @@ mod tests {
             )),
             dataspace_id: DataSpaceId::from_hash(&name_hash),
             dataspace_alias: alias.into(),
+            child_admin_policy: None,
         }
     }
 
@@ -1005,6 +1058,11 @@ mod tests {
             gas,
         );
         let parameters = manifest.effective_parameters().unwrap();
+        assert!(
+            !parameters
+                .custom()
+                .contains_key(ChildRuntimeFoundationV1::parameter_id())
+        );
         let actual = iroha_data_model::block::consensus::PublicLaneStakingPolicy::from_parameters(
             &parameters,
         )
@@ -1037,6 +1095,101 @@ mod tests {
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             753
+        );
+    }
+
+    #[test]
+    fn governed_private_root_signs_the_initial_policy_and_registers_separate_custody() {
+        let _guard = crate::managed::native_test_guard();
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("governed");
+        let ports = LocalnetPorts::reserve().unwrap();
+        let mut governed = spec();
+        let admin =
+            iroha_crypto::KeyPair::from_seed(vec![0x7a; 32], iroha_crypto::Algorithm::Ed25519);
+        let mut policy = ChildRuntimeAdminPolicyV1 {
+            revision: 2,
+            admins: vec![admin.public_key().clone()],
+            threshold: 1,
+            notice: Default::default(),
+            provenance: None,
+        };
+        governed.child_admin_policy = Some(policy.clone());
+        assert!(prepare_private_root("governed", &directory, &ports, &governed).is_err());
+        assert!(!directory.exists());
+        policy.revision = 1;
+        governed.child_admin_policy = Some(policy.clone());
+        let prepared = prepare_private_root("governed", &directory, &ports, &governed).unwrap();
+        let registration = prepared.load_private_registration().unwrap();
+        assert_eq!(registration.scope, governed.scope());
+        assert_eq!(
+            registration.child_network_id.to_string(),
+            prepared.context.network_id
+        );
+        let root = prepared.context.client_config.parent().unwrap();
+        let manifest = RawGenesisTransaction::from_path(root.join("genesis.json")).unwrap();
+        let _profile = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
+        let parameters = manifest.effective_parameters().unwrap();
+        let recipe = ChildRuntimeFoundationV1::from_custom_parameter(
+            parameters
+                .custom()
+                .get(ChildRuntimeFoundationV1::parameter_id())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recipe.policy, policy);
+        assert_eq!(
+            recipe.selection,
+            iroha_core::runtime::child_foundation_selection_id().unwrap()
+        );
+        let fees = RootFeePolicy::from_parameters(&parameters).unwrap();
+        let custody = fees.sponsor_vault_custody_account_id;
+        assert_ne!(custody, fees.fee_sink_account_id);
+        assert_eq!(
+            custody.class(),
+            iroha_data_model::account::AccountClass::Protocol
+        );
+        assert_eq!(
+            manifest
+                .instructions()
+                .filter_map(|instruction| instruction.as_any().downcast_ref::<RegisterBox>())
+                .filter(|register| matches!(register, RegisterBox::Account(account)
+                if account.object().id == custody))
+                .count(),
+            1
+        );
+        assert_eq!(
+            prepare_private_root("governed", root, &ports, &governed).unwrap(),
+            prepared
+        );
+        assert!(verify_retained(root, &prepared, &spec()).is_err());
+        governed.child_admin_policy.as_mut().unwrap().admins = vec![
+            iroha_crypto::KeyPair::from_seed(vec![0x7b; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        ];
+        assert!(verify_retained(root, &prepared, &governed).is_err());
+        assert!(prepare_private_root("governed", root, &ports, &governed).is_err());
+        let retained = iroha_fs::PrivateDirectory::open(root).unwrap();
+        let draft = PreparedLocalnet::inspect_private_genesis(&retained, |state| {
+            let world = state.world_view();
+            ensure!(
+                !iroha_core::executor::private_sponsorship_enabled(&world),
+                "signing the foundation must not activate sponsorship"
+            );
+            Ok(iroha_core::runtime::draft_addition(
+                &world,
+                *state.network_id_ref(),
+                "iroha.dataspace.fee_sponsorship.v1",
+                100,
+                [5; 32],
+            )?)
+        })
+        .unwrap();
+        assert_eq!(draft.network, registration.child_network_id);
+        assert_eq!(
+            draft.root,
+            iroha_data_model::runtime::lifecycle::RootScopeV1::DataSpace(governed.dataspace_id)
         );
     }
 

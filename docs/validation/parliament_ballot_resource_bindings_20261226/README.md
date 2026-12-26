@@ -53,6 +53,13 @@ compare borrowed mantissas directly. The other scales use the existing
 inline product comparison. Neither branch adds a diagnostic owner.
 The three accounting reports changed only in source digests.
 
+The Core gas table now reads the native transfer cost from the IVM
+constant, still 180. Registration uses separate rates. Its 160,429 bare
+instruction bytes cost five units each, plus 1,000 base units, 250,000
+proof units and 750,000 verification units. The total remains 1,803,145
+whether registration succeeds or fails. This accounts for the existing
+instruction charge and grants no approval for a new tariff.
+
 The [worker ledger](../../../scripts/parliament_ballot_worker_obligations.py)
 reconstructs commands and raw observations. The canonical shape sweep ends
 at stamp refusal. It cannot establish the full proof path for every

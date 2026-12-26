@@ -380,6 +380,7 @@ mod tests {
             parent_network_id: global.network_id,
             dataspace_id: iroha_model_base::topology::DataSpaceId::from_hash(&name.name_hash()),
             dataspace_alias: alias.into(),
+            child_admin_policy: None,
         };
         let ports = iroha_deploy::managed::LocalnetPorts::reserve().unwrap();
         let prepared =

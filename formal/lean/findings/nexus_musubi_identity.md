@@ -2,6 +2,14 @@
 
 The Lean theorems are about the models in `Iroha/Isi/{Nexus,Musubi,Identity}`. Rust lines are those read on 2026-11-30. Each entry was confirmed by reading the named Rust code; none was executed against a node.
 
+The first five findings concern Global sponsorship. The private selection on an
+independently signed data space root refuses relay leases, reserves the restricted
+fee currency balance for the sponsor ledger, excludes custody as sponsor,
+returns withdrawals only to the sponsor, and permits closure from staging.
+[FeePrivate](../Iroha/Isi/Nexus/FeePrivate.lean)
+checks the principal postings and additional guards. The full private lifecycle,
+queue reservations, and execution fee debits still need a composed solvency proof.
+
 ## A fee-sponsor spend lease has no maximum lifetime and cannot be removed
 
 `RegisterVerifiedFeeSponsorVaultAllocation` only requires `expires_at_height >= height` (`crates/iroha_core/src/smartcontracts/isi/world.rs:15534`). A lease with `expires_at_height = u64::MAX` is admitted whenever some shorter lease is. `locked_fee_sponsor_vault_capacity` (`world.rs:1085`) counts it at every height, no instruction removes a lease, and no production path writes the usage rows that would reduce it. A delegated manager (`CanManageFeeSponsorProgram`, which deliberately may not withdraw) can therefore lock the sponsor's whole vault: every `WithdrawFeeSponsorProgram` fails at `world.rs:16831`, and every later revision is refused because the lease "never drains" (`state.rs:22017`).

@@ -122,7 +122,29 @@ pub const ADDITIONS: &[Addition] = &[
     INROU_WATERMARKS,
     CITIZEN_REFERENDA,
     STAKING_COMMISSION,
+    PRIVATE_SPONSORSHIP,
 ];
+
+/// Root-local fee vaults. Only a governed child can select this complete program family.
+/// Each World already owns one immutable scope and one immutable fee currency.
+pub const PRIVATE_SPONSORSHIP: Addition = Addition {
+    module: "iroha.dataspace.fee_sponsorship.v1",
+    instructions: &[],
+    rebinds: &[
+        "nexus::CreateFeeSponsorProgram",
+        "nexus::StageFeeSponsorProgramRevision",
+        "nexus::ActivateFeeSponsorProgramRevision",
+        "nexus::PauseFeeSponsorProgram",
+        "nexus::BeginCloseFeeSponsorProgram",
+        "nexus::CloseFeeSponsorProgram",
+        "nexus::EnrollFeeSponsorBeneficiary",
+        "nexus::UnenrollFeeSponsorBeneficiary",
+        "nexus::FundFeeSponsorProgram",
+        "nexus::WithdrawFeeSponsorProgram",
+        "nexus::RegisterVerifiedFeeSponsorVaultAllocation",
+    ],
+    storage: &[],
+};
 
 /// The selected validator registration owner sets the terms for new direct
 /// and candidate registrations. Existing signed delegation limits remain binding.

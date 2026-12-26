@@ -188,6 +188,7 @@ fn private_root_cannot_admit_descendants() {
         ),
         dataspace_id: DataSpaceId::from_hash(&name_hash),
         dataspace_alias: alias.into(),
+        child_admin_policy: None,
     };
     spec.validate().unwrap();
     let fees =

@@ -10,6 +10,12 @@ pub(super) fn validate_world(
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<(), StateRestoreError> {
     fn validate(cut: &impl WorldReadOnly, field: &str) -> Result<(), StateRestoreError> {
+        crate::runtime::catalog::private_sponsorship::check_snapshot(cut).map_err(|error| {
+            json::Error::InvalidField {
+                field: field.to_owned(),
+                message: error.to_string(),
+            }
+        })?;
         let Some(authority) = cut.runtime_child_admin_state() else {
             use iroha_data_model::{
                 block::consensus::SumeragiRootScope,

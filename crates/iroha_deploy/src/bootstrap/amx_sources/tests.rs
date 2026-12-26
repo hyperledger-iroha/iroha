@@ -104,6 +104,7 @@ impl Fixture {
             parent_network_id: chain.network_id(),
             dataspace_id: DataSpaceId::from_hash(&selector.name_hash()),
             dataspace_alias: alias.into(),
+            child_admin_policy: None,
         };
         let raw = Arc::new(Transport {
             responses,

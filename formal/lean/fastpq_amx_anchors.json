@@ -44,9 +44,11 @@
     "crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_participant_escrows_once_and_applies_on_commit(": "e4ea52c80671073d6b0fefffcaf63702fa4e592ef1cf21bdee2ffdbcc884f402"
   },
   "Amx.HandoffSettlement": {
-    "crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(": "2fc2355c45136365fa2b8c590fd329e297bb68308ee023763eb40ba0a5c34b8a",
+    "crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(": "c5c7c352505ca0c0aa8bb384fcc3ab3f3928b01e65724c54201b2f114cc32d85",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn commit_native_amx_payment(": "ed2fe8b4ed11180a9e03d65dd651c0f6bb031fa04e9c9acf6718ce1139a763e7",
-    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(": "d72d388bea720d307514e6c96e867ce73f70f2a22fb7d7d755bff3dd8686fc65",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_transition(": "02d272a475ea3886f51794401b7a7542e759f5c18da6cf8dd7bd5eb70c608fb4",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_private_fee_custody(": "d4c4d58c7856d7651abe130ea42de5e9311fa0641645554523b7182dbefe16dd",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(": "64dc9e7a30b7f2a3dde9f27216e8c2f8f68970845e46fc15d73e1b82a519e9bc",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(": "6824c61fac2ff33cfe6f76eb267affb90c7851c4f3fb3706180198518b02121a",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(": "4aec892d79bae48894a4e74cf01e7c7d7a5dd24804d18b454b7e2746533d6d66",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn retained(": "a4af3a972c7f76cee31c96e56e9e0ca059f2a77c88af43da72b7f5a3ebc3b7aa",
@@ -100,7 +102,7 @@
     "crates/irohad/src/amx_relay.rs::fn observed(": "41cc4dbd87154a9fd0ba8aa51b7558b14f3a69f5d147d65bc94db8d09435b233",
     "crates/irohad/src/amx_relay.rs::fn permits(": "cb53fccb375845c6229756c48f1630db70316f1e2f84b46c8a4b15c0d336d456",
     "crates/irohad/src/amx_relay.rs::fn restart_scan(": "e305017cca52e8d8a57a8662420135af5e659f12871333cafafa50136114b848",
-    "crates/irohad/src/amx_relay.rs::fn visit_intent(": "7357469d8034c04f2286c380ce80386e28693e24bd56f8e414eed0acfc43b1c1",
+    "crates/irohad/src/amx_relay.rs::fn visit_intent(": "27dee0842fde5d3b3cd7c3cf07fd37b8ef510ef53a7332342285e14555df56e5",
     "crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(": "f4d46402254acac24e1e786f610c5ad3f06230abfc4fe973649b51e7a5d3acae",
     "crates/irohad/src/amx_relay/ledger.rs::async fn extend_handoff(": "43c52e60461160b28d216f6d6db8d0feb2e5255eff7aa6e804bdf432047c9c99",
     "crates/irohad/src/amx_relay/ledger.rs::enum HandoffVisit {": "12a9e8e7d63ab0807dcc269b6522449184254af2f554ed1d9eb2615f628a7e89",
@@ -199,11 +201,12 @@
     "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_record_with_contexts(": "f7f1dbb2450f041ed6a9de127a70e6ea484b02508973a2a6deea9320318ee9f5"
   },
   "Amx.Settlement": {
-    "crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(": "2fc2355c45136365fa2b8c590fd329e297bb68308ee023763eb40ba0a5c34b8a",
+    "crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(": "c5c7c352505ca0c0aa8bb384fcc3ab3f3928b01e65724c54201b2f114cc32d85",
+    "crates/iroha_core/src/retail_fee/amx.rs::fn disjoint_from_private_sponsor_custody(": "44f35f9de05d4703870199936aea8596a2139e4b72b0139e03f1796bfb4d55f2",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn admit_native_amx_fee(": "34620f84427af04efcb653eff8272c2feecbfca5227a1f7e68f68664b82cd5da",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn commit_native_amx_payment(": "ed2fe8b4ed11180a9e03d65dd651c0f6bb031fa04e9c9acf6718ce1139a763e7",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_funding_amount(": "2f5004b173479d591f034ec69507955190f6a49df4dde9f502c31e890720fd4b",
-    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_leg_supported(": "0b412f4a8c5c305a325f5a36779498c6a9e4e9558ee88c8bdacef3df139bc499",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_leg_supported(": "86ac232cfe71e23577b65f459000ca27f96b27feabdce1996ff84876b938d485",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn payment_asset(": "80abae299098bfd3ef1e6a8e4419e890fe2952e8dfb0394d6e4a21ccd21f1dd9",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn pending_native_amx_fees(": "ab2ae634d012b4ed415f444b8563c5626b300335aaa23be0713dd06c65e71495",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(super) fn pending_assessments(": "2f3c3ac0b87d3251459756326084d98a852f950089254120eed0b70fb4770979",
@@ -1153,6 +1156,12 @@
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn hash_parent(": "436ac253c00bb6278a4d9cc3c348ac89fecb456496da65f9378a58f88b089906",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4"
+  },
+  "Fastpq.Security.PayloadBytes": {
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn canonical_words(": "debe4b038286d8184e348e1cd05b9a79af53db4d64ab72ff59fe5058ba3352ee",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn hash_leaf(": "151104c754deb8ca15341d3d5b93a9ffe3e796ec34def8cf065be22bbb1e7fef",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn ood_bytes(": "255bef9202cdd28d3ccb26266c804ef7133cdabab924a1c4ed1fbcbc32556a62",
+    "crates/fastpq_prover/src/field.rs::fn to_le_bytes(self)": "7e03549a3ade59675b0e18bc226de3fd0714054524436ed2ba85f4a5a975eebf"
   },
   "Fastpq.Security.Prior": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn tape_bytes(": "a0a066ff6bf8c2d59475dea2549ced7197935ac86566ebd835a744dd0bfedbc9",

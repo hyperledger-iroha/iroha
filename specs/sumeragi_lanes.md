@@ -1074,6 +1074,19 @@ walks and opens on the worker thread. `persistence` records body and safety
 record write attempts separately. Neither series establishes a signature,
 certificate or applied result.
 
+After the four validators stop, the scaling gate prints numeric phase
+summaries before it discards their private boot logs. The interval runs
+from load command launch through return, including warmup and drain.
+Each series reports the observation count, sum and nearest-rank p50 and
+p95. The Global and lane series pool peer observations separately. Row
+acquisition starts at the first admitted row observed for that process,
+acquisition, instance, height, block and availability digest within one
+boot. Both endpoints must fall in the interval. Build attempts are grouped
+by outcome and are independent of applied blocks. These diagnostics are
+outside the settlement ledger and do not affect either scaling verdict.
+Missing or malformed logs, a boot log over 64 MiB or more than 50,000
+relevant observations in one boot can make the summary unavailable.
+
 Global work (`iroha_core::sumeragi::lanes::work::GlobalBlockWork`) is read from each committed
 `G` block once, by the telemetry actor's classification of the committed chain, so speculative
 execute-before-vote attempts never count: `sumeragi_global_work_inputs_total{lane}` (executed
