@@ -53,3 +53,7 @@ Other diagnostics (if relevant**
 <!-- Or a screenshot -->
 
 <!-- "screenshot Of What I Got". Drag & Drop Or Copy & Paste-->
+
+### How to test
+
+<!-- Give the steps or command a reviewer can use to verify the change and the expected result. -->

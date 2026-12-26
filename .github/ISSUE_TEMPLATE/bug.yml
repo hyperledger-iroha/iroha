@@ -67,6 +67,12 @@ body:
     validations:
       required: true
   - type: textarea
+    id: how-to-test
+    attributes:
+      label: How to test
+      description: How can a reviewer verify the fix? Include a command or scenario and the expected result.
+      placeholder: Run the reproduction twice and confirm that only one transfer appears in the account history.
+  - type: textarea
     id: json-logs
     attributes:
       label: Logs
