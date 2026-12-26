@@ -431,7 +431,7 @@ run_fixed_path_fixture_generators() {
         -p sorafs_car --features cli,dev-tools --bin provider_admission_fixtures
     echo "[sorafs-fixtures] regenerating pin registry snapshot in ${worktree##*/}"
     CARGO_TARGET_DIR="${fixture_cargo_target_dir}" \
-      cargo run --locked -p iroha_core --example gen_pin_snapshot
+      cargo run --locked -p iroha_core --features iroha-core-tests --example gen_pin_snapshot
   )
   if [[ -n "$(git -C "${worktree}" status --porcelain=v1 --untracked-files=all)" ]]; then
     echo "[sorafs-fixtures] error: fixed-path generators changed checked-in bytes or emitted an unexpected path" >&2
