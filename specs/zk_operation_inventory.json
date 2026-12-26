@@ -1013,6 +1013,10 @@
     "pattern": "Ballot|Conviction|Parliament",
     "reason": "Voting operations. Proposal instructions and citizen registration carry no ballot."
    },
+   "citizen_referendum": {
+    "scope": "out",
+    "reason": "CreateCitizenReferendumV1 records a citizen's public question and freezes the voting policy. It verifies no proof and carries no ballot. The votes use governance::CastPlainBallot and governance::UpdatePlainConviction."
+   },
    "nexus": {
     "scope": "partial",
     "pattern": "^RegisterVerifiedFeeSponsorVaultAllocation$",
@@ -5830,17 +5834,17 @@
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
      "symbol": "fn execute_plain_ballot_position(",
      "scope": "file",
-     "what": "The shared plain-ballot executor that holds the exact scoped permission, citizen and lock-owner checks."
+     "what": "The shared executor checks the selected voting right, citizenship policy and lock ownership."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "execute_plain_ballot_position",
-     "what": "Delegate: the exact scoped permission, citizen and lock-owner checks of a plain ballot position."
+     "symbol": "cast_plain_ballot",
+     "what": "The registered handler passes ExactPermission. For a referendum in the citizen table, citizen_referendum::dispatch passes Citizenship to the same helper."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?;",
-     "what": "Require the signer's exact CanSubmitGovernanceBallot permission for this ballot referendum before executing its position.",
+     "symbol": "PlainBallotRight::ExactPermission => ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?, PlainBallotRight::Citizenship => { if !crate::smartcontracts::isi::citizen_referendum::is_citizen( &state_transaction.world, &state_transaction.gov, authority, ) {",
+     "what": "Require the exact referendum permission for ordinary ballots and check the signer’s citizenship for citizen referenda.",
      "scope": "file"
     },
     {
@@ -5928,24 +5932,29 @@
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
      "symbol": "fn execute_plain_ballot_position(",
      "scope": "file",
-     "what": "The shared plain-ballot executor that holds the exact scoped permission, citizen and lock-owner checks."
-    },
-    {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "!= *authority", "what": "`owner` must equal the signer."},
-    {
-     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "execute_plain_ballot_position",
-     "what": "Delegate: the exact scoped permission, citizen and lock-owner checks of a plain ballot position."
+     "what": "The shared executor checks the selected voting right, citizenship policy and lock ownership."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "\"owner must equal authority\".into(),",
+     "symbol": "!= *authority",
+     "what": "The update_plain_conviction helper checks the owner against the signer before reading the retained ballot.",
+     "scope": "file"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "update_plain_conviction",
+     "what": "The registered handler passes ExactPermission. For a referendum in the citizen table, citizen_referendum::dispatch passes Citizenship to the same helper."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "if update.owner != *authority { return Err(InstructionExecutionError::InvariantViolation( \"owner must equal authority\".into(), )); }",
      "scope": "file",
      "what": "The rejection of a conviction update whose `owner` is not the signer."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?;",
-     "what": "Require the signer's exact CanSubmitGovernanceBallot permission for this ballot referendum before executing its position.",
+     "symbol": "PlainBallotRight::ExactPermission => ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?, PlainBallotRight::Citizenship => { if !crate::smartcontracts::isi::citizen_referendum::is_citizen( &state_transaction.world, &state_transaction.gov, authority, ) {",
+     "what": "Require the exact referendum permission for ordinary ballots and check the signer’s citizenship for citizen referenda.",
      "scope": "file"
     },
     {
