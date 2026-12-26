@@ -1022,8 +1022,10 @@ mod governance_account_reads_http {
         let ballots = rows(page, "referenda").iter().map(|row| &row["ballot"]);
         ballots
             .map(|ballot| {
-                let action = ballot["action"].as_str();
-                action.or(ballot["refusal"].as_str()).expect("advice")
+                ballot["action"]
+                    .as_str()
+                    .or_else(|| ballot["refusal"].as_str())
+                    .expect("advice")
             })
             .collect()
     }

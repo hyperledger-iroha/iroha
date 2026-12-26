@@ -21317,6 +21317,7 @@ def test_governance_dag_rollout_constants_and_bindings_are_source_bound() -> Non
     for marker in (
         "KUBO_VERSION: v0.42.0",
         "KUBO_LINUX_AMD64_SHA512:",
+        '"https://github.com/ipfs/kubo/releases/download/${KUBO_VERSION}/${archive}"',
         "sha512sum --check --strict",
         "SORAFS_RUN_KUBO_INTEGRATION: \"1\"",
         "real_kubo_publication_signed_head_restart_and_tamper_lane",

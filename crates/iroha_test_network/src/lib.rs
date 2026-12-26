@@ -2567,6 +2567,14 @@ fn describe_permit_holders(limit: usize) -> String {
         holders.join("; ")
     }
 }
+
+/// Returns true only when the host confirms that a recorded process has exited.
+///
+/// A zero PID, denied access or an inconclusive observation cannot prove shutdown.
+pub fn process_has_exited(pid: u32) -> bool {
+    pid != 0 && pid_alive(pid) == Some(false)
+}
+
 #[cfg(unix)]
 fn pid_alive(pid: u32) -> Option<bool> {
     let raw_pid = i32::try_from(pid).ok()?;
@@ -11243,6 +11251,10 @@ mod tests {
     fn pid_alive_detects_current_and_dead_processes() {
         assert_eq!(pid_alive(std::process::id()), Some(true));
         assert_eq!(pid_alive(i32::MAX as u32), Some(false));
+        assert!(!process_has_exited(std::process::id()));
+        assert!(process_has_exited(i32::MAX as u32));
+        assert!(!process_has_exited(0));
+        assert!(!process_has_exited(u32::MAX));
     }
     #[cfg(any(unix, windows))]
     #[test]

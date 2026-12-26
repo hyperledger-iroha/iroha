@@ -107,6 +107,9 @@ jobs:
 
       - name: Build native C# bridge on its matching release host
         shell: bash
+        env:
+          # Fresh release hosts may briefly lose DNS during crates.io access.
+          CARGO_NET_RETRY: "8"
         run: |
           target="${{ matrix.target }}"
           host_target="$(rustc -vV | sed -n 's/^host: //p')"

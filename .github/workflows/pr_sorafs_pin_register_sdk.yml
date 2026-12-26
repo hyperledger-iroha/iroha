@@ -227,6 +227,8 @@ jobs:
           bash ci/check_sorafs_pin_register_sdk_guard.sh --negative-control-js-adversarial-test
           bash ci/check_sorafs_pin_register_sdk_guard.sh --negative-control-python-adversarial-test
           bash ci/check_sorafs_pin_register_sdk_guard.sh --negative-control-rust-client-dual-manifest-source
+          bash ci/check_sorafs_pin_register_sdk_guard.sh --negative-control-rust-client-fee-intent
+          bash ci/check_sorafs_pin_register_sdk_guard.sh --negative-control-rust-client-fee-forwarding
           bash ci/check_sorafs_pin_register_sdk_guard.sh --negative-control-rust-client-submitted-epoch
           bash ci/check_sorafs_pin_register_sdk_guard.sh --negative-control-rust-client-manifest-b64-wire
           bash ci/check_sorafs_pin_register_sdk_guard.sh --negative-control-rust-client-manifest-bound
