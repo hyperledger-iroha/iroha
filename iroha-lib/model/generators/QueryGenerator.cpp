@@ -4,6 +4,11 @@
 
 namespace iroha_lib {
 
+namespace {
+// Torii requires a positive page size for transaction history queries.
+constexpr uint32_t kDefaultTxPageSize = 10;
+}  // namespace
+
 std::shared_ptr<iroha::protocol::Query> QueryGenerator::generateQuery(
         const std::string& account_id,
         uint64_t counter,
@@ -79,9 +84,7 @@ std::shared_ptr<iroha::protocol::Query> QueryGenerator::generateGetAccountTransa
     auto queryPayload = query->mutable_payload()->mutable_get_account_transactions();
     queryPayload->set_account_id(account_id);
     auto* paginationMeta = queryPayload->mutable_pagination_meta();
-    if (page_size.has_value()) {
-        paginationMeta->set_page_size(page_size.value());
-    }
+    paginationMeta->set_page_size(page_size.value_or(kDefaultTxPageSize));
     if (ordering.has_value()) {
         *paginationMeta->mutable_ordering() = ordering.value();
     }
@@ -125,9 +128,7 @@ std::shared_ptr<iroha::protocol::Query> QueryGenerator::generateGetAccountAssetT
     queryPayload->set_asset_id(assetId);
 
     auto* paginationMeta = queryPayload->mutable_pagination_meta();
-    if (page_size.has_value()) {
-        paginationMeta->set_page_size(page_size.value());
-    }
+    paginationMeta->set_page_size(page_size.value_or(kDefaultTxPageSize));
     if (ordering.has_value()) {
         *paginationMeta->mutable_ordering() = ordering.value();
     }

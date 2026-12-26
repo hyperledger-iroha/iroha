@@ -786,6 +786,41 @@ TEST_F(PreparedBlockTest, CommitPreparedStateChanged) {
   EXPECT_EQ(top_block_info->top_hash, ledger_state->top_block_info.top_hash);
 }
 
+TEST_F(PreparedBlockTest, CanRollbackAfterBlockInsertFailure) {
+  auto block = createBlock({*initial_tx}, 2, genesis_block->hash());
+  ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
+  storage->prepareBlock(std::move(temp_wsv));
+  ASSERT_TRUE(block_storage_->insert(block));
+
+  ASSERT_TRUE(err(storage->commitPrepared(block)));
+  ASSERT_TRUE(storage->preparedCommitEnabled());
+  apply(storage, block);
+
+  EXPECT_FALSE(storage->preparedCommitEnabled());
+  validateAccountAsset(
+      sql_query, kUserId, kAssetId, shared_model::interface::Amount("10.00"));
+  EXPECT_EQ(committed_blocks_.size(), 2);
+}
+
+TEST_F(PreparedBlockTest, PeerReadFailureAfterCommitBlocksReplay) {
+  auto block = createBlock({*initial_tx}, 2, genesis_block->hash());
+  ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
+  storage->prepareBlock(std::move(temp_wsv));
+
+  // Fail the final peer read after COMMIT PREPARED in this fixture's database.
+  *sql << "ALTER TABLE sync_peer RENAME TO unavailable_sync_peer";
+  auto result = storage->commitPrepared(block);
+  *sql << "ALTER TABLE unavailable_sync_peer RENAME TO sync_peer";
+
+  ASSERT_TRUE(err(result));
+  EXPECT_FALSE(storage->preparedCommitEnabled());
+  EXPECT_TRUE(err(storage->createMutableStorage(command_executor)));
+  EXPECT_TRUE(err(storage->commitPrepared(block)));
+  validateAccountAsset(
+      sql_query, kUserId, kAssetId, shared_model::interface::Amount("10.00"));
+  EXPECT_EQ(committed_blocks_.size(), 1);  // Only genesis was published.
+}
+
 /**
  * @given Storage with prepared state
  * @when another block is applied

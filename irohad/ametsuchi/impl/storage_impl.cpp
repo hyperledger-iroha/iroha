@@ -155,6 +155,10 @@ namespace iroha::ametsuchi {
     // and must be removed to prevent locking
     tryRollback(postgres_command_executor->getSession());
 
+    if (prepared_state_ != PreparedState::kNone) {
+      return "Prepared transaction unresolved. Recover the WSV before replay.";
+    }
+
     auto ms_log_manager = logManager()->getChild("MutableStorageImpl");
 
     auto wsv_command = std::make_unique<PostgresWsvCommand>(
@@ -328,13 +332,13 @@ namespace iroha::ametsuchi {
   void StorageImpl::tryRollback(soci::session &session) {
     // TODO 17.06.2019 luckychess IR-568 split connection and schema
     // initialisation
-    if (blockIsPrepared()) {
+    if (preparedCommitEnabled()) {
       auto result =
           PgConnectionInit::rollbackPrepared(session, prepared_block_name_);
       if (iroha::expected::hasError(result)) {
         log()->info("Block rollback  error: {}", result.assumeError());
       } else {
-        blockIsPrepared() = false;
+        prepared_state_ = PreparedState::kNone;
       }
     }
   }

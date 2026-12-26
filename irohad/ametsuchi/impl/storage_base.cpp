@@ -73,7 +73,6 @@ namespace iroha::ametsuchi {
         log_(log_manager_->getLogger()),
         ledger_state_(std::move(ledger_state)),
         prepared_blocks_enabled_(prepared_blocks_enabled),
-        block_is_prepared_(false),
         prepared_block_name_(prepared_block_name) {}
 
   StorageBase::StoreBlockResult StorageBase::storeBlock(
@@ -86,7 +85,8 @@ namespace iroha::ametsuchi {
   }
 
   bool StorageBase::preparedCommitEnabled() const {
-    return prepared_blocks_enabled_ and block_is_prepared_;
+    return prepared_blocks_enabled_
+        and prepared_state_ == PreparedState::kPrepared;
   }
 
   StorageBase::~StorageBase() {}
@@ -106,6 +106,9 @@ namespace iroha::ametsuchi {
 
   CommitResult StorageBase::commit(
       std::unique_ptr<MutableStorage> mutable_storage) {
+    if (prepared_state_ == PreparedState::kCommitting) {
+      return "Prepared commit unresolved. Recover the WSV before committing.";
+    }
     const auto previous = ledgerState();
     IROHA_EXPECTED_TRY_GET_VALUE(
         result, std::move(*mutable_storage).commit(*blockStore()));
@@ -154,14 +157,14 @@ namespace iroha::ametsuchi {
       log()->warn("prepared blocks are not enabled");
       return;
     }
-    if (block_is_prepared_) {
+    if (prepared_state_ != PreparedState::kNone) {
       log()->warn(
           "Refusing to add new prepared state, because there already is one. "
           "Multiple prepared states are not yet supported.");
     } else {
       try {
         db_context.prepare(prepared_block_name_);
-        block_is_prepared_ = true;
+        prepared_state_ = PreparedState::kPrepared;
       } catch (const std::exception &e) {
         log()->warn("failed to prepare state: {}", e.what());
       }
@@ -181,7 +184,7 @@ namespace iroha::ametsuchi {
           std::string{"prepared blocks are not enabled"});
     }
 
-    if (not block_is_prepared_) {
+    if (prepared_state_ != PreparedState::kPrepared) {
       return expected::makeError("there are no prepared blocks");
     }
 
@@ -192,19 +195,19 @@ namespace iroha::ametsuchi {
         return std::format("Failed to insert block {}", *block);
       }
 
+      // From here on a retry must never execute this block again against
+      // the old ledger state, even if the database reply is lost.
+      prepared_state_ = PreparedState::kCommitting;
       db_context.commitPrepared(prepared_block_name_);
       BlockIndexImpl block_index(
           std::move(indexer),
           logManager()->getChild("BlockIndex")->getLogger());
       block_index.index(*block);
-      block_is_prepared_ = false;
 
       if (auto e = expected::resultToOptionalError(wsv_command.setTopBlockInfo(
               TopBlockInfo{block->height(), block->hash()}))) {
         throw std::runtime_error(e.value());
       }
-
-      callback_(block);
 
       boost::optional<
           std::vector<std::shared_ptr<shared_model::interface::Peer>>>
@@ -213,13 +216,15 @@ namespace iroha::ametsuchi {
       for (auto &peer_list : opt_ledger_peers)
         if (!peer_list)
           return expected::makeError(
-              std::string{"Failed to get ledger peers! Will retry."});
+              std::string{"Prepared block committed, but ledger peers are unavailable."});
 
       ledgerState(
           std::make_shared<const LedgerState>(std::move(*(opt_ledger_peers[0])),
                                               std::move(*(opt_ledger_peers[1])),
                                               block->height(),
                                               block->hash()));
+      prepared_state_ = PreparedState::kNone;
+      callback_(block);
       return expected::makeValue(ledgerState().value());
     } catch (const std::exception &e) {
       std::string msg(std::format("failed to apply prepared block {}: {}",

@@ -4,8 +4,6 @@
  */
 
 #include <gflags/gflags.h>
-#include <rapidjson/istreamwrapper.h>
-#include <rapidjson/rapidjson.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -24,7 +22,7 @@
 #include "interactive/interactive_cli.hpp"
 #include "logger/logger.hpp"
 #include "logger/logger_manager.hpp"
-#include "model/converters/json_block_factory.hpp"
+#include "model/converters/json_transaction_factory.hpp"
 #include "model/converters/json_query_factory.hpp"
 #include "model/converters/pb_query_factory.hpp"
 #include "model/converters/pb_transaction_factory.hpp"
@@ -110,6 +108,15 @@ iroha::expected::Result<Message, std::string> loadSignedJson(
   return iroha::expected::makeError("Invalid legacy JSON in " + path);
 }
 
+auto loadTransaction(const std::string &path) {
+  return loadSignedJson<iroha::protocol::Transaction>(
+      path, [](const auto &doc) -> std::optional<iroha::protocol::Transaction> {
+        if (auto old = JsonTransactionFactory{}.deserialize(doc))
+          return PbTransactionFactory{}.serialize(*old);
+        return std::nullopt;
+      });
+}
+
 int main(int argc, char *argv[]) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
   gflags::ShutDownCommandLineFlags();
@@ -159,19 +166,13 @@ int main(int argc, char *argv[]) {
       }
       writeGenesisBlock(block.assumeValue());
     } else {
-      rapidjson::Document doc;
-      std::ifstream file(FLAGS_genesis_transaction);
-      rapidjson::IStreamWrapper isw(file);
-      doc.ParseStream(isw);
-      auto some_tx = JsonTransactionFactory{}.deserialize(doc);
-      if (not some_tx) {
-        logger->error(
-            "Cannot deserialize genesis transaction (problem with file reading "
-            "or illformed json?)");
+      auto tx = loadTransaction(FLAGS_genesis_transaction);
+      if (iroha::expected::hasError(tx)) {
+        logger->error("Cannot load genesis transaction: {}", tx.assumeError());
         return EXIT_FAILURE;
       }
-      auto tx = PbTransactionFactory().serialize(*some_tx);
-      auto block = iroha_lib::generateGenesisBlockFromTransactions({tx});
+      auto block =
+          iroha_lib::generateGenesisBlockFromTransactions({tx.assumeValue()});
       if (auto e = iroha::expected::resultToOptionalError(block)) {
         logger->error("Cannot generate genesis block: {}", e.value());
         return EXIT_FAILURE;
@@ -207,12 +208,7 @@ int main(int argc, char *argv[]) {
     if (not FLAGS_json_transaction.empty()) {
       logger->info(
           "Send transaction to {}:{} ", FLAGS_peer_ip, FLAGS_torii_port);
-      auto tx = loadSignedJson<iroha::protocol::Transaction>(
-          FLAGS_json_transaction, [](const auto &doc) -> std::optional<iroha::protocol::Transaction> {
-            if (auto old = JsonTransactionFactory{}.deserialize(doc))
-              return PbTransactionFactory{}.serialize(*old);
-            return std::nullopt;
-          });
+      auto tx = loadTransaction(FLAGS_json_transaction);
       if (iroha::expected::hasError(tx)) {
         logger->error("{}", tx.assumeError());
         return EXIT_FAILURE;

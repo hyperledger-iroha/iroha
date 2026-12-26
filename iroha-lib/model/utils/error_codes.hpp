@@ -141,7 +141,7 @@ inline const std::unordered_map<std::string, std::unordered_map<uint32_t, std::s
             {command_error::kNoPermissions, "No such permissions"},
             {command_error::set_quorum::kNoSuchAccount, "No such account"},
             {command_error::set_quorum::kNoSignatories, "No signatories on account (Add some signatories before setting quorum)"},
-            {command_error::set_quorum::kInvalidQuorum, "New quorum is incorrect (New quorum size is less than account's signatories amount)"},
+            {command_error::set_quorum::kInvalidQuorum, "Requested quorum exceeds the account's signatory count"},
         }},
         {"CallEngine", {
             {command_error::kOk, "OK"},

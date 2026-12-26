@@ -240,6 +240,10 @@ SynchronizerImpl::processNext(const consensus::PairValid &msg) {
                                   std::move(std::move(result).assumeValue())};
     }
     log_->error("Error committing prepared block: {}", result.assumeError());
+    // Only a still-pending transaction can be rolled back by getStorage().
+    if (not mutable_factory_->preparedCommitEnabled()) {
+      return std::nullopt;
+    }
   }
   auto maybe_storage = getStorage();
 

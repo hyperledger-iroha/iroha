@@ -46,7 +46,8 @@ namespace iroha {
       virtual CommitResult commit(
           std::unique_ptr<MutableStorage> mutableStorage) = 0;
 
-      /// Check if prepared commits are enabled.
+      /// True while a prepared transaction can still be committed or rolled
+      /// back. Once COMMIT PREPARED is issued, replay is unsafe even on error.
       virtual bool preparedCommitEnabled() const = 0;
 
       /**

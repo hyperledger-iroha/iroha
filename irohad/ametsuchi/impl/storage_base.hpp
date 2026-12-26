@@ -63,10 +63,14 @@ namespace iroha::ametsuchi {
     logger::LoggerPtr log_;
     boost::optional<std::shared_ptr<const iroha::LedgerState>> ledger_state_;
     bool prepared_blocks_enabled_;
-    std::atomic<bool> block_is_prepared_;
     std::string prepared_block_name_;
 
    protected:
+    // Once COMMIT PREPARED is issued even a connection error can mean the
+    // state is durable. Block further writes until the new tip is published.
+    enum class PreparedState { kNone, kPrepared, kCommitting };
+    std::atomic<PreparedState> prepared_state_{PreparedState::kNone};
+
     CommitResult commitPreparedImpl(
         std::shared_ptr<const shared_model::interface::Block> block,
         DatabaseTransaction &db_context,
@@ -99,10 +103,6 @@ namespace iroha::ametsuchi {
 
     logger::LoggerManagerTreePtr logManager() const {
       return log_manager_;
-    }
-
-    auto &blockIsPrepared() {
-      return block_is_prepared_;
     }
 
     std::shared_ptr<BlockStorage> blockStore() const {

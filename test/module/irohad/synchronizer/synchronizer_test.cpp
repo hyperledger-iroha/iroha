@@ -764,15 +764,26 @@ TEST_F(SynchronizerTest, VotedForOtherCommitPrepared) {
   ASSERT_EQ(commit_event->sync_outcome, SynchronizationOutcomeType::kCommit);
 }
 
-/**
- * @given commit with the block peer voted for
- * @when synchronizer processes the commit @and commit prepared is unsuccessful
- * @then commit is called and synchronizer works as expected
- */
-TEST_F(SynchronizerTest, VotedForThisCommitPreparedFailure) {
+TEST_F(SynchronizerTest, NeverReapplyAfterPreparedCommitStarts) {
   EXPECT_CALL(*mutable_factory, preparedCommitEnabled())
-      .WillRepeatedly(Return(false));
-  EXPECT_CALL(*mutable_factory, commitPrepared(_)).Times(0);
+      .WillOnce(Return(true))
+      .WillOnce(Return(false));
+  EXPECT_CALL(*mutable_factory, commitPrepared(commit_message))
+      .WillOnce(Return(ByMove(CommitResult{
+          expected::makeError("Peer lookup failed after COMMIT PREPARED")})));
+  EXPECT_CALL(*mutable_factory, createMutableStorage(_)).Times(0);
+  EXPECT_CALL(*mutable_factory, commit_(_)).Times(0);
+
+  EXPECT_FALSE(synchronizer->processOutcome(consensus::PairValid(
+      consensus::Round{kHeight, 1}, ledger_state, commit_message)));
+}
+
+TEST_F(SynchronizerTest, FallBackWhilePreparedTransactionCanRollBack) {
+  EXPECT_CALL(*mutable_factory, preparedCommitEnabled())
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(*mutable_factory, commitPrepared(commit_message))
+      .WillOnce(Return(ByMove(
+          CommitResult{expected::makeError("Block insertion failed")})));
 
   mutableStorageExpectChain(*mutable_factory, {commit_message});
 

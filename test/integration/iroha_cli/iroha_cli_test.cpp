@@ -14,6 +14,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <google/protobuf/util/json_util.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -28,6 +29,7 @@
 #include <sstream>
 #include <string>
 
+#include "block.pb.h"
 #include "builders/protobuf/transaction.hpp"
 #include "common/result.hpp"
 #include "cryptography/blob.hpp"
@@ -38,6 +40,7 @@
 #include "framework/test_logger.hpp"
 #include "interfaces/permissions.hpp"
 #include "iroha-lib/model/Query.hpp"
+#include "iroha-lib/model/utils/error_codes.hpp"
 #include "model/Tx.hpp"
 #include "model/converters/json_common.hpp"
 #include "model/converters/json_query_factory.hpp"
@@ -304,6 +307,56 @@ TEST_F(IrohaCliNoNodeTest, GenesisBlockFromTransaction)
     ASSERT_TRUE(result.exited);
     ASSERT_EQ(result.exit_code, 0) << result.output;
     EXPECT_TRUE(fs::exists(dir.path() / "genesis.block"));
+}
+
+TEST_F(IrohaCliNoNodeTest, GenesisPreservesInteractiveTransaction)
+{
+    TempWorkDir dir;
+    std::ofstream(dir.path() / "admin@test.pub") << kAdminKeypair.publicKey();
+    std::ofstream(dir.path() / "admin@test.priv") << kAdminKeypair.privateKey().hex();
+    const auto saved = runCli(dir.path().string(),
+        {"--interactive", "--account_name=admin@test", "--key_path=."}, 30,
+        "tx\ncrt_dmn cli-domain user\nsave tx.json\n");
+    ASSERT_EQ(saved.exit_code, 0) << saved.output;
+    const auto generated = runCli(dir.path().string(),
+        {"--genesis_block", "--genesis_transaction=tx.json", "--interactive=false"});
+    ASSERT_EQ(generated.exit_code, 0) << generated.output;
+
+    std::ifstream tx_file(dir.path() / "tx.json");
+    std::ifstream block_file(dir.path() / "genesis.block");
+    iroha::protocol::Transaction tx;
+    iroha::protocol::Block block;
+    ASSERT_TRUE(google::protobuf::util::JsonStringToMessage(
+        std::string(std::istreambuf_iterator<char>(tx_file), {}), &tx).ok());
+    ASSERT_TRUE(google::protobuf::util::JsonStringToMessage(
+        std::string(std::istreambuf_iterator<char>(block_file), {}), &block).ok());
+    ASSERT_GT(tx.signatures_size(), 0);
+    const auto& payload = block.block_v1().payload();
+    ASSERT_EQ(payload.transactions_size(), 1);
+    EXPECT_EQ(payload.transactions(0).SerializeAsString(), tx.SerializeAsString());
+}
+
+TEST_F(IrohaCliNoNodeTest, TransactionHistoryPageSizes)
+{
+    iroha_lib::QueryGenerator generator;
+    auto account = generator.generateGetAccountTransactions(kAdminAccountId, 1, 1);
+    auto asset = generator.generateGetAccountAssetTransactions(
+        kAdminAccountId, 2, 1, "coin#test");
+    EXPECT_EQ(account->payload().get_account_transactions().pagination_meta().page_size(), 10);
+    EXPECT_EQ(asset->payload().get_account_asset_transactions().pagination_meta().page_size(), 10);
+
+    account = generator.generateGetAccountTransactions(
+        kAdminAccountId, 3, 1, {}, {}, {}, {}, {}, 7);
+    asset = generator.generateGetAccountAssetTransactions(
+        kAdminAccountId, 4, 1, "coin#test", {}, {}, {}, {}, {}, 31);
+    EXPECT_EQ(account->payload().get_account_transactions().pagination_meta().page_size(), 7);
+    EXPECT_EQ(asset->payload().get_account_asset_transactions().pagination_meta().page_size(), 31);
+}
+
+TEST_F(IrohaCliNoNodeTest, QuorumAboveSignatoryCount)
+{
+    EXPECT_EQ(errorCodeToHumanReadable("SetQuorum", command_error::set_quorum::kInvalidQuorum),
+              "Requested quorum exceeds the account's signatory count");
 }
 
 class IrohaCliTest : public ::testing::Test {
