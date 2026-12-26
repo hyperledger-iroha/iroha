@@ -1,8 +1,26 @@
 # Roadmap (Open Work Only)
 
-Last updated: 2026-05-04
+Last updated: 2026-12-10
 
 Completed history lives in `status.md`. This file should only track unfinished work.
+
+## Trigger system
+
+- Wire deterministic pipeline events (transaction `Approved`/`Rejected`, block `Approved`)
+  to pipeline triggers. On `main` stored pipeline triggers are never matched or executed;
+  `optimizations` already has a matcher and execution path, so reconcile with that instead of
+  adding a second implementation. Before dispatch is enabled:
+  - Record pipeline-trigger executions in `BlockResult` so the entrypoint Merkle tree,
+    `result_merkle_root` and the FASTPQ `tx_set_hash` cover them.
+  - Decide how trigger-facing events treat the node-local lane/dataspace routing: either
+    canonicalise it or reject filters that pin `lane_id`/`dataspace_id` at registration.
+  - Skip triggers registered in the current block (`__registered_block_height`), as time
+    triggers do, and cover it with a regression test at the trigger-set level.
+- Once dispatch exists, add a black-box test in `crates/iroha_core/tests/` that registers a
+  pipeline trigger on a multi-peer network and asserts it fires in the block after
+  registration.
+- Decide whether `on pipeline merge` / `on pipeline witness` should leave the Kotodama
+  grammar and whether `PipelineEventFilterBox::{Merge, Witness}` should leave the data model.
 
 ## Validation corridor
 
