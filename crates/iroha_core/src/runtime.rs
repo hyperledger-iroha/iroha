@@ -21,6 +21,7 @@ pub(crate) mod execution;
 pub(crate) mod generic_carriers;
 pub mod ironwood;
 pub mod keyed_state;
+pub mod layout_upgrade;
 pub mod lifecycle_activation;
 pub mod lifecycle_preflight;
 pub(crate) mod lifecycle_support;

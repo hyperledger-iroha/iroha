@@ -111,13 +111,15 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
 - **Declaration.** `iroha_core::runtime::catalog::additions::ADDITIONS` lists each addition: a
   native module, the wire IDs it adds, the earlier wire IDs it rebinds and the World tables and
   cells it adds (a cell with the canonical bytes of its initial value and the installer that writes
-  them). The baseline is everything compiled that no addition claims. The pinned inventory
+  them). The baseline binds the foundation roster. The pinned inventory
   (`runtime_baseline_catalog.json`) lists only the baseline, so a new instruction or field fails it
   until it is declared. Every baseline instruction's payload layout is pinned too
   (`runtime_baseline_instruction_layouts.tsv`, checked by `iroha_data_model`'s
   `baseline_instruction_layouts_stay_frozen`), because an interface descriptor names only the
   payload's nominal type. The test authenticates the entire 410-row capture and compares every
-  wire ID and layout in order. `CommitGameCheckpointV1` still carries the two-field
+  wire ID and layout in order. The adopted catalog has 409 bindings. It excludes
+  the strict transport entry `soracloud::SetSoracloudRuntimeState`. Recognizing
+  that frame cannot grant a service write. `CommitGameCheckpointV1` still carries the two-field
   `SignedGameCheckpointV1`. `iroha.game.stock_replay.v1` adds the independent
   `CommitStockCheckpointV1` and `SettleStockSessionV1` interfaces, a
   `SignedStockCheckpointV1` payload with a required replay vector and
@@ -252,6 +254,46 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   a restore still holds. `runtime::SELECTION_AWARE_OWNERS` lists the owners whose reader applies
   the selection, a test requires every nested owner of the World to be listed, and the catalog
   refuses an addition whose field has no such member.
+
+### Governed layout replacement candidate
+
+The candidate is available for offline qualification. It grants no support
+attestation and cannot be activated by the current dispatcher. The release
+guards for the installed registry and State remain mandatory.
+
+- [Instruction pairs](../crates/iroha_data_model/src/isi/layout_successors.rs)
+  assign 19 distinct IDs. An unsigned successor envelope takes a fresh signature.
+  A source frame is checked only with its assigned installed codec. The five-network
+  SCCP selector also applies in contract manifests, triggers and Parliament actions.
+  A signed service report cannot attest a later revision, process or observation.
+  A committee certificate cannot be recast as a suite-tagged certificate.
+- [Runtime drafts](../crates/iroha_core/src/runtime/layout_upgrade/definitions.rs)
+  use the selected root, lifecycle, published definitions and migration records.
+  The universal root requires SORA Parliament. A separately signed permissioned
+  data space root requires its own administrator service. Neither draft confers
+  authority or changes notice, qualification, attestation or activation rules.
+- Start installs 27 empty tables and their ordered migration programs. The 16
+  changed keys and 13 changed values include two tables with both positions changed.
+  Copy seeks beyond the last typed source key and produces at most two effects
+  with one lookahead. The storage owner must supply contiguous rows and commit
+  the effects and cursor atomically. Updates and deletions mirror the copied prefix
+  through suspension or fault, then the whole table after copy completion.
+- Settlement receipts retain their exact signed frames. Roster membership and
+  historical finality still depend on the authenticated source State. Staged locks
+  must drain under their original owner. A live replica observation or suspended
+  lease requires resolution before migration. No process generation, assignment,
+  proof or permission is synthesized.
+- Cutover requires every copy complete. The draft replaces affected native
+  dependencies and bindings together, preserving invocation limits and permissions.
+  Restrictions and registered completion obligations can block it. Retirement
+  requires all old tables drained. A stale write must halt the drain.
+
+The [successor instruction](runtime_successor_instruction_layouts.tsv) and
+[storage](runtime_successor_storage_layouts.tsv) evidence files are test inputs.
+They neither change the frozen captures nor authorize transitions. The seven
+fresh-genesis-only deltas are outside this migration. Before declaring live
+support, bind the typed codecs to both the dispatch and State owners, including
+snapshot restoration and historical replay, and qualify the entire composition.
 
 ## Independently governed child roots
 
