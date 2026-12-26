@@ -25,7 +25,8 @@ use iroha_core::soracloud_runtime::{
     SoracloudLocalReadKind, SoracloudPrivateInferenceExecutionAction,
     SoracloudPrivateInferenceExecutionRequest, SoracloudPrivateInferenceExecutionResult,
     SoracloudRuntimeHfSourcePlan, SoracloudRuntimeHfSourceStatus,
-    SoracloudUploadedModelEncryptionRecipient, build_soracloud_hf_generated_agent_manifest,
+    SoracloudUploadedModelEncryptionRecipient, apartment_autonomy_run_root,
+    build_soracloud_hf_generated_agent_manifest,
     build_soracloud_hf_generated_service_bundle, soracloud_hf_generated_source_binding,
 };
 use iroha_core::state::{StateReadOnly, WorldReadOnly};
@@ -8583,11 +8584,7 @@ fn read_agent_runtime_execution_summary(
     apartment_name: &str,
     run_id: &str,
 ) -> Result<Option<AgentRuntimeExecutionSummary>, SoracloudError> {
-    let summary_path = state_dir
-        .join("apartments")
-        .join(sanitize_runtime_path_component(apartment_name))
-        .join("runs")
-        .join(sanitize_runtime_path_component(run_id))
+    let summary_path = apartment_autonomy_run_root(state_dir, apartment_name, run_id)
         .join("execution_summary.json");
     let summary_bytes = match fs::read(&summary_path) {
         Ok(bytes) => bytes,
@@ -8643,15 +8640,6 @@ fn read_agent_runtime_execution_summary(
         response_text: summary.response_text,
         error: summary.error,
     }))
-}
-
-fn sanitize_runtime_path_component(raw: &str) -> String {
-    raw.chars()
-        .map(|ch| match ch {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => ch,
-            _ => '_',
-        })
-        .collect()
 }
 
 fn authoritative_agent_status_entry(
@@ -18484,12 +18472,7 @@ mod tests {
                 state_dir: temp_dir.path().to_path_buf(),
             }));
 
-            let summary_dir = temp_dir
-                .path()
-                .join("apartments")
-                .join(sanitize_runtime_path_component("ops_agent"))
-                .join("runs")
-                .join(sanitize_runtime_path_component(&run.run_id));
+            let summary_dir = apartment_autonomy_run_root(temp_dir.path(), "ops_agent", &run.run_id);
             fs::create_dir_all(&summary_dir)?;
             let summary = SoracloudApartmentAutonomyExecutionSummaryV1 {
                 schema_version: SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_VERSION_V1,
@@ -18527,6 +18510,30 @@ mod tests {
             };
             let summary_bytes = norito::json::to_vec_pretty(&summary)?;
             fs::write(summary_dir.join("execution_summary.json"), &summary_bytes)?;
+
+            // Write all four summaries before reading any to catch directory aliases.
+            for name in [".", "_"] {
+                for id in ["..", "__"] {
+                    let mut entry = summary.clone();
+                    entry.apartment_name = name.to_owned();
+                    entry.run_id = id.to_owned();
+                    let dir = apartment_autonomy_run_root(temp_dir.path(), name, id);
+                    fs::create_dir_all(&dir)?;
+                    fs::write(
+                        dir.join("execution_summary.json"),
+                        norito::json::to_vec(&entry)?,
+                    )?;
+                }
+            }
+            for name in [".", "_"] {
+                for id in ["..", "__"] {
+                    let entry = read_agent_runtime_execution_summary(temp_dir.path(), name, id)
+                        .expect("read summary")
+                        .expect("persisted summary");
+                    assert_eq!(entry.apartment_name, name);
+                    assert_eq!(entry.run_id, id);
+                }
+            }
 
             let status = authoritative_agent_autonomy_status_response(&app, "ops_agent")
                 .map_err(|err| eyre::eyre!("agent autonomy status failed: {err:?}"))?;

@@ -42,6 +42,7 @@ use iroha_core::soracloud_runtime::{
     SoracloudRuntimeLeaseVolumePlan, SoracloudRuntimeMailboxPlan, SoracloudRuntimeReadHandle,
     SoracloudRuntimeReplicaPlan, SoracloudRuntimeRevisionRole, SoracloudRuntimeServicePlan,
     SoracloudRuntimeSnapshot, SoracloudUploadedModelEncryptionRecipient,
+    agent_storage_component, apartment_autonomy_run_root,
     soracloud_hf_generated_bundle_payload_if_applicable, soracloud_hf_generated_source_binding,
 };
 use iroha_core::state::{State, StateReadOnly, StateView, WorldReadOnly};
@@ -4320,7 +4321,7 @@ impl SoracloudRuntimeManager {
         for (apartment_name, plan) in &snapshot.apartments {
             let apartment_root = self
                 .apartments_root()
-                .join(sanitize_path_component(apartment_name));
+                .join(agent_storage_component(apartment_name));
             fs::create_dir_all(&apartment_root)
                 .wrap_err_with(|| format!("create {}", apartment_root.display()))?;
             write_json_atomic(&apartment_root.join("runtime_plan.json"), plan)?;
@@ -4385,7 +4386,7 @@ impl SoracloudRuntimeManager {
         let desired: BTreeSet<String> = snapshot
             .apartments
             .keys()
-            .map(|name| sanitize_path_component(name))
+            .map(|name| agent_storage_component(name))
             .collect();
         prune_flat_directory_tree(self.apartments_root().as_path(), &desired)?;
         Ok(())
@@ -8788,14 +8789,6 @@ fn apartment_execution_result_from_summary(
     }
 }
 
-fn apartment_autonomy_run_root(state_dir: &Path, apartment_name: &str, run_id: &str) -> PathBuf {
-    state_dir
-        .join("apartments")
-        .join(sanitize_path_component(apartment_name))
-        .join("runs")
-        .join(sanitize_path_component(run_id))
-}
-
 fn apartment_autonomy_summary_path(
     state_dir: &Path,
     apartment_name: &str,
@@ -10047,7 +10040,7 @@ fn build_apartment_plan(
 ) -> SoracloudRuntimeApartmentPlan {
     let apartment_root = state_dir
         .join("apartments")
-        .join(sanitize_path_component(apartment_name));
+        .join(agent_storage_component(apartment_name));
     SoracloudRuntimeApartmentPlan {
         apartment_name: apartment_name.to_string(),
         manifest_hash: record.manifest_hash.to_string(),
@@ -16453,13 +16446,17 @@ mod tests {
         assert!(
             temp_dir
                 .path()
-                .join("apartments/ops_agent/runtime_plan.json")
+                .join("apartments")
+                .join(agent_storage_component("ops_agent"))
+                .join("runtime_plan.json")
                 .exists()
         );
         assert!(
             temp_dir
                 .path()
-                .join("apartments/ops_agent/apartment_manifest.json")
+                .join("apartments")
+                .join(agent_storage_component("ops_agent"))
+                .join("apartment_manifest.json")
                 .exists()
         );
         Ok(())
