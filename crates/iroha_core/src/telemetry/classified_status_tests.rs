@@ -117,26 +117,39 @@ async fn already_queued_status_reads_share_only_their_original_classification() 
     sut.commit_block(sut.create_block());
     let later = request(&sut);
     resume.send(()).unwrap();
-    let (first, height) = first.await.unwrap().unwrap().into_parts();
+    let first = first.await.unwrap().unwrap();
+    let second = second.await.unwrap().unwrap();
+    let later = later.await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(&first.sample, &second.sample));
+    assert!(!Arc::ptr_eq(&first.sample, &later.sample));
+    let (first, height) = first.into_parts();
     assert_eq!((height, first.blocks), (2, 2));
-    let (second, height) = second.await.unwrap().unwrap().into_parts();
+    let (second, height) = second.into_parts();
     assert_eq!((height, second.blocks), (2, 2));
     assert_eq!(second.build.version, "second");
-    assert_eq!(later.await.unwrap().unwrap().into_parts().1, 3);
+    assert_eq!(later.into_parts().1, 3);
 }
 
 #[tokio::test(start_paused = true)]
 async fn only_a_metrics_sync_samples_prometheus_network_counters() {
     let sut = SystemUnderTest::new();
     let gauge = &sut.telemetry.metrics.p2p_dropped_posts;
+    let domains = &sut.telemetry.metrics.domains;
+    let abi = &sut.telemetry.metrics.runtime_abi_version;
+    domains.set(u64::MAX);
+    abi.set(u64::MAX);
     gauge.set(u64::MAX);
     sut.telemetry
         .status_snapshot(&BuildStatus::default())
         .await
         .unwrap();
     assert_eq!(gauge.get(), u64::MAX);
+    assert_eq!(domains.get(), u64::MAX);
+    assert_eq!(abi.get(), u64::MAX);
     sut.telemetry.synchronize_metrics().await.unwrap();
     assert_ne!(gauge.get(), u64::MAX);
+    assert_ne!(domains.get(), u64::MAX);
+    assert_ne!(abi.get(), u64::MAX);
 }
 
 #[tokio::test(start_paused = true)]
@@ -810,7 +823,7 @@ async fn status_final_world_sample_refuses_publication_after_verified_chunk() {
 async fn status_state_view_error_mapping_keeps_existing_busy_and_terminal_categories() {
     let sut = SystemUnderTest::new();
     sut.state.with_held_header_for_reader_test(|original| {
-        let error = match sut.state.try_view_once() {
+        let error = match sut.state.try_status_world_once(|_, _| ()) {
             Ok(_) => panic!("actual held header writer must refuse status sampling"),
             Err(error) => error,
         };

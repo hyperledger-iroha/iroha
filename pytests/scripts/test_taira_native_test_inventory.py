@@ -183,7 +183,11 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 719)
+        self.assertEqual(len(names), 723)
+        self.assertIn(
+            "sumeragi::lanes::merge::tests::proposal_releases_each_decoded_lane_batch_before_reading_the_next",
+            names,
+        )
         self.assertIn(
             "sumeragi::executor::amx_retry_tests::original_paid_amx_delivery_precheck_refusal_retains_leg_without_a_no_vote",
             names,
@@ -788,6 +792,8 @@ class NativeInventoryTests(unittest.TestCase):
                 'lane_effective_timestamp_saturates_native_milliseconds',
                 'lane_builder_effective_clock_retains_original_payload_across_clock_rewind',
                 'lane_first_proposal_retains_timestamp_admission_through_authoring_and_recovery',
+                'lane_authoring_measures_once_and_rechecks_history_on_each_lend',
+                'lane_authoring_rechecks_the_original_anchor_after_encoding_and_refusal',
                 'future_only_lane_work_retries_without_an_empty_answer_or_new_traffic',
                 'lanes_discard_global_control_and_refuse_control_bearing_admission',
                 'builds_executes_commits_and_deduplicates',
@@ -813,6 +819,7 @@ class NativeInventoryTests(unittest.TestCase):
                 'native_lane_merge_is_work_without_a_direct_network_execution_leaf',
                 'outputs_and_empty_context_cannot_create_proposal_work',
                 'reserved_proposal_keeps_canonical_bytes_and_exact_backing_across_retry',
+                'fresh_proposal_count_cannot_bypass_limits_or_publish_the_wrong_length',
                 'fresh_proposal_progress_recheck_uses_captured_time_with_original_signed_input',
                 'merge_floor_avoids_duplicate_original_parent_build_with_exact_wire_parity',
                 'empty_work_and_cadence_overflow_refuse_before_any_parent_build',

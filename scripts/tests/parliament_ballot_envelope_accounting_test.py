@@ -168,9 +168,25 @@ def test_prefix_transitions_context_extrema_and_caps():
     assert data["envelope_headroom_bytes"] == 28_689
 
 
+@pytest.mark.parametrize("before,after", [
+    (b"bond.scale() == 0", b"bond.scale() <= 1"),
+    (b"*bond <= Quantity::from(u128::MAX)", b"*bond < Quantity::from(u128::MAX)"),
+])
+def test_shared_sortition_bond_domain_is_bound(monkeypatch, before, after):
+    target = ROOT / "crates/iroha_data_model/src/parameter/parliament_lifecycle.rs"
+    original = Path.read_bytes
+    source = original(target)
+    assert source.count(before) == 1
+    altered = source.replace(before, after)
+    monkeypatch.setattr(Path, "read_bytes", lambda p: altered if p == target else original(p))
+    with pytest.raises(ValueError, match="source drift"):
+        wire.report(ROOT)
+
+
 def test_source_change_and_cap_shortfall_fail_closed(monkeypatch):
     original = Path.read_bytes
     for name in ("ballot.rs", "digests.rs", "board.rs", "core.rs", "byte_sequence.rs",
+                 "numeric.rs",
                  "encoder.rs", "binary_decode.rs", "encode_frames.rs", "decode_validation.rs",
                  "field_destination.rs", "enum_destination.rs", "slice_decode.rs",
                  "attributes.rs", "enum_index.rs", "rename.rs"):

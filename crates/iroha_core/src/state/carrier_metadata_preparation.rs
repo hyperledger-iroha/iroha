@@ -16,6 +16,7 @@ impl StateBlock<'_> {
         &mut self,
         signed_block: &SignedBlock,
         topology: Vec<PeerId>,
+        output: Option<&VerifiedExecutionOutput<'_>>,
     ) -> Result<(), MergeLedgerCommitError> {
         let invalid = |reason: &str| {
             MergeLedgerCommitError::ExecutionBatchInvalid(format!(
@@ -26,12 +27,9 @@ impl StateBlock<'_> {
         if signed_block.header() != self._curr_block {
             return Err(invalid("proposal differs from the executed State scope"));
         }
-        if signed_block
-            .axt_envelopes()
-            .is_some_and(|envelopes| envelopes.iter().any(|envelope| !envelope.spends.is_empty()))
-        {
+        if output.is_some_and(|verified| !std::ptr::eq(verified.block(), signed_block)) {
             return Err(invalid(
-                "source-anchored AXT spends require finalized State admission",
+                "carrier differs from the finalizing execution output",
             ));
         }
         let block_height: NonZeroUsize = signed_block
@@ -62,6 +60,11 @@ impl StateBlock<'_> {
         let transitions = signed_block
             .axt_transitioned_dataspaces()
             .ok_or_else(|| invalid("missing AXT transition set"))?;
+        if let Some(envelopes) = signed_block.axt_envelopes()
+            && !envelopes.is_empty()
+        {
+            self.apply_replayed_axt_envelopes(envelopes, output)?;
+        }
         self.stage_prepaid_ordinary_carrier_membership(signed_block, block_height)?;
         if let Some(bundle) = signed_block.da_commitments() {
             let height = signed_block.header().height().get();
@@ -73,19 +76,6 @@ impl StateBlock<'_> {
         if let Some(bundle) = signed_block.da_pin_intents() {
             let height = signed_block.header().height().get();
             self.stage_da_pin_intent_bundle(height, bundle.intents().to_vec())?;
-        }
-        let current_slot =
-            current_axt_slot_from_block(&signed_block.header(), self.nexus.axt.slot_length_ms);
-        if let Some(envelopes) = signed_block.axt_envelopes()
-            && !envelopes.is_empty()
-        {
-            iroha_logger::trace!(
-                count = envelopes.len(),
-                current_slot,
-                "persisting AXT envelopes from committed block"
-            );
-            self.apply_replayed_axt_envelopes(envelopes, current_slot)
-                .map_err(|error| invalid(&format!("AXT replay: {error}")))?;
         }
         self.block_hashes.push(block_hash);
         self.stage_musubi_resolver_index_checkpoint(

@@ -100,14 +100,11 @@ export function resolvePalette(palette) {
   if (typeof palette !== "object") {
     throw new TypeError("palette must be an object");
   }
-  return Object.freeze({
-    background: readColor(palette.background ?? DEFAULT_PALETTE.background, "background"),
-    light: readColor(palette.light ?? DEFAULT_PALETTE.light, "light"),
-    pink: readColor(palette.pink ?? DEFAULT_PALETTE.pink, "pink"),
-    ice: readColor(palette.ice ?? DEFAULT_PALETTE.ice, "ice"),
-    backdrop: readColor(palette.backdrop ?? DEFAULT_PALETTE.backdrop, "backdrop"),
-    ink: readColor(palette.ink ?? DEFAULT_PALETTE.ink, "ink"),
-  });
+  const resolved = {};
+  for (const [name, fallback] of Object.entries(DEFAULT_PALETTE)) {
+    resolved[name] = readColor(palette[name] ?? fallback, name);
+  }
+  return Object.freeze(resolved);
 }
 
 function requireCells(cells) {
@@ -150,6 +147,9 @@ function frameColors({ background, light, pink, ice, backdrop, ink }) {
   }
   return colors;
 }
+
+const DEFAULT_COLORS = frameColors(DEFAULT_PALETTE);
+const DEFAULT_RGB = Uint8Array.from(DEFAULT_COLORS.flat());
 
 function rowColor(tile) {
   return ROW_COLOR + (TILE_BAND[tile] === 0 ? KANA_ROWS - 1 - TILE_ROW[tile] : TILE_ROW[tile]);
@@ -358,19 +358,18 @@ function renderRows(cells, options, card) {
   requireCells(cells);
   const size = options.size ?? 1024;
   const supersample = options.supersample ?? 3;
-  if (!Number.isInteger(size) || size <= 0) {
-    throw new RangeError("render size must be a positive integer");
-  }
+  const cardHeight = petalCardHeight(size);
   if (!Number.isInteger(supersample) || supersample < 1 || supersample > 4) {
     throw new RangeError("supersample must be an integer in 1..=4");
   }
-  const height = card ? petalCardHeight(size) : size;
+  const height = card ? cardHeight : size;
   const top = card ? SQUARE_TOP : 0;
   const unit = CANVAS / size;
   // The 256–438 px range has at least one pixel of gutter and strokes under two pixels.
   const compact = card && unit <= KANA_PITCH - KANA_TILE && TILE_SHAPE.strokeWidth < 2 * unit;
   const squareTop = (top * size) / CANVAS;
-  const colors = Uint8Array.from(frameColors(resolvePalette(options.palette)).flat());
+  const palette = resolvePalette(options.palette);
+  const colors = palette === DEFAULT_PALETTE ? DEFAULT_RGB : Uint8Array.from(frameColors(palette).flat());
   const axis = axes();
   const data = new Uint8ClampedArray(size * height * 4);
   const n = supersample * supersample;
@@ -455,31 +454,24 @@ function circle(x, y, r) {
   return Object.freeze({ x, y, r });
 }
 
-// Relative to the finder centre, with the five smaller discs on the petal axes.
-const FINDER_ACCENTS = [
-  circle(0, 0, FINDER_CORE),
-  ...Array.from({ length: FINDER_PETALS }, (_, i) => circle(26 * PETAL_COS[i], 26 * PETAL_SIN[i], 6)),
-];
+function finderRing(x, y, distance, radius) {
+  return Array.from({ length: FINDER_PETALS }, (_, i) =>
+    circle(x + distance * PETAL_COS[i], y + distance * PETAL_SIN[i], radius),
+  );
+}
 
-const FINDER_SHAPES = Object.freeze(
-  FINDER_CENTERS.map(([fx, fy]) => {
-    const petals = [];
-    const notches = [];
-    for (let petal = 0; petal < FINDER_PETALS; petal += 1) {
-      const cos = PETAL_COS[petal];
-      const sin = PETAL_SIN[petal];
-      petals.push(circle(fx + FINDER_PETAL_DISTANCE * cos, fy + FINDER_PETAL_DISTANCE * sin, FINDER_PETAL_RADIUS));
-      notches.push(circle(fx + FINDER_OUTER * cos, fy + FINDER_OUTER * sin, FINDER_NOTCH_RADIUS));
-    }
-    return Object.freeze({
-      x: fx,
-      y: fy,
-      core: circle(fx, fy, FINDER_CORE),
-      petals: Object.freeze(petals),
-      notches: Object.freeze(notches),
-      accents: Object.freeze(FINDER_ACCENTS.map(({ x, y, r }) => circle(fx + x, fy + y, r))),
-    });
-  }),
+// Relative to the finder centre, with the five smaller discs on the petal axes.
+const FINDER_ACCENTS = [circle(0, 0, FINDER_CORE), ...finderRing(0, 0, 26, 6)];
+
+const FINDER_SHAPES = deepFreeze(
+  FINDER_CENTERS.map(([x, y]) => ({
+    x,
+    y,
+    core: circle(x, y, FINDER_CORE),
+    petals: finderRing(x, y, FINDER_PETAL_DISTANCE, FINDER_PETAL_RADIUS),
+    notches: finderRing(x, y, FINDER_OUTER, FINDER_NOTCH_RADIUS),
+    accents: FINDER_ACCENTS.map((disc) => circle(x + disc.x, y + disc.y, disc.r)),
+  })),
 );
 
 /** The `#` cells of the mask lattice as squares, row-major; drawn clipped to the backdrop disc. */
@@ -551,9 +543,7 @@ const DOT_CENTERS = (() => {
 // Only the default palette is cached. The immutable geometry has a fixed
 // upper bound of four turns per cell and one dot per slot. No frame data
 // or caller-supplied colours are retained.
-const DEFAULT_PETALS = [];
-const DEFAULT_DOTS = [];
-const DEFAULT_COLORS = frameColors(DEFAULT_PALETTE);
+const DEFAULT_MARKS = { petals: [], dots: [] };
 
 /**
  * The frame as vector primitives in square design units (0..1024, `y` down), for backends that
@@ -585,16 +575,15 @@ const DEFAULT_COLORS = frameColors(DEFAULT_PALETTE);
 export function petalDrawList(cells, options = {}) {
   requireCells(cells);
   const palette = resolvePalette(options.palette);
-  const colors = palette === DEFAULT_PALETTE ? DEFAULT_COLORS : frameColors(palette);
+  const cache = palette === DEFAULT_PALETTE ? DEFAULT_MARKS : null;
+  const colors = cache ? DEFAULT_COLORS : frameColors(palette);
   const petals = [];
   for (let cell = 0; cell < FIELD_CELLS; cell += 1) {
-    if (cells.petals[cell] !== 1) {
-      continue;
-    }
+    if (cells.petals[cell] !== 1) continue;
     const turn = cells.turns[cell];
     const angle = CELL_ANGLE[cell] + turnAngle(turn);
     const key = cell * TURN_POSITIONS + turn;
-    let petal = palette === DEFAULT_PALETTE ? DEFAULT_PETALS[key] : undefined;
+    let petal = cache?.petals[key];
     if (petal === undefined) {
       const light = CELL_LIGHT[cell] === 1;
       petal = Object.freeze({
@@ -605,14 +594,14 @@ export function petalDrawList(cells, options = {}) {
         light,
         fill: light ? palette.light : palette.pink,
       });
-      if (palette === DEFAULT_PALETTE) DEFAULT_PETALS[key] = petal;
+      if (cache) cache.petals[key] = petal;
     }
     petals.push(petal);
   }
   const dots = [];
   for (let slot = 0; slot < TOTAL_SLOTS; slot += 1) {
     if (cells.dots[slot] !== 1) continue;
-    let dot = palette === DEFAULT_PALETTE ? DEFAULT_DOTS[slot] : undefined;
+    let dot = cache?.dots[slot];
     if (dot === undefined) {
       dot = Object.freeze({
         x: DOT_CENTERS.xs[slot],
@@ -620,7 +609,7 @@ export function petalDrawList(cells, options = {}) {
         r: DOT_RADIUS,
         fill: colors[RING_COLOR + SLOT_RING[slot]],
       });
-      if (palette === DEFAULT_PALETTE) DEFAULT_DOTS[slot] = dot;
+      if (cache) cache.dots[slot] = dot;
     }
     dots.push(dot);
   }

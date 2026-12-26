@@ -21,7 +21,7 @@ pub(super) fn pool(count: usize) -> Arc<Pool> {
 pub(super) fn pool_with_maximum(count: usize, maximum: usize) -> Arc<Pool> {
     pool_with_sources(count, maximum, 2)
 }
-fn pool_with_sources(count: usize, maximum: usize, sources: usize) -> Arc<Pool> {
+pub(super) fn pool_with_sources(count: usize, maximum: usize, sources: usize) -> Arc<Pool> {
     let frames = InboundFrameByteBudgets::new(256 * 1024, 128 * 1024, 256 * 1024, sources).unwrap();
     assert!(frames.install_protected_sources(HashSet::new()));
     Pool::new(

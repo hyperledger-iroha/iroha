@@ -2,7 +2,7 @@
 //!
 //! A fixed tree of compact fields with equal leaf lengths has equal subtree
 //! lengths, including every varint prefix. No encoded bytes or identities can
-//! be reused from this observation. The caller always measures the witness.
+//! be reused from this observation. The witness owns its separate byte count.
 
 use super::{Executable, FeeChargeKind, FeePaymentIntent, TransactionDomain, TransactionPayload};
 use crate::{

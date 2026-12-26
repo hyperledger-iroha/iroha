@@ -159,7 +159,7 @@ structure Env where
   On a root founded with `runtime_private_swap_foundation_v1`, `runtime_sccp_foundation_v1`,
   `runtime_sorafs_reliability_foundation_v1`, `runtime_citizen_referenda_foundation_v1`,
   `runtime_sccp_citizen_referenda_foundation_v1`, `runtime_npos_election_foundation_v1`,
-  `runtime_commission_only_foundation_v1` or any other
+  `runtime_commission_only_foundation_v1`, `runtime_axt_source_receipts_foundation_v1` or any other
   name that `names_global_foundation` accepts, this includes, for that name, the original
   `genesis_runtime_foundation` transaction, Global scope, network, selection and payload checks.
   The Rust caller supplies that authenticated context. A later governed activation leaves the

@@ -14,20 +14,69 @@ The [main project](../lean/README.md#fastpq-security-reductions) uses Lean 4.30.
 
 [CurveProof.lean](CurveProof.lean) identifies Horner evaluation with polynomial evaluation and transfers agreement on a given set of points. The same points must be used when restoring query multiplicity. The proof checks the exceptional-set bound for the four large domains. The two smaller domains use interpolation.
 
-[Verified.lean](Verified.lean) specializes the protocol to the Goldilocks field and its quartic extension. All five results below live in `Fastpq.Security.Verified`.
+[Verified.lean](Verified.lean) specializes the protocol to the Goldilocks field and its quartic extension. All seven results below live in `Fastpq.Security.Verified`.
 
 | Theorem | Quantification and inputs |
 | --- | --- |
 | `interactive` | Every adaptive strategy for an unsatisfiable compiled AIR statement. |
-| `classical` | Every budgeted player. The verifier log must be contained in the queried table, and accepted receipts must satisfy `Encoded`. |
-| `quantum` | Real-amplitude circuits with a copied verification log. The same `Encoded` conditions apply to accepted outcomes. |
-| `privacy` | A single real-valued test of a response, with local sampling and operation evidence in `RawExecution.Realizes`. |
-| `adaptive` | Any finite schedule of requests, with the next public data and state determined by history. Each execution satisfies `AdaptiveReplies.Tested` with one witness per history shared by every Boolean decision test. |
+| `classical` | Every budgeted player choosing a byte submission after adaptive reads. The host constructs the log from cells in the charged table. |
+| `quantum` | Every finite real-amplitude circuit in the copied-log experiment. The verifier decodes the submitted bytes and compares the copied log with its generated trace. |
+| `sampling` | For every valid witness, the honest prover and simulator give the same total for every real-valued score of the public tapes and algebraic reply, including failure. |
+| `privacy` | One test of a response. A `RawOperations.LayoutCircuit` supplies the local sample encodings, basis maps, gate operations and register for the report. |
+| `adaptive` | A finite sequence of requests. The next statement and state may depend on history. `RawOperations.LayoutTests` fixes a witness per history across all Boolean decisions. |
+| `circuit` | For observers with finite classical control, `Observer.Source` and `Observer.Verified` supply the sample layouts, program and checks on register wiring. Lean derives the adaptive bound for this program. [ObserverRouting](../lean/Fastpq/Security/ObserverRouting.lean) constructs the intermediate wiring from the encodings at each operation and at measurement. |
 
-The check prints theorem types, audits their axioms and exports the transitive dependencies of the requested results. [check_export.py](check_export.py) requires every named theorem to be present. It checks Lean name components and allows only `propext`, `Classical.choice` and `Quot.sound`. Finally `leanchecker --from-export` replays the declarations in a fresh kernel.
+The check prints theorem types and audits their axioms. It exports 59
+theorems from the combined project. Four standard-library exports cover
+four trace results, five measurement results, seventeen decision and
+reporting results and six wiring results. [check_export.py](check_export.py)
+checks each name component and permits only `propext`, `Classical.choice`
+and `Quot.sound`. For each export, `leanchecker --from-export` replays
+the proofs and their dependencies in a fresh kernel.
 
 ## Correspondence with Rust
 
-`Encoded` ties a successful attempt to the computed roots, serial or parallel authentication log, canonical field bytes, out-of-domain calculation, five compressed layers and terminal degree loop. [WireReceipt](../lean/Fastpq/Security/WireReceipt.lean) proves that the challenges have only one typed interpretation. [DeepEndToEnd](../lean/Fastpq/Security/DeepEndToEnd.lean) derives replay for distinct tagged outputs.
+[ByteVerifier](../lean/Fastpq/Security/ByteVerifier.lean) takes bytes,
+the sealed relation views, the statement context, budgets, hash results
+and worker choices. [NoritoProof](../lean/Fastpq/Security/NoritoProof.lean)
+checks the whole frame and exact re-encoding. [ProofArrays](../lean/Fastpq/Security/ProofArrays.lean)
+places the proof's siblings in the missing slots of the seven trees.
+[CompiledVerifier.toGame](../lean/Fastpq/Security/CompiledVerifier.lean)
+equates the receipt of the normal-return projection with the receipt used
+by the two soundness experiments. The projected return also retains the
+row root of this same proof. [FrameBinding](../lean/Fastpq/Security/FrameBinding.lean)
+encodes the exact tree, round, level and index. Two typed frames have
+the same address exactly when their context and fields agree.
+[TraceSchedules](../lean/Fastpq/Security/TraceSchedules.lean) covers
+every legal serial and parallel interleaving in the model.
+[TraceAcceptance](../lean/Fastpq/Security/TraceAcceptance.lean) proves both
+directions of the log check. Its `initial_value` theorem connects the four
+301-word dot products, quotient weights and final mask addition to the
+first fold input. The two oracle games derive the typed receipt equations
+from verification.
 
-The scripts in `scripts/formal` compare the decoder, schedule, walk and Merkle routines to their Lean translations. They trust Rust name resolution and the translation of standard operations. The additional replays compare compiled code on specific inputs. The universal link from Rust executions to the trace equations and conditional sampling laws remains a separate obligation. The ideal-oracle experiment makes no claim about a concrete hash implementation.
+[EntropyProgram](../lean/Fastpq/Security/EntropyProgram.lean) accounts for
+every attempted word through the three mask arrays. With independent uniform
+input words, [EntropySuffix](../lean/Fastpq/Security/EntropySuffix.lean)
+proves that the continuation still receives fresh words at the actual
+cursor. [RawLayouts](../lean/Fastpq/Security/RawLayouts.lean) constructs the
+hybrid cuts from sample layouts and individual operations.
+[RawProjector](../lean/Fastpq/Security/RawProjector.lean) derives all
+Boolean tests from one circuit description per history when the output
+has a definite classical label on each sample.
+
+The [source checks](../lean/README.md#fastpq-and-native-amx-safety-and-liveness)
+compare the transcript, array layout, Merkle traversal, fold walk,
+payloads, frames, masks, query composition and verifier policy. The
+[MIR comparison](../../scripts/formal/fastpq_verifier_mir.py) checks the
+default library's normal control flow. The checks rely on the translators,
+Rust name resolution, library behavior, the context and public statement
+mapping, host resource accounting and the compiler. Lean has no general
+semantics for the generated native instructions in this project.
+
+[ObserverCompiler](../lean/Fastpq/Security/ObserverCompiler.lean) covers
+reversible operations on computational basis states. The broader coherent
+model still requires a circuit realization. Rust sends a work report
+or rejection to a process observer. That callback is separate from
+the experiment's adversary. The probability bounds use ideal oracles
+and independent uniform input words.

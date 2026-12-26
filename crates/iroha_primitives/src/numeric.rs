@@ -1666,6 +1666,16 @@ impl Quantity {
     /// # Errors
     /// Returns a canonical result-domain failure.
     pub fn try_add(&self, other: &Self) -> Result<Self, NumericOperationError> {
+        // Whole quantities need no scale alignment or normalization. A carry
+        // can still fit the wider decimal domain.
+        if self.scale() == 0
+            && other.scale() == 0
+            && let Some(lhs) = self.mantissa().try_to_u64()
+            && let Some(rhs) = other.mantissa().try_to_u64()
+            && let Some(sum) = lhs.checked_add(rhs)
+        {
+            return Ok(Self::from(sum));
+        }
         Self::from_canonical_numeric(self.0.try_decimal_add(&other.0)?)
     }
     /// Alias for [`Self::try_add`] emphasizing checked domain arithmetic.
@@ -1678,11 +1688,29 @@ impl Quantity {
     /// Test one exact quantity addition without allocating arithmetic scratch.
     ///
     /// Returns `false` when the mathematical sum differs from `expected` or
-    /// would leave the canonical quantity domain. The comparison aligns all
-    /// three nonnegative mantissas at their greatest decimal scale on bounded
-    /// stack limbs, so it also covers canonicalization of trailing zeroes.
+    /// would leave the canonical quantity domain. Mantissas at a shared
+    /// scale compare one limb at a time. Otherwise bounded stack limbs align all three
+    /// values at their greatest scale, including when trailing zeroes normalize.
     #[must_use]
     pub fn checked_add_equals(&self, other: &Self, expected: &Self) -> bool {
+        if self.scale() == other.scale() && self.scale() == expected.scale() {
+            let mut lhs = self.mantissa().inner().magnitude().iter_u64_digits();
+            let mut rhs = other.mantissa().inner().magnitude().iter_u64_digits();
+            let mut sum = expected.mantissa().inner().magnitude().iter_u64_digits();
+            // Canonical magnitudes have no high zero limbs. Every input
+            // position must have an output, even if its digit is zero.
+            let mut carry = 0_u128;
+            for _ in 0..lhs.len().max(rhs.len()) {
+                let digit = u128::from(lhs.next().unwrap_or(0))
+                    + u128::from(rhs.next().unwrap_or(0))
+                    + carry;
+                if sum.next() != Some(digit as u64) {
+                    return false;
+                }
+                carry = digit >> 64;
+            }
+            return sum.next() == (carry != 0).then_some(1) && sum.next().is_none();
+        }
         let common_scale = self.scale().max(other.scale()).max(expected.scale());
         let Some(mut sum) = aligned_quantity_sum_limbs(self, common_scale) else {
             return false;
@@ -1708,6 +1736,16 @@ impl Quantity {
     /// Returns [`NumericOperationError::QuantityUnderflow`] when `other` is
     /// greater than `self`, or another result-domain failure.
     pub fn try_sub(&self, other: &Self) -> Result<Self, NumericOperationError> {
+        if self.scale() == 0
+            && other.scale() == 0
+            && let Some(lhs) = self.mantissa().try_to_u64()
+            && let Some(rhs) = other.mantissa().try_to_u64()
+        {
+            return lhs
+                .checked_sub(rhs)
+                .map(Self::from)
+                .ok_or(NumericOperationError::QuantityUnderflow);
+        }
         let result = self.0.try_decimal_sub(&other.0)?;
         if result.mantissa().is_negative() {
             return Err(NumericOperationError::QuantityUnderflow);

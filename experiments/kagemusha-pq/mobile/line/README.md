@@ -4,7 +4,7 @@ The `--line-study` experiment extends the [rank-two study](../rank-two/README.md
 It computes a degree-15 restriction privately inside the prover and checks
 it with an independent dense dot product. The two recursive readers and
 the offline verifier retain all FRI checks. The wire carries the existing
-FRI proof. **The 240-byte reduction still needs an authenticated opening.**
+FRI proof. **The two private reductions still need a public opening.**
 
 ## Reduction
 
@@ -44,46 +44,123 @@ It also requires the previous guards on z, b, u, v, τ and 1−τ.
 The private audit propagates failures to the experimental prover.
 It never supplies the dense table to a recipient or emits its contents.
 
-## Private check against all three roots
+## One linear query on the full oracles
 
-[The prover](anchor.rs) reconstructs the first 2¹⁷ leaves of each
-depth-23 tree, including every blind, padding group and four-word salt.
-It hashes the whole aligned subtree and folds six right siblings to the
-original root. The checker takes these private blocks in sequence. It
-uses no FRI values or coefficient arrays to compute the three answers.
-The prover separately evaluates the original coefficients and checks
-each contribution and the joint sum. Only the existing FRI proof is sent.
+[The private checker](anchor.rs) reconstructs all 64 aligned blocks of
+each original root in order. It uses no queries, authentication paths,
+cached tree nodes or FRI proof as inputs. The producer regenerates the
+salted blocks from private coefficients and absolute 512-row RNG streams.
+The checker hashes and evaluates the same blocks before dropping them.
+The 25,165,824 leaves contain 5,637,144,576 bytes in total. This is work
+across the stream. Only one block of at most 131,072 × 40 words is live
+at a time in addition to the weights, scratch and existing prover state.
+Nothing from the stream can be sent to a recipient.
 
-Let L = 2¹⁷. [Prefix](Prefix.lean) establishes that the first L points
-form a complete coset with step ω = ω₂₃⁶⁴. At leaf j put
-xⱼ = shift · ω^rev₁₇(j), uⱼ = 1/xⱼ. For row coordinates t and lane
-ℓ in {1, 2, 3}, multiply each packed evaluation by
+Put M = 2²³ and L = 2¹⁷. For each packed group g, let Yg(j) be its
+committed values at xⱼ = shift · ω^rev₂₃(j) and u = 1/xⱼ.
+[Orthogonal](Orthogonal.lean) identifies the unique degree-below-M
+interpolant under explicit field hypotheses. Write its coefficient
+index as l + 4i + Lh, with two lane bits, 15 row bits and six high bits.
+Set P(t,x) = ∏ₖ (1 − tₖ + tₖ x^(2^k)) in low-bit-first order. For the
+15 row coordinates t of the claim, [FullDomain](FullDomain.lean) derives
+three low-lane multilinear evaluations and a high-block test
+by summing the following weights times Yg(j) over j.
 
-    Kℓ(j) = uⱼ^ℓ / L · ∏_{k=0}^{14} (1 − tₖ + tₖ uⱼ^(4·2^k)).
+    Vg,l = Σⱼ Yg(j) uˡ P(t,u⁴)/M                         l = 1, 2, 3
+    Vg,4 = Σⱼ Yg(j) P(a,u) (P(b,uᴸ) − P(b,0))/M
 
-Sum over j, then apply the global column weights. Lane zero has weight
-zero. The remaining 63 cosets have no role in this definition of the
-coefficients. Agreement outside the first block does not follow.
+The second expression discards exactly h = 0. It visits every other
+coefficient, including the blind lane. The 17 coordinates a, six b,
+seven group coordinates d and scalar η are drawn after binding the
+three roots and the reduced point and value on the cloned transcript.
+The private checker also requires each of the 72 separate high tests
+to vanish and all low evaluations to agree with the coefficient domain.
 
-[Orthogonal](Orthogonal.lean) proves interpolation and uniqueness in both
-directions given distinct root powers, the period and inverse constants.
-[Transpose](Transpose.lean) and [Chunks](Chunks.lean) derive the formula
-and the shared fourth power for four adjacent leaves. [Aggregate](Aggregate.lean)
-checks the sum across the three phases. [The phase model](../phases/README.md)
-covers the algebraic messages under explicit uniformity and pivot hypotheses.
-The three separate answers stay private. The model does not justify
-revealing a block, salt stream, coefficient array or individual answer.
+[DegreeCount](DegreeCount.lean) proves the fixed-input zero count for
+a nonzero high table, at most 23/|E| of independent uniform draws.
+Adding a fixed residual to η times the d-weighted sum of the high
+tests gives at most 31/|E| if that residual or any high coefficient
+is nonzero. These counts are before rejection. The Rust branch rejects
+zero η and Boolean values among the 30 coordinates. The counts do not
+establish soundness for adaptive Fiat–Shamir transcripts.
 
-This relation still has **88,080,960 private input bytes** across the
-three blocks, counting 2¹⁷ rows of 40, 11 and 33 words and 18 sibling
-digests. This is neither a wire size nor a peak memory measurement.
-[Frontier](Frontier.lean) rules out one shortcut with the current trees.
-Even granting just one eight-byte word per common opened index across
-all three phases combined, any nonempty common index set plus its three
-ordinary binary Merkle frontiers needs at least 1,952 bytes. This bound
-allows sharing within each tree. It says nothing about a different
-proof of membership. TODO: prove the private relation succinctly and
-in zero knowledge, including binding to the public verification context.
+## Masked sumcheck over the four projections
+
+[The shared arithmetic](fold.rs) forms 72 vectors Wg. The first three
+entries are the equality weights of the associated slots in the original
+256-column table, with zero for pads and unrelated blinds. The fourth
+is η χ_d(g). The joint claim is the sum of the four component products
+over all groups. The seven group coordinates still test the high blocks.
+
+To reduce the claim, transpose the 72 × 4 table. Each of two rounds
+folds the projection index, keeping all 72 group entries in parallel.
+[FourFold](FourFold.lean) checks both quadratic rounds with zero padding
+from 72 to 128 groups. Rust omits the zero groups. Each round sends
+its constant and quadratic coefficients. The previous sum determines
+its linear coefficient. This order uses four extension words. Folding
+the group index first would require fourteen.
+
+For each of the first 28 leaf quartets in the last blind group, take the
+mean of its four evaluations. [Quartet](Quartet.lean) shows this recovers
+the lane-zero polynomial at the common fourth power. The prover computes
+the same values independently by Horner evaluation. [Vandermonde](Vandermonde.lean)
+checks distinctness and the permutation on 28 uniform low coefficients
+with the high tail fixed. Add each mean j into coordinate j mod 8.
+For any fixed last 20 means this translates the first eight.
+[PadMix](PadMix.lean) checks the distribution. Consecutive coordinates
+form four extension elements, or two pairs (Aᵢ,Bᵢ). Each contributes
+a zero-Boolean-sum term
+
+    mᵢ(X) = Aᵢ (X−1/2) + Bᵢ (X²−1/2).
+
+[PadRounds](PadRounds.lean) proves an adaptive bijection for the masked
+rounds under a common prefix with independent uniform pads. Actual roots
+depend on the blinds and the RNG is seeded. This theorem does not
+justify publishing the transcript or reusing pads. The [phase proof](../phases/README.md)
+gives the hypotheses for the earlier algebraic messages.
+
+At the two final coordinates s, write Wg(s) and Vg(s) for the
+multilinear evaluations across the four entries of each vector.
+
+    final = Σ_g Wg(s) Vg(s) + Σᵢ mᵢ(sᵢ).
+
+The reader derives 72 group weights Wg(s). Each Vg(s) applies the
+same weighted sum of the four kernels to a different group of leaves.
+The query thus separates into a group factor and a leaf factor, plus
+the additive mask. The complete right side is linear over the base field
+in the private leaf words.
+[The tests](anchor_tests.rs) compare two native and symbolic reductions,
+including subsequent transcript draws, and check the salted commitment
+at the end of the domain. The signed control still uses FRI. Neither the
+masked rounds nor the final scalar authenticate this functional to a
+public verifier. TODO: prove that last equality against all three roots
+in zero knowledge in the recipient and in both recursive slots.
+
+## Interactive bounds and recursion cost
+
+[RoundCount](RoundCount.lean) bounds matches in two adaptive quadratic
+rounds by 4/q given independent uniform challenges, a nonzero initial
+difference and exact terminal comparison. Here q = |E|. Each message
+pair is fixed before the corresponding draw. For the combined test,
+[Conditioned](Conditioned.lean) counts A = (q−1)(q−2)³⁰ retained guard
+tuples. If the initial residual or high table is nonzero and fixed
+before these draws, the number C of identical final values satisfies
+
+    q C ≤ (4 A + 31 q³¹) q² ≤ 36 A q²
+
+at q = (2⁶⁴ − 2³² + 1)², out of A q² equiprobable outcomes. These
+hypotheses exclude a prover choosing a different table after the draws.
+The result neither supplies a public terminal comparison nor applies
+the interactive bound to the hashes used in Rust.
+
+[TreeCost](TreeCost.lean) counts literal recomputation with the current
+three-row Poseidon2 permutation and rate eight. Widths 40, 11 and 33
+cost 15, 6 and 15 rows per leaf respectively. Counting each internal
+hash once adds three rows per join. For N circuit rows and 256N
+leaves per tree, one parent already costs 11,520N − 9 rows. At
+N = 32,768, two such evaluations would need 754,974,702 rows before
+the other constraints. This rules out enlarging this particular
+circuit while preserving its expansion and packing.
 
 ## Limits and byte accounting
 
@@ -92,9 +169,12 @@ three roots (96), initial claims (944) and endpoint tape (240).
 That totals 1,864 bytes. The FRI terminal including residues still costs
 112,664 bytes. With a 2,120-byte cap *after* this prefix the 15 new
 quadratic-extension words consume 240 bytes, leaving **1,880 bytes**.
-If the cap includes the endpoint tape, both tapes together cost 480
-bytes and leave **1,640 bytes**. Any increase in commitment size must
-also fit the full proof and payment limits.
+The two projection rounds would use another 64 bytes and leave **1,816
+bytes** for authentication. If the cap also includes the original 240-byte
+endpoint tape, the three tapes would use 544 bytes and leave 1,576.
+[Ordinary Merkle frontiers](Frontier.lean) already exceed 1,880 with
+one word per common position across all three trees. These figures
+are width calculations. No compact payment is emitted.
 
 At 2,120 bytes under the first convention the existing Norito lengths
 would give a 4,036-byte opening. Each of four wallets reserves its last
@@ -160,6 +240,8 @@ RUST_MIN_STACK=33554432 cargo test --locked --offline --release --lib \
 
 [Arithmetic tests](tests.rs) check the restriction, transcript,
 singular inputs and agreement of 56 native and symbolic outputs across
-two different prefixes. The private audit runs for each genuine proof
+two different prefixes. The [projection tests](anchor_tests.rs) compare 204
+additional outputs in a separate two-slot circuit. Both counts exclude
+public authentication. The private audit runs for each genuine proof
 produced by this profile. Delivery, settlement, security review and
 device qualification remain separate gates.

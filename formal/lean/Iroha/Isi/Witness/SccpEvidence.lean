@@ -116,10 +116,12 @@ theorem unresolved_catalog_refused :
     initializeProg.succeeds (genesisWorld { origin with selection := 5, sccp := none }) = false ∧
     initializeProg.succeeds (genesisWorld { origin with combined := none }) = false := by decide +kernel
 
-/-- Both staking recipes use the baseline. Partial, reordered and foreign-root registrations
-differ from the inventory actually installed by the instruction. -/
+/-- Both staking recipes and AXT receipts use the baseline inventory. Partial, reordered
+and foreign-root registrations differ from the inventory installed by the instruction. -/
 theorem exact_inventory :
     initializes origin xorRoutes = true ∧
+    initializes { origin with selection := 8 } xorRoutes = true ∧
+    initializes { origin with selection := 8 } allRoutes = false ∧
     initializes { origin with selection := 7 } xorRoutes = true ∧
     initializes { origin with selection := 6 } xorRoutes = true ∧
     initializes { origin with selection := 6 } allRoutes = false ∧

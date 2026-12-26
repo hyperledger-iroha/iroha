@@ -161,6 +161,14 @@ function detectLowPowerMode(navigatorLike) {
   return saveData || (Number.isFinite(cores) && cores > 0 && cores <= 4);
 }
 
+function canvasContext(canvas, options) {
+  try {
+    return canvas.getContext("2d", options) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function paintPetalSprite(spriteContext, color) {
   spriteContext.setTransform(SPRITE_PIXEL_RATIO, 0, 0, SPRITE_PIXEL_RATIO, 0, 0);
   spriteContext.clearRect(0, 0, SPRITE_WIDTH, SPRITE_HEIGHT);
@@ -193,12 +201,7 @@ function createPetalSprite(doc, color) {
   }
   spriteCanvas.width = physicalWidth;
   spriteCanvas.height = physicalHeight;
-  let spriteContext = null;
-  try {
-    spriteContext = spriteCanvas.getContext("2d", { alpha: true });
-  } catch {
-    spriteContext = null;
-  }
+  const spriteContext = canvasContext(spriteCanvas, { alpha: true });
   if (!spriteContext) {
     return null;
   }
@@ -291,11 +294,7 @@ export class SakuraField {
       throw new Error("SakuraField needs a canvas that belongs to a window");
     }
     this.#running = true;
-    try {
-      this.#context = this.#canvas.getContext("2d", { alpha: true, desynchronized: true }) ?? null;
-    } catch {
-      this.#context = null;
-    }
+    this.#context = canvasContext(this.#canvas, { alpha: true, desynchronized: true });
     this.#lowPower = detectLowPowerMode(view.navigator);
     this.#reducedMotionQuery = view.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
     this.#reducedMotion = this.#reducedMotionQuery?.matches === true;
@@ -305,11 +304,7 @@ export class SakuraField {
     view.addEventListener("pointermove", this.#updatePointer, { passive: true });
     this.#document.addEventListener("visibilitychange", this.#handleVisibilityChange);
     this.#reducedMotionQuery?.addEventListener?.("change", this.#handleReducedMotionChange);
-    if (this.#reducedMotion) {
-      this.#drawFrame(false, 0);
-    } else {
-      this.#startAnimation();
-    }
+    this.#resume();
     return this;
   }
 
@@ -348,7 +343,7 @@ export class SakuraField {
     }
     this.#refreshSprite();
     if (this.#reducedMotion) {
-      this.#drawFrame(false, 0);
+      this.#drawFrame();
     }
   }
 
@@ -356,7 +351,7 @@ export class SakuraField {
   setDensity(density) {
     this.#density = normalizeDensity(density);
     if (this.#running) {
-      this.#syncPetalCount(this.#width, this.#height);
+      this.#syncPetalCount();
     }
   }
 
@@ -392,7 +387,7 @@ export class SakuraField {
         stuck: false,
       });
     }
-    this.#startAnimation();
+    this.#resume();
     return count;
   }
 
@@ -406,18 +401,17 @@ export class SakuraField {
     this.#canvas.dataset.renderer = this.#sprite?.renderer ?? "canvas-path";
   }
 
-  #syncPetalCount(width, height) {
-    const count = targetPetalCount(width, height, {
+  #syncPetalCount() {
+    const count = targetPetalCount(this.#width, this.#height, {
       reducedMotion: this.#reducedMotion,
       lowPower: this.#lowPower,
       density: this.#density,
     });
     if (this.#petals.length > count) {
-      this.#petals = this.#petals.slice(0, count);
-      return;
+      this.#petals.length = count;
     }
     while (this.#petals.length < count) {
-      this.#petals.push(createPetal(width, height, this.#random));
+      this.#petals.push(createPetal(this.#width, this.#height, this.#random));
     }
   }
 
@@ -440,21 +434,17 @@ export class SakuraField {
       this.#context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
       this.#context.imageSmoothingEnabled = true;
     }
-    this.#syncPetalCount(this.#width, this.#height);
+    this.#syncPetalCount();
     for (const petal of this.#petals) {
       petal.x = Math.min(Math.max(petal.x, -petal.size), this.#width + petal.size);
       petal.y = Math.min(Math.max(petal.y, -petal.size), this.#height + petal.size);
     }
     if (this.#reducedMotion) {
-      this.#drawFrame(false, 0);
+      this.#drawFrame();
     }
   };
 
-  #drawPetal(petal, alpha = 1) {
-    const context = this.#context;
-    if (!context) {
-      return;
-    }
+  #drawPetal(context, petal, alpha = 1) {
     context.save();
     context.translate(petal.x, petal.y);
     context.rotate(petal.rotation);
@@ -489,21 +479,22 @@ export class SakuraField {
     petal.life -= BURST_FADE * frameScale;
   }
 
-  #drawFrame(advance, frameScale) {
+  // A redraw without a time step leaves both drifting and burst petals in place.
+  #drawFrame(frameScale = 0) {
     const context = this.#context;
     if (!context) {
       return;
     }
     context.clearRect(0, 0, this.#width, this.#height);
     for (const petal of this.#petals) {
-      if (advance) {
+      if (frameScale !== 0) {
         updatePetal(petal, this.#width, this.#height, this.#parallaxX, frameScale, this.#random);
       }
       const offsetX = this.#parallaxX * 20 * (petal.stuck ? 0.2 : 1);
       const offsetY = this.#parallaxY * 15 * (petal.stuck ? 0.3 : 1);
       context.save();
       context.translate(offsetX, offsetY);
-      this.#drawPetal(petal);
+      this.#drawPetal(context, petal);
       context.restore();
     }
     if (this.#bursts.length === 0) {
@@ -511,12 +502,12 @@ export class SakuraField {
     }
     const survivors = [];
     for (const petal of this.#bursts) {
-      if (advance) {
+      if (frameScale !== 0) {
         this.#updateBurst(petal, frameScale);
       }
       if (petal.life > 0 && petal.y < this.#height + petal.size) {
         survivors.push(petal);
-        this.#drawPetal(petal, Math.min(1, petal.life * 1.6));
+        this.#drawPetal(context, petal, Math.min(1, petal.life * 1.6));
       }
     }
     this.#bursts = survivors;
@@ -528,22 +519,21 @@ export class SakuraField {
       this.#lastFrameTime = 0;
       return;
     }
-    if (
-      this.#lowPower &&
-      this.#lastFrameTime &&
-      timestamp - this.#lastFrameTime + 0.5 < SAKURA_LIMITS.lowPowerFrameIntervalMs
-    ) {
-      this.#frameId = this.#window.requestAnimationFrame(this.#render);
-      return;
-    }
     const delta = this.#lastFrameTime ? timestamp - this.#lastFrameTime : 1000 / 60;
-    this.#lastFrameTime = timestamp;
-    this.#drawFrame(true, Math.min(Math.max(delta / (1000 / 60), 0.25), 3));
+    const skip = this.#lowPower && this.#lastFrameTime && delta + 0.5 < SAKURA_LIMITS.lowPowerFrameIntervalMs;
+    if (!skip) {
+      this.#lastFrameTime = timestamp;
+      this.#drawFrame(Math.min(Math.max(delta / (1000 / 60), 0.25), 3));
+    }
     this.#frameId = this.#window.requestAnimationFrame(this.#render);
   };
 
-  #startAnimation() {
-    if (!this.#running || this.#frameId || this.#document.hidden || this.#reducedMotion) {
+  #resume() {
+    if (this.#reducedMotion) {
+      this.#drawFrame();
+      return;
+    }
+    if (!this.#running || this.#frameId || this.#document.hidden) {
       return;
     }
     if (typeof this.#window.requestAnimationFrame !== "function") {
@@ -595,13 +585,9 @@ export class SakuraField {
   #handleVisibilityChange = () => {
     if (this.#document.hidden) {
       this.#stopAnimation();
-      return;
+    } else {
+      this.#resume();
     }
-    if (this.#reducedMotion) {
-      this.#drawFrame(false, 0);
-      return;
-    }
-    this.#startAnimation();
   };
 
   #handleReducedMotionChange = (event) => {
@@ -609,14 +595,12 @@ export class SakuraField {
     this.#parallaxX = 0;
     this.#parallaxY = 0;
     this.#writeParallaxVariables();
-    this.#syncPetalCount(this.#width, this.#height);
+    this.#syncPetalCount();
     if (this.#reducedMotion) {
       this.#bursts = [];
       this.#stopAnimation();
-      this.#drawFrame(false, 0);
-      return;
     }
-    this.#startAnimation();
+    this.#resume();
   };
 }
 

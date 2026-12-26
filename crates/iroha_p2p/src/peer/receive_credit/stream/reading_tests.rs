@@ -62,7 +62,7 @@ async fn buffered_records_take_one_prefixed_header_read_and_one_body_read_each()
     for (header, body) in [(data, plaintext.len() + overhead), (ping, overhead)] {
         assert!(
             reading
-                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
                 .await
                 .unwrap()
         );
@@ -77,32 +77,33 @@ async fn buffered_records_take_one_prefixed_header_read_and_one_body_read_each()
     assert!(input.bytes.is_empty());
 }
 
+struct Fragmented<'a> {
+    bytes: &'a [u8],
+    polls: usize,
+    chunk: usize,
+    pending_at: Option<usize>,
+}
+impl AsyncRead for Fragmented<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.polls += 1;
+        if self.pending_at == Some(self.polls) {
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        let n = self.chunk.min(buf.remaining()).min(self.bytes.len());
+        buf.put_slice(&self.bytes[..n]);
+        self.bytes = &self.bytes[n..];
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 #[tokio::test]
 async fn ready_fragments_share_one_grant_and_stop_at_budget_pending_or_record_end() {
     const CHUNK: usize = 512;
-    struct Fragmented<'a> {
-        bytes: &'a [u8],
-        polls: usize,
-    }
-    impl AsyncRead for Fragmented<'_> {
-        fn poll_read(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            self.polls += 1;
-            // One header, four ready body fragments, one more, then a stall.
-            if self.polls == 7 {
-                cx.waker().wake_by_ref();
-                return std::task::Poll::Pending;
-            }
-            let n = CHUNK.min(buf.remaining()).min(self.bytes.len());
-            buf.put_slice(&self.bytes[..n]);
-            self.bytes = &self.bytes[n..];
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-
     let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
     let mut reading = Reading::new(8, overhead).unwrap();
     let binding = Binding {
@@ -123,10 +124,13 @@ async fn ready_fragments_share_one_grant_and_stop_at_budget_pending_or_record_en
     let mut input = Fragmented {
         bytes: &wire,
         polls: 0,
+        chunk: CHUNK,
+        // One header, four ready body fragments, one more, then a stall.
+        pending_at: Some(7),
     };
     for (polls, chunks) in [(5, 4), (7, 5)] {
         let complete = reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .expect("a partial read must return control to the writer")
             .unwrap();
@@ -138,7 +142,7 @@ async fn ready_fragments_share_one_grant_and_stop_at_budget_pending_or_record_en
     }
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
@@ -150,6 +154,99 @@ async fn ready_fragments_share_one_grant_and_stop_at_budget_pending_or_record_en
     )
     .unwrap();
     assert_eq!(opened, plaintext);
+}
+
+#[tokio::test]
+async fn bulk_low_reader_finishes_eight_ready_fragments_but_never_waits_for_more() {
+    const FRAGMENT: usize = 16 * 1024;
+    const SIZE: usize = 256 * 1024;
+    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let binding = Binding {
+        incoming: [1; 32],
+        outgoing: [2; 32],
+    };
+    let cipher = crypto();
+    let frames = InboundFrameByteBudgets::new(256 * 1024, 2 * 1024 * 1024, 256 * 1024, 2).unwrap();
+    assert!(frames.install_protected_sources(HashSet::new()));
+    let mut maximum = [1024; CLASS_COUNT];
+    maximum[Class::Low.index()] = SIZE;
+    let pool = Pool::new(
+        frames,
+        InboundDispatchByteBudgets::new(256 * 1024, 2 * 1024 * 1024, 4096).unwrap(),
+        8,
+        maximum,
+    )
+    .unwrap();
+    let next =
+        record::seal_record(&cipher, &Header::ping(binding.incoming, 1).unwrap(), &[]).unwrap();
+    for (fragments, pending_at, writer_pending, first_turn) in [
+        (8, None, false, 8),
+        (9, None, false, 8),
+        (8, Some(6), false, 4),
+        (8, None, true, 4),
+    ] {
+        let mut reading = Reading::new(8, overhead).unwrap();
+        let mut ledger = Ledger::new(pool.bind(peer(41).id()).unwrap());
+        ledger
+            .request(Header::request(binding.incoming, Class::Low, 1, SIZE).unwrap())
+            .unwrap();
+        let mut data = ledger.next_grant().unwrap().unwrap().with_kind(Kind::Data);
+        // Simulate a prior equal-length grant with a smaller wire extent.
+        // Its buffer must be released before the new body can grow.
+        let grant = ledger.requests[Class::Low.index()][0]
+            .reservation
+            .as_mut()
+            .unwrap();
+        grant.wire_buffer = Vec::with_capacity(FRAGMENT * 2);
+        // Only the transport is under test. Verify the sealed bytes directly
+        // before any decompression, including a pending fifth fragment.
+        let stored = vec![0x31; FRAGMENT * fragments - overhead];
+        data.zstd_len = u32::try_from(stored.len()).unwrap();
+        let mut wire = record::seal_record(&cipher, &data, &stored).unwrap();
+        wire.extend_from_slice(&next);
+        let mut input = Fragmented {
+            bytes: &wire,
+            polls: 0,
+            chunk: FRAGMENT,
+            pending_at,
+        };
+        let complete = reading
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, writer_pending)
+            .now_or_never()
+            .expect("a pending follow-up read must yield to the writer")
+            .unwrap();
+        assert_eq!(complete, fragments == first_turn);
+        assert_eq!(
+            reading.body.len() - reading.body_start,
+            first_turn * FRAGMENT
+        );
+        assert_eq!(
+            input.polls,
+            1 + first_turn + usize::from(pending_at.is_some())
+        );
+        let grant = reading.reservation.as_ref().unwrap();
+        assert_eq!(grant.wire_buffer.capacity(), 0);
+        let needed = fragments * FRAGMENT + reading.payload_align - 1;
+        assert_eq!(reading.body.capacity(), needed.next_multiple_of(1024));
+        assert!(reading.body.capacity() <= grant.plaintext + ENVELOPE_BYTES);
+        assert!(ledger.requests[Class::Low.index()].is_empty());
+        if !complete {
+            assert!(
+                reading
+                    .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(input.bytes, next);
+        let opened = record::open(
+            &cipher,
+            &data.bytes().unwrap(),
+            &mut reading.body[reading.body_start..],
+        )
+        .unwrap();
+        assert_eq!(opened, stored);
+    }
 }
 
 #[tokio::test]
@@ -172,7 +269,7 @@ async fn invalid_header_length_fails_on_the_fourth_prefix_byte() {
         let mut reading = Reading::new(8, overhead).unwrap();
         assert!(matches!(
             reading
-                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
                 .await,
             Err(Error::Format)
         ));
@@ -184,14 +281,14 @@ async fn invalid_header_length_fails_on_the_fourth_prefix_byte() {
             if split > 0 {
                 assert!(
                     !reading
-                        .advance::<ChaCha20Poly1305>(&mut first, &mut ledger, &binding)
+                        .advance::<ChaCha20Poly1305>(&mut first, &mut ledger, &binding, false)
                         .await
                         .unwrap()
                 );
             }
             assert!(matches!(
                 reading
-                    .advance::<ChaCha20Poly1305>(&mut last, &mut ledger, &binding)
+                    .advance::<ChaCha20Poly1305>(&mut last, &mut ledger, &binding, false)
                     .await,
                 Err(Error::Format)
             ));
@@ -223,13 +320,13 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     writer.write_all(&prefix[..2]).await.unwrap();
     assert!(
         !reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .is_none()
     );
@@ -237,13 +334,13 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     writer.write_all(&header[..5]).await.unwrap();
     assert!(
         !reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .is_none()
     );
@@ -258,7 +355,7 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     // Cancel when the buffered header has spent its grant but no body has arrived.
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .is_none()
     );
@@ -269,14 +366,14 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     writer.write_all(&sealed[..split]).await.unwrap();
     assert!(
         !reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
     assert_eq!(&reading.body[reading.body_start..], &sealed[..split]);
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .is_none()
     );
@@ -285,7 +382,7 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     writer.write_all(&next_record).await.unwrap();
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
@@ -298,7 +395,7 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     // All three parts of the buffered Ping finish in one reader turn.
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
@@ -336,7 +433,7 @@ async fn data_without_an_exact_grant_is_refused_before_body_allocation() {
     let mut input = wire.as_slice();
     assert!(matches!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
             .await,
         Err(Error::Format)
     ));
@@ -381,7 +478,7 @@ async fn reset_keeps_storage_only_through_the_retention_limit() {
         let mut input = wire.as_slice();
         assert!(
             reading
-                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding)
+                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
                 .await
                 .unwrap()
         );

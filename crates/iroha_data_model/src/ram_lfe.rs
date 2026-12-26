@@ -10,9 +10,10 @@ use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{NetworkId, account::AccountId, proof::ProofBox};
 use iroha_crypto::{
     Algorithm, BfvError, Hash, LocalCodecRefusal, PolicyCommitment, PrivateKey, PublicKey,
-    RamLfeAssociatedDataHashV1, RamLfeBackend, RamLfeError, RamLfeExecutionContextIdV1,
-    RamLfeInitializedMemoryCommitmentV1, RamLfeInputCiphertextCommitmentV1,
-    RamLfeOpeningKeyCommitmentV1, RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1,
+    RAM_LFE_V1_MAX_OUTPUTS, RamLfeAssociatedDataHashV1, RamLfeBackend, RamLfeBgvAffineEvaluationV1,
+    RamLfeClassV1, RamLfeError, RamLfeExecutionContextIdV1, RamLfeInitializedMemoryCommitmentV1,
+    RamLfeInputCiphertextCommitmentV1, RamLfeOpeningKeyCommitmentV1, RamLfeOrderedOutputV1,
+    RamLfeOutputBlindingV1, RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1,
     RamLfePolicyCommitmentV1, RamLfePolicyV1, RamLfePrfKeyCommitmentV1, RamLfeVerificationMode,
     Signature,
 };
@@ -568,8 +569,12 @@ impl RamLfeExecutionReceipt {
     /// Verify the signature over the payload.
     ///
     /// # Errors
+    /// Rejects a proof-mode statement even if a valid signature covers its bytes.
     /// Returns an error when the signature is missing or invalid.
     pub fn verify_signature(&self, public_key: &PublicKey) -> Result<(), iroha_crypto::Error> {
+        if self.payload.verification_mode != RamLfeVerificationMode::Signed {
+            return Err(iroha_crypto::Error::BadSignature);
+        }
         let signature = self
             .attestation
             .signature()
@@ -728,6 +733,52 @@ impl RamLfeOpeningCommitmentV1 {
     }
 }
 
+/// Local expectations for one encrypted request, derived independently of its receipt.
+///
+/// The verifier gets the network and program from State, and the remaining
+/// request fields from the authenticated submission. This value has no wire
+/// representation. Reconstructing it from a prover's receipt defeats the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamLfeRequestV1 {
+    /// Network, program and exact scoped nonce of the request.
+    pub context: RamLfeExecutionContextV1,
+    /// Account entitled to request the opening.
+    pub beneficiary: AccountId,
+    /// Digest of the original associated data, including its length.
+    pub associated_data: RamLfeAssociatedDataHashV1,
+    /// Commitment to the complete submitted input ciphertext.
+    pub input_ciphertext: RamLfeInputCiphertextCommitmentV1,
+    /// Exclusive expiry chosen at submission, in milliseconds since the Unix epoch.
+    pub expires_at_ms: u64,
+}
+
+impl RamLfeRequestV1 {
+    /// Bind the original request bytes under the V1 associated-data and input domains.
+    ///
+    /// # Errors
+    /// Rejects an empty ciphertext, oversized associated data or absent expiry.
+    pub fn from_ciphertext(
+        context: RamLfeExecutionContextV1,
+        beneficiary: AccountId,
+        associated_data: &[u8],
+        input_ciphertext: &[u8],
+        expires_at_ms: u64,
+    ) -> Result<Self, RamLfeError> {
+        if expires_at_ms == 0 {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "RAM-LFE request requires a positive expiry",
+            ));
+        }
+        Ok(Self {
+            context,
+            beneficiary,
+            associated_data: RamLfeAssociatedDataHashV1::commit(associated_data)?,
+            input_ciphertext: RamLfeInputCiphertextCommitmentV1::commit(input_ciphertext)?,
+            expires_at_ms,
+        })
+    }
+}
+
 /// Canonical V1 execution receipt: the public statement of one execution.
 ///
 /// It binds the complete authoritative policy, the network, the program, the
@@ -767,6 +818,82 @@ pub struct RamLfeReceiptV1 {
 }
 
 impl RamLfeReceiptV1 {
+    /// Assemble the statement for an encrypted affine evaluation of this request.
+    ///
+    /// The request supplies the beneficiary, context and expiry. The evaluation
+    /// supplies both ciphertext commitments and the initialized memory. A verifier
+    /// must still check execution evidence before using any of these values.
+    ///
+    /// # Errors
+    /// Rejects a different class, policy, context or input and an elapsed expiry.
+    pub fn from_affine_evaluation(
+        policy: &RamLfePolicyV1,
+        request: &RamLfeRequestV1,
+        evaluation: &RamLfeBgvAffineEvaluationV1,
+        now_ms: u64,
+    ) -> Result<Self, RamLfeError> {
+        if policy.function.class != RamLfeClassV1::Affine
+            || request.context.id()? != evaluation.context
+        {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "affine evaluation has another class or execution context",
+            ));
+        }
+        let receipt = Self {
+            policy: evaluation.policy,
+            network: request.context.network,
+            program_id: request.context.program_id.clone(),
+            beneficiary: request.beneficiary.clone(),
+            associated_data: evaluation.associated_data,
+            initialized_memory: evaluation.initialized_memory,
+            input_ciphertext: evaluation.input_ciphertext,
+            output_ciphertext: evaluation.output_ciphertext,
+            expires_at_ms: request.expires_at_ms,
+            replay: request.context.replay,
+        };
+        receipt.verify_request(policy, request, now_ms)?;
+        Ok(receipt)
+    }
+
+    /// Check the authoritative policy, original request and exclusive expiry.
+    ///
+    /// State must separately check nonce consumption and lifetime quotas. The
+    /// execution proof must establish the input, initialized memory and result.
+    ///
+    /// # Errors
+    /// Rejects an expired receipt or any substitution of a request field.
+    pub fn verify_request(
+        &self,
+        policy: &RamLfePolicyV1,
+        expected: &RamLfeRequestV1,
+        now_ms: u64,
+    ) -> Result<(), RamLfeError> {
+        self.verify_authority(
+            policy,
+            &expected.context.network,
+            &expected.context.program_id,
+        )?;
+        if self.replay != expected.context.replay {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "receipt uses another replay scope or nonce",
+            ));
+        }
+        if self.beneficiary != expected.beneficiary
+            || self.associated_data != expected.associated_data
+            || self.input_ciphertext != expected.input_ciphertext
+        {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "receipt differs from the submitted beneficiary or input",
+            ));
+        }
+        if self.expires_at_ms != expected.expires_at_ms || self.expires_at_ms <= now_ms {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "receipt expiry differs from the request or has elapsed",
+            ));
+        }
+        Ok(())
+    }
+
     /// Check the receipt against the authoritative policy, network and program.
     ///
     /// All three come from committed State: the program the transaction names,
@@ -870,6 +997,47 @@ pub struct RamLfeOpeningV1 {
 }
 
 impl RamLfeOpeningV1 {
+    /// Check all 64 slots of a locally opened result against the hiding commitment.
+    ///
+    /// This checks the recipient's plaintext and blinding only. Verifiers still
+    /// need evidence tying the plaintext to the exact evaluated ciphertext.
+    ///
+    /// # Errors
+    /// Rejects a short vector, another slot order, changed values or wrong blinding.
+    pub fn verify_opened_output(
+        &self,
+        output: &RamLfeOrderedOutputV1,
+        blinding: &RamLfeOutputBlindingV1,
+    ) -> Result<(), RamLfeError> {
+        if output.scalars().len() != RAM_LFE_V1_MAX_OUTPUTS {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "an opening must bind all 64 output slots",
+            ));
+        }
+        if self.output != RamLfeOutputCommitmentV1::commit(output, blinding)? {
+            return Err(RamLfeError::CommitmentMismatch);
+        }
+        Ok(())
+    }
+
+    /// Bind a request by an authenticated beneficiary to a checked receipt and both keys.
+    ///
+    /// Call [`RamLfeReceiptV1::verify_request`] on the original request first.
+    /// An opening still needs a decryption proof and any application-specific
+    /// derivation proof before the output can be used.
+    ///
+    /// # Errors
+    /// Rejects an unauthorized requester, another receipt or another policy.
+    pub fn verify_request(
+        &self,
+        policy: &RamLfePolicyV1,
+        receipt: &RamLfeReceiptV1,
+        requester: &AccountId,
+    ) -> Result<(), RamLfeError> {
+        receipt.verify_opening_requester(requester)?;
+        self.verify_authority(policy, receipt)
+    }
+
     /// Build the opening statement for a receipt under its authoritative policy.
     ///
     /// The opening and PRF keys are taken from the policy, never from the opener.
@@ -927,6 +1095,7 @@ pub mod prelude {
         RamLfeOutputOpening, RamLfeOutputOpeningPayload, RamLfeProgramId,
         RamLfeProgramIdParseError, RamLfeProgramPolicy, RamLfeReceiptAttestation,
         RamLfeReceiptCommitmentV1, RamLfeReceiptV1, RamLfeReplayDomainV1, RamLfeReplayV1,
+        RamLfeRequestV1,
     };
 }
 #[cfg(test)]
@@ -1229,6 +1398,11 @@ mod tests {
         receipt
             .verify_signature(wrong_signer.public_key())
             .expect_err("receipt signatures must reject unrelated verifier keys");
+        let mut proof_payload = payload.clone();
+        proof_payload.verification_mode = RamLfeVerificationMode::Proof;
+        signed_receipt(&signer, proof_payload)
+            .verify_signature(signer.public_key())
+            .expect_err("a signature cannot attest a proof-mode execution");
         let proof_receipt = RamLfeExecutionReceipt {
             payload,
             attestation: RamLfeReceiptAttestation::Proof(crate::proof::ProofBox::new(

@@ -2,17 +2,20 @@
 //!
 //! A custom parameter is only a commitment to one exact compiled selection. Installation
 //! additionally requires the original authenticated global genesis and its pristine overlay.
-//! Each foundation is the baseline plus published additions, so a founded root holds the
-//! same definitions as one that activated the additions through governance.
+//! Each foundation selects its required State profile and published additions. The same
+//! selection is reachable by adopting the profile and additions through governance.
 //!
 //! Every replay of a founded network recompiles its selection, so a published recipe is
 //! frozen. A later composition is another recipe under its own name.
 
 use super::*;
-use iroha_data_model::parameter::{CustomParameter, CustomParameterId};
+use iroha_data_model::{
+    parameter::{CustomParameter, CustomParameterId},
+    runtime::axt_source_receipts,
+};
 use iroha_primitives::json::Json;
 
-/// One closed recipe: the baseline followed by exactly these additions, in order.
+/// One closed recipe with exactly these additions, in order.
 struct Recipe {
     /// Original-genesis parameter name. Its ownership depends on the publication history.
     name: &'static str,
@@ -85,8 +88,23 @@ const STAKING_COMMISSION: Recipe = Recipe {
     owners: &[additions::STAKING_COMMISSION.rebinds[0]],
 };
 
+/// The keyed State schema, native decision and settlement custody, and source receipts.
+/// The final profile rebinds both native owners even though receipts add no instruction.
+const AXT_SOURCE_RECEIPTS: Recipe = Recipe {
+    name: "runtime_axt_source_receipts_foundation_v1",
+    modules: &[
+        additions::RUNTIME_LIFECYCLE.module,
+        additions::NATIVE_AMX_CAPTURE.module,
+        axt_source_receipts::MODULE,
+    ],
+    owners: &[
+        additions::RUNTIME_LIFECYCLE.instructions[0],
+        additions::NATIVE_AMX_CAPTURE.rebinds[0],
+    ],
+};
+
 /// Every foundation of this release.
-const RECIPES: [Recipe; 7] = [
+const RECIPES: [Recipe; 8] = [
     PRIVATE_SWAP,
     SCCP,
     SORAFS_RELIABILITY,
@@ -94,6 +112,7 @@ const RECIPES: [Recipe; 7] = [
     SCCP_CITIZEN_REFERENDA,
     NPOS_ELECTION,
     STAKING_COMMISSION,
+    AXT_SOURCE_RECEIPTS,
 ];
 
 /// Whether `id` has the form reserved for foundation recipes, global or child, also when this
@@ -139,6 +158,35 @@ fn failure(module: &str, reason: &str) -> CatalogError {
     }
 }
 
+/// Check the concrete implementation IDs behind the ownership model. A genesis publishes
+/// every intermediate definition too. Publishing another recipe's owner without declaring it
+/// would make that marker look original to `originally_published`. Only strict subsets of the
+/// signed owner set can be disambiguated by `globally_founded`.
+fn validate_foundation_ownership(foundations: &[GlobalFoundation]) -> Result<(), CatalogError> {
+    let owners: BTreeSet<_> = foundations
+        .iter()
+        .flat_map(|found| found.implementations.iter().copied())
+        .collect();
+    for (index, found) in foundations.iter().enumerate() {
+        let name = found.parameter.id().name().as_ref();
+        if found.implementations.is_empty()
+            || owners
+                .iter()
+                .any(|id| found.definitions.contains_key(id) != found.implementations.contains(id))
+        {
+            return Err(failure(name, "inconsistent global foundation ownership"));
+        }
+        if foundations[..index].iter().any(|prior| {
+            prior.parameter.id() == found.parameter.id()
+                || prior.identity == found.identity
+                || prior.implementations == found.implementations
+        }) {
+            return Err(failure(name, "ambiguous global foundation ownership"));
+        }
+    }
+    Ok(())
+}
+
 impl ReleaseCatalog {
     /// Compile the recipes whose every addition belongs to this release.
     pub(super) fn compile_global_foundations(&mut self) -> Result<(), CatalogError> {
@@ -146,6 +194,8 @@ impl ReleaseCatalog {
             let compiled = |module: &str| {
                 self.additions.iter().any(|entry| entry.module == module)
                     || self.sccp_verifiers().any(|(name, _, _)| name == module)
+                    || (module == axt_source_receipts::MODULE
+                        && !self.axt_receipt_compositions.is_empty())
             };
             if !recipe.modules.iter().all(|module| compiled(module)) {
                 continue;
@@ -168,7 +218,13 @@ impl ReleaseCatalog {
                             )
                         })
                 })
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            if implementations.len() != recipe.owners.len() {
+                return Err(failure(
+                    recipe.name,
+                    "global foundation owners must be distinct",
+                ));
+            }
             let identity = selection.id()?;
             let parameter = CustomParameter::new(
                 recipe.name.parse().expect("static foundation name"),
@@ -185,7 +241,7 @@ impl ReleaseCatalog {
                 modules: recipe.modules,
             });
         }
-        Ok(())
+        validate_foundation_ownership(&self.global_foundations)
     }
 
     /// Every compiled global foundation.
@@ -232,6 +288,16 @@ fn genesis_parameter(recipe: &Recipe) -> Result<CustomParameter, CatalogError> {
         .compiled_recipe(recipe)?
         .parameter
         .clone())
+}
+
+/// Commit a new universal root to keyed State, native AMX custody and AXT source receipts.
+/// Only an original signed global genesis can install this foundation. Existing roots
+/// require governed activation of the corresponding definitions.
+///
+/// # Errors
+/// The catalog cannot compile the complete keyed foundation.
+pub fn axt_source_receipts_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&AXT_SOURCE_RECEIPTS)
 }
 
 /// Canonical parameter for signing into an original global genesis to select the
@@ -355,7 +421,7 @@ mod tests {
                 "4927902b1e7f997ae9328677c333a4c6531235e8d25e2e96729c14a87968a323",
             ),
         ];
-        assert_eq!(recipes.len(), RECIPES.len());
+        assert_eq!(recipes.len() + 1, RECIPES.len());
         let signed = recipes.map(|(parameter, _, _)| {
             let parameter = parameter().expect("compiled recipe");
             (
@@ -366,6 +432,70 @@ mod tests {
         let pinned =
             recipes.map(|(_, name, selection)| (name.to_owned(), format!("\"{selection}\"")));
         assert_eq!(signed, pinned);
+    }
+
+    #[test]
+    fn foundation_ownership_requires_exact_and_distinct_original_publications() {
+        let catalog = release_catalog().unwrap();
+        let sccp = catalog.sccp_foundation().unwrap();
+        let combined = catalog.compiled_recipe(&SCCP_CITIZEN_REFERENDA).unwrap();
+        let mut pair = [sccp.clone(), combined.clone()];
+        validate_foundation_ownership(&pair).unwrap();
+        pair[0].identity = combined.identity;
+        assert!(validate_foundation_ownership(&pair).is_err());
+        pair[0].identity = sccp.identity;
+        pair[0].parameter = combined.parameter.clone();
+        assert!(validate_foundation_ownership(&pair).is_err());
+        pair[0].parameter = sccp.parameter.clone();
+
+        // An intermediate definition in the smaller recipe would claim both markers.
+        let extra = *combined
+            .implementations
+            .difference(&sccp.implementations)
+            .next()
+            .unwrap();
+        pair[0]
+            .definitions
+            .insert(extra, combined.definitions[&extra].clone());
+        assert!(validate_foundation_ownership(&pair).is_err());
+        pair[0].implementations.insert(extra);
+        assert!(validate_foundation_ownership(&pair).is_err());
+
+        pair[0] = sccp.clone();
+        pair[0]
+            .definitions
+            .remove(sccp.implementations.first().unwrap());
+        assert!(validate_foundation_ownership(&pair).is_err());
+        pair[0].implementations.clear();
+        assert!(validate_foundation_ownership(&pair).is_err());
+    }
+
+    #[test]
+    fn receipt_foundation_owns_both_projected_native_implementations() {
+        let catalog = release_catalog().unwrap();
+        let found = catalog.compiled_recipe(&AXT_SOURCE_RECEIPTS).unwrap();
+        let expected = AXT_SOURCE_RECEIPTS
+            .owners
+            .iter()
+            .map(|wire| {
+                found
+                    .selection
+                    .bindings
+                    .iter()
+                    .find(|binding| binding.wire_id == *wire)
+                    .unwrap()
+                    .implementation
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(found.implementations, expected);
+        assert!(
+            catalog
+                .axt_source_receipts_enabled(&found.selection)
+                .unwrap()
+        );
+        assert!(!catalog.is_sccp_foundation(&found.selection).unwrap());
+        assert_eq!(catalog.unsupported(&found.selection), None);
     }
 
     #[test]

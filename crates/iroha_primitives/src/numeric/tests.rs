@@ -20,6 +20,87 @@ fn aligned_quantity_sum_limbs_covers_the_complete_decimal_scale() {
     );
 }
 #[test]
+fn quantity_add_and_sub_match_decimal_at_integer_and_fractional_boundaries() {
+    let amounts = [
+        Quantity::zero(),
+        Quantity::one(),
+        Quantity::from(u64::MAX - 1),
+        Quantity::from(u64::MAX),
+        Quantity::from(u128::from(u64::MAX) + 1),
+        Quantity::from(u128::MAX),
+        Quantity::from_canonical_numeric(Numeric::new(signed_maximum(), 0)).unwrap(),
+        Quantity::from_canonical_numeric(Numeric::new(1, MAX_DECIMAL_SCALE)).unwrap(),
+        quantity("0.03"),
+        quantity("0.1"),
+        quantity("0.2"),
+        quantity("0.9"),
+        quantity("1.2"),
+    ];
+    for lhs in &amounts {
+        for rhs in &amounts {
+            let sum = lhs
+                .as_numeric()
+                .try_decimal_add(rhs.as_numeric())
+                .and_then(Quantity::from_canonical_numeric);
+            let difference = lhs
+                .as_numeric()
+                .try_decimal_sub(rhs.as_numeric())
+                .and_then(|value| {
+                    if value.mantissa().is_negative() {
+                        Err(NumericOperationError::QuantityUnderflow)
+                    } else {
+                        Quantity::from_canonical_numeric(value)
+                    }
+                });
+            assert_eq!(lhs.try_add(rhs), sum, "{lhs} + {rhs}");
+            assert_eq!(lhs.try_sub(rhs), difference, "{lhs} - {rhs}");
+            if let Ok(expected) = &sum {
+                assert!(lhs.checked_add_equals(rhs, expected), "{lhs} + {rhs}");
+            }
+            for candidate in &amounts {
+                assert_eq!(
+                    lhs.checked_add_equals(rhs, candidate),
+                    sum.as_ref() == Ok(candidate),
+                    "{lhs} + {rhs} == {candidate}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn checked_add_equals_matches_decimal_carries_at_every_scale() {
+    for scale in 0..=MAX_DECIMAL_SCALE {
+        let amount = |mantissa: u64| {
+            Quantity::from_canonical_numeric(Numeric::new(mantissa, scale)).unwrap()
+        };
+        for (left, right) in [(11, 12), (9, 1), (u64::MAX - 1, 1), (u64::MAX, 2)] {
+            let lhs = amount(left);
+            let rhs = amount(right);
+            let sum = lhs
+                .as_numeric()
+                .try_decimal_add(rhs.as_numeric())
+                .and_then(Quantity::from_canonical_numeric)
+                .unwrap();
+            assert!(lhs.checked_add_equals(&rhs, &sum), "{lhs} + {rhs}");
+            // The final pair wraps to a mantissa of one in unchecked arithmetic.
+            assert!(!lhs.checked_add_equals(&rhs, &amount(1)), "{lhs} + {rhs}");
+        }
+    }
+}
+#[test]
+fn checked_add_equals_requires_the_exact_high_limbs_and_final_carry() {
+    let max = Quantity::from(u128::MAX);
+    let one = Quantity::one();
+    let high = max.checked_add(&one).unwrap();
+    assert!(max.checked_add_equals(&one, &high));
+    assert!(one.checked_add_equals(&max, &high));
+    assert!(!max.checked_add_equals(&one, &Quantity::zero()));
+    assert!(!max.checked_add_equals(&one, &high.checked_add(&high).unwrap()));
+    assert!(!one.checked_add_equals(&Quantity::zero(), &high.checked_add(&one).unwrap()));
+    assert!(!Quantity::zero().checked_add_equals(&Quantity::zero(), &high));
+}
+
+#[test]
 fn checked_add_equals_matches_canonical_arithmetic_at_boundaries() {
     let one = Quantity::one();
     let zero = Quantity::zero();

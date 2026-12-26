@@ -6,8 +6,8 @@
 //! plaintext. Only the public layout selects work. All output rows and all
 //! memory lanes are processed even when their private coefficients are zero.
 //!
-//! This supplies an algorithm, not a qualified RAM-LFE backend. It does not
-//! authenticate keys or inputs, prove normalization, sanitize ciphertext noise,
+//! Local policy binding checks the exact public key and evaluation key bytes.
+//! It cannot prove key or input well-formedness, prove normalization, sanitize noise,
 //! establish circuit privacy or complete bounded/refresh evaluation. In
 //! particular, a decoded ciphertext's claimed fresh bound is not an input proof.
 //! Production RAM-LFE refusals remain unchanged. Preparation must occur outside
@@ -16,15 +16,19 @@
 use super::{
     HiddenRamFheProgram, RAM_LFE_V1_INPUT_SLOTS, RAM_LFE_V1_MAX_OUTPUTS,
     RAM_LFE_V1_NORMAL_INPUT_COLUMN, RAM_LFE_V1_NORMAL_LANE_COLUMN, RAM_LFE_V1_PLAINTEXT_MODULUS,
-    RAM_LFE_V1_STATE_LANES, RamLfeAssociatedDataHashV1, RamLfeClassV1, RamLfeError,
+    RAM_LFE_V1_STATE_LANES, RamLfeAssociatedDataHashV1, RamLfeBgvInputErrorV1, RamLfeClassV1,
+    RamLfeEncryptionKeyCommitmentV1, RamLfeError, RamLfeEvaluationKeyCommitmentV1,
     RamLfeExecutionContextIdV1, RamLfeFunctionIdV1, RamLfeFunctionIdentityV1,
-    RamLfeInitialMemoryV1, RamLfeInitializedMemoryCommitmentV1, RamLfeNormalFormV1,
-    RamLfeProgramKeyV1, clearing::ClearingArray, ram_lfe_reference_normalize_v1,
+    RamLfeInitialMemoryV1, RamLfeInitializedMemoryCommitmentV1, RamLfeInputCiphertextCommitmentV1,
+    RamLfeNormalFormV1, RamLfeOutputCiphertextCommitmentV1, RamLfePolicyCommitmentV1,
+    RamLfePolicyV1, RamLfeProfileIdV1, RamLfeProgramKeyV1, RamLfeReferenceInputV1,
+    bgv_input::pack_reference_input, clearing::ClearingArray, ram_lfe_reference_normalize_v1,
 };
 use iroha_fhe::bgv::{
     BgvCandidate, BgvError, BgvProfile, Ciphertext, CiphertextShape, EvaluationKeys,
-    PlaintextPrecision, SlotEncoding, SlotLinearBudget, SlotLinearError, SlotLinearLayout,
-    SlotLinearMap, SlotLinearPlan, SlotLinearSegment, SwitchingKeyKind, cost::CostModel,
+    PlaintextPrecision, PublicKey, SlotEncoding, SlotLinearBudget, SlotLinearError,
+    SlotLinearLayout, SlotLinearMap, SlotLinearPlan, SlotLinearSegment, SwitchingKeyKind,
+    cost::CostModel,
 };
 use std::fmt;
 use thiserror::Error;
@@ -381,9 +385,88 @@ pub enum RamLfeBgvAffineFunctionErrorV1 {
     /// A canonical identity, tape, initialization or commitment check failed.
     #[error(transparent)]
     Canonical(#[from] RamLfeError),
+    /// Packing, encryption or modulus switching of a local input failed.
+    #[error(transparent)]
+    Input(#[from] RamLfeBgvInputErrorV1),
     /// The supplied class, profile, input or evaluation keys failed arithmetic admission.
     #[error(transparent)]
     Affine(#[from] RamLfeBgvAffineErrorV1),
+}
+
+/// Locally encrypted, canonically packed client input for one immutable policy.
+///
+/// Only the client needs the plaintext. No constructor imports a caller's
+/// ciphertext or treats a decoded shape as evidence of honest encryption.
+pub struct RamLfeBgvAffineInputV1 {
+    policy: RamLfePolicyCommitmentV1,
+    ciphertext: Ciphertext,
+}
+
+impl RamLfeBgvAffineInputV1 {
+    /// Borrow the exact input for submission and receipt commitment.
+    #[must_use]
+    pub fn ciphertext(&self) -> &Ciphertext {
+        &self.ciphertext
+    }
+}
+
+impl RamLfeBgvAffinePlanV1 {
+    fn bind_encryption_key(
+        &self,
+        policy: &RamLfePolicyV1,
+        profile: &BgvProfile,
+        public: &PublicKey,
+    ) -> Result<RamLfePolicyCommitmentV1, RamLfeBgvAffineFunctionErrorV1> {
+        let commitment = policy.commitment()?;
+        if policy.function.class != RamLfeClassV1::Affine
+            || profile.identity() != &self.identity
+            || policy.profile
+                != RamLfeProfileIdV1::from_descriptor(&profile.parameters().canonical_bytes())?
+            || policy.encryption_key
+                != RamLfeEncryptionKeyCommitmentV1::commit(
+                    &public
+                        .to_bytes(profile)
+                        .map_err(RamLfeBgvAffineErrorV1::from)?,
+                )?
+        {
+            return Err(RamLfeError::CommitmentMismatch.into());
+        }
+        Ok(commitment)
+    }
+
+    /// Pack the admitted bytes, encrypt with fresh OS entropy and switch to
+    /// this plan's source level. Requires only public material and local input.
+    ///
+    /// # Errors
+    /// Refuses a different class, profile, plan or public key before packing.
+    /// Propagates encoding, entropy and arithmetic failures.
+    pub fn encrypt(
+        &self,
+        policy: &RamLfePolicyV1,
+        profile: &BgvProfile,
+        public: &PublicKey,
+        input: &RamLfeReferenceInputV1,
+    ) -> Result<RamLfeBgvAffineInputV1, RamLfeBgvAffineFunctionErrorV1> {
+        let policy = self.bind_encryption_key(policy, profile, public)?;
+        let encoding = SlotEncoding::new(profile, self.input.plaintext_precision())
+            .map_err(RamLfeBgvInputErrorV1::from)?;
+        let plaintext = pack_reference_input(profile, &encoding, input)?;
+        let encrypted = public
+            .encrypt(profile, &plaintext)
+            .map_err(RamLfeBgvInputErrorV1::from)?;
+        drop(plaintext);
+        let ciphertext = if encrypted.shape().level() == self.input.level() {
+            encrypted
+        } else {
+            profile
+                .switch_to_level(&encrypted, self.input.level())
+                .map_err(RamLfeBgvInputErrorV1::from)?
+        };
+        if ciphertext.shape() != self.input {
+            return Err(RamLfeBgvAffineErrorV1::InputShape.into());
+        }
+        Ok(RamLfeBgvAffineInputV1 { policy, ciphertext })
+    }
 }
 
 impl<'a> RamLfeBgvAffineFunctionV1<'a> {
@@ -407,6 +490,40 @@ impl<'a> RamLfeBgvAffineFunctionV1<'a> {
             key,
             plan,
             program: RamLfeBgvAffineProgramV1::from_normal_form(&normal, plan)?,
+        })
+    }
+
+    /// Bind a prepared function to the policy and exact native BGV encodings once.
+    ///
+    /// The caller supplies the authoritative policy. The public keys must already
+    /// be trusted locally. Matching their commitments establishes byte identity
+    /// only and cannot establish the key generation or proof relation.
+    ///
+    /// # Errors
+    /// Rejects another function, profile or key set and propagates encoding failures.
+    pub fn bind_policy(
+        self,
+        policy: &RamLfePolicyV1,
+        profile: &'a BgvProfile,
+        public: &PublicKey,
+        keys: &'a EvaluationKeys,
+    ) -> Result<RamLfeBgvAffineEvaluatorV1<'a>, RamLfeBgvAffineFunctionErrorV1> {
+        let commitment = self.plan.bind_encryption_key(policy, profile, public)?;
+        if policy.function.id()? != self.function
+            || policy.evaluation_key
+                != RamLfeEvaluationKeyCommitmentV1::commit(
+                    &keys
+                        .to_bytes(profile)
+                        .map_err(RamLfeBgvAffineErrorV1::from)?,
+                )?
+        {
+            return Err(RamLfeError::CommitmentMismatch.into());
+        }
+        Ok(RamLfeBgvAffineEvaluatorV1 {
+            function: self,
+            policy: commitment,
+            profile,
+            keys,
         })
     }
 
@@ -439,6 +556,70 @@ impl<'a> RamLfeBgvAffineFunctionV1<'a> {
             .program
             .evaluate_preflighted(profile, self.plan, &memory, input, keys)?;
         Ok((output, commitment))
+    }
+}
+
+/// Local evaluator bound to an immutable profile, policy commitment and key set.
+pub struct RamLfeBgvAffineEvaluatorV1<'a> {
+    function: RamLfeBgvAffineFunctionV1<'a>,
+    policy: RamLfePolicyCommitmentV1,
+    profile: &'a BgvProfile,
+    keys: &'a EvaluationKeys,
+}
+
+/// Public statement derived from a local evaluation. It carries no execution proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RamLfeBgvAffineEvaluationV1 {
+    /// Complete policy used when preparing the evaluator.
+    pub policy: RamLfePolicyCommitmentV1,
+    /// Network, program, replay scope and nonce used for initialization.
+    pub context: RamLfeExecutionContextIdV1,
+    /// Associated data used to derive the initial memory.
+    pub associated_data: RamLfeAssociatedDataHashV1,
+    /// Commitment to the actual input ciphertext.
+    pub input_ciphertext: RamLfeInputCiphertextCommitmentV1,
+    /// Commitment to the state lanes used by the evaluator.
+    pub initialized_memory: RamLfeInitializedMemoryCommitmentV1,
+    /// Commitment to the returned output ciphertext.
+    pub output_ciphertext: RamLfeOutputCiphertextCommitmentV1,
+}
+
+impl RamLfeBgvAffineEvaluatorV1<'_> {
+    /// Evaluate a locally trusted input and bind the exact native ciphertext frames.
+    ///
+    /// # Errors
+    /// Rejects an invalid shape or associated data and propagates arithmetic and
+    /// encoding failures. No opening or output authorization occurs here.
+    pub fn evaluate(
+        &self,
+        input: &RamLfeBgvAffineInputV1,
+        associated_data: &[u8],
+        context: RamLfeExecutionContextIdV1,
+    ) -> Result<(Ciphertext, RamLfeBgvAffineEvaluationV1), RamLfeBgvAffineFunctionErrorV1> {
+        if input.policy != self.policy {
+            return Err(RamLfeError::CommitmentMismatch.into());
+        }
+        let input = input.ciphertext();
+        let (output, initialized_memory) =
+            self.function
+                .evaluate(self.profile, input, self.keys, associated_data, context)?;
+        let evaluation = RamLfeBgvAffineEvaluationV1 {
+            policy: self.policy,
+            context,
+            associated_data: RamLfeAssociatedDataHashV1::commit(associated_data)?,
+            input_ciphertext: RamLfeInputCiphertextCommitmentV1::commit(
+                &input
+                    .to_bytes(self.profile)
+                    .map_err(RamLfeBgvAffineErrorV1::from)?,
+            )?,
+            initialized_memory,
+            output_ciphertext: RamLfeOutputCiphertextCommitmentV1::commit(
+                &output
+                    .to_bytes(self.profile)
+                    .map_err(RamLfeBgvAffineErrorV1::from)?,
+            )?,
+        };
+        Ok((output, evaluation))
     }
 }
 

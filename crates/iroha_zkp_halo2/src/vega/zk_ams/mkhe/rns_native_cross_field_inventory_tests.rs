@@ -1510,7 +1510,7 @@ fn pre_direct_candidate_projection_surface_is_sealed_one_pass_and_fail_closed() 
     let qpcs_bind_impl = qpcs[..qpcs_bind].rfind("\nimpl").expect("qPCS bind impl");
     assert!(qpcs[..qpcs_bind_impl].ends_with("\n#[cfg(test)]"));
     let carrier = include_str!(
-        "collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2.rs"
+        "collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2.rs"
     );
     let carrier_bind = carrier
         .find("pub(super) fn bind_direct_claimed_relation_v2")

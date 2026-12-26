@@ -117,6 +117,27 @@ async fn backpressure_state_tracks_queue_load() {
     rx.changed().await.expect("backpressure update to healthy");
     assert!(!rx.borrow().is_saturated());
 }
+fn pressure_while_pending_order_is_locked(queue: &Queue) -> QueuePressureSnapshot {
+    std::thread::scope(|scope| {
+        let fifo = queue.pending_order.lock();
+        let (send, recv) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = send.send(queue.pressure_snapshot());
+        });
+        let result = recv.recv_timeout(Duration::from_secs(30));
+        drop(fifo);
+        result.expect("an empty ordinary queue must not wait for the FIFO")
+    })
+}
+#[test]
+fn empty_ordinary_pressure_skips_pending_order_lock() {
+    let (_clock, time_source) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(config_factory(), &time_source);
+    let snapshot = pressure_while_pending_order_is_locked(&queue);
+    assert_eq!(snapshot.queued_tx_count, 0);
+    assert_eq!(snapshot.oldest_queued_tx_age_ms, 0);
+    assert!(!snapshot.saturated_by_age);
+}
 #[tokio::test]
 async fn queue_pressure_snapshot_tracks_oldest_age_across_enqueue_and_dequeue() {
     let kura = Kura::blank_kura_for_testing();
@@ -170,7 +191,7 @@ async fn queue_pressure_snapshot_clears_oldest_age_after_expiry() {
     assert_eq!(queue.pressure_snapshot().oldest_queued_tx_age_ms, 0);
     time_handle.advance(Duration::from_millis(2));
     assert_eq!(queue.cull_expired_entries_if_due(), 1);
-    let snapshot = queue.pressure_snapshot();
+    let snapshot = pressure_while_pending_order_is_locked(&queue);
     assert_eq!(snapshot.tracked_tx_count, 0);
     assert_eq!(snapshot.queued_tx_count, 0);
     assert_eq!(snapshot.oldest_queued_tx_age_ms, 0);

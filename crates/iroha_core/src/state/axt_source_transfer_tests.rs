@@ -18,6 +18,55 @@ use std::sync::Arc;
 const MAX_WORK: u64 = 8;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+#[test]
+fn accepted_spends_advance_only_the_next_invocations_counter() {
+    use super::{
+        axt_source_transfer::VerifiedAxtSourceV1,
+        axt_spend_issuer::tests::{deploy, fixture, header},
+    };
+    let fixture = fixture();
+    let dsid = fixture.spend.draft.intent.asset_dsid;
+    let mut block = fixture.state.block(header(100));
+    for commit in [false, true] {
+        let mut tx = block.transaction();
+        let (leaf, _) = deploy(&mut tx, &fixture);
+        let mut projected = Default::default();
+        tx.verify_current_axt_spend_authority_v1(
+            &fixture.spend,
+            fixture.spend.draft.handle.axt_binding,
+            &leaf.authority,
+            &leaf,
+            &mut projected,
+        )
+        .unwrap();
+        let source = VerifiedAxtSourceV1::for_test(&fixture.spend);
+        tx.publish_verified_axt_spends_v1(projected, &[source])
+            .unwrap();
+        assert_eq!(tx.axt_next_handle_counters[&dsid], 1);
+        if commit {
+            tx.apply();
+        } else {
+            drop(tx);
+        }
+        let next = block.transaction();
+        assert_eq!(
+            next.axt_next_handle_counters[&dsid],
+            if commit { 2 } else { 1 }
+        );
+        assert_eq!(
+            next.axt_block_start_snapshot
+                .policy_snapshot()
+                .entries
+                .iter()
+                .find(|entry| entry.dsid == dsid)
+                .unwrap()
+                .policy
+                .next_handle_counter,
+            1,
+        );
+    }
+}
+
 fn test_delta(from_before: u32, to_before: u32) -> TransferDeltaTranscript {
     TransferDeltaTranscript {
         from_account: (*ALICE_ID).clone(),
@@ -248,10 +297,9 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
     let check =
         |spend: &AxtAnchoredSpendV1| State::verify_axt_source_transfer_in_block_v1(block, spend);
     check(&spend).expect("certified execution contains the claimed second leg");
-    assert!(matches!(
-        state.verify_finalized_axt_transfer_claim_v1(&spend, witness, MAX_WORK, MAX_BYTES),
-        Err(Error::SourceProof)
-    ));
+    state
+        .authenticated_axt_execution(&spend, witness, MAX_WORK, MAX_BYTES)
+        .expect("the supplied signed availability and QC authenticate this execution");
     for field in 0..3 {
         let mut wrong = anchor;
         let digest = match field {
@@ -267,7 +315,7 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
             &issuer,
         );
         assert!(matches!(
-            state.verify_finalized_axt_transfer_claim_v1(&changed, witness, MAX_WORK, MAX_BYTES),
+            state.authenticated_axt_execution(&changed, witness, MAX_WORK, MAX_BYTES),
             Err(Error::CertificateBinding)
         ));
     }
@@ -299,9 +347,7 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
         );
         assert!(
             matches!(
-                state.verify_finalized_axt_transfer_claim_v1(
-                    &changed, &altered, MAX_WORK, MAX_BYTES
-                ),
+                state.authenticated_axt_execution(&changed, &altered, MAX_WORK, MAX_BYTES),
                 Err(Error::FinalizedCarrier)
             ),
             "altered certificate field {field}"
@@ -323,7 +369,7 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
         );
         check(&changed).expect("root change leaves the physical transfer intact");
         assert!(matches!(
-            state.verify_finalized_axt_transfer_claim_v1(&changed, witness, MAX_WORK, MAX_BYTES),
+            state.authenticated_axt_execution(&changed, witness, MAX_WORK, MAX_BYTES),
             Err(Error::StateRoots)
         ));
     }
@@ -385,16 +431,11 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
         Err(Error::TransferFacts)
     ));
     assert!(matches!(
-        state.verify_finalized_axt_transfer_claim_v1(&spend, witness, 0, MAX_BYTES),
+        state.authenticated_axt_execution(&spend, witness, 0, MAX_BYTES),
         Err(Error::Deferred(_))
     ));
     assert!(matches!(
-        state.verify_finalized_axt_transfer_claim_v1(
-            &spend,
-            witness,
-            MAX_WORK,
-            witness.payload_len() as u64
-        ),
+        state.authenticated_axt_execution(&spend, witness, MAX_WORK, witness.payload_len() as u64),
         Err(Error::Deferred(_))
     ));
 }

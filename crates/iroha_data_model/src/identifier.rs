@@ -420,8 +420,12 @@ impl IdentifierResolutionReceipt {
     /// opening, and beneficiary.
     ///
     /// # Errors
-    /// Returns the underlying signature verification error when the signature is invalid.
+    /// Rejects an execution outside signed mode and a missing or invalid signature.
     pub fn verify(&self, public_key: &PublicKey) -> Result<(), iroha_crypto::Error> {
+        if self.payload.execution.verification_mode != iroha_crypto::RamLfeVerificationMode::Signed
+        {
+            return Err(iroha_crypto::Error::BadSignature);
+        }
         let signature = self.attestation.signature().ok_or_else(|| {
             iroha_crypto::Error::Other("identifier receipt is missing a signature".to_owned())
         })?;
@@ -946,6 +950,25 @@ mod tests {
         }
     }
     #[test]
+    fn identifier_resolution_receipt_rejects_signed_proof_mode() {
+        let signer = checked_seed_keypair(0x41);
+        let mut payload = live_identifier_resolution_payload_fixture();
+        payload.execution.verification_mode = RamLfeVerificationMode::Proof;
+        let signature = checked_signature(&signer, &payload);
+        payload
+            .verify_attestation(signer.public_key(), &signature)
+            .unwrap();
+        let receipt = IdentifierResolutionReceipt {
+            payload,
+            attestation: RamLfeReceiptAttestation::Signed(signature),
+            phone_retail_canonicality: None,
+        };
+        assert_eq!(
+            receipt.verify(signer.public_key()),
+            Err(iroha_crypto::Error::BadSignature)
+        );
+    }
+    #[test]
     fn identifier_resolution_receipt_rejects_proof_attestation_for_signature_verify() {
         let receipt = IdentifierResolutionReceipt {
             payload: live_identifier_resolution_payload_fixture(),
@@ -1088,9 +1111,6 @@ mod tests {
             .as_u64()
             .unwrap_or_else(|| panic!("fixture field `{field}` must be an unsigned integer"))
     }
-    fn fixture_optional_u64(value: &norito::json::Value, field: &str) -> Option<u64> {
-        fixture_get(value, field).as_u64()
-    }
     fn receipt_from_fixture(receipt: &norito::json::Value) -> IdentifierResolutionReceipt {
         IdentifierResolutionReceipt {
             payload: payload_from_fixture(fixture_object(receipt, "payload")),
@@ -1134,7 +1154,7 @@ mod tests {
             output_hash: hash_hex(fixture_str(execution, "output_hash")),
             associated_data_hash: hash_hex(fixture_str(execution, "associated_data_hash")),
             executed_at_ms: fixture_u64(execution, "executed_at_ms"),
-            expires_at_ms: fixture_optional_u64(execution, "expires_at_ms"),
+            expires_at_ms: Some(fixture_u64(execution, "expires_at_ms")),
         }
     }
     fn opening_payload_from_fixture(
@@ -1149,7 +1169,7 @@ mod tests {
             evaluation_key_digest: hash_hex(fixture_str(payload, "evaluation_key_digest")),
             opened_output_hash: hash_hex(fixture_str(payload, "opened_output_hash")),
             opened_at_ms: fixture_u64(payload, "opened_at_ms"),
-            expires_at_ms: fixture_optional_u64(payload, "expires_at_ms"),
+            expires_at_ms: Some(fixture_u64(payload, "expires_at_ms")),
         }
     }
     fn attestation_from_fixture(attestation: &norito::json::Value) -> RamLfeReceiptAttestation {
@@ -1188,7 +1208,9 @@ mod tests {
             raw,
             "public key literal must not contain surrounding whitespace"
         );
-        let literal = raw.strip_prefix("ed25519:").unwrap_or(raw);
+        let literal = raw
+            .strip_prefix("ed25519:")
+            .expect("diagnostic vector requires its Ed25519 key tag");
         PublicKey::from_str(literal).expect("valid public key literal")
     }
     fn sha256_hex(bytes: &[u8]) -> String {

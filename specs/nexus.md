@@ -207,6 +207,16 @@ High‑Level Architecture
 3) Atomic Cross‑Data‑Space Transactions (AMX)
 - Transactions on different lanes of one data space need no cross-lane protocol: the global block that merges the lanes fixes their order and atomicity (`sumeragi_lanes.md`).
 - Data spaces with separate state keep DS-local finality; AMX across them is a two-phase commit through the global chain (Begin, Prepare/escrow, relay, Decision by deadline, Settle; `sumeragi.md` §11, goal S6).
+- For a governed retail payment asset, the wallet owner approves the exact
+  [retail assessment](native_amx_relay.md) with the transfer leg. Prepare
+  checks and escrows principal plus the fee. Commit records the original
+  billing period and pays the beneficiary and treasury. Abort refunds both.
+- [Standalone IVM spending](amx.md#remote-spend-availability) requires a
+  source that selected `iroha.runtime.axt.source_receipts.v1` on keyed State.
+  Each transaction supplies the original commit certificate and signed
+  availability, the D7 quantity opening and effects, and an opening for the
+  keyed post-transaction receipt. The destination consumes the signed nonce
+  and exact source transfer once. An unanchored `RemoteSpend` has no authority.
 - Privacy: private DS export only proofs/commitments; no raw private data leaves the DS.
 
 Confidential CBDC-style settlement uses the separate governed, default-off

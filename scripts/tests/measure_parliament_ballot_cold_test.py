@@ -13,6 +13,7 @@ import pytest
 import measure_parliament_ballot_cold as timing
 from check_parliament_ballot_cold_test import arguments, simulate
 from parliament_ballot_resource_contract_test import observation
+from prepare_parliament_ballot_workers_test import simulate_mining
 
 
 @pytest.fixture(autouse=True)
@@ -74,8 +75,13 @@ def stream(plan, source):
                                    if i == 0 else "not rerun; mutation classified on sample 0"),
                                "phases": [{"name": name, "metric": deepcopy(metric)} for name in timing.PHASES]}
                 if malformed:
+                    if mutation == "proof_opening_above_capacity":
+                        limit = timing.ledger.model.ROWS[row][2]
+                        diagnostic = f"Codec(Challenge(OpeningTooLarge {{ nodes: {limit + 1}, t_open: {limit} }}))"
+                    else:
+                        diagnostic = timing.malformed_diagnostic(mutation, seats, size)
                     yield {"kind": "malformed_summary", "row": row, "case": case, "mutation": mutation,
-                           "diagnostic": f"rejected {mutation}", "metrics": summary(mutation)}
+                           "diagnostic": diagnostic, "metrics": summary(mutation)}
                 else:
                     yield {"kind": "case_summary", "row": row, "case": case, "samples_completed": timing.SAMPLES,
                            "retry_counter": uniform(0), "challenge_attempts": uniform(1),
@@ -85,6 +91,31 @@ def stream(plan, source):
 
 def write(path, rows):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def test_matched_wrong_malformed_diagnostics_cannot_pass(tmp_path, monkeypatch):
+    monkeypatch.setattr(timing, "SAMPLES", 1)
+    for plan in list(timing.run_plan())[-2:]:
+        rows = list(stream(plan, "hash"))
+        for mutation, wrong in (
+            ("empty_record", "accepted"),
+            ("proof_counter_above_limit", "Codec(CounterOutOfRange { counter: 1048575, last: 1048575 })"),
+            ("proof_grinding_bit_set", "Codec(Challenge(OpeningTooLarge { nodes: 230, t_open: 229 }))"),
+            ("proof_opening_above_capacity", "Codec(Challenge(OpeningTooLarge { nodes: 229, t_open: 229 }))"),
+            ("proof_opening_above_capacity", "Codec(Challenge(OpeningTooLarge { nodes: 230, t_open: 225 }))"),
+            ("proof_nonzero_opening_padding", "Codec(NonZeroPadding { field: MultCorrections })"),
+            ("registration_body_above_limit", "B is not the digest of the body context"),
+            ("vote_choice_outside_enum", "the vote byte must be 0, 1 or 2, got 1"),
+            ("list_partial_entry", "127 bytes are not a whole number of 128-byte entries"),
+            ("list_size_mismatch", "the statement declares S = 3 and carries 3 list entries"),
+        ):
+            summary = next(r for r in rows if r["kind"] == "malformed_summary" and r["mutation"] == mutation)
+            previous = summary["diagnostic"]
+            summary["diagnostic"] = wrong
+            write(tmp_path / "records", rows)
+            with pytest.raises(ValueError, match="diagnostic"):
+                timing.standalone(tmp_path / "records", plan, "hash", {}, defaultdict(list))
+            summary["diagnostic"] = previous
 
 
 @pytest.mark.parametrize("change", ["drift", "retry", "missing", "incomplete", "cpu", "proof", "misclassified",
@@ -361,17 +392,20 @@ def test_standalone_build_uses_three_serial_profiles_and_rechecks_artifacts(tmp_
         timing.bound(root, historical=True)
 
 
-def fake_measurement(workers, monkeypatch, *, different_proofs=False):
+def fake_measurement(workers, monkeypatch, *, different_proofs=False, first_ns=249_999_999):
     """Keep real parsers and accounting checks, with inert command logs and fake worker replies."""
-    monkeypatch.setattr(timing.driver, "bound_inputs", lambda root: {})
     monkeypatch.setattr(timing, "bound", lambda root, **_: timing.hash_file(root / "sources.json"))
     monkeypatch.setattr(timing, "platform", SimpleNamespace(machine=lambda: "arm64", system=lambda: "Darwin",
                                                            release=lambda: "test"))
+    monkeypatch.setattr(timing.cold, "platform", timing.platform)
     monkeypatch.setattr(timing.driver, "idle", lambda: None)
     monkeypatch.setattr(timing.contract.os, "mkfifo", lambda path: path.touch())
     root = workers / "timing"
     root.mkdir(parents=True)
     sources = {"source": timing.probe.digest(workers.name.encode())}
+    required = timing.cold.REQUIRED_SOURCES | set(timing.ledger.model.SOURCE_MANIFESTS) | {".cargo/config.toml"}
+    monkeypatch.setattr(timing.cold, "REQUIRED_SOURCES", required)
+    sources.update({name: timing.hash_file(timing.ROOT / name) for name in required})
     timing.probe.save_json(root / "sources.json", sources)
     monkeypatch.setattr(timing.contract, "source_inventory", lambda _: sources)
     binaries = {mode: root / f"release-{mode}-{timing.CHARGED}" for mode in ("portable", "accel")}
@@ -380,22 +414,38 @@ def fake_measurement(workers, monkeypatch, *, different_proofs=False):
     timing.probe.save_json(root / "build.json", {"build_passed": True, "failure": None, "source_changes": {},
         "started_source_sha256": sources,
         "binaries": {mode: {"sha256": timing.hash_file(path)} for mode, path in binaries.items()}})
+    campaigns = {}
     for mode in timing.ledger.MODES:
         folder = workers / mode
         folder.mkdir()
         args = arguments(folder, samples=timing.SAMPLES, mode=mode, names=timing.cold.FULL)
-        args[args.index("--output") + 1] = str(folder / "cold")
-        simulate(monkeypatch)
-        assert timing.cold.main(args) == 0
-        (folder / "worker").rename(folder / timing.driver.WORKER)
         (folder / "build.json").rename(folder / "build-record.json")
-        if mode == "accel":
-            (workers / "fixtures").mkdir()
-            for name in timing.cold.FULL:
-                (folder / name).rename(workers / "fixtures" / name)
-            timing.probe.save_json(workers / "fixtures.json", {
-                str(path.relative_to(workers)): timing.hash_file(path)
-                for path in (workers / "fixtures").glob("*/*") if path.name != "unrelated.txt"})
+        args[args.index("--build-record") + 1] = str(folder / "build-record.json")
+        args[args.index("--output") + 1] = str(folder / "cold")
+        for index, option in enumerate(args):
+            if option == "--fixture":
+                args[index + 1] = str(workers / "fixtures" / Path(args[index + 1]).name)
+        campaigns[folder] = args
+    simulate_mining(workers, monkeypatch, built=True)
+    for folder, args in campaigns.items():
+        worker = (folder / "worker").rename(folder / timing.driver.WORKER)
+        args[args.index("--worker") + 1] = str(worker)
+        simulate(monkeypatch, first_ns=first_ns)
+        code = timing.cold.main(args)
+        assert code == int(folder.name == "accel" and first_ns >= timing.cold.LIMIT_NS)
+        log = workers / f"cold-{folder.name}"
+        env = timing.ledger.build_environment(workers, {"HOME": "/test", "PATH": "/test/bin"})
+        # These are the exact argument positions emitted by the orchestration driver.
+        flags = [*args[:4], *args[8:], *args[4:8]]
+        timing.probe.save_json(log.with_suffix(".command.json"), {
+            "argv": [*timing.driver.PYTHON, "scripts/check_parliament_ballot_cold.py", *flags],
+            "cwd": str(timing.ROOT), "env": env})
+        summary = timing.read(folder / "cold/summary.json")
+        log.with_suffix(".exit").write_text(f"{code}\n")
+        log.with_suffix(".out").write_text("".join(
+            f"{row['fixture']} {row['sample']}/{timing.SAMPLES}  {row['cold_verification_ns']}\n"
+            for row in summary["cases"]))
+        log.with_suffix(".err").touch()
 
     stages = {0: "complete", 1: "codec", 2: "reserve", 3: "not_regular_file", 73: None}
 
@@ -438,10 +488,44 @@ def fake_measurement(workers, monkeypatch, *, different_proofs=False):
 
     ticks = iter(range(10000))
     monkeypatch.setattr(timing, "time", SimpleNamespace(perf_counter_ns=lambda: next(ticks)))
-    monkeypatch.setattr(subprocess, "Popen", launch)
-    monkeypatch.setattr(timing.driver, "run", run)
-    timing.measure(root)
+    with monkeypatch.context() as capture:
+        capture.setattr(subprocess, "Popen", launch)
+        capture.setattr(timing.driver, "run", run)
+        timing.measure(root)
     return root
+
+
+def test_cold_transcript_keeps_misses_and_refuses_mismatched_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(timing, "SAMPLES", 1)
+    root = fake_measurement(tmp_path, monkeypatch, first_ns=timing.cold.LIMIT_NS)
+    assert timing.reconcile(root, None) == 1
+    report = timing.read(root / "timing.json")
+    assert report["primary"]["misses"] == 1
+    for mode in timing.ledger.MODES:
+        assert report["elapsed_ns"][f"{mode}/canonical/s3-valid"] == [250_000_000]
+        for suffix in ("command.json", "exit", "err", "out"):
+            name = f"cold-{mode}.{suffix}"
+            assert report["raw_sha256"][name] == timing.hash_file(tmp_path / name)
+    host = timing.read(root / "host.json")
+    with pytest.raises(ValueError, match="host differs"):
+        timing.cold_transcript(tmp_path, {**host, "release": "another"})
+    for mode in timing.ledger.MODES:
+        command = timing.read(tmp_path / f"cold-{mode}.command.json")
+        for suffix, new in (
+            ("exit", "0\n" if mode == "accel" else "1\n"), ("err", "launch failed\n"), ("out", ""),
+            ("command.json", json.dumps({**command, "argv": command["argv"] + ["--timeout", "1"]})),
+            ("command.json", json.dumps({**command, "env": {**command["env"], "DYLD_INSERT_LIBRARIES": "hook"}})),
+        ):
+            path = tmp_path / f"cold-{mode}.{suffix}"
+            original = path.read_bytes()
+            path.write_text(new)
+            with pytest.raises(ValueError, match="cold command|cold launch"):
+                timing.cold_transcript(tmp_path, host)
+            path.write_bytes(original)
+    log = tmp_path / "cold-portable.out"
+    log.symlink_to(log.rename(tmp_path / "alias"))
+    with pytest.raises(ValueError, match="linked cold transcript"):
+        timing.cold_transcript(tmp_path, host)
 
 
 def test_complete_ordered_reconciliation_and_comparison(tmp_path, monkeypatch):
@@ -452,6 +536,9 @@ def test_complete_ordered_reconciliation_and_comparison(tmp_path, monkeypatch):
     root = fake_measurement(tmp_path, monkeypatch)
     assert timing.reconcile(root, before) == 0
     report = timing.read(root / "timing.json")
+    for name in ("mining.json", "fixtures.json", "accel/build-record.json", "portable/build-record.json"):
+        assert report["raw_sha256"][name] == timing.hash_file(tmp_path / name)
+    assert report["raw_sha256"]["mining.json"] != timing.read(before)["raw_sha256"]["mining.json"]
     assert report["primary"]["count"] == 46
     assert {key: row["count"] for key, row in report["primary_by_scope"].items()} == {
         "release": 8, "deploy": 24, "charged": 8, "canonical": 6}
@@ -474,6 +561,26 @@ def test_complete_ordered_reconciliation_and_comparison(tmp_path, monkeypatch):
         timing.check_series(report["elapsed_ns"], {})
 
     (root / "timing.json").unlink()
+    for cohort in (old, root):
+        log = cohort.parent / "mine-s500-valid.exit"
+        log.write_text("1\n")
+        with pytest.raises(ValueError, match="wrong mining invocation or exit"):
+            timing.reconcile(root, before)
+        log.write_text("0\n")
+        assert not (root / "timing.json").exists()
+    # Even an internally consistent change of the prior generator and receipt
+    # must not replace the generator captured by the original timing report.
+    path = old.parent / "accel" / timing.driver.GENERATOR
+    receipt = old.parent / "mining.json"
+    saved = path.read_bytes(), receipt.read_bytes()
+    path.write_text("different prior generator")
+    record = timing.read(receipt)
+    record["sha256"][str(path.relative_to(old.parent))] = timing.hash_file(path)
+    receipt.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="prior timing report"):
+        timing.reconcile(root, before)
+    path.write_bytes(saved[0])
+    receipt.write_bytes(saved[1])
     other = fake_measurement(tmp_path / "other", monkeypatch, different_proofs=True)
     assert timing.reconcile(other, None) == 0
     with pytest.raises(ValueError, match="different before/after inputs"):
@@ -493,6 +600,31 @@ def test_complete_ordered_reconciliation_and_comparison(tmp_path, monkeypatch):
     (root / "deploy-2.out").write_text("changed")
     with pytest.raises(ValueError, match="raw timing capture"):
         timing.reconcile(root, None)
+
+
+def test_cohort_requires_one_source_for_standalone_and_workers(tmp_path, monkeypatch):
+    monkeypatch.setattr(timing, "SAMPLES", 1)
+    root = fake_measurement(tmp_path, monkeypatch)
+    manifest = tmp_path / "portable/source.sha256"
+    raw = manifest.read_text()
+    for mode in timing.ledger.MODES:
+        (tmp_path / mode / "source.sha256").write_text(raw + raw.splitlines()[0] + "\n")
+    with pytest.raises(ValueError, match="malformed retained worker"):
+        timing.reconcile(root, None)
+    for mode in timing.ledger.MODES:
+        (tmp_path / mode / "source.sha256").write_text(raw)
+    path = root / "sources.json"
+    sources = timing.read(path)
+    for replacement in (None, "0" * 64):
+        changed = sources.copy()
+        if replacement:
+            changed["Cargo.lock"] = replacement
+        else:
+            del changed["Cargo.lock"]
+        path.write_text(json.dumps(changed))
+        with pytest.raises(ValueError, match="share a source snapshot"):
+            timing.reconcile(root, None)
+    assert not (root / "timing.json").exists()
 
 
 def test_rehashed_command_and_reservation_tampering_cannot_pass(tmp_path, monkeypatch):

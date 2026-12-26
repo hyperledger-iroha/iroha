@@ -507,6 +507,76 @@ async fn stalled_socket_write_hits_progress_deadline() {
         .expect_err("an unread full socket must hit the write-progress deadline");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
+
+#[tokio::test(start_paused = true)]
+async fn keepalive_timer_reuses_registration_and_honours_new_deadlines() {
+    use hyper::rt::Timer as _;
+
+    let timer = super::ToriiTokioTimer::default();
+    let start = timer.now();
+    let mut first = timer.sleep_until(start + Duration::from_secs(2));
+    assert!(futures::poll!(&mut first).is_pending());
+    drop(first);
+    let original = Arc::downgrade(&timer.idle.lock().as_ref().unwrap().wake);
+
+    let mut next = timer.sleep_until(start + Duration::from_secs(4));
+    assert!(futures::poll!(&mut next).is_pending());
+    assert!(timer.idle.lock().is_none());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(futures::poll!(&mut next).is_pending());
+    next.await;
+    assert!(timer.now() >= start + Duration::from_secs(4));
+    assert!(Arc::ptr_eq(
+        &original.upgrade().unwrap(),
+        &timer.idle.lock().as_ref().unwrap().wake,
+    ));
+
+    // Even an elapsed registration can be reused. Resetting a pending sleep
+    // to an earlier deadline must leave another outstanding sleep untouched.
+    let mut later = timer.sleep(Duration::from_secs(10));
+    assert!(futures::poll!(&mut later).is_pending());
+    let mut other = timer.sleep(Duration::from_secs(5));
+    assert!(futures::poll!(&mut other).is_pending());
+    timer.reset(&mut later, timer.now() + Duration::from_secs(1));
+    later.await;
+    assert!(futures::poll!(&mut other).is_pending());
+    other.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn keepalive_timer_releases_waiter_on_cancel_and_registration_on_close() {
+    use hyper::rt::Timer as _;
+    use std::task::{Context, Wake, Waker};
+
+    struct Waiter;
+    impl Wake for Waiter {
+        fn wake(self: Arc<Self>) {
+            panic!("cancelled header timeout woke the old waiter");
+        }
+    }
+
+    let timer = super::ToriiTokioTimer::default();
+    drop(timer.sleep(Duration::from_secs(1)));
+    assert!(timer.idle.lock().is_none(), "buffered head armed a timer");
+    let waiter = Arc::new(Waiter);
+    let waker = Waker::from(Arc::clone(&waiter));
+    let mut pending = timer.sleep(Duration::from_secs(1));
+    assert!(
+        pending
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(waker);
+    assert!(Arc::strong_count(&waiter) > 1);
+    drop(pending);
+    assert_eq!(Arc::strong_count(&waiter), 1);
+    let registration = Arc::downgrade(&timer.idle.lock().as_ref().unwrap().wake);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop(timer);
+    assert!(registration.upgrade().is_none());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn partial_http_head_is_closed_at_listener_deadline() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

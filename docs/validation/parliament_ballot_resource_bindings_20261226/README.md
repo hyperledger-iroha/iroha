@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 37 changed files and three additions
+[The delta](source-delta.json) binds 38 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -51,7 +51,19 @@ the signed registration fields. Bootstrap authority still requires
 the matching deployment and activated plan. Equal-scale quantities now
 compare borrowed mantissas directly. The other scales use the existing
 inline product comparison. Neither branch adds a diagnostic owner.
-The three accounting reports changed only in source digests.
+
+The envelope, registration and diagnostic reviews also bind the shared
+sortition validator. It accepts a nonzero, scale-zero citizenship bond
+through `u128::MAX` inclusive. This path compares quantities and never
+uses the new whole-number addition, subtraction or limb-wise sum check.
+The decoded quantity, its lifetime and the policy refusal remain unchanged.
+
+For a single Ed25519 witness the unmetered compact root encoder can reuse
+a successful length for a 32-byte key. The cache retains a length only.
+The tag, key width and both field prefixes are fixed. Nested, metered and
+prepaid operations still run the encoder. The registration model charges
+the same encoded width on a cache hit or miss. The source reports change
+only in the reviewed file lists and digests.
 
 The Core gas table now reads the native transfer cost from the IVM
 constant, still 180. Registration uses separate rates. Its 160,429 bare

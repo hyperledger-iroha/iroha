@@ -810,6 +810,173 @@ fn committed_affine_execution_checks_the_opening_and_rederives_each_requests_mem
 }
 
 #[test]
+fn policy_bound_affine_evaluation_uses_the_exact_keys_input_and_result() {
+    use crate::{
+        RamLfeOpeningKeyCommitmentV1, RamLfeOrderedOutputV1, RamLfePrfKeyCommitmentV1,
+        RamLfeQueryLimitV1, RamLfeRelationIdV1,
+    };
+
+    let profile = arithmetic_profile(4);
+    let plan =
+        RamLfeBgvAffinePlanV1::plan_arithmetic(&profile, profile.master_plaintext()).unwrap();
+    let keys = keys(&profile, &plan);
+    let input = RamLfeReferenceInputV1::from_bytes(&[17]).unwrap();
+    let key = RamLfeProgramKeyV1::from_bytes([3; 32]).unwrap();
+    let tape = tape([
+        Op::LoadState(0, 31),
+        Op::LoadInput(1, 1),
+        Op::Add(0, 0, 1),
+        Op::Output(0),
+    ]);
+    let function = RamLfeFunctionIdentityV1::commit(
+        RamLfeClassV1::Affine,
+        &key,
+        &tape,
+        RamLfeQueryLimitV1::new(30, 10).unwrap(),
+    )
+    .unwrap();
+    let policy = RamLfePolicyV1 {
+        function,
+        profile: RamLfeProfileIdV1::from_descriptor(&profile.parameters().canonical_bytes())
+            .unwrap(),
+        encryption_key: RamLfeEncryptionKeyCommitmentV1::commit(
+            &keys.public.to_bytes(&profile).unwrap(),
+        )
+        .unwrap(),
+        evaluation_key: RamLfeEvaluationKeyCommitmentV1::commit(
+            &keys.evaluation.to_bytes(&profile).unwrap(),
+        )
+        .unwrap(),
+        opening_key: RamLfeOpeningKeyCommitmentV1::commit(b"opening").unwrap(),
+        prf_key: RamLfePrfKeyCommitmentV1::commit(b"prf").unwrap(),
+        relation: RamLfeRelationIdV1::from_descriptor(b"relation").unwrap(),
+    };
+    let prepare = || RamLfeBgvAffineFunctionV1::prepare(&function, &key, &tape, &plan).unwrap();
+    let bind = |candidate: &RamLfePolicyV1| {
+        prepare().bind_policy(candidate, &profile, &keys.public, &keys.evaluation)
+    };
+    let other_function = RamLfeFunctionIdentityV1::commit(
+        RamLfeClassV1::Affine,
+        &key,
+        &tape,
+        RamLfeQueryLimitV1::new(31, 10).unwrap(),
+    )
+    .unwrap();
+    for mismatch in [
+        RamLfePolicyV1 {
+            function: other_function,
+            ..policy
+        },
+        RamLfePolicyV1 {
+            profile: RamLfeProfileIdV1::from_descriptor(b"another profile").unwrap(),
+            ..policy
+        },
+        RamLfePolicyV1 {
+            encryption_key: RamLfeEncryptionKeyCommitmentV1::commit(b"another key").unwrap(),
+            ..policy
+        },
+        RamLfePolicyV1 {
+            evaluation_key: RamLfeEvaluationKeyCommitmentV1::commit(b"another key").unwrap(),
+            ..policy
+        },
+    ] {
+        assert!(matches!(
+            bind(&mismatch),
+            Err(RamLfeBgvAffineFunctionErrorV1::Canonical(
+                RamLfeError::CommitmentMismatch
+            ))
+        ));
+    }
+    let wrong_key = RamLfePolicyV1 {
+        encryption_key: RamLfeEncryptionKeyCommitmentV1::commit(b"another key").unwrap(),
+        ..policy
+    };
+    assert!(
+        plan.encrypt(&wrong_key, &profile, &keys.public, &input)
+            .is_err()
+    );
+    let encrypted = plan
+        .encrypt(&policy, &profile, &keys.public, &input)
+        .unwrap();
+    let reduced = RamLfeBgvAffinePlanV1::plan_arithmetic_at_level(
+        &profile,
+        profile.master_plaintext(),
+        plan.output_shape().level(),
+    )
+    .unwrap();
+    let switched = reduced
+        .encrypt(&policy, &profile, &keys.public, &input)
+        .unwrap();
+    assert!(switched.ciphertext().level() < encrypted.ciphertext().level());
+    let packed = keys
+        .secret
+        .decrypt(&profile, switched.ciphertext())
+        .unwrap();
+    let slots = SlotEncoding::new(&profile, profile.master_plaintext())
+        .unwrap()
+        .decode(&packed)
+        .unwrap();
+    assert!(
+        slots[..RAM_LFE_V1_INPUT_SLOTS].iter().copied().eq(input
+            .slots()
+            .iter()
+            .copied()
+            .map(u64::from))
+    );
+    assert!(
+        slots[RAM_LFE_V1_INPUT_SLOTS..]
+            .iter()
+            .all(|&value| value == 0)
+    );
+
+    let evaluator = bind(&policy).unwrap();
+    let context = RamLfeExecutionContextIdV1::commit(b"execution").unwrap();
+    assert!(evaluator.evaluate(&switched, b"request", context).is_err());
+    let other_policy = RamLfePolicyV1 {
+        function: other_function,
+        ..policy
+    };
+    let other = plan
+        .encrypt(&other_policy, &profile, &keys.public, &input)
+        .unwrap();
+    assert!(evaluator.evaluate(&other, b"request", context).is_err());
+    assert!(evaluator.evaluate(&encrypted, &[0; 513], context).is_err());
+    let (ciphertext, statement) = evaluator.evaluate(&encrypted, b"request", context).unwrap();
+    let ad = RamLfeAssociatedDataHashV1::commit(b"request").unwrap();
+    let memory = RamLfeInitialMemoryV1::derive(&key, function.id().unwrap(), ad).unwrap();
+    assert_eq!(
+        statement,
+        RamLfeBgvAffineEvaluationV1 {
+            policy: policy.commitment().unwrap(),
+            context,
+            associated_data: ad,
+            initialized_memory: RamLfeInitializedMemoryCommitmentV1::commit(
+                &key,
+                function.id().unwrap(),
+                ad,
+                context,
+                &memory,
+            )
+            .unwrap(),
+            input_ciphertext: RamLfeInputCiphertextCommitmentV1::commit(
+                &encrypted.ciphertext().to_bytes(&profile).unwrap()
+            )
+            .unwrap(),
+            output_ciphertext: RamLfeOutputCiphertextCommitmentV1::commit(
+                &ciphertext.to_bytes(&profile).unwrap()
+            )
+            .unwrap(),
+        }
+    );
+    let decrypted = keys.secret.decrypt(&profile, &ciphertext).unwrap();
+    let reference = ram_lfe_reference_execute_v1(function.class, &tape, &memory, &input).unwrap();
+    assert_eq!(
+        RamLfeOrderedOutputV1::from_bgv_plaintext(&profile, &decrypted).unwrap(),
+        reference.output().padded_for_opening()
+    );
+}
+
+#[test]
 fn public_affine_planning_pins_the_exact_review_profile_before_private_work() {
     let review = BgvCandidate::AffineF257.review_parameters().unwrap();
     let profile = BgvProfile::new(review).unwrap();

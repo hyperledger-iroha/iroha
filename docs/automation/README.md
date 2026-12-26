@@ -24,6 +24,13 @@ manifests). Teams drop new artefacts under the respective folder whenever an
 automation run materially changes the published docs, then link to the commit
 from the relevant status/roadmap entry.
 
+## Benchmark dashboards
+
+The [benchmark CSV exporter](../../scripts/benchmarks/export_csv.py) writes
+each nonempty [benchmark summary](../../benchmarks/poseidon/README.md#generating-csv-summaries)
+beside its JSON capture. Missing fields stay blank and booleans use lowercase.
+Captures without usable rows leave any existing CSV untouched.
+
 ## Usage
 
 1. **Run the automation** using the commands described in the subdirectory

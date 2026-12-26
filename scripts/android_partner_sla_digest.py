@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Summarise partner SLA discovery sessions for AND8."""
+"""Summarise partner SLA discovery sessions for AND8.
+
+Requires Python 3.11+ and a local directory of partner/date/session.json files.
+ANDROID_SLA_SESSIONS_ROOT, ANDROID_RELEASE_CALENDAR_PATH and
+ANDROID_RELEASE_ACK_LOG_PATH supply optional defaults. Output goes to stdout
+unless --out selects a file to create or replace.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -21,19 +28,13 @@ DEFAULT_RELEASE_ACK_LOG = os.environ.get(
 )
 
 
-def _env_flag(name: str, default: str) -> str:
-    return os.environ.get(name, default)
-
-
+@dataclass(slots=True, eq=False, repr=False)
 class SLAOverride:
     """Description of a negotiated SLA override."""
 
-    __slots__ = ("title", "commitment", "notes")
-
-    def __init__(self, title: str, commitment: str, notes: Optional[str] = None) -> None:
-        self.title = title
-        self.commitment = commitment
-        self.notes = notes
+    title: str
+    commitment: str
+    notes: Optional[str] = None
 
     @classmethod
     def from_json(cls, value: Any) -> "SLAOverride":
@@ -60,20 +61,13 @@ class SLAOverride:
         }
 
 
+@dataclass(slots=True, eq=False, repr=False)
 class ActionItem:
     """Follow-up item captured during a session."""
 
-    __slots__ = ("description", "owner", "due")
-
-    def __init__(
-        self,
-        description: str,
-        owner: Optional[str] = None,
-        due: Optional[str] = None,
-    ) -> None:
-        self.description = description
-        self.owner = owner
-        self.due = due
+    description: str
+    owner: Optional[str] = None
+    due: Optional[str] = None
 
     @classmethod
     def from_json(cls, value: Any) -> "ActionItem":
@@ -95,43 +89,19 @@ class ActionItem:
         }
 
 
+@dataclass(slots=True, kw_only=True, eq=False, repr=False)
 class SessionRecord:
     """Flattened session metadata used for reporting."""
 
-    __slots__ = (
-        "partner",
-        "session_date",
-        "acknowledged",
-        "acknowledgement_ref",
-        "blackout_windows",
-        "sla_overrides",
-        "action_items",
-        "notes",
-        "source",
-    )
-
-    def __init__(
-        self,
-        *,
-        partner: str,
-        session_date: str,
-        acknowledged: bool,
-        acknowledgement_ref: Optional[str],
-        blackout_windows: List[str],
-        sla_overrides: List[SLAOverride],
-        action_items: List[ActionItem],
-        notes: Optional[str],
-        source: Path,
-    ) -> None:
-        self.partner = partner
-        self.session_date = session_date
-        self.acknowledged = acknowledged
-        self.acknowledgement_ref = acknowledgement_ref
-        self.blackout_windows = blackout_windows
-        self.sla_overrides = sla_overrides
-        self.action_items = action_items
-        self.notes = notes
-        self.source = source
+    partner: str
+    session_date: str
+    acknowledged: bool
+    acknowledgement_ref: Optional[str]
+    blackout_windows: List[str]
+    sla_overrides: List[SLAOverride]
+    action_items: List[ActionItem]
+    notes: Optional[str]
+    source: Path
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -153,7 +123,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--sessions-root",
-        default=_env_flag("ANDROID_SLA_SESSIONS_ROOT", str(DEFAULT_SESSIONS_ROOT)),
+        default=os.environ.get("ANDROID_SLA_SESSIONS_ROOT", str(DEFAULT_SESSIONS_ROOT)),
         help="Path containing partner_sla_sessions/<partner>/<date>/session.json",
     )
     parser.add_argument(
@@ -232,8 +202,6 @@ def _record_from_json(data: Dict[str, Any], partner: str, session_dir: Path) -> 
 
 
 def render_markdown_table(records: Sequence[SessionRecord]) -> str:
-    if not records:
-        return "| Partner | Session Date | Ack | Blackouts | SLA Overrides | Action Items | Notes |\n|--------|--------------|-----|-----------|---------------|--------------|-------|\n"
     lines = [
         "| Partner | Session Date | Ack | Blackouts | SLA Overrides | Action Items | Notes |",
         "|--------|--------------|-----|-----------|---------------|--------------|-------|",
@@ -330,12 +298,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.format == "json":
         output = render_json(records)
     elif args.format == "summary":
-        release_calendar = args.release_calendar or None
-        release_ack_log = args.release_ack_log or None
         output = render_summary(
             records,
-            release_calendar=release_calendar,
-            release_ack_log=release_ack_log,
+            release_calendar=args.release_calendar or None,
+            release_ack_log=args.release_ack_log or None,
         )
     else:
         output = render_markdown_table(records)

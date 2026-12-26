@@ -49,7 +49,7 @@ def msBaseLive : Multisig.State := {msBase with live := [msLiveRow]}
 
 def msState : MultisigPropose.State :=
   ⟨msBase, identityNames, ⟨[], []⟩,
-   ⟨emptySelection, emptySelection, [], 5, fun _ => some [], 0⟩⟩
+   ⟨emptySelection, emptySelection, [], 5, fun _ => some [], 0, ⟨7, 2, 3⟩⟩⟩
 
 def msLedger : Ledger := {aliceLedger with account := fun a => a = alice || a = msAccount}
 

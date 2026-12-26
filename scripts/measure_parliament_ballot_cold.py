@@ -5,8 +5,10 @@ Use the private directory created by prepare_parliament_ballot_workers.py.
 Reconciliation requires that driver's cold stage with 31 samples. Build and
 measure are independently runnable. Measurements never qualify a platform.
 For --compare retain the prior timing.json in its original private directory
-alongside the raw observations. Replay never executes a prior binary. Reuse
-the exact six mined fixtures including their nonces, contexts and manifests.
+alongside the raw observations, worker builds, mining.json and its transcripts.
+Replay never executes a prior binary. Each cohort needs its own matching
+generator receipt. Comparisons require byte-identical public fixtures,
+including nonces, contexts and manifests. Use single-thread mining for pairs.
 The 1,426 primary calls exclude the diagnostic supervisor clock. Charged
 worker calls include process launch, I/O, verification, cleanup and exit.
 Paired deltas are current minus prior elapsed nanoseconds in sample order.
@@ -313,6 +315,36 @@ def mutant_bytes(mutation: str, width: int) -> int:
     return width
 
 
+def malformed_diagnostic(mutation: str, seats: int, proof_size: int) -> str:
+    """Match the test codec's Display errors and the proof preflight's Debug errors."""
+    fields = 10 if seats else 11
+    truncated = "the test bytes are truncated"
+    order = "list entry 1 is not strictly greater than the entry before it"
+    return {
+        "empty_record": truncated, "truncated_record": truncated, "trailing_record_byte": "1 trailing bytes",
+        "record_statement_length_u32_max": truncated,
+        "record_proof_length_zero": f"the proof of the record must be {proof_size} bytes long, got 0",
+        "wrong_statement_tag": "the test statement does not carry the expected tag",
+        "wrong_statement_field_count": f"the test statement must have {fields} fields, got {fields ^ 1}",
+        "statement_field_length_u32_max": truncated,
+        "wrong_descriptor_digest": "the descriptor digest is not that of the row",
+        "trailing_statement_byte": "1 trailing bytes",
+        "proof_counter_above_limit": "Codec(CounterOutOfRange { counter: 1048576, last: 1048575 })",
+        "proof_grinding_bit_set": "Codec(Challenge(GrindingBitsSet))",
+        "proof_nonzero_opening_padding": "Codec(NonZeroPadding { field: Decommitment })",
+        "registration_body_above_limit": "an opaque input of 4097 bytes exceeds its bound of 4096 bytes",
+        "registration_body_digest_mismatch": "B is not the digest of the body context",
+        "vote_nullifier_length_127": "a fixed-size value must be 128 bytes long, got 127",
+        "vote_authorization_length_63": "a fixed-size value must be 64 bytes long, got 63",
+        "vote_choice_outside_enum": "the vote byte must be 0, 1 or 2, got 255",
+        "list_partial_entry": f"{128 * seats - 1} bytes are not a whole number of 128-byte entries",
+        "list_duplicate_entry": order, "list_reversed_pair": order,
+        "list_digest_mismatch": "R is not the digest of the list",
+        "list_size_mismatch": (f"the statement declares S = {999 if seats == 1000 else seats + 1} "
+                               f"and carries {seats} list entries"),
+    }[mutation]
+
+
 def standalone(path: Path, plan: tuple, source: str, identities: dict, timings: dict,
                profiles: dict | None = None) -> None:
     """Require the full ordered stream. Pair proofs, retries, outcomes and exact malformed inputs."""
@@ -388,8 +420,17 @@ def standalone(path: Path, plan: tuple, source: str, identities: dict, timings: 
                 summary = next(entries)
                 if malformed:
                     diagnostic = summary["diagnostic"]
-                    require(isinstance(diagnostic, str) and diagnostic and
-                            identities.setdefault(f"{position}/diagnostic", diagnostic) == diagnostic,
+                    # The opening-overflow preflight searches for a concrete oversized opening.
+                    # Both modes must independently report this row's threshold and agree on the size.
+                    if mutation == "proof_opening_above_capacity":
+                        match = re.fullmatch(r"Codec\(Challenge\(OpeningTooLarge \{ nodes: ([1-9]\d*), "
+                                             r"t_open: ([1-9]\d*) \}\)\)", diagnostic)
+                        require(match and ledger.model.ROWS[row][2] == int(match[2]) < int(match[1]),
+                                f"{label}: wrong opening overflow diagnostic")
+                    else:
+                        require(diagnostic == malformed_diagnostic(mutation, seats, size),
+                                f"{label}: wrong refusal diagnostic for {mutation}")
+                    require(identities.setdefault(f"{position}/diagnostic", diagnostic) == diagnostic,
                             f"{label}: unpaired rejection diagnostic")
                     expected = {"kind": "malformed_summary", "row": row, "case": case,
                                 "mutation": mutation, "diagnostic": diagnostic,
@@ -607,8 +648,62 @@ def check_series(timings: dict, profiles: dict) -> None:
             "incomplete timing or scheduling coverage")
 
 
-def replay(root: Path, source: str) -> dict:
+def matched_sources(root: Path) -> None:
+    """Check the standalone and canonical builds within one cohort, including a prior baseline."""
+    standalone_sources = read(root / "sources.json")
+    canonical_sources = {}
+    manifest = root.parent / ledger.MODES[0] / "source.sha256"
+    for line in manifest.read_text().splitlines():
+        digest, sep, name = line.partition("  ")
+        path = Path(name)
+        require(sep and name and not path.is_absolute() and ".." not in path.parts
+                and path.as_posix() == name and name not in canonical_sources
+                and re.fullmatch("[0-9a-f]{64}", digest), "malformed retained worker source entry")
+        canonical_sources[name] = digest
+    shared = standalone_sources.keys() & canonical_sources.keys()
+    required = {*ledger.model.SOURCE_MANIFESTS, "Cargo.lock", ".cargo/config.toml",
+                f"crates/{driver.PROOF}/src/lib.rs", "crates/iroha_zkp_vole/src/lib.rs"}
+    require(required <= shared and cold.REQUIRED_SOURCES <= canonical_sources.keys()
+            and all(standalone_sources[name] == canonical_sources[name] for name in shared),
+            "standalone and canonical builds do not share a source snapshot")
+
+
+def cold_transcript(workers: Path, host: dict) -> dict[Path, str]:
+    """Bind the two outer cold invocations, including the failing exit of a measured miss."""
+    hashes, environment = {}, None
+    for mode in ledger.MODES:
+        folder = workers / mode
+        summary = read(folder / "cold/summary.json")
+        parts = {}
+        for suffix in ("command.json", "out", "err", "exit"):
+            path = workers / f"cold-{mode}.{suffix}"
+            require(path.is_file() and path.resolve() == path, f"{mode}: missing or linked cold transcript")
+            parts[suffix] = path.read_bytes()
+            hashes[path] = probe.digest(parts[suffix])
+        command = probe.strict_json(parts["command.json"].decode())
+        if environment is None:
+            environment = ledger.build_environment(workers, command["env"])
+        argv = [*driver.PYTHON, "scripts/check_parliament_ballot_cold.py",
+                "--worker", folder / driver.WORKER, "--build-record", folder / "build-record.json",
+                *(arg for name in cold.FULL for arg in ("--fixture", workers / "fixtures" / name)),
+                "--samples", SAMPLES, "--output", folder / "cold"]
+        require(command == {"argv": list(map(str, argv)), "cwd": str(ROOT), "env": environment}
+                and summary["host"] == {key: host[key] for key in ("os", "release", "machine")},
+                f"{mode}: cold command, environment or host differs")
+        expected = "".join(cold.progress(row, SAMPLES) + "\n" for row in summary["cases"])
+        # canonical() verifies the verdict against every raw launch. Keep complete
+        # over-limit series available for the report even when the collector exited 1.
+        require(parts["out"] == expected.encode() and not parts["err"]
+                and parts["exit"] == (b"0\n" if summary["pass"] is True else b"1\n"),
+                f"{mode}: cold launch trace or exit differs")
+        hashes[folder / "cold/SHA256SUMS"] = hash_file(folder / "cold/SHA256SUMS")
+    return hashes
+
+
+def replay(root: Path, source: str, workers: dict[Path, str]) -> dict:
     """Derive all reported values from retained evidence, without running any code from that directory."""
+    driver.fixture_inputs(root.parent, workers)
+    matched_sources(root)
     captured = read(root / "captured.json")
     commands = commands_for(root, source)
     expected = {"host.json", *(name for label in commands for name in raw_members(label)),
@@ -618,12 +713,17 @@ def replay(root: Path, source: str) -> dict:
     host = read(root / "host.json")
     require(host["machine"] == "arm64" and host["os"] == "Darwin" and host["samples"] == SAMPLES,
             "different standalone host or sample count")
+    transcript = cold_transcript(root.parent, host)
+    workers.update(transcript)
     environment = ledger.build_environment(root, read(root / "reservation.command.json")["env"])
     for name, argv in commands.items():
         require(read(root / f"{name}.command.json") == {"argv": argv, "cwd": str(ROOT), "env": environment}
                 and (root / f"{name}.exit").read_bytes() == b"0\n" and not (root / f"{name}.err").read_bytes(),
                 f"{name}: command, environment, exit or stderr differs")
     identities, timings, files, profiles, charged_profiles = {}, defaultdict(list), captured.copy(), {}, {}
+    files.update({str(path.relative_to(root.parent)): digest for path, digest in transcript.items()})
+    for name in ("mining.json", "fixtures.json", *(f"{mode}/build-record.json" for mode in ledger.MODES)):
+        files[name] = workers[root.parent / name]
     reservations(root, identities)
     for plan in run_plan():
         standalone(root / f"{plan[0]}.out", plan, source, identities, timings, profiles)
@@ -631,7 +731,6 @@ def replay(root: Path, source: str) -> dict:
         path = root / f"charged-{mode}.jsonl"
         charged_series(path, mode, identities, timings, charged_profiles)
         canonical(root.parent, mode, identities, timings)
-        files[f"{mode}/cold/SHA256SUMS"] = hash_file(root.parent / mode / "cold/SHA256SUMS")
     check_series(timings, profiles)
     report = summarize(timings)
     require({name: stats["count"] for name, stats in report["primary_by_scope"].items()} ==
@@ -639,7 +738,8 @@ def replay(root: Path, source: str) -> dict:
             "primary cohort changed")
     report.update(source_id=source, raw_sha256=files, build_sha256=hash_file(root / "build.json"),
                   cases=identities, elapsed_ns=timings, standalone_scheduling=profiles, charged_scheduling=charged_profiles)
-    require(all(hash_file(root / name) == sha for name, sha in captured.items()), "timing evidence changed during replay")
+    require(driver.unchanged(workers) and all(hash_file(root / name) == sha for name, sha in captured.items()),
+            "timing evidence changed during replay")
     return report
 
 
@@ -647,7 +747,7 @@ def reconcile(root: Path, compare: Path | None) -> int:
     """Check the current checkout and replay both ordered cohorts before pairing any samples."""
     source = bound(root)
     workers = driver.bound_inputs(root.parent)
-    report = replay(root, source)
+    report = replay(root, source, workers)
     if compare:
         compare = compare.resolve()
         prior = compare.parent
@@ -656,7 +756,9 @@ def reconcile(root: Path, compare: Path | None) -> int:
         old = probe.strict_json(raw.decode())
         # A previous build may predate an optimization. Its retained source snapshot and
         # raw data are the relevant evidence, never the current checkout or summary alone.
-        reference = replay(prior, bound(prior, historical=True))
+        retained, _ = driver.retained_inputs(prior.parent)
+        prior_source = bound(prior, historical=True)
+        reference = replay(prior, prior_source, retained)
         require(all(encoded(old[key]) == encoded(value) for key, value in reference.items()),
                 "prior timing report disagrees with its raw evidence")
         require(encoded(reference["cases"]) == encoded(report["cases"])
@@ -665,7 +767,9 @@ def reconcile(root: Path, compare: Path | None) -> int:
         report["before_sha256"] = probe.digest(raw)
         report["paired_delta_ns"] = {name: [a - b for a, b in zip(series, reference["elapsed_ns"][name], strict=True)]
                                      for name, series in report["elapsed_ns"].items()}
-    require(source == bound(root) and cold.unchanged(workers), "standalone or worker evidence drift")
+        require(prior_source == bound(prior, historical=True) and driver.unchanged(retained)
+                and hash_file(compare) == report["before_sha256"], "prior capture changed during comparison")
+    require(source == bound(root) and driver.unchanged(workers), "standalone or worker evidence drift")
     probe.save_json(root / "timing.json", report)
     print(json.dumps(report["primary"], sort_keys=True))
     return int(not report["candidate_below_limit"])

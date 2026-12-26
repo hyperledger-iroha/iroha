@@ -28,7 +28,7 @@ else
 fi
 cd "$work"
 export LEAN_PATH="$work:$deps" LEAN_NUM_THREADS=1
-for module in Pivot Slice Joint PhaseTape Ownership; do
+for module in Pivot Slice Joint PhaseTape CombinedTape Ownership; do
   cp "$here/$module.lean" ./
   nice -n 6 "$bin/lean" -j1 -DwarningAsError=true -o "$module.olean" "$module.lean" | tee "$module.log"
   if grep -q 'sorryAx' "$module.log"; then exit 1; fi

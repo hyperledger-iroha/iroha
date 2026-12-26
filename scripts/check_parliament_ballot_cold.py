@@ -124,9 +124,10 @@ def load_fixtures(paths: list[Path], originals: dict[Path, str]) -> dict:
 
 
 def unchanged(expected: dict[Path, str]) -> bool:
-    """Deletion, a failed re-read or a changed digest invalidates the run."""
+    """Reject missing, linked and modified inputs, including same-byte link substitutions."""
     try:
-        return all(probe.digest(path.read_bytes()) == digest for path, digest in expected.items())
+        return all(path.is_file() and path.resolve() == path.absolute()
+                   and probe.digest(path.read_bytes()) == digest for path, digest in expected.items())
     except OSError:
         return False
 
@@ -146,8 +147,7 @@ def build_inputs(record: Path, build: dict, originals: dict[Path, str]) -> dict[
         raise ValueError("expected Cargo compiler artifact records")
     for target in FEATURE_TARGETS:
         flags = [item.get("features") for item in artifacts if item.get("target") == target]
-        if not flags or any(not isinstance(row, list) or not all(isinstance(f, str) for f in row)
-                            or ("accel" in row) != (build["mode"] == "accel") for row in flags):
+        if flags != [["accel"] if build["mode"] == "accel" else []]:
             raise ValueError(f"missing or contradictory Cargo feature evidence for {target}")
     sources = {}
     for line in files["source.sha256"].decode().splitlines():
@@ -163,6 +163,11 @@ def build_inputs(record: Path, build: dict, originals: dict[Path, str]) -> dict[
     return files
 
 
+def progress(row: dict, samples: int) -> str:
+    """Reproducible per-launch stdout, also checked when reconciling a complete run."""
+    return f"{row['fixture']} {row['sample']}/{samples}  {row.get('cold_verification_ns', 'FAIL')}"
+
+
 def campaign(args: argparse.Namespace) -> dict:
     """Retain every invocation and include the first launch in the decision."""
     record = args.build_record.read_bytes()
@@ -175,6 +180,8 @@ def campaign(args: argparse.Namespace) -> dict:
     originals = {args.worker: build["worker_sha256"], args.build_record: probe.digest(record)}
     inputs = build_inputs(args.build_record, build, originals)
     fixtures = load_fixtures(args.fixture, originals)
+    if not unchanged(originals):
+        raise ValueError("missing, linked or changed cold campaign input")
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     root = args.output.resolve()
     worker = root / "canonical_resource_probe"
@@ -229,7 +236,7 @@ def campaign(args: argparse.Namespace) -> dict:
             receipt = root / f"launch-{row['launch']:05d}.json"
             probe.save_json(receipt, row)
             retained[receipt] = probe.digest(receipt.read_bytes())
-            print(f"{name} {sample}/{args.samples}  {row.get('cold_verification_ns', 'FAIL')}", flush=True)
+            print(progress(row, args.samples), flush=True)
     stable = unchanged(originals) and unchanged(retained)
     aggregate = measurements(rows)
     correct = stable and aggregate["failures"] == 0 and len(rows) == args.samples * len(fixtures)

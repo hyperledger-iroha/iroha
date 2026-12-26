@@ -451,7 +451,7 @@
         {
           "tree": "crates/iroha_zkp_halo2/src/vega/zk_ams/",
           "files": [
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2_tests.rs",
+            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2_tests.rs",
             "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_cross_field_rlwe_direct.rs",
             "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_lookup_z_commitment_view_tests.rs",
             "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_global_membership_direct_tests.rs",
@@ -1482,12 +1482,12 @@
           "files": [
             "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe.rs",
             "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_phase23_source_algebra/global_lookup_source_replay_v1/source_openings_v1/commitment_session_v1/retained_source_u15_kernel_v1_tests.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/numeric_opening_handoff_v2.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/numeric_opening_handoff_v2_tests.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2.rs",
-            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2_tests.rs",
+            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication.rs",
+            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs",
+            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2_tests.rs",
+            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2.rs",
+            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2.rs",
+            "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2_tests.rs",
             "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_centering_subtraction_relation.rs",
             "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_comparator_product.rs",
             "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_comparator_range_carry_product.rs",

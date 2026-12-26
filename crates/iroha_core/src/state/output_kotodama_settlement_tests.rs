@@ -44,6 +44,7 @@ fn sponsor_fixture(
     address: &ContractAddress,
     hash: Hash,
     asset: &AssetDefinitionId,
+    cap: u64,
 ) -> FeeSponsorProgramId {
     let custody = tx
         .world
@@ -57,7 +58,7 @@ fn sponsor_fixture(
             .execute(&ALICE_ID, tx)
             .unwrap();
     }
-    Mint::asset_quantity(10_u32, AssetId::of(asset.clone(), custody))
+    Mint::asset_quantity(cap + 6, AssetId::of(asset.clone(), custody))
         .execute(&ALICE_ID, tx)
         .unwrap();
     let id = FeeSponsorProgramId::new(BOB_ID.clone(), "payout".parse().unwrap());
@@ -84,10 +85,10 @@ fn sponsor_fixture(
             }],
             asset_budgets: vec![FeeSponsorAssetBudget {
                 asset_definition_id: asset.clone(),
-                per_transaction: 4_u32.into(),
-                per_block: 5_u32.into(),
-                per_program_epoch: 6_u32.into(),
-                per_beneficiary_epoch: 6_u32.into(),
+                per_transaction: cap.into(),
+                per_block: (cap + 1).into(),
+                per_program_epoch: (cap + 2).into(),
+                per_beneficiary_epoch: (cap + 2).into(),
                 reserve_floor: Quantity::one(),
                 epoch_length_blocks: NonZeroU64::new(10).unwrap(),
             }],
@@ -112,7 +113,7 @@ fn sponsor_fixture(
         vault.clone(),
         FeeSponsorVault {
             key: vault,
-            balance: 10_u32.into(),
+            balance: (cap + 6).into(),
         },
     );
     id
@@ -120,24 +121,13 @@ fn sponsor_fixture(
 
 // Price a direct call at one base unit plus one per unit of work.
 // The first-use controller is part of the quote outside the VM limit.
-fn price_gas(
-    tx: &mut StateTransaction<'_, '_>,
-    asset: &AssetDefinitionId,
-    gas_limit: u64,
-) -> Quantity {
+fn price_gas(tx: &mut StateTransaction<'_, '_>, gas_limit: u64) -> u64 {
     let mut fees = tx.world.parameters().root_fees().unwrap().clone();
     fees.per_gas_unit_fee = Quantity::one();
     tx.world
         .set_parameter_for_testing(Parameter::Custom(fees.into_custom_parameter().unwrap()))
         .unwrap();
-    let maximum = Quantity::from(1 + gas_limit + alice_controller_record_gas(&tx.world));
-    Mint::asset_quantity(
-        maximum.clone(),
-        AssetId::of(asset.clone(), ALICE_ID.clone()),
-    )
-    .execute(&ALICE_ID, tx)
-    .unwrap();
-    maximum
+    1 + gas_limit + alice_controller_record_gas(&tx.world)
 }
 
 fn fund(
@@ -162,13 +152,25 @@ fn fund(
         )]
     };
     let pair = if let Some(revision) = sponsor_revision {
-        // Sponsors use the flat one-unit schedule and a four-unit reservation.
-        let maximum = Quantity::from(4_u32);
-        let id = sponsor_fixture(&mut tx, address, hash, asset);
+        // Price the controller-only rejection identically for both payer modes.
+        // Other sponsor cases exercise the flat fee and a four-unit reservation.
+        let limit = if gas_limit == 1 {
+            price_gas(&mut tx, gas_limit)
+        } else {
+            4
+        };
+        let maximum = Quantity::from(limit);
+        let id = sponsor_fixture(&mut tx, address, hash, asset, limit);
         let payment = FeePaymentIntent::sponsor(id, revision, cap(&maximum), gas);
         (maximum, payment)
     } else {
-        let maximum = price_gas(&mut tx, asset, gas_limit);
+        let maximum = Quantity::from(price_gas(&mut tx, gas_limit));
+        Mint::asset_quantity(
+            maximum.clone(),
+            AssetId::of(asset.clone(), ALICE_ID.clone()),
+        )
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap();
         let payment = FeePaymentIntent::authority(cap(&maximum), gas);
         (maximum, payment)
     };
@@ -185,8 +187,6 @@ fn metered_charge(
 ) -> Quantity {
     let (_, output) = source.network_execution_output_at(0).unwrap();
     let receipt = output.result().nexus_fee_receipt().unwrap();
-    // Independent completed block counter on this single-input carrier.
-    assert_eq!(receipt.schedule.gas_used, block_gas);
     assert_eq!(receipt.schedule.per_gas_unit_fee, Quantity::one());
     if gas_limit == 1 {
         use iroha_data_model::{
@@ -199,11 +199,17 @@ fn metered_charge(
             Err(TransactionRejectionReason::Validation(ValidationFail::IvmFault(fault)))
                 if fault.kind == IvmFaultKindV1::OutOfGas
         ));
-        let charged = result.nexus_fee_receipt().unwrap().schedule.gas_used;
+        // The first VM operation cannot start. Rejection accounting adds
+        // controller gas to the block only with positive VM work. Both
+        // payers still owe the exact cost of the retained first-use record.
+        assert_eq!(block_gas, 0);
         let record = alice_controller_record_gas(before);
-        assert!(charged > gas_limit);
-        assert!(charged.checked_sub(record).unwrap() <= gas_limit);
+        assert!(record > gas_limit);
+        assert_eq!(receipt.schedule.gas_used, record);
+        return Quantity::from(1 + record);
     }
+    // Independent completed block counter on this single-input carrier.
+    assert_eq!(receipt.schedule.gas_used, block_gas);
     Quantity::from(1 + block_gas)
 }
 
@@ -271,14 +277,17 @@ fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expecte
             ALICE_ID.clone()
         };
         assert_eq!(actual.payer, Some(AssetId::of(asset, payer)));
-        let charge = if sponsor_revision.is_some() {
+        let charge = if sponsor_revision.is_some() && gas_limit != 1 {
             Quantity::one()
         } else {
             metered_charge(&source, &before, gas_limit, block.gas_used_in_block)
         };
         assert_eq!(actual.charge, charge);
         assert_eq!(actual.unused_limit, maximum.checked_sub(&charge).unwrap());
-        if gas_limit > 1 {
+        if gas_limit == 1 {
+            assert!(block.world.account_controller(&ALICE_ID).is_some());
+            assert_eq!(actual.unused_limit, Quantity::one());
+        } else {
             assert!(!actual.unused_limit.is_zero());
         }
         // A valid receipt on its own must not confirm a payment or a burn.
@@ -316,6 +325,7 @@ fn failed_second_transfer_rolls_back_principal_but_retains_the_burn() {
 fn out_of_gas_burn_includes_first_use_controller_outside_the_vm_cap() {
     let _guard = crate::status::operator_status_test_guard();
     settle("pay", None, 1, Outcome::ChargedRejection);
+    settle("pay", Some(1), 1, Outcome::ChargedRejection);
 }
 
 #[test]

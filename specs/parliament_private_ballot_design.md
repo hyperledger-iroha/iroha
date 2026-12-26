@@ -2479,13 +2479,18 @@ the candidate on its own signed schedule. Binding production use stays disabled
   clock, before any casts. The reader derives that record by removing only
   the closure and entries from the board it verifies. The runner checks
   the `--json` receipt against the original network, seal, replayed interval
-  and committed duplicate count. It requires one public proof per certified
-  height, the sealed and closed boards and the receipt. It rejects unexpected
-  files, links and repeated fields. Negative controls cover missing heights,
-  substituting the closed board for the open one, and incorrect chain, network,
-  change, daemon and seal position. Flipping the last byte of a copy of the
-  seal proof must produce a canonical Norito checksum failure at that height.
-  An unrelated read or resource failure fails this control.
+  and committed duplicate count. It checks the seal, opening and closure
+  anchors and the successor clock. The seal pins must appear after closure
+  and before replay, and completion must follow replay after restart.
+  The archive requires one public proof per certified height, the sealed and
+  closed boards and the receipt. The runner rejects unexpected files, links
+  and repeated fields. Negative controls substitute the closed board for the
+  open one and supply an incorrect chain, network, change, daemon or seal
+  position. For genesis, seal, opening, casting clock and closure, the runner
+  removes one proof at a time from a complete copy and separately flips its
+  last byte. Each omission must report the missing height. Each alteration
+  must report a canonical Norito checksum failure at that height. An unrelated
+  read or resource failure fails the control.
   The test requires the matching native executables and a private disposable
   directory. Run it explicitly with `--ignored --exact` and require real sockets.
 - **Retained generation capacity.** Core reserves the complete 16 MiB attempt

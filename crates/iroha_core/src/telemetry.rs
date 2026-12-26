@@ -5503,7 +5503,7 @@ struct Actor {
 impl Actor {
     async fn run(mut self) {
         // Drain only messages already queued, without waiting to fill the batch.
-        // Adjacent status requests can share one classification begun after all
+        // Adjacent status requests can share one observation begun after all
         // were admitted. No snapshot survives a sync, a barrier or a new drain.
         const BATCH_LIMIT: usize = 16;
         let mut batch = Vec::new();
@@ -5557,17 +5557,17 @@ impl Actor {
                         }
                         // Work remains actor-owned through finite chunked catch-up.
                         // Expiration retires only the response, never verified progress.
-                        let target = if let Some(target) = &classified {
-                            Ok(target)
+                        let sample = if let Some(sample) = &classified {
+                            Ok(Arc::clone(sample))
                         } else {
-                            match self.sync(false).await {
-                                Ok(target) => Ok(&*classified.insert(target)),
-                                Err(error) => Err(error),
-                            }
+                            self.sync(false)
+                                .await
+                                .and_then(|target| self.sample_status(&target))
+                                .inspect(|sample| classified = Some(Arc::clone(sample)))
                         };
                         // Each caller keeps its own build identity and absolute
                         // deadline. A failed sampling attempt is never cached.
-                        let result = target.and_then(|target| self.owned_status(target, &build));
+                        let result = sample.map(|sample| OwnedStatus { sample, build });
                         let result = if tokio::time::Instant::now() >= deadline {
                             Err(StatusSnapshotError::DeadlineElapsed)
                         } else {
@@ -5581,24 +5581,24 @@ impl Actor {
     }
     async fn sync(
         &mut self,
-        include_network_counters: bool,
+        include_export_gauges: bool,
     ) -> Result<crate::state::TelemetryStatusTarget, StatusSnapshotError> {
         // Disabled profiles skip recording/updating all metrics.
         if !self.enabled {
             return Err(StatusSnapshotError::Disabled);
         }
-        let local_removed = {
-            // Release this exact view before any actor await or history read.
-            let view = status_state_view(&self.state)?;
-            refresh_sumeragi_mode(&self.metrics, &view);
-            refresh_global_input_slots(&self.metrics, view.world());
-            refresh_ivm_execution_budget_metrics(&self.metrics, &self.state.ivm_execution_budget());
-            !view
-                .world()
-                .peers()
-                .iter()
-                .any(|peer| peer == &self.local_peer_id)
-        };
+        // Release this exact sample before any actor await or history read.
+        let local_removed = with_status_world(&self.state, |height, world| {
+            refresh_sumeragi_mode(&self.metrics, height, world);
+            if include_export_gauges {
+                refresh_global_input_slots(&self.metrics, world);
+                refresh_ivm_execution_budget_metrics(
+                    &self.metrics,
+                    &self.state.ivm_execution_budget(),
+                );
+            }
+            !world.peers().iter().any(|peer| peer == &self.local_peer_id)
+        })?;
         if crate::status::local_peer_removed() != local_removed {
             crate::status::set_local_removed_from_world(local_removed);
         }
@@ -5682,7 +5682,7 @@ impl Actor {
         // These gauges are only exported by metrics. Sampling all network
         // topics and taking the time-service lock adds work to every status
         // read without contributing to the returned document.
-        if include_network_counters {
+        if include_export_gauges {
             self.refresh_network_counters();
         }
         // Capture routing and applied journal together; no State guard survives.
@@ -5721,36 +5721,41 @@ impl Actor {
                 iroha_logger::error!("Failed to get genesis block from Kura.");
             }
         }
-        let view = status_state_view(&self.state)?;
-        let world_view = view.world();
-        // These metrics may briefly lead "latest block" when the world snapshot is ahead;
-        // that observation window should remain very narrow.
-        self.metrics.domains.set(world_view.domains().len() as u64);
-        // Domains are registered by users: export a bounded label set, and
-        // count each domain from the account-scope index instead of visiting
-        // its accounts.
-        for domain in world_view.domains_iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
-            match self
-                .metrics
-                .accounts
-                .get_metric_with_label_values(&[domain.id().name().as_ref()])
-            {
-                Err(err) => {
-                    #[cfg(debug_assertions)]
-                    panic!("BUG: Failed to compose domains: {err}");
-                    #[cfg(not(debug_assertions))]
-                    iroha_logger::error!(?err, "Failed to compose domains")
-                }
-                Ok(metrics) => {
-                    metrics.set(domain_account_count(world_view, domain.id()) as u64);
+        // Always revalidate publication after catch-up, even when the caller
+        // does not consume Prometheus domain, ABI or cache gauges.
+        with_status_world(&self.state, |_, world_view| {
+            if !include_export_gauges {
+                return;
+            }
+            // These metrics may briefly lead "latest block" when the world snapshot is ahead;
+            // that observation window should remain very narrow.
+            self.metrics.domains.set(world_view.domains().len() as u64);
+            // Domains are registered by users: export a bounded label set, and
+            // count each domain from the account-scope index instead of visiting
+            // its accounts.
+            for domain in world_view.domains_iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
+                match self
+                    .metrics
+                    .accounts
+                    .get_metric_with_label_values(&[domain.id().name().as_ref()])
+                {
+                    Err(err) => {
+                        #[cfg(debug_assertions)]
+                        panic!("BUG: Failed to compose domains: {err}");
+                        #[cfg(not(debug_assertions))]
+                        iroha_logger::error!(?err, "Failed to compose domains")
+                    }
+                    Ok(metrics) => {
+                        metrics.set(domain_account_count(world_view, domain.id()) as u64);
+                    }
                 }
             }
-        }
-        // Runtime: export the fixed v1 ABI version used by this release.
-        self.metrics
-            .runtime_abi_version
-            .set(u64::from(world_view.abi_version()));
-        refresh_ivm_cache_metrics(&self.metrics);
+            // Runtime: export the fixed v1 ABI version used by this release.
+            self.metrics
+                .runtime_abi_version
+                .set(u64::from(world_view.abi_version()));
+            refresh_ivm_cache_metrics(&self.metrics);
+        })?;
         Ok(target)
     }
     #[allow(clippy::too_many_lines)]
@@ -6234,16 +6239,22 @@ pub fn start(
         ),
     ))
 }
-/// Capture one original State view without waiting on its publishing writer.
-fn status_state_view(state: &State) -> Result<crate::state::StateView<'_>, StatusSnapshotError> {
+/// Sample one original World without waiting on its publishing writer.
+fn with_status_world<R>(
+    state: &State,
+    sample: impl FnOnce(usize, &crate::state::WorldView<'_>) -> R,
+) -> Result<R, StatusSnapshotError> {
     #[cfg(all(test, sumeragi_core_mutation = "HC203"))]
     {
         // Deliberate mutant: restore the actor's unbounded publication wait.
-        Ok(state.view())
+        let view = state.view();
+        Ok(sample(view.height(), view.world()))
     }
     #[cfg(not(all(test, sumeragi_core_mutation = "HC203")))]
     {
-        state.try_view_once().map_err(StatusSnapshotError::from)
+        state
+            .try_status_world_once(sample)
+            .map_err(StatusSnapshotError::from)
     }
 }
 
@@ -6277,10 +6288,10 @@ pub(crate) fn record_global_work(
 
 /// Project the next height's authenticated mode from the status sample's admitted view.
 /// Missing, pending or malformed authority clears a stale mode instead of using configuration.
-fn refresh_sumeragi_mode(metrics: &Metrics, view: &impl crate::state::StateReadOnly) {
+fn refresh_sumeragi_mode(metrics: &Metrics, height: usize, world: &impl WorldReadOnly) {
     use iroha_data_model::parameter::system::ConsensusMode;
-    let schedule = view.world().consensus_schedule();
-    let mode_tag = u64::try_from(view.height())
+    let schedule = world.consensus_schedule();
+    let mode_tag = u64::try_from(height)
         .ok()
         .and_then(|height| schedule.ready_after_tip(height))
         .map(|config| match config.epoch.mode {
@@ -8610,7 +8621,10 @@ mod tests {
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
         );
-        refresh_sumeragi_mode(&metrics, &unstarted.view());
+        with_status_world(&unstarted, |height, world| {
+            refresh_sumeragi_mode(&metrics, height, world)
+        })
+        .unwrap();
         assert_eq!(exported_mode(), "", "pre-genesis state has no authority");
         for (mode, expected) in [
             (SumeragiConsensusMode::Npos, "npos"),
@@ -8630,10 +8644,16 @@ mod tests {
                     ));
             }
             let chain = CertifiedTestChain::start(config).expect("authenticated signed genesis");
-            refresh_sumeragi_mode(&metrics, &chain.state().view());
+            with_status_world(chain.state(), |height, world| {
+                refresh_sumeragi_mode(&metrics, height, world)
+            })
+            .unwrap();
             assert_eq!(exported_mode(), expected);
         }
-        refresh_sumeragi_mode(&metrics, &unstarted.view());
+        with_status_world(&unstarted, |height, world| {
+            refresh_sumeragi_mode(&metrics, height, world)
+        })
+        .unwrap();
         assert_eq!(
             exported_mode(),
             "",

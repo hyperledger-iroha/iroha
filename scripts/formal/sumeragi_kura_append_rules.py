@@ -133,7 +133,7 @@ WIRING = {
     "kuraOutputEligibility": (OUTPUT_STAGING, None, "fn eligible()"),
     "kuraTranscriptRow": (OUTPUT_STAGING, None, "impl SerializePayload for MapEntry<'_> {"),
     "kuraOutputColumn": (OUTPUT_STAGING, None, "impl<const MAP: bool> SerializePayload for Column<'_, MAP> {"),
-    "kuraOutputFields": (OUTPUT_STAGING, None, "struct Fields<'a> {"),
+    "kuraOutputFields": (OUTPUT_STAGING, None, "struct Fields<'a, M: SerializePayload> {"),
     "kuraIndexedTree": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "pub fn try_from_indexed_leaves("),
     "kuraMintSeal": (SEAL, "StateBlock<'_>", "fn attach_execution_outputs<'block, E>("),
     "kuraFinalizeSources": ("crates/iroha_core/src/state/fastpq_source_inventory.rs", "StateBlock<'_>", "pub(super) fn finalize_owned_fastpq_source_inventory_with_pending("),
@@ -144,6 +144,7 @@ WIRING = {
     "kuraCaptureCapacity": ("crates/iroha_core/src/state/output_capacity.rs", "StateBlock<'_>", "pub(super) fn capture_execution_output_capacity("),
     "kuraC10OutputsRequired": (LIFECYCLE_SUPPORT, None, "pub(crate) fn c10_outputs_required("),
     "kuraC10ForSelection": (LIFECYCLE_SUPPORT, None, "fn c10_for_selection("),
+    "kuraCheckedMerklePayload": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "pub fn checked_wire_payload("),
     "kuraMerkleView": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "fn serialized_view("),
     "kuraProjection": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn new(block: &'a SignedBlock)"),
     "kuraProjectionLength": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn checked_payload_len("),
@@ -169,6 +170,7 @@ ATTRIBUTES.update({
     "kuraPayloadComparison": '#[cfg(any(test, feature = "transparent_api"))]',
     "kuraProposalInstall": "#[allow(clippy::too_many_arguments)]",
     "kuraOutputFields": "#[derive(Encode)]",
+    "kuraCheckedMerklePayload": "#[doc(hidden)]",
     "kuraProposalCommitRows": '#[cfg(any(test, feature = "transparent_api"))] #[allow(clippy::too_many_arguments)]',
 })
 

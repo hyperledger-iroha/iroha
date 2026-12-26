@@ -131,7 +131,7 @@ impl RnsNativePublicPolynomialCoefficientSourceV1 for FixtureCoefficientSourceV1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FixtureCasFaultV1 {
+pub(super) enum FixtureCasFaultV1 {
     None,
     BeginError,
     BeginPanic,
@@ -178,7 +178,7 @@ struct FixtureObjectV1 {
     bytes: Vec<u8>,
 }
 
-struct FixtureCasV1 {
+pub(super) struct FixtureCasV1 {
     fault: FixtureCasFaultV1,
     publication_identity: [u8; 32],
     provider_identity: [u8; 32],
@@ -194,7 +194,7 @@ struct FixtureCasV1 {
 }
 
 impl FixtureCasV1 {
-    const fn new_v1(fault: FixtureCasFaultV1) -> Self {
+    pub(super) const fn new_v1(fault: FixtureCasFaultV1) -> Self {
         Self {
             fault,
             publication_identity: FIXTURE_PUBLICATION_ID_V1,
@@ -755,10 +755,6 @@ fn run_fixture_publication_v1(
     FixturePublishedSetV1::new_v1(position, plan.object_bytes, receipt, provider)
 }
 
-fn eliminate_production_source_v1(value: RnsNativePhase23FortyLimbProductionSourceV1) -> ! {
-    match value {}
-}
-
 #[test]
 fn full_profile_seal_rejects_release_prefix_and_changed_resource_identity() {
     let governed = candidate_profile_v1();
@@ -1048,42 +1044,6 @@ fn fake_pointer_v1(
 }
 
 #[test]
-fn audited_upstream_is_exactly_legacy_38_and_retains_no_native_ciphertext() {
-    let manifest = include_str!("manifest.rs");
-    let streaming = include_str!("collective/incremental_source.rs");
-    let phase23 = include_str!("collective/incremental_source_phase23.rs");
-
-    assert!(manifest.contains("pub(super) const RELEASE_MODULI_V1: [u64; 38]"));
-    assert!(streaming.contains("publishes 38 independently addressed `c0` limbs"));
-    assert!(streaming.contains("38 independently addressed `c1` limbs"));
-    assert!(streaming.contains("no native `2P` ciphertext owner or secret opening is retained"));
-    assert!(
-        streaming
-            .contains("const STREAMING_COLLECTIVE_RNS_LIMBS_V1: usize = RELEASE_MODULI_V1.len();")
-    );
-
-    let owner = phase23
-        .split_once("struct ZkAmsPhase23MaterializedEncryptedSourceOwnerV1<R, K, P> {")
-        .unwrap()
-        .1
-        .split_once("\n}")
-        .unwrap()
-        .0;
-    assert!(owner.contains("manifests: Vec<ZkAmsMkheStreamingCollectiveCiphertextV1>"));
-    assert!(!owner.contains("RnsPolynomial"));
-    assert!(!owner.contains("coefficients"));
-
-    assert_eq!(LEGACY_OBJECTS_V1, 3_344);
-    assert_eq!(OBJECTS_V1, 3_520);
-    assert_eq!(MISSING_NEW_LIMB_OBJECTS_V1, 176);
-    let missing = (0..OBJECTS_V1)
-        .map(|ordinal| RnsNativePublicPolynomialPositionV1::from_ordinal_v1(ordinal).unwrap())
-        .filter(|position| usize::from(position.limb_v1()) >= LEGACY_RELEASE_LIMBS_V1)
-        .count();
-    assert_eq!(missing, MISSING_NEW_LIMB_OBJECTS_V1);
-}
-
-#[test]
 fn publication_geometry_and_resource_accounting_are_exact() {
     assert_eq!(ROLES_PER_RECORD_SET_V1, 88);
     assert_eq!(CIPHERTEXT_OBJECTS_PER_COMPONENT_V1, 1_720);
@@ -1366,7 +1326,7 @@ fn publication_chronology_uses_complete_authenticated_transactions() {
 }
 
 #[test]
-fn source_terminals_are_exact_and_production_adapter_remains_uninhabited() {
+fn source_terminals_require_complete_counts_and_distinct_identities() {
     let terminal = RnsNativePublicPolynomialSourceTerminalV1::new_v1(
         [0x11; 32],
         OBJECTS_V1 as u16,
@@ -1406,22 +1366,6 @@ fn source_terminals_are_exact_and_production_adapter_remains_uninhabited() {
         )
         .is_err()
     );
-    assert_eq!(
-        core::mem::size_of::<RnsNativePhase23FortyLimbProductionSourceV1>(),
-        0
-    );
-    let _: fn(RnsNativePhase23FortyLimbProductionSourceV1) -> ! = eliminate_production_source_v1;
-    let source = include_str!("rns_native_public_polynomial_publisher.rs");
-    assert!(source.contains("pub(super) enum RnsNativePhase23FortyLimbProductionSourceV1 {}"));
-    let adapter_declaration = source
-        .split_once("pub(super) enum RnsNativePhase23FortyLimbProductionSourceV1")
-        .unwrap()
-        .1
-        .split_once("impl RnsNativePublicPolynomialCoefficientSourceV1")
-        .unwrap()
-        .0;
-    assert!(!adapter_declaration.contains("fn new"));
-    assert!(!adapter_declaration.contains("unsafe"));
     let parent = include_str!("../mkhe.rs");
     assert!(parent.contains("mod rns_native_public_polynomial_publisher;"));
 }

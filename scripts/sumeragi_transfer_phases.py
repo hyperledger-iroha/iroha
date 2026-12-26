@@ -68,7 +68,8 @@ def candidate_events(
             when = parse_timestamp_ms(timestamp)
             first = None
             if window is not None:
-                if not window[0] <= when <= window[1]:
+                # Keep pre-window first rows to reject left-truncated acquisitions.
+                if when > window[1] or (when < window[0] and not admitted):
                     continue
                 observations += 1
                 if observations > 50_000:
@@ -156,7 +157,7 @@ def candidate_events(
                     "at_ms": when, "origin": fields["origin"], "proposer": int(fields["proposer"]),
                     "payload_bytes": int(fields["payload_bytes"]),
                 }
-                if first is not None and first <= when:
+                if first is not None and window is not None and window[0] <= first <= when:
                     observation["first_row_to_custody_ms"] = round(when - first, 3)
                 candidate["custody"].append(observation)
             elif name == "sumeragi block worker completed":
@@ -232,6 +233,8 @@ def scaling_timings(
             raise ValueError("scaling boot log too large")
         packing, persistence, builds = [], [], []
         rows = candidate_events(log, packing, persistence, builds, window=window)
+        if not any(row["instance"] == global_instance and row["worker"] for row in rows):
+            raise ValueError("missing global worker observations for a peer")
         for attempt in builds:
             group = "build_" + attempt["outcome"]
             for key in (*_BUILD_TIMINGS, "elapsed_us", "merge_walks", "merge_opens"):
