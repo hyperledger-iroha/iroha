@@ -68,6 +68,29 @@ impl State {
             std::thread::yield_now();
         }
     }
+    /// Try to observe an uncommitted carrier for a Queue status read.
+    ///
+    /// Use the same journal and replay-index readers as a State view. A busy
+    /// writer, inconsistent cut or indexed input needs the ordinary lookup.
+    /// Release both physical readers before notifications or Queue acquisition.
+    /// A miss is usable only after rechecking this exact State generation under
+    /// the Queue fence. It authorizes neither admission nor signing.
+    pub(crate) fn try_uncommitted_entrypoint_generation(
+        &self,
+        hash: &HashOf<TransactionEntrypoint>,
+    ) -> Option<u64> {
+        let generation = self.state_view_generation();
+        if !generation.is_multiple_of(2) {
+            return None;
+        }
+        let mut hashes = self.block_hashes.reader_release_batch();
+        let mut membership = self.transactions.reader_release_batch();
+        let _journal = self.block_hashes.try_view_retaining(&mut hashes).ok()?;
+        let entries = self.transactions.try_view_retaining(&mut membership).ok()?;
+        (entries.excludes_current_entrypoint(hash)
+            && is_stable_state_view_generation(generation, self.state_view_generation()))
+        .then_some(generation)
+    }
     /// Resolve a one-based committed height from the in-memory hash journal.
     ///
     /// The lookup scans the retained journal without cloning it. Callers should

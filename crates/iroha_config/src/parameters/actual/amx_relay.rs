@@ -4,8 +4,10 @@ use std::{path::PathBuf, time::Duration};
 
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
-    NetworkId, account::AccountId, block::consensus::SumeragiRootScope,
-    transaction::FeePaymentIntent,
+    NetworkId,
+    account::AccountId,
+    block::consensus::SumeragiRootScope,
+    transaction::{FeeChargeKind, FeePaymentIntent},
 };
 use iroha_model_base::chain::ChainId;
 
@@ -20,7 +22,7 @@ pub struct AmxRelay {
     pub max_source_heights_per_pass: usize,
     /// Maximum authenticated proof reads per destination observation.
     pub max_finality_proof_reads: usize,
-    /// Finite ordinary carrier reservations per destination. Two additional slots are
+    /// Ordinary carrier reservations per destination signer. Two additional slots are
     /// reserved exclusively for one handoff carrier and its contiguous effect scan.
     /// Existing admitted walks retain their full record allowance until resolved.
     pub max_pending_finality_walks: usize,
@@ -28,7 +30,7 @@ pub struct AmxRelay {
     pub routes: Vec<AmxRelayRoute>,
 }
 
-/// One funded account and independently pinned destination root.
+/// An independently pinned destination root and its funded signing accounts.
 #[derive(Debug, Clone)]
 pub struct AmxRelayRoute {
     /// Exact genesis-lineage identity selected by the operator.
@@ -41,6 +43,8 @@ pub struct AmxRelayRoute {
     pub authority: AccountId,
     /// Explicit file-only SDK account configuration and its separate key custody.
     pub account_config: PathBuf,
+    /// Separate account and SDK file reserved for private Settle and authority handoffs.
+    pub recovery_account: Option<(AccountId, PathBuf)>,
     /// Canonical signed genesis bytes, checked against the independent pins below.
     pub signed_genesis: PathBuf,
     /// SHA-256 of the exact signed genesis file.
@@ -49,6 +53,38 @@ pub struct AmxRelayRoute {
     pub genesis_public_key: PublicKey,
     /// Exact signature-bound fee authorization for relay carriers.
     pub fee_payment: FeePaymentIntent,
+}
+
+impl AmxRelayRoute {
+    /// Validate payer selection before the destination's signed genesis is opened.
+    ///
+    /// # Errors
+    /// Rejects invalid fee intents, private sponsorship, a missing private Nexus cap
+    /// or a recovery account that cannot isolate the private settlement balance.
+    pub fn validate_fee_authorization(&self) -> Result<(), &'static str> {
+        self.fee_payment
+            .validate()
+            .map_err(|_| "fee_payment_json must be an exact canonical fee authorization")?;
+        if let Some((account, path)) = &self.recovery_account
+            && (self.scope == SumeragiRootScope::Global
+                || account == &self.authority
+                || path.as_os_str().is_empty()
+                || path == &self.account_config)
+        {
+            return Err("private recovery requires a distinct funded authority and account file");
+        }
+        if matches!(self.scope, SumeragiRootScope::Dataspace { .. })
+            && (self.fee_payment.sponsor_program().is_some()
+                || !self
+                    .fee_payment
+                    .charge_limits()
+                    .iter()
+                    .any(|limit| limit.kind() == FeeChargeKind::Nexus))
+        {
+            return Err("private fee_payment_json requires an authority-paid positive Nexus limit");
+        }
+        Ok(())
+    }
 }
 
 impl Default for AmxRelay {

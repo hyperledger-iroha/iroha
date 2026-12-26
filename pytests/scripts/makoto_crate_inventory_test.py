@@ -183,6 +183,35 @@ def test_experiment_lock_identities_and_source_specific_direct_edges(tmp_path):
         inventory.historical_metadata(directory, lock, local)
 
 
+def test_repository_reuses_manifests_only_within_one_report(tmp_path, monkeypatch):
+    root = tmp_path / "Cargo.toml"
+    experiment = tmp_path / "experiments/demo/Cargo.toml"
+    standalone = tmp_path / "tools/helper/Cargo.toml"
+    for path in (experiment, standalone):
+        path.parent.mkdir(parents=True)
+    root.with_name("Cargo.lock").write_text("package=[]\n")
+    experiment.write_text('[package]\nname="demo"\nversion="1"\n')
+    lock = experiment.with_name("Cargo.lock")
+    lock.write_text('[[package]]\nname="demo"\nversion="1"\n')
+    standalone.write_text('[package]\nname="helper"\nversion.workspace=true\n[lib]\n')
+    metadata = {"packages": [], "workspace_members": [], "resolve": {"nodes": []}}
+    reads = []
+    read_toml = inventory.read_toml
+
+    def read(path):
+        reads.append(path)
+        return read_toml(path)
+
+    monkeypatch.setattr(inventory, "read_toml", read)
+    for version in ("1", "2"):
+        root.write_text(f'[workspace.package]\nversion="{version}"\n')
+        reads.clear()
+        rows = inventory.repository_rows(tmp_path, {root, experiment, standalone, lock}, metadata)
+        assert [(r["crate"], r["version"]) for r in rows] == [("demo", "1"), ("helper", version)]
+        assert rows[1]["cargo_target_kinds"] == "lib"
+        assert all(reads.count(path) == 1 for path in (root, experiment, standalone))
+
+
 def test_all_tracked_cargo_contexts_match_committed_locks_and_gaps():
     rows = list(csv.DictReader((ROOT / inventory.INVENTORY).open(), delimiter="\t"))
     tracked = inventory.tracked_cargo_files(ROOT)
@@ -245,8 +274,10 @@ def test_consumer_report_follows_renames_build_and_target_edges_without_dev(tmp_
         "path:apps/host", "path:crates/my-lib", "path:vendor/crypto-core", GIT,
     }
     path = next(row["path"] for row in report if row["source"] == GIT)
-    assert path.startswith("Host@2.0.0 (path:apps/host) -> ")
-    assert path.endswith(f"crypto-core@1.0.0 ({GIT})")
+    assert path == (
+        "Host@2.0.0 (path:apps/host) -> crypto-core@1.0.0 (path:vendor/crypto-core)"
+        f" -> crypto-core@1.0.0 ({GIT})"
+    )
     nodes["owner"]["deps"].reverse()
     assert inventory.consumer_report(tmp_path, metadata, rows, "Host") == text
     with pytest.raises(ValueError, match="workspace member"):

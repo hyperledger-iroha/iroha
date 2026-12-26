@@ -103,13 +103,6 @@ pub(super) fn sponsor() -> FeePaymentIntent {
     )
 }
 
-/// A build script that leaves a trace, so a build that runs too early is visible.
-fn install_build_script(root: &Path, script: &str) {
-    let path = root.join("build-and-sync.sh");
-    fs::write(&path, script).unwrap();
-    mark_template_file_executable(&path).unwrap();
-}
-
 #[test]
 fn publishers_stop_before_any_request_or_file_change_without_a_config_or_fee_payer() {
     let (service_dir, _) = service_fixture("publisher_gate_service", InitTemplate::HttpService);
@@ -324,7 +317,7 @@ fn app_upgrade_is_reachable_from_the_command_line_with_a_waitable_receipt() {
         return;
     }
     let (dir, _) = split_app_fixture("publisher_app_upgrade");
-    install_build_script(&dir, STATIC_ASSETS_V1[6]);
+    install_split_release_build(&dir, STATIC_ASSETS_V1[6]);
     AppBuildAndSyncArgs {
         manifest: dir.join("app_manifest.json"),
         dry_run: false,

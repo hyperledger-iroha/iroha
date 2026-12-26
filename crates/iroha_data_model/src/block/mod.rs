@@ -69,6 +69,8 @@ pub mod output_budget;
 #[cfg(any(test, feature = "transparent_api"))]
 mod output_proposal;
 #[cfg(any(test, feature = "transparent_api"))]
+mod output_staging;
+#[cfg(any(test, feature = "transparent_api"))]
 pub use output_proposal::OutputProposal;
 #[cfg(test)]
 pub(crate) mod output_test_support;
@@ -529,10 +531,9 @@ impl SignedBlock {
         limits
             .validate_outputs(&outputs)
             .map_err(SetExecutionOutputsError::InvalidLimits)?;
-        let output_merkle = output_proposal::output_tree(&outputs, schedule);
-        let result = BlockResult {
+        let mut result = BlockResult {
             outputs,
-            output_merkle,
+            output_merkle: MerkleTree::default(),
             committed_fragment_count,
             fastpq_transcripts,
             axt_envelopes,
@@ -540,6 +541,19 @@ impl SignedBlock {
             axt_transitioned_dataspaces,
             lifecycle_custody: LifecycleOutputCustody::default(),
         };
+        let limit = limits
+            .max_executed_wire_bytes
+            .min(consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES);
+        let mut staging = proposal_wire.and_then(|wire| {
+            output_staging::Rows::new(
+                &result.outputs,
+                &result.fastpq_transcripts,
+                limit.saturating_sub(wire.len() as u64),
+                &RESULT_ENCODING_BUDGET,
+            )
+        });
+        result.output_merkle =
+            output_proposal::output_tree(&result.outputs, staging.as_mut(), schedule);
         // A scheduler can change ambient state. Check eligibility after the
         // last scheduling point, immediately before using the borrowed bytes.
         let compared = proposal_wire.and_then(|wire| {
@@ -551,9 +565,6 @@ impl SignedBlock {
             Some(bytes) => bytes,
             None => &self.payload,
         };
-        let limit = limits
-            .max_executed_wire_bytes
-            .min(consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES);
         let candidate = SignedBlockOutputCandidate {
             signatures: OutputFieldRef(&self.signatures),
             payload: OutputFieldRef(payload),
@@ -563,6 +574,22 @@ impl SignedBlock {
         let measured = (!norito::core::decode_limits_active()
             && !norito::core::encode_work_accounting_active())
         .then(|| {
+            if compared.is_some()
+                && let Some(fields) = staging.as_ref().and_then(|rows| rows.project(&result))
+            {
+                let projected = SignedBlockOutputProjection {
+                    signatures: OutputFieldRef(&self.signatures),
+                    payload: OutputFieldRef(payload),
+                    result: Some(OutputFieldRef(&fields)),
+                    commit_certificate: None,
+                };
+                if let Ok(identity) = Self::hash_immutable_block(&projected, u64::MAX) {
+                    return Some(identity);
+                }
+            }
+            // Give the original serial traversal the entire scratch allowance
+            // on a declined job, partial staging or codec refusal.
+            drop(staging.take());
             let staged = compared.as_ref().and_then(|bytes| {
                 StagedBlockResult::prepare(&result, bytes.0.len(), limit, &RESULT_ENCODING_BUDGET)
             });
@@ -579,6 +606,7 @@ impl SignedBlock {
             }
         })
         .flatten();
+        drop(staging);
         let frame_len = match measured {
             // The measured wire carries the version byte the counted frame omits.
             Some((wire_len, _)) => usize::try_from(wire_len - 1).map_err(|_| {

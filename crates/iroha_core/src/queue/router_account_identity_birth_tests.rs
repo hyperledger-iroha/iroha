@@ -815,6 +815,172 @@ fn account_identity_birth_fee_enrollment_routes_by_program_owner() {
 }
 
 #[test]
+fn private_fee_sponsor_enrollment_distinguishes_an_unplaced_owner_from_universal() {
+    use iroha_data_model::{
+        isi::nexus::{EnrollFeeSponsorBeneficiary, UnenrollFeeSponsorBeneficiary},
+        nexus::FeeSponsorProgramId,
+    };
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+
+    let (mut state, ds, _) = crate::executor::root_fees::private_sponsor_fixture();
+    let program = FeeSponsorProgramId::new(ALICE_ID.clone(), "local".parse().unwrap());
+    let instructions: [InstructionBox; 2] = [
+        EnrollFeeSponsorBeneficiary {
+            program_id: program.clone(),
+            beneficiary: BOB_ID.clone(),
+        }
+        .into(),
+        UnenrollFeeSponsorBeneficiary {
+            program_id: program,
+            beneficiary: BOB_ID.clone(),
+        }
+        .into(),
+    ];
+    let check = |state: &crate::state::State, local: bool| {
+        let view = state.view();
+        for isi in &instructions {
+            let target =
+                fee_sponsor_enrollment_dataspace_target(&**isi, Some(view.world()), Some(0));
+            let tx = sample_transaction(&ALICE_ID, ALICE_KEYPAIR.private_key(), vec![isi.clone()]);
+            let physical = crate::queue::policy_route::PhysicalExecutionPolicyRoute::resolve(
+                view.nexus(),
+                view.world(),
+                &tx,
+                2,
+                0,
+            );
+            if local {
+                assert_eq!(target.unwrap(), Some(ds));
+                assert_eq!(
+                    physical
+                        .unwrap()
+                        .require_dataspace(RoutingDecision::new(LaneId::SINGLE, ds))
+                        .unwrap()
+                        .decision()
+                        .dataspace_id,
+                    ds
+                );
+            } else {
+                assert!(matches!(
+                    target,
+                    Err(RoutingResolveError::OrdinaryRouteUnavailable { .. })
+                ));
+                assert!(physical.is_err());
+            }
+        }
+    };
+    // The live derived directory always includes a synthetic Universal key
+    // for an unlabelled account. Missing directory rows must agree with it.
+    scope_account_to_dataspace(&mut state, &ALICE_ID, DataSpaceId::UNIVERSAL);
+    check(&state, true);
+    let mut directory = state.world.account_scope_directory.block();
+    directory.remove(ALICE_ID.clone());
+    directory.commit();
+    check(&state, true);
+    scope_account_to_dataspace(&mut state, &ALICE_ID, ds);
+    check(&state, true);
+    scope_account_to_dataspace(&mut state, &ALICE_ID, DataSpaceId::new(9));
+    check(&state, false);
+    let label = AccountAlias::new("sponsor".parse().unwrap(), None, DataSpaceId::UNIVERSAL);
+    let (id, value) = Account::new(ALICE_ID.clone())
+        .with_label(Some(label))
+        .build(&ALICE_ID)
+        .into_key_value();
+    state.world.accounts.insert(id, value);
+    scope_account_to_dataspace(&mut state, &ALICE_ID, DataSpaceId::UNIVERSAL);
+    check(&state, false);
+}
+
+#[test]
+fn private_fee_sponsor_enrollment_uses_only_recorded_secondary_alias_and_uaid_placements() {
+    use iroha_data_model::{isi::nexus::EnrollFeeSponsorBeneficiary, nexus::FeeSponsorProgramId};
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+    let (mut state, ds, _) = crate::executor::root_fees::private_sponsor_fixture();
+    let catalog = state.world.view().dataspace_catalog().clone();
+    let alias = account_alias("sponsor@privatefees", &catalog);
+    let (sponsor, _) = gen_account_in("local-sponsor");
+    add_unlabeled_account_with_alias(&mut state, &sponsor, alias.clone());
+    state.world.replace_account_rekey_record_for_testing(
+        iroha_data_model::account::rekey::AccountRekeyRecord::new(alias.clone(), sponsor.clone()),
+    );
+    let selector = crate::sns::selector_for_account_alias(&alias, &catalog).unwrap();
+    let record = NameRecordV1::new(
+        selector.clone(),
+        sponsor.clone(),
+        vec![NameControllerV1::account(
+            &AccountAddress::from_account_id(&sponsor).unwrap(),
+        )],
+        0,
+        0,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        Metadata::default(),
+    );
+    state
+        .world
+        .smart_contract_state_mut_for_testing()
+        .insert(crate::sns::record_storage_key(&selector), record.encode());
+    let enrollment = |owner: &AccountId| -> InstructionBox {
+        EnrollFeeSponsorBeneficiary {
+            program_id: FeeSponsorProgramId::new(owner.clone(), "local".parse().unwrap()),
+            beneficiary: BOB_ID.clone(),
+        }
+        .into()
+    };
+    let target = |state: &crate::state::State, owner: &AccountId| {
+        fee_sponsor_enrollment_dataspace_target(
+            &*enrollment(owner),
+            Some(&state.world.view()),
+            Some(0),
+        )
+    };
+    assert_eq!(
+        account_alias_and_uaid_targets(&state.world.view(), &sponsor, Some(0)).unwrap(),
+        (None, BTreeSet::from([ds])),
+    );
+    assert_eq!(target(&state, &sponsor).unwrap(), Some(ds));
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || {
+            assert!(matches!(
+                target(&state, &sponsor),
+                Err(RoutingResolveError::Deferred(_))
+            ))
+        },
+    );
+    let mut mixed = account_scope_entry(ds);
+    mixed.ensure_dataspace(DataSpaceId::UNIVERSAL);
+    state
+        .world
+        .account_scope_directory
+        .insert(sponsor.clone(), mixed.clone());
+    assert_eq!(target(&state, &sponsor).unwrap(), Some(ds));
+
+    let uaid = UniversalAccountId::from_hash(Hash::new(b"local-sponsor-owner"));
+    let (id, value) = Account::new(ALICE_ID.clone())
+        .with_uaid(Some(uaid))
+        .build(&ALICE_ID)
+        .into_key_value();
+    state.world.accounts.insert(id, value);
+    let mut bindings = crate::nexus::space_directory::UaidDataspaceBindings::default();
+    bindings.bind_account(ds, ALICE_ID.clone());
+    state.world.uaid_dataspaces.insert(uaid, bindings.clone());
+    state
+        .world
+        .account_scope_directory
+        .insert(ALICE_ID.clone(), mixed);
+    assert_eq!(target(&state, &ALICE_ID).unwrap(), Some(ds));
+    bindings.bind_account(DataSpaceId::UNIVERSAL, ALICE_ID.clone());
+    state.world.uaid_dataspaces.insert(uaid, bindings);
+    assert!(matches!(
+        target(&state, &ALICE_ID),
+        Err(RoutingResolveError::OrdinaryRouteUnavailable { .. })
+    ));
+}
+
+#[test]
 fn account_identity_birth_fee_enrollment_refuses_missing_invalid_owner_and_cross_scope() {
     use iroha_data_model::{isi::nexus::EnrollFeeSponsorBeneficiary, nexus::FeeSponsorProgramId};
 

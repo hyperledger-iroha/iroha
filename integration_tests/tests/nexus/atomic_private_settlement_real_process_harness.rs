@@ -18469,6 +18469,25 @@ fn leakage_poll_until_checks_the_deadline_before_polling_and_accepting() {
 
 #[cfg(unix)]
 #[test]
+fn leakage_storage_stat_preserves_both_subsecond_timestamps() {
+    let file = tempfile::tempfile().unwrap();
+    let mut stat = rustix::fs::fstat(&file).unwrap();
+    stat.st_mtime = 12;
+    stat.st_mtime_nsec = 123_456_789;
+    stat.st_ctime = 34;
+    stat.st_ctime_nsec = 987_654_321;
+    let original = LeakageStorageStatV2::of(&stat).unwrap();
+    assert_eq!(original.mtime, (12, 123_456_789));
+    assert_eq!(original.ctime, (34, 987_654_321));
+    stat.st_mtime_nsec += 1;
+    assert_ne!(original, LeakageStorageStatV2::of(&stat).unwrap());
+    stat.st_mtime_nsec -= 1;
+    stat.st_ctime_nsec -= 1;
+    assert_ne!(original, LeakageStorageStatV2::of(&stat).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
 fn leakage_storage_acquisition_certifies_an_unchanged_tree() {
     let fresh = || {
         let temporary = tempfile::tempdir().unwrap();

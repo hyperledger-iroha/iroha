@@ -153,7 +153,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--load-runs",
         type=int,
         default=DEFAULT_LOAD_RUNS,
-        help="Number of tx_load.py runs to execute against the same localnet process lifetime.",
+        help="Number of tx_load.py runs on one localnet. Logs start at <out-dir>/tx_load_run_1.log.",
     )
     parser.add_argument(
         "--no-status-snapshots",
@@ -473,24 +473,17 @@ def _bool_field(payload: dict, key: str) -> bool | None:
 def extract_status_fields(payload: dict) -> dict[str, int | bool | str | None]:
     """Extract compact high-signal counters from Torii /status JSON."""
     sumeragi = payload.get("sumeragi") or {}
-    tx_gossip = sumeragi.get("tx_gossip") or {}
     return {
         "blocks": _int_field(payload, "blocks"),
         "blocks_non_empty": _int_field(payload, "blocks_non_empty"),
         "txs_approved": _int_field(payload, "txs_approved"),
         "txs_rejected": _int_field(payload, "txs_rejected"),
         "queue_size": _int_field(payload, "queue_size"),
-        "queue_retained_bytes": _int_field(payload, "queue_retained_bytes")
-        or _int_field(sumeragi, "tx_queue_retained_bytes"),
-        "queue_max_retained_bytes": _int_field(payload, "queue_max_retained_bytes")
-        or _int_field(sumeragi, "tx_queue_max_retained_bytes"),
-        "queue_saturated": _bool_field(payload, "queue_saturated")
-        if "queue_saturated" in payload
-        else _bool_field(sumeragi, "tx_queue_saturated"),
+        "queue_retained_bytes": _int_field(sumeragi, "tx_queue_retained_bytes"),
+        "queue_max_retained_bytes": _int_field(sumeragi, "tx_queue_max_retained_bytes"),
+        "queue_saturated": _bool_field(sumeragi, "tx_queue_saturated"),
         "queue_saturated_by_count": _bool_field(sumeragi, "tx_queue_saturated_by_count"),
         "queue_saturated_by_bytes": _bool_field(sumeragi, "tx_queue_saturated_by_bytes"),
-        "tx_gossip_queued": _int_field(tx_gossip, "queued"),
-        "tx_gossip_evicted_total": _int_field(tx_gossip, "evicted_total"),
     }
 
 
@@ -685,10 +678,8 @@ def write_report(
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def tx_load_log_path(out_dir: Path, run_index: int, load_runs: int) -> Path:
-    """Return the tx_load log path for a guarded load run."""
-    if load_runs == 1:
-        return out_dir / "tx_load.log"
+def tx_load_log_path(out_dir: Path, run_index: int) -> Path:
+    """Return the numbered tx_load log path for a guarded load run."""
     return out_dir / f"tx_load_run_{run_index}.log"
 
 
@@ -781,7 +772,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         final_returncode = 0
         for run_index in range(1, args.load_runs + 1):
-            tx_log = tx_load_log_path(args.out_dir, run_index, args.load_runs)
+            tx_log = tx_load_log_path(args.out_dir, run_index)
             tx_env = os.environ.copy()
             tx_env["PYTHONUNBUFFERED"] = "1"
             with tx_log.open("w", encoding="utf-8") as log:

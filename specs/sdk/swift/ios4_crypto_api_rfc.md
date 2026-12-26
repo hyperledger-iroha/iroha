@@ -178,9 +178,10 @@ When selected, Secure Enclave providers must expose:
 
 ## 5. Config & Manifest Wiring
 
-- `SigningAlgorithm` maps onto the `iroha_config.crypto.allowed_signing`
-  entries; the Swift SDK will refuse to sign with algorithms that the node
-  rejected in its latest manifest.
+- Map `SigningAlgorithm` to the algorithm names in
+  `GET /v1/node/capabilities` → `crypto.sm.allowed_signing`. The proposed
+  SDK check uses this committed policy for ordinary signing. The node's
+  `crypto.sm.enabled` field reports local SM2 verification support.
 - `Sm2Keypair.defaultDistid()` already threads config defaults via
   `NoritoNativeBridge`. The RFC requires the shared `SigningKey` wrapper to
   expose `.distid` so we can persist it into admission manifests and telemetry.

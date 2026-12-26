@@ -22,7 +22,10 @@ use norito::{
     derive::{JsonDeserialize, JsonSerialize},
 };
 
-use super::{MigrationError, classify, source, target};
+use super::{
+    MigrationError,
+    preflight::{Attempt, RowError},
+};
 use crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1;
 
 const RECEIPTS: &str = "world.private_settlement_receipts";
@@ -66,13 +69,15 @@ enum PrivateSettlementStagedLockRecordV1 {
     },
 }
 
-fn encode_target<T: Decode + PartialEq>(value: &T) -> Result<Vec<u8>, MigrationError> {
-    let payload = classify_decode_attempt(|| encode_bare_with_layout(value, WireLayout::Compact))
-        .map_err(|error| classify(error, MigrationError::InvalidTarget))?;
-    if &target::<T>(&payload)? != value {
-        return Err(MigrationError::InvalidTarget);
+// Confirm the successor leaf is canonical and restores the projected value.
+fn encode_target<T: Decode + PartialEq, E: RowError>(value: &T) -> Result<Vec<u8>, E> {
+    let bytes = classify_decode_attempt(|| encode_bare_with_layout(value, WireLayout::Compact))
+        .map_err(|cause| E::from_decode(cause, MigrationError::InvalidTarget))?;
+    let restored = E::read::<T>(&bytes, MigrationError::InvalidTarget)?;
+    if &restored != value {
+        return Err(MigrationError::InvalidTarget.into());
     }
-    Ok(payload)
+    Ok(bytes)
 }
 
 fn cloud_error(error: cloud::MigrationError) -> MigrationError {
@@ -135,79 +140,62 @@ fn staged_lock(
     Err(MigrationError::DrainRequired)
 }
 
-/// Enforce the installed replica identity even when no value is available.
-/// Other tables use their typed key comparator directly.
-pub(super) fn validate_key(namespace: &str, key: &[u8]) -> Result<(), MigrationError> {
-    if namespace != REPLICAS {
-        return Ok(());
-    }
-    // The installed owner wrote (Name, exact version token, nonzero u16)
-    // as strings. Parsing alone would accept aliases such as "01" and "+1".
-    let (service, version, slot) = source::<(String, String, String)>(key)?;
-    let name = service
-        .parse::<Name>()
-        .map_err(|_| MigrationError::InvalidSource)?;
-    let number = slot
-        .parse::<u16>()
-        .map_err(|_| MigrationError::InvalidSource)?;
-    if name.as_ref() != service
-        || version.is_empty()
-        || version.chars().any(|c| c.is_whitespace() || c.is_control())
-        || number == 0
-        || number.to_string() != slot
-    {
-        return Err(MigrationError::InvalidSource);
-    }
-    Ok(())
-}
-
 /// Transform a single installed value while preserving the exact canonical key.
 pub(super) fn migrate(
     namespace: &str,
     key: &[u8],
     value: &[u8],
 ) -> Result<Vec<u8>, MigrationError> {
+    project(namespace, key, value)
+}
+
+pub(super) fn check(namespace: &str, key: &[u8], value: &[u8]) -> Result<(), Attempt> {
+    project::<Attempt>(namespace, key, value).map(drop)
+}
+
+fn project<E: RowError>(namespace: &str, key: &[u8], value: &[u8]) -> Result<Vec<u8>, E> {
+    use MigrationError::InvalidSource;
+
     match namespace {
         RECEIPTS => {
             if value.len() > iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 {
-                return Err(MigrationError::InvalidSource);
+                return Err(InvalidSource.into());
             }
-            let id = source::<Hash>(key)?;
-            let receipt = source::<PrivateSettlementReceiptV1>(value)?;
+            let id = E::read::<Hash>(key, InvalidSource)?;
+            let receipt = E::read::<PrivateSettlementReceiptV1>(value, InvalidSource)?;
             let retained = receipt
                 .migrate(&id)
                 .map_err(|_| MigrationError::InvalidSource)?;
             let PrivateSettlementReceiptRecordV1::Installed(frame) = &retained else {
-                return Err(MigrationError::InvalidTarget);
+                return Err(MigrationError::InvalidTarget.into());
             };
-            // The source decoder already verified the exact compact encoding.
-            // Only the retained receipt has a header. Its payload must still
-            // match every source byte, including both sets of signatures.
+            // Only the retained receipt has a header. Its authenticated payload
+            // must preserve every source byte, including both sets of signatures.
             let payload = classify_decode_attempt(|| {
                 norito::canonical_frame_payload::<PrivateSettlementReceiptV1>(
                     frame.canonical_bytes(),
                     WireLayout::Compact.code(),
                 )
             })
-            .map_err(|error| classify(error, MigrationError::InvalidTarget))?;
+            .map_err(|cause| E::from_decode(cause, MigrationError::InvalidTarget))?;
             if payload != value {
-                return Err(MigrationError::InvalidTarget);
+                return Err(MigrationError::InvalidTarget.into());
             }
             encode_target(&retained)
         }
-        LOCKS => staged_lock(source(key)?, source(value)?),
+        LOCKS => staged_lock(E::read(key, InvalidSource)?, E::read(value, InvalidSource)?)
+            .map_err(E::from),
         DEPLOYMENTS => {
-            let name = source::<Name>(key)?;
-            let service = source::<cloud::SoraServiceDeploymentStateV1>(value)?;
+            let name = E::read::<Name>(key, InvalidSource)?;
+            let service = E::read::<cloud::SoraServiceDeploymentStateV1>(value, InvalidSource)?;
             encode_target(&service.migrate(&name).map_err(cloud_error)?)
         }
         REPLICAS => {
-            validate_key(namespace, key)?;
-            let slot = source::<(String, String, String)>(key)?;
-            let replica = source::<cloud::SoraInrouReplicaRuntimeStateV1>(value)?;
+            let slot = E::read::<(String, String, String)>(key, InvalidSource)?;
+            let replica = E::read::<cloud::SoraInrouReplicaRuntimeStateV1>(value, InvalidSource)?;
             encode_target(&replica.migrate(&slot).map_err(cloud_error)?)
         }
-        _ => Err(MigrationError::UnknownTable),
+        _ => Err(MigrationError::UnknownTable.into()),
     }
 }
 

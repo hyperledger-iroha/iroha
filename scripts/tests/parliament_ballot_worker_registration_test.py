@@ -3,12 +3,12 @@
 from collections import defaultdict
 import hashlib
 import json
-from pathlib import Path
 import struct
 
 import pytest
 
 import parliament_ballot_worker_registration as audit
+from parliament_ballot_measurement import historical_inputs, measured_digest, measured_tool_digest
 
 
 @pytest.mark.parametrize("change", ["none", "list-cap", "list-len", "state", "symbol", "descriptor", "guard"])
@@ -183,6 +183,10 @@ def test_cli_fresh_receipt_and_prior_binding(monkeypatch, tmp_path):
     dest = tmp_path / "output.json"
     args = ["--root", str(tmp_path), "--output", str(dest)]
     monkeypatch.setattr(audit, "inspect_worker", lambda root, mode, binding, inputs: {"binary_sha256": mode})
+    with pytest.raises(ValueError, match="canonical source changed"):
+        audit.report(tmp_path)
+    assert audit.main(args) == 1 and not dest.exists()
+    historical_inputs(monkeypatch, tmp_path, audit, runtime=audit)
     assert audit.main(args) == 0
     assert audit.main(args) == 1 and json.loads(dest.read_bytes()) == audit.report(tmp_path)
     monkeypatch.setattr(audit, "PRIOR", dest)
@@ -196,12 +200,8 @@ def test_installed_receipt_uses_the_same_canonical_tls_and_verifier_inputs():
                             for name in ("registration", "tls", "routing"))
     assert report["schema"] == "parliament-arm64-worker-registration-v1" and report["inputs_unchanged"]
     assert report["routing_sha256"] == hashlib.sha256(audit.PRIOR.read_bytes()).hexdigest()
-    assert report["tool_sha256"] == {
-        name: hashlib.sha256((audit.ROOT / "scripts" / name).read_bytes()).hexdigest() for name in audit.TOOLS
-    }
-    assert report["source_sha256"] == {
-        path: hashlib.sha256((audit.ROOT / path).read_bytes()).hexdigest() for path in audit.SOURCES
-    }
+    assert report["tool_sha256"] == {name: measured_tool_digest(name) for name in audit.TOOLS}
+    assert report["source_sha256"] == audit.SOURCES == {path: measured_digest(path) for path in audit.SOURCES}
     for flag in ("complete_workspace_certificate", "complete_native_cost_certificate",
                  "unconditional_runtime_bound", "independent_review", "production_qualified",
                  "profile_qualified", "worker_executed"):

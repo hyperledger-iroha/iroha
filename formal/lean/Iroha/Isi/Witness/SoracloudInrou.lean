@@ -52,6 +52,32 @@ theorem reconcile_succeeds : (InrouHost.Reconcile.exec alice).succeeds hostKnown
   decide +kernel
 witness "soracloud::ReconcileSoracloudInrouPlacements" := reconcile_succeeds
 
+/-- Reconciliation also sweeps hosts when there are no hosted services. -/
+def sweep (rule : Option Bool) (h : Host) (now : Nat) : Option (List Host) :=
+  let s := { state with env := { irEnv with inrouWatermarks := rule, rawMs := now }
+                        svc := { state.svc with deployments := [] }
+                        inrou := { state.inrou with hosts := [h] } }
+  s.reconcile.map (·.inrou.hosts)
+
+theorem expiry_follows_selection :
+    sweep none host 1000 = none ∧
+    sweep (some false) host 99999 = some [host] ∧
+    sweep (some false) host 100000 = some [] ∧
+    sweep (some true) host 100000 = some [host] ∧
+    sweep (some true) host 3600000 = some [host] ∧
+    sweep (some true) host 3600001 = some [] := by
+  decide +kernel
+
+theorem rotation_and_withdrawal :
+    let unbound := { host with peer := 4 }
+    sweep (some false) unbound 1000 = some [] ∧
+    sweep (some true) unbound 1000 = some [unbound.withdraw] ∧
+    sweep (some false) unbound.withdraw 3600000 = some [unbound.withdraw] ∧
+    sweep (some true) unbound.withdraw 3600000 = some [unbound.withdraw] ∧
+    sweep (some false) unbound.withdraw 3600001 = some [] ∧
+    sweep (some true) unbound.withdraw 3600001 = some [] := by
+  decide +kernel
+
 theorem advertise_succeeds : (InrouHost.Advertise.exec validator ⟨host, fun _ => true⟩).succeeds served = true := by
   decide +kernel
 witness "soracloud::AdvertiseSoracloudInrouHost" := advertise_succeeds
@@ -84,6 +110,34 @@ theorem withdrawal_fences :
       false ∧
     (InrouHost.Withdraw.exec validator ⟨validator, 1, fun _ => true⟩).succeeds withdrawn = false ∧
     (InrouHost.Withdraw.exec validator ⟨validator, 2, fun _ => true⟩).succeeds placed = false := by
+  decide +kernel
+
+/-- A validator's advert at the supplied block time, with no other deployments. -/
+def sweepInput (selected : Option Bool) (now : Nat) (bound : Bool) (h : Host) : W :=
+  { world with fam := { state with
+      env := { irEnv with
+        inrouWatermarks := selected, rawMs := now
+        validators := if bound then irEnv.validators else [] }
+      svc := { state.svc with deployments := [] }
+      inrou := { state.inrou with hosts := [h] } } }
+
+def swept (retain : Bool) (now : Nat) (bound : Bool) (h : Host) : Option (List Host) :=
+  match (InrouHost.Reconcile.exec alice).run (sweepInput (some retain) now bound h) with
+  | .ok (_, w) => some w.fam.inrou.hosts
+  | .error _ => none
+
+/-- The original binding prunes expired or unbound adverts. The adopted one keeps the signing
+time until the last possible expiry. Both owners keep an explicit withdrawal for that interval. -/
+theorem selected_sweep :
+    swept false 282000 true host = some [] ∧
+    swept true 282000 true host = some [host] ∧
+    swept false 1000 false host = some [] ∧
+    swept true 1000 false host = some [host.withdraw] ∧
+    swept false 282000 false host.withdraw = some [host.withdraw] ∧
+    swept true 282000 false host.withdraw = some [host.withdraw] ∧
+    swept true 3600001 true host = some [] ∧
+    swept false 3600001 true host.withdraw = some [] ∧
+    (InrouHost.Reconcile.exec alice).succeeds (sweepInput none 1000 true host) = false := by
   decide +kernel
 
 /-- The replica opens its first usage checkpoint of lease epoch 1. -/

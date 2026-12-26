@@ -37,7 +37,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GRAIN = 64  # Every buddy block starts and ends on this multiple.
 SEATS, BODIES, BOND = range(3, 1001), range(2, 11), range(1, 18)
 # Requests of the worker by the point at which a checked input leaves it.
-STAGES = ("stamp", "proof", "complete")
+BEFORE_STAMP = ("envelope_network", "envelope_scope", "envelope_profile")
+STAGES = ("context_network", "list_digest", *BEFORE_STAMP, "stamp", "proof", "complete")
 # Sizes and alignments of compiled types. The journal of the finished worker must
 # contain the same values, so a layout change is refused and not assumed.
 HOOK_ARC = (32, 8)          # two counts and one boxed trait object
@@ -93,12 +94,26 @@ def requests(seats: int, bodies: int, bond: int, limbs: int, stage: str = "compl
         ("decode.counters", *COUNTERS), ("decode.counters", *COUNTERS), ("decode.hook", *DECODE_HOOK),
         ("commitments.spans", SPAN * seat_capacity, 8), ("commitments", 128 * seat_capacity, 1),
         ("bodies.spans", SPAN * body_capacity, 8), ("bodies", BODY * body_capacity, 2), *digits, *validated,
-        # ScopedBallotContextV1::new
+    ]
+    if stage == "context_network":
+        return found
+    # ScopedBallotContextV1::new checks the list before encoding the policy.
+    # This prefix describes the isolated digest mutation, not every possible
+    # structural or derived-field failure reported as context_check.
+    found += [
         *profile(), *validated, ("body", body, 1), ("body", body, 1),
         ("sealed_list", roster, 1), ("proof_list", roster, 1), ("list.concat", roster, 1),
+    ]
+    if stage == "list_digest":
+        return found
+    found += [
         ("policy", policy, 1), *opaque, ("context.encoded", context, 1), ("scoped_context", *SCOPED_CONTEXT),
         # check_block_ballot_v1
         ("decode.counters", *COUNTERS), ("decode.counters", *COUNTERS), ("proof", wire.PROOF, 1),
+    ]
+    if stage in BEFORE_STAMP:
+        return found
+    found += [
         ("authorization.proof", wire.PROOF, 1), ("authorization", AUTHORIZATION, 1),
         ("stamp.prefixes", 8, 1), ("stamp.prefixes", 8, 1),
     ]

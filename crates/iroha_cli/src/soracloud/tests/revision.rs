@@ -360,7 +360,7 @@ fn secret_envelope(encryption: SecretEnvelopeEncryptionV1) -> SecretEnvelopeV1 {
     }
 }
 
-/// Core admits FHE state and secrets on Taira only, so a release elsewhere would lose its pins.
+/// Reject unsupported state and secret encryption before paying for any pins.
 #[test]
 fn an_encryption_that_the_network_does_not_admit_is_refused_before_the_first_pin() {
     let (workspace, status) = ivm_workspace("revision_unsupported_encryption");
@@ -406,7 +406,7 @@ fn an_encryption_that_the_network_does_not_admit_is_refused_before_the_first_pin
     revision::check_secret_encryption(&"other".into(), "sealed", &supported).unwrap();
 }
 
-/// A template that only Taira admits could not be released anywhere else.
+/// Scaffolds must be releasable with the supported encryption profiles.
 #[test]
 fn every_template_declares_encryption_that_every_network_admits() {
     let admitted = |dir: &Path| {

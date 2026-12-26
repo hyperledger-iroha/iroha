@@ -1176,6 +1176,9 @@ pub struct IVM {
     /// their existing gas-budget view, but it is not available to nested VM
     /// execution until the syscall reports its actual cost.
     syscall_gas_reserve: u64,
+    // Public ABI arguments for the duration of a metered embedding request.
+    // These must never be part of the register tree the caller asked us to prove.
+    compact_arguments: Option<[u64; 4]>,
     /// Active per-phase accounting for a staged syscall.
     staged_syscall: Option<StagedSyscallContext>,
     /// Most recently completed staged syscall, retained for diagnostics and
@@ -1501,6 +1504,7 @@ impl IVM {
             gas_limit,
             gas_remaining: gas_limit,
             syscall_gas_reserve: 0,
+            compact_arguments: None,
             staged_syscall: None,
             last_staged_syscall: None,
             argument_decode_prepaid_gas: None,
@@ -3274,6 +3278,13 @@ impl IVM {
         Ok(())
     }
     #[inline]
+    pub(crate) fn syscall_argument(&self, index: usize) -> u64 {
+        if let (Some(args), 10..=13) = (&self.compact_arguments, index) {
+            return args[index - 10];
+        }
+        self.register(index)
+    }
+    #[inline]
     pub(crate) fn validate_syscall_privacy(&self, number: u32) -> Result<(), VMError> {
         if matches!(
             number,
@@ -3295,7 +3306,8 @@ impl IVM {
         if self.zk_mode {
             for &register in syscall_public_input_registers(number) {
                 if self.registers.tag(register)
-                    || self.syscall_argument_references_private_memory(self.registers.get(register))
+                    || self
+                        .syscall_argument_references_private_memory(self.syscall_argument(register))
                 {
                     return Err(VMError::Trap(VmTrap::PrivacyViolation));
                 }
@@ -3662,17 +3674,14 @@ impl IVM {
         let Some(mut host) = self.host.take() else {
             return Err(crate::error::VmDeferral::HostUnavailable.into());
         };
-        // Out-of-band proof requests borrow the argument registers. Leave an
-        // interpreter run's own register writes and rollback rules untouched.
-        let saved = temporary_args.map(|args| {
-            let saved = [10, 11, 12, 13].map(|i| (self.registers.get(i), self.registers.tag(i)));
-            for (i, value) in args.into_iter().enumerate() {
-                self.set_register(10 + i, value);
-            }
-            saved
-        });
+        // Keep the guest tree intact during the quote and proof. A host can
+        // still write result registers, including the returned depth in r10.
+        let saved = temporary_args
+            .map(|_| [10, 11, 12, 13].map(|i| (self.registers.get(i), self.registers.tag(i))));
+        self.compact_arguments = temporary_args;
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| invoke(self, host.as_mut())));
         self.host = Some(host);
+        self.compact_arguments = None;
         if let Some(saved) = saved {
             for (i, (value, tag)) in saved.into_iter().enumerate() {
                 self.set_register(10 + i, value);
@@ -5057,7 +5066,8 @@ impl IVM {
         self.memory.read_output_used()
     }
     /// Produce a CompactProofBundle for the memory chunk containing `addr` by invoking the metered
-    /// GET_MERKLE_COMPACT host path. This helper writes temporary data into the OUTPUT region.
+    /// GET_MERKLE_COMPACT host path. Append the proof and root to the used OUTPUT prefix.
+    /// The proof covers memory immediately before that append. A zero cap means full depth.
     pub fn get_memory_compact_bundle(
         &mut self,
         addr: u64,
@@ -5067,12 +5077,13 @@ impl IVM {
             crate::syscalls::SYSCALL_GET_MERKLE_COMPACT,
             addr,
             depth_cap,
-            Memory::OUTPUT_START + 8192,
+            self.syscall_quote().merkle_depth(),
         )
     }
     /// Produce a CompactProofBundle for the register leaf at `idx` by invoking
-    /// the metered GET_REGISTER_MERKLE_COMPACT host path. This helper writes
-    /// temporary data into the OUTPUT region.
+    /// the metered GET_REGISTER_MERKLE_COMPACT host path. Append the proof
+    /// and root to OUTPUT without changing the guest register file. A zero
+    /// cap means full depth.
     pub fn get_registers_compact_bundle(
         &mut self,
         idx: usize,
@@ -5086,7 +5097,7 @@ impl IVM {
             crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT,
             idx,
             depth_cap,
-            Memory::OUTPUT_START + 12288,
+            DefaultHost::complete_tree_depth(crate::parallel::REGISTER_COUNT),
         )
     }
 
@@ -5095,27 +5106,40 @@ impl IVM {
         number: u32,
         key: u64,
         depth_cap: Option<usize>,
-        root_out: u64,
+        full_depth: usize,
     ) -> Result<crate::merkle_utils::CompactProofBundle, VMError> {
         if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), number) {
             return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
-        let out_ptr = Memory::OUTPUT_START;
-        let args = [key, out_ptr, depth_cap.unwrap_or(0) as u64, root_out];
+        // Use the quote's exact geometry. Check the entire append before the
+        // host can write a partial header or run past OUTPUT into another region.
+        let cap = depth_cap.unwrap_or(0) as u64;
+        let depth = DefaultHost::compact_merkle_depth(full_depth, cap);
+        let proof_len = 9 + 32 * depth;
+        let offset = self.output_used_len() as usize;
+        if offset + proof_len + 32 > Memory::OUTPUT_SIZE as usize {
+            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
+        }
+        let out_ptr = Memory::OUTPUT_START + offset as u64;
+        let args = [key, out_ptr, cap, out_ptr + proof_len as u64];
         self.with_owned_host(Some(args), |vm, host| vm.execute_syscall(host, number))?;
-        // Parse header and decode typed compact proof
-        let mut hdr = [0u8; 1 + 4 + 4];
-        self.memory.load_bytes(out_ptr, &mut hdr)?;
-        let depth = hdr[0] as usize;
-        let total = 1 + 4 + 4 + depth * 32;
-        let mut buf = vec![0u8; total];
-        self.memory.load_bytes(out_ptr, &mut buf)?;
-        let (cp, _) = crate::merkle_utils::decode_compact_proof_bytes(&buf)
+        if self.output_used_len() as usize != offset + proof_len + 32 {
+            return Err(VMError::Trap(VmTrap::DecodeError));
+        }
+        // The canonical format permits up to 32 siblings. Read only the
+        // exact returned range through the normal diagnostic memory path.
+        let mut buffer = [0u8; 9 + 32 * 32 + 32];
+        let bytes = &mut buffer[..proof_len + 32];
+        self.memory.load_bytes(out_ptr, bytes)?;
+        let (proof, root) = bytes.split_at(proof_len);
+        let (cp, consumed) = crate::merkle_utils::decode_compact_proof_bytes(proof)
             .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
-        // Read root
-        let mut root = [0u8; 32];
-        self.memory.load_bytes(root_out, &mut root)?;
-        // Build bundle
+        if consumed != proof_len {
+            return Err(VMError::Trap(VmTrap::DecodeError));
+        }
+        let root = root
+            .try_into()
+            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
         let siblings: Vec<[u8; 32]> = cp
             .siblings()
             .iter()

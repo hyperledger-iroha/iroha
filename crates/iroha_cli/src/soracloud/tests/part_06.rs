@@ -655,7 +655,7 @@ fn static_asset_bytes_order_and_reconstruction_are_stable() {
     // timestamp so Windows clock skew cannot change the expected rejection.
     assert_eq!(
         hex::encode(digest.finalize()),
-        "c1ba47d4944ca5d1b7e101c003a06ec7c97360e0e8de18f28b76743eb533fe10"
+        "7a1115c466ced81bb20cb9f5fd26c3b5abfe87d6cab8f888b354ebde255d7401"
     );
     assert_eq!(
         webapp_api_server_mjs().strip_prefix(soracloud_auth_core_mjs()),

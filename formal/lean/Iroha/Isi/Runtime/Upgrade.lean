@@ -33,7 +33,8 @@ structure State where
   /-- Parameters protected by the selected runtime and its founding history. Include
   `runtime_private_swap_foundation_v1`, `runtime_sccp_foundation_v1`,
   `runtime_sorafs_reliability_foundation_v1`, `runtime_citizen_referenda_foundation_v1`,
-  `runtime_sccp_citizen_referenda_foundation_v1` or any other
+  `runtime_sccp_citizen_referenda_foundation_v1`, `runtime_npos_election_foundation_v1`,
+  `runtime_commission_only_foundation_v1` or any other
   name that `names_global_foundation` accepts exactly when Rust's `owns_global_foundation` holds
   for that name. `Foundation.owns_signed_only`: that is the name that genesis signed, and no other.
   Both declaration filtering and default reconciliation use this same set. -/

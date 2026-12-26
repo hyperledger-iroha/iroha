@@ -69,9 +69,11 @@ def test_extract_status_snapshot_reads_sumeragi_queue_bytes():
 def test_extract_status_snapshot_with_delta_keeps_saturation_fields():
     payload = {
         "queue_size": 9,
-        "queue_retained_bytes": 4096,
-        "queue_max_retained_bytes": 8192,
-        "queue_saturated": True,
+        "sumeragi": {
+            "tx_queue_retained_bytes": 4096,
+            "tx_queue_max_retained_bytes": 8192,
+            "tx_queue_saturated": True,
+        },
     }
     snapshot, delta = MODULE.extract_status_snapshot_with_delta(payload, 4)
 
@@ -79,6 +81,17 @@ def test_extract_status_snapshot_with_delta_keeps_saturation_fields():
     assert snapshot["queue_saturated"] is True
     assert snapshot["queue_retained_bytes"] == 4096
     assert snapshot["queue_max_retained_bytes"] == 8192
+
+
+def test_status_does_not_take_queue_pressure_from_top_level_fields():
+    snapshot = MODULE.extract_status_snapshot({
+        "queue_retained_bytes": 99,
+        "queue_max_retained_bytes": 99,
+        "queue_saturated": True,
+    })
+    assert snapshot["queue_retained_bytes"] == 0
+    assert snapshot["queue_max_retained_bytes"] == 0
+    assert snapshot["queue_saturated"] is False
 
 
 def test_normalize_torii_url_adds_trailing_slash():

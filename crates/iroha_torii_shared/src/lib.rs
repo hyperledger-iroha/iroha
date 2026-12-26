@@ -170,7 +170,12 @@ pub struct FeeQuoteComponent {
     /// Maximum deterministic charge at the observed state.
     pub max_amount: Quantity,
 }
-/// Remaining sponsor-program capacity for one fee asset.
+/// Sponsor capacity disclosed to the signing authority for one fee asset.
+///
+/// Global quotes show the program's observed balances and windows. A private
+/// data space root discloses only the amount covered for this transaction.
+/// Its capacity is a projection of the quoted maxima, never a treasury read
+/// or a reservation for this or any subsequent transaction.
 #[derive(
     JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize, Debug, Clone, PartialEq, Eq,
 )]
@@ -180,16 +185,41 @@ pub struct FeeQuoteComponent {
 pub struct FeeQuoteCapacity {
     /// Asset definition governed by this capacity snapshot.
     pub asset_definition_id: AssetDefinitionId,
-    /// Current isolated program-vault balance.
+    /// Current Global vault balance or the private quote's covered amount.
     pub vault_balance: Quantity,
-    /// Balance that must remain after settlement.
+    /// Global reserve floor. A private quote already excludes reserves and reports zero.
     pub reserve_floor: Quantity,
-    /// Remaining program capacity in the observed block window.
+    /// Remaining Global block capacity or the private quote's covered amount.
     pub block_remaining: Quantity,
-    /// Remaining program capacity in the observed program epoch.
+    /// Remaining Global program epoch capacity or the private quote's covered amount.
     pub program_epoch_remaining: Quantity,
-    /// Remaining beneficiary capacity in the observed beneficiary epoch.
+    /// Remaining Global beneficiary epoch capacity or the private quote's covered amount.
     pub beneficiary_epoch_remaining: Quantity,
+}
+impl FeeQuoteCapacity {
+    /// Project an accepted private sponsor decision using only its fee components.
+    ///
+    /// Each window covers exactly this transaction's single Nexus fee.
+    /// No vault or budget data enters this projection.
+    ///
+    /// # Errors
+    /// Returns an error if the quote has anything other than one positive Nexus fee.
+    pub fn for_private_quote(components: &[FeeQuoteComponent]) -> Result<Vec<Self>, String> {
+        let [fee] = components else {
+            return Err("private sponsorship requires exactly one Nexus fee".to_owned());
+        };
+        if fee.kind != FeeChargeKind::Nexus || fee.max_amount.is_zero() {
+            return Err("private sponsorship requires a positive Nexus fee".to_owned());
+        }
+        Ok(vec![Self {
+            asset_definition_id: fee.asset_definition_id.clone(),
+            vault_balance: fee.max_amount.clone(),
+            reserve_floor: Quantity::zero(),
+            block_remaining: fee.max_amount.clone(),
+            program_epoch_remaining: fee.max_amount.clone(),
+            beneficiary_epoch_remaining: fee.max_amount.clone(),
+        }])
+    }
 }
 /// Successful deterministic fee-admission decision.
 #[derive(
@@ -231,7 +261,8 @@ pub struct FeeQuoteResponse {
     pub observation: FeeQuoteObservation,
     /// Canonically ordered maximum charge components.
     pub components: Vec<FeeQuoteComponent>,
-    /// Canonically ordered sponsor capacities; empty for authority payment.
+    /// Canonically ordered sponsor capacities, empty for authority payment.
+    /// Private quotes disclose only the amount covered by this decision.
     pub capacities: Vec<FeeQuoteCapacity>,
     /// Successful admission decision and selected debit source.
     pub decision: FeeQuoteDecision,
@@ -2054,6 +2085,32 @@ mod tests {
             "an authority-paid capacity",
         );
     }
+    #[test]
+    fn private_quote_capacity_covers_only_one_positive_nexus_fee() {
+        let (_, quote, _, _) = sponsored_fee_quote_fixture();
+        let nexus = &quote.components[..1];
+        let capacities = FeeQuoteCapacity::for_private_quote(nexus).unwrap();
+        let [covered] = capacities.as_slice() else {
+            panic!("expected one private capacity");
+        };
+        assert_eq!(covered.asset_definition_id, nexus[0].asset_definition_id);
+        assert_eq!(covered.vault_balance, nexus[0].max_amount);
+        assert!(covered.reserve_floor.is_zero());
+        assert_eq!(covered.block_remaining, nexus[0].max_amount);
+        assert_eq!(covered.program_epoch_remaining, nexus[0].max_amount);
+        assert_eq!(covered.beneficiary_epoch_remaining, nexus[0].max_amount);
+        let mut zero = nexus[0].clone();
+        zero.max_amount = Quantity::zero();
+        for invalid in [
+            &[][..],
+            &quote.components[..],
+            &quote.components[1..],
+            &[zero][..],
+        ] {
+            assert!(FeeQuoteCapacity::for_private_quote(invalid).is_err());
+        }
+    }
+
     #[test]
     fn fee_quote_validation_rejects_capacity_mutation_matrix() {
         let (payload, quote, _, assets) = sponsored_fee_quote_fixture();

@@ -10,7 +10,7 @@ use iroha_data_model::{
     fee_evidence::{FeeEvidenceFinalizedBlockV1, FeeEvidencePayloadV1},
     isi::{Transfer, TransferBox, staking::BondPublicLaneStake},
     nexus::{
-        DelegationTerms, FeeDebitSource, PublicLaneMonetaryPreconditionV1,
+        DelegationContract, FeeDebitSource, PublicLaneMonetaryPreconditionV1,
         PublicLaneMonetaryScopeV1,
     },
     sumeragi_finality::VerifiedSumeragiBlock,
@@ -153,7 +153,7 @@ fn actions_match(
                 || plan.source_asset == plan.destination_asset
                 || plan.amount != bond.amount
                 || (bond.staker != bond.validator
-                    && !matches!(DelegationTerms::read(&bond.metadata), Ok(Some(_))))
+                    && !matches!(DelegationContract::read(&bond.metadata), Ok(Some(_))))
             {
                 return Ok(false);
             }

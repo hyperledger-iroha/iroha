@@ -57,6 +57,9 @@ pub enum AxtCurrentIssuerErrorV1 {
     /// The exact executing envelope differs from the signed handle binding.
     #[error("AXT spend differs from the executing envelope binding")]
     InvocationBinding,
+    /// The signed handle requests more clock skew than the active timing policy permits.
+    #[error("AXT handle clock skew exceeds the configured maximum")]
+    ExcessiveClockSkew,
     /// The authorization has expired relative to consensus ledger time.
     #[error("AXT spend issuer authorization has expired")]
     Expired,
@@ -274,6 +277,14 @@ impl StateTransaction<'_, '_> {
         ivm_abi::axt::validate_remote_spend_asset_scope(dataspace, scope)
             .map_err(|_| AxtCurrentIssuerErrorV1::BalanceScope)?;
         let timing = self.nexus().axt;
+        // The shared slot calculation clamps its input. Reject an over-limit
+        // signed allowance in milliseconds even when both round to one slot.
+        if handle
+            .max_clock_skew_ms
+            .is_some_and(|requested| u64::from(requested) > timing.max_clock_skew_ms)
+        {
+            return Err(AxtCurrentIssuerErrorV1::ExcessiveClockSkew);
+        }
         let expiry = ivm_abi::axt::expiry_slot_with_skew(
             spend.authorization.expiry_slot,
             timing.slot_length_ms,

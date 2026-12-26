@@ -9643,11 +9643,6 @@
   "FastpqCommitmentDescriptionV1": {
     "Enum": [
       {
-        "discriminant": 0,
-        "tag": "LegacyPreprocessing",
-        "type": "GoldilocksDigest384V1"
-      },
-      {
         "discriminant": 1,
         "tag": "OrderedCompactAir",
         "type": "FastpqOrderedCompactAirCommitmentsV1"
@@ -10047,10 +10042,6 @@
   },
   "FastpqProofKindV1": {
     "Enum": [
-      {
-        "discriminant": 0,
-        "tag": "LegacyReplay"
-      },
       {
         "discriminant": 1,
         "tag": "OrdinaryCompact"
@@ -13322,7 +13313,6 @@
       }
     ]
   },
-  "GoldilocksDigest384V1": "Array<u8, 48>",
   "GovernanceAnchorV1": {
     "Struct": [
       {

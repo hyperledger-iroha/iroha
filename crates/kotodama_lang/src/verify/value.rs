@@ -8,7 +8,7 @@ use crate::semantic::{Type, resolve_struct_type, type_name};
 use kotodama_verify::rational::BigInt;
 use kotodama_verify::{
     rational::Rational,
-    term::{Arena, FormulaId, Poly, Sort},
+    term::{Arena, FormulaId, Poly, Sort, TermNode},
 };
 
 /// A construct the verifier does not model.
@@ -54,6 +54,29 @@ pub(super) fn representable(units: &Rational) -> bool {
         scale -= 1;
     }
     min_int() <= mantissa && mantissa <= max_int()
+}
+
+/// A bound integer in units of 10^-28 represents a decimal iff some permitted scale
+/// yields an integral, signed 512-bit mantissa. At scale 28 - k this requires
+/// divisibility by 10^k and bounds scaled by the same factor. A noncanonical
+/// representation is sufficient because removing trailing zeros only shrinks it.
+fn decimal_domain(arena: &mut Arena, units: &Poly) -> FormulaId {
+    let min = min_int();
+    let max = max_int();
+    let mut scales = Vec::with_capacity(29);
+    for k in 0..=28 {
+        let factor = BigInt::from(10).pow(k);
+        let low = arena.le(&Poly::constant(Rational::from(&min * &factor)), units);
+        let high = arena.le(units, &Poly::constant(Rational::from(&max * &factor)));
+        let integral = if k == 0 {
+            arena.truth()
+        } else {
+            let remainder = arena.rem(units.clone(), Poly::constant(Rational::from(factor)));
+            arena.eq_zero(&Poly::term(remainder))
+        };
+        scales.push(arena.and(vec![low, high, integral]));
+    }
+    arena.or(scales)
 }
 
 /// Scalar kinds of the leaves of a value.
@@ -532,7 +555,18 @@ impl Shaper<'_> {
                     self.facts.push(fact);
                 }
             }
-            Leaf::Int | Leaf::Decimal | Leaf::Quantity => {}
+            Leaf::Decimal | Leaf::Quantity => {
+                // A range alone overapproximates ordinary inputs. That approximation
+                // would give existential goals and universal premises extra values.
+                // Keep this fact inside payload guards just like the usual range
+                // facts, including the independent lower bound of zero for quantity.
+                if let Some(term) = poly.as_term()
+                    && matches!(self.arena.term(term), TermNode::Bound { .. })
+                {
+                    self.facts.push(decimal_domain(self.arena, poly));
+                }
+            }
+            Leaf::Int => {}
         }
         if let Some((low, high)) = leaf_range(kind) {
             let low = self.arena.le(&Poly::constant(low), poly);

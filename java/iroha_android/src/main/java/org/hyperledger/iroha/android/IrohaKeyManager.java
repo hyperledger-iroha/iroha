@@ -667,21 +667,6 @@ public final class IrohaKeyManager {
   }
 
   /**
-   * Retained for binary compatibility; always fails closed because authentication requires a
-   * challenge.
-   *
-   * @param alias alias whose attestation should be verified
-   * @param verifier verifier configured with trusted roots and policy expectations
-   * @return the attestation verification result when available, or an empty optional when no
-   *     attestation is recorded for {@code alias}
-   * @throws AttestationVerificationException when attestation verification fails for the alias
-   */
-  public Optional<AttestationResult> verifyAttestation(
-      final String alias, final AttestationVerifier verifier) throws AttestationVerificationException {
-    return verifyAttestation(alias, verifier, null);
-  }
-
-  /**
    * Requests backend-generated attestation material for {@code alias} from the selected provider.
    * Android Keystore cannot re-attest an existing alias; provision a new alias with a challenge in
    * {@link KeyGenParameters} when fresh evidence is required.
@@ -896,8 +881,8 @@ public final class IrohaKeyManager {
     }
 
     /**
-     * Verifies attestation material associated with {@code alias}. Providers that do not expose
-     * attestation should return an empty optional.
+     * Verifies attestation material for {@code alias} against a required non-empty challenge.
+     * Providers without attestation support return an empty optional after checking the challenge.
      */
     default Optional<AttestationResult> verifyAttestation(
         final String alias,
@@ -909,18 +894,6 @@ public final class IrohaKeyManager {
             "Expected attestation challenge must be non-empty");
       }
       return Optional.empty();
-    }
-
-    /**
-     * Retained for binary compatibility; always fails closed because authentication requires a
-     * challenge.
-     *
-     * <p>The default implementation delegates to the three-argument overload.
-     */
-    default Optional<AttestationResult> verifyAttestation(
-        final String alias, final AttestationVerifier verifier)
-        throws AttestationVerificationException {
-      return verifyAttestation(alias, verifier, null);
     }
 
     /** Diagnostic string for logging / telemetry. */

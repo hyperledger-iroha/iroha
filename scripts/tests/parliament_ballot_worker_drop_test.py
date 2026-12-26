@@ -5,6 +5,7 @@ import struct
 import pytest
 
 import parliament_ballot_worker_drop as audit
+from parliament_ballot_measurement import historical_inputs
 
 
 ENTRY = 0x100017314
@@ -168,6 +169,9 @@ def test_wrong_dispatch_and_incomplete_capture_do_not_publish(tmp_path, monkeypa
     assert audit.main(args) == 2 and not out.exists()
     (tmp_path / "review").mkdir()
     (tmp_path / "review/worker-routing.json").write_text("{}")
+    with pytest.raises(ValueError, match="prior analysis tool changed"):
+        audit.report(tmp_path)
+    historical_inputs(monkeypatch, tmp_path, audit)
     with pytest.raises(ValueError, match="component receipt"):
         audit.report(tmp_path)
     monkeypatch.setattr(audit, "PRIOR", tmp_path / "review/worker-routing.json")
@@ -193,6 +197,7 @@ def test_normal_release_ceilings_are_one_box_per_successful_constructor():
 
 
 def test_current_capture_must_reproduce_every_report_and_keep_images_distinct(tmp_path, monkeypatch):
+    historical_inputs(monkeypatch, tmp_path, audit)
     folder = tmp_path / "review"
     folder.mkdir()
     calls = []

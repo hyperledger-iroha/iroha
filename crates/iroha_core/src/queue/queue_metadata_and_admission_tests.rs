@@ -300,6 +300,44 @@ fn contains_pending_hash_miss_skips_state_view() {
     );
 }
 #[test]
+fn pending_external_status_rechecks_generation_and_expiry_without_a_world_view() {
+    let mut state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (clock, time) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(config_factory(), &time);
+    let tx = accepted_tx_by_someone(&time);
+    register_accepted_tx_authority_for_queue_test(&mut state, &tx);
+    let hash = tx.hash_as_entrypoint();
+    queue.push(tx, state.view()).expect("push tx");
+    let manifest = state.lane_manifests.observe_release();
+    assert!(queue.contains_pending_hash(hash, &state));
+    let generation = state.try_uncommitted_entrypoint_generation(&hash).unwrap();
+    assert_eq!(
+        queue.external_pending_at_generation(hash, &state, generation.wrapping_sub(2)),
+        None,
+        "a different completed publication must use the full check"
+    );
+    clock.advance(Duration::from_secs(101));
+    assert!(!queue.contains_pending_hash(hash, &state));
+    assert!(
+        queue.contains_entrypoint_hash(hash),
+        "observation cannot evict an expired owner"
+    );
+    assert_eq!(
+        state.lane_manifests.observe_release(),
+        manifest,
+        "an ordinary status read must not open a complete State view"
+    );
+    assert_eq!(queue.remove_committed_hashes([hash], None), 1);
+    assert_eq!(
+        queue.external_pending_at_generation(hash, &state, generation),
+        Some(false)
+    );
+}
+#[test]
 fn contains_pending_hash_ignores_committed_entries() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();

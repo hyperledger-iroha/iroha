@@ -512,10 +512,23 @@ fn should_stop_high_actor_drain(
 ) -> bool {
     drained >= drain_limit || service_pending || shutdown_requested
 }
-/// Allow up to four ready low-priority messages between explicit yields.
+/// Only consecutive ready receives need a forced yield. If this receive
+/// returned Pending and then won the select, the actor already yielded.
+async fn receive_low<T>(receiver: &mut mpsc::Receiver<T>) -> (Option<T>, bool) {
+    let mut waited = false;
+    std::future::poll_fn(|cx| {
+        let message = receiver.poll_recv(cx);
+        if message.is_pending() {
+            waited = true;
+        }
+        message.map(|value| (value, waited))
+    })
+    .await
+}
+/// Allow up to eight ready low-priority messages between explicit yields.
 /// Each one still passes through the full actor select and priority drains.
-fn should_yield_actor(low_turns: &mut usize, ready_low: bool, post_capacity: usize) -> bool {
-    if ready_low && *low_turns + 1 < post_capacity.min(4) {
+fn should_yield_actor(low_turns: &mut usize, low_only: bool, post_capacity: usize) -> bool {
+    if low_only && *low_turns + 1 < post_capacity.min(8) {
         *low_turns += 1;
         false
     } else {
@@ -1623,6 +1636,14 @@ impl<T: Pload + message::ClassifyTopic> DeferredPeerFrameQueue<T> {
         }
         cleared
     }
+    /// Even an empty peer FIFO can still need retry or safety rank cleanup.
+    fn is_idle(&self) -> bool {
+        self.by_peer.is_empty()
+            && self.safety_by_peer.is_empty()
+            && self.safety_burst_by_peer.is_empty()
+            && self.retry_members.is_empty()
+            && self.retry_peers.is_empty()
+    }
     fn take_peer(
         &mut self,
         peer_id: &PeerId,
@@ -1985,8 +2006,9 @@ pub struct NetworkReplyRoute {
     tenure: Arc<ReliableReplyRouteTenure>,
     delivery_ordinal: u128,
     delivery_binding: Arc<ReliableReplyDeliveryBinding>,
-    /// Sealed from the immutable delivery tuple when this private capability is minted.
-    process_local_identity: Hash,
+    /// Direct deliveries already retain both encoded identities in the tenure.
+    /// Relayed targets are encoded and hashed at mint time.
+    process_local_identity: std::sync::OnceLock<Hash>,
     /// Shared immutable source identity; obtaining or cloning a key neither
     /// rehashes its peer nor allocates another source owner.
     source_key: NetworkReplySourceKey,
@@ -2314,7 +2336,7 @@ impl NetworkReplyRoute {
         delivery_ordinal: u128,
     ) -> Self {
         let (process_local_identity, source_key) =
-            Self::seal_process_local_identities(&semantic_target, &tenure, delivery_ordinal);
+            Self::capture_process_local_identities(&semantic_target, &tenure, delivery_ordinal);
         let delivery_binding = Arc::new(ReliableReplyDeliveryBinding {
             owner: Arc::clone(&tenure.owner),
             minting_tenure: Arc::downgrade(&tenure),
@@ -2550,25 +2572,26 @@ impl NetworkReplyRoute {
     /// projections from substitution.
     #[must_use]
     pub fn process_local_identity_hash(&self) -> Hash {
-        self.process_local_identity
+        *self.process_local_identity.get_or_init(|| {
+            // Only direct deliveries defer this work. Both key encodings
+            // were captured at mint time, independent of caller layout flags.
+            let (source, _) = self
+                .tenure
+                .source_identity
+                .get()
+                .expect("minted route retains its authenticated source");
+            Self::delivery_hash(&self.tenure, self.delivery_ordinal, source, source)
+        })
     }
-    /// Reuse the source bytes and key while sealing each delivery separately.
-    /// Liveness remains checked independently by the capability predicates.
-    fn seal_process_local_identities(
+    /// Capture every encoding while the actor owns the delivery.
+    fn capture_process_local_identities(
         semantic_target: &PeerId,
         tenure: &Arc<ReliableReplyRouteTenure>,
         delivery_ordinal: u128,
-    ) -> (Hash, NetworkReplySourceKey) {
-        const ROUTE_DOMAIN: &[u8] = b"iroha:p2p:reply-route-process-local-identity:v1\n";
+    ) -> (std::sync::OnceLock<Hash>, NetworkReplySourceKey) {
         const SOURCE_DOMAIN: &[u8] = b"iroha:p2p:reply-source-process-local-identity:v1\n";
-        let actor = (Arc::as_ptr(&tenure.owner) as usize as u128).to_le_bytes();
-        let tenure_identity = (Arc::as_ptr(tenure) as usize as u128).to_le_bytes();
-        let connection_ordinal = tenure.connection_ordinal.to_le_bytes();
-        let delivery_ordinal = delivery_ordinal.to_le_bytes();
-        let source_capacity = u64::try_from(tenure.source_capacity)
-            .expect("bounded reply-source capacity fits u64")
-            .to_le_bytes();
         let (source, source_key) = tenure.source_identity.get_or_init(|| {
+            let actor = (Arc::as_ptr(&tenure.owner) as usize as u128).to_le_bytes();
             let bytes = tenure.delivery_peer.encode().into_boxed_slice();
             let key = NetworkReplySourceKey {
                 identity: Arc::new(NetworkReplySourceIdentity {
@@ -2579,9 +2602,35 @@ impl NetworkReplyRoute {
             };
             (bytes, key)
         });
-        let relayed_target =
-            (semantic_target != &tenure.delivery_peer).then(|| semantic_target.encode());
-        let route = Hash::new_from_chunks(&[
+        let route = if semantic_target == &tenure.delivery_peer {
+            std::sync::OnceLock::new()
+        } else {
+            std::sync::OnceLock::from(Self::delivery_hash(
+                tenure,
+                delivery_ordinal,
+                source,
+                &semantic_target.encode(),
+            ))
+        };
+        (route, source_key.clone())
+    }
+    /// The immutable delivery tuple excludes liveness and the binding used
+    /// to check the capability independently.
+    fn delivery_hash(
+        tenure: &Arc<ReliableReplyRouteTenure>,
+        delivery_ordinal: u128,
+        source: &[u8],
+        target: &[u8],
+    ) -> Hash {
+        const ROUTE_DOMAIN: &[u8] = b"iroha:p2p:reply-route-process-local-identity:v1\n";
+        let actor = (Arc::as_ptr(&tenure.owner) as usize as u128).to_le_bytes();
+        let tenure_identity = (Arc::as_ptr(tenure) as usize as u128).to_le_bytes();
+        let connection_ordinal = tenure.connection_ordinal.to_le_bytes();
+        let delivery_ordinal = delivery_ordinal.to_le_bytes();
+        let source_capacity = u64::try_from(tenure.source_capacity)
+            .expect("bounded reply-source capacity fits u64")
+            .to_le_bytes();
+        Hash::new_from_chunks(&[
             ROUTE_DOMAIN,
             &actor,
             &tenure_identity,
@@ -2589,9 +2638,8 @@ impl NetworkReplyRoute {
             &delivery_ordinal,
             &source_capacity,
             source,
-            relayed_target.as_deref().unwrap_or(source),
-        ]);
-        (route, source_key.clone())
+            target,
+        ])
     }
 }
 /// Valid update of one authenticated reply-source attempt.
@@ -9466,6 +9514,18 @@ async fn receive_control_update<T: Clone + Send + Sync>(
     };
     Some(Arc::unwrap_or_clone(update))
 }
+/// Keep the watch subscription armed across unrelated actor turns. Cancelling
+/// a single `next` leaves the pending change and its waker in the stream.
+fn control_updates<T: Clone + Send + Sync>(
+    receiver: &ControlUpdateReceiver<T>,
+) -> impl futures::Stream<Item = T> + use<T> {
+    use futures::StreamExt as _;
+    futures::stream::unfold(receiver.clone(), |mut receiver| async move {
+        let update = receive_control_update(&mut receiver).await?;
+        Some((update, receiver))
+    })
+    .fuse()
+}
 #[cfg(test)]
 fn test_network_actor_progress_budget() -> Arc<NetworkActorProgressBudget> {
     NetworkActorProgressBudget::new(usize::MAX / 8, 8, 8)
@@ -13280,6 +13340,24 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         } else {
             None
         };
+        use futures::StreamExt as _;
+        let shutdown = shutdown_signal.receive();
+        let topology_updates = control_updates(&self.update_topology_receiver);
+        let peers_updates = control_updates(&self.update_peers_receiver);
+        let validator_dial_roster_updates =
+            control_updates(&self.update_validator_dial_roster_receiver);
+        let peer_capabilities_updates = control_updates(&self.update_peer_capabilities_receiver);
+        let acl_updates = control_updates(&self.update_acl_receiver);
+        let trusted_peers_updates = control_updates(&self.update_trusted_peers_receiver);
+        tokio::pin!(
+            shutdown,
+            topology_updates,
+            peers_updates,
+            validator_dial_roster_updates,
+            peer_capabilities_updates,
+            acl_updates,
+            trusted_peers_updates
+        );
         let mut low_turns = 0;
         loop {
             self.peer_tasks.retain(|task| !task.is_finished());
@@ -13441,15 +13519,13 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     self.refresh_hostnames_ttl();
                 }
                 // Update topology is relative low rate message (at most once every block)
-                Some(update_topology) = receive_control_update(&mut self.update_topology_receiver) => {
+                Some(update_topology) = topology_updates.next() => {
                     self.set_current_topology(update_topology);
                 }
-                Some(update_peers) = receive_control_update(&mut self.update_peers_receiver) => {
+                Some(update_peers) = peers_updates.next() => {
                     self.set_current_peers_addresses(update_peers);
                 }
-                Some(update_validator_dial_control) = receive_control_update(
-                    &mut self.update_validator_dial_roster_receiver,
-                ) => {
+                Some(update_validator_dial_control) = validator_dial_roster_updates.next() => {
                     match update_validator_dial_control {
                         ValidatorDialControlUpdate::Roster(roster) => {
                             self.set_validator_dial_roster(roster);
@@ -13459,13 +13535,11 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                         }
                     }
                 }
-                Some(update_capabilities) = receive_control_update(
-                    &mut self.update_peer_capabilities_receiver,
-                ) => {
+                Some(update_capabilities) = peer_capabilities_updates.next() => {
                     self.set_peer_capabilities(update_capabilities);
                 }
                 // Apply ACL updates (hot reload)
-                Some(acl) = receive_control_update(&mut self.update_acl_receiver) => {
+                Some(acl) = acl_updates.next() => {
                     self.set_reply_source_acl(acl);
                 }
                 Some(handshake) = self.update_handshake_receiver.recv() => {
@@ -13477,9 +13551,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                         self.update_topology();
                     }
                 }
-                Some(trusted_update) = receive_control_update(
-                    &mut self.update_trusted_peers_receiver,
-                ) => {
+                Some(trusted_update) = trusted_peers_updates.next() => {
                     self.set_reply_source_trusted(trusted_update);
                 }
                 // Process staggered connect attempts
@@ -13583,7 +13655,10 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 }
 
                 // Low-priority network messages (gossip)
-                network_message = self.network_message_low_receiver.recv() => {
+                (network_message, waited) = receive_low(&mut self.network_message_low_receiver) => {
+                    if waited {
+                        low_turns = 0;
+                    }
                     let Some(network_message) = network_message else {
                         iroha_logger::debug!("All handles to network actor are dropped. Shutting down...");
                         break;
@@ -13604,11 +13679,14 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     }
                 }
                 // Low-priority inbound peer messages (gossip/sync)
-                Some(peer_message) = self.peer_message_low_receiver.recv() => {
+                (Some(peer_message), waited) = receive_low(&mut self.peer_message_low_receiver) => {
+                    if waited {
+                        low_turns = 0;
+                    }
                     self.peer_message(peer_message);
                     low_message = true;
                 }
-                () = shutdown_signal.receive() => {
+                () = &mut shutdown => {
                     iroha_logger::debug!("Shutting down due to signal");
                     break
                 }
@@ -13640,15 +13718,15 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             // A forced yield between every ready post adds a scheduler
             // round trip per destination. Never wait to form a batch, and
             // end it after a broadcast or any higher-priority drain.
-            let ready_low = low_message
+            // When queues empty, let the select register its wakers and
+            // park directly instead of scheduling a turn just to park.
+            let low_only = low_message
                 && outbound_safety_drained == 0
                 && inbound_safety_drained == 0
                 && service_drained == 0
                 && progress_drained == 0
-                && high_drained == 0
-                && (!self.network_message_low_receiver.is_empty()
-                    || !self.peer_message_low_receiver.is_empty());
-            if should_yield_actor(&mut low_turns, ready_low, self.post_queue_cap) {
+                && high_drained == 0;
+            if should_yield_actor(&mut low_turns, low_only, self.post_queue_cap) {
                 tokio::task::yield_now().await;
             }
         }
@@ -14865,7 +14943,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 "enqueueing block sync frame to peer"
             );
         }
-        let Some(_) = self.peers.get(peer_id) else {
+        let Some(ref_peer) = self.peers.get(peer_id) else {
             if peer_id.public_key() == self.key_pair.public_key() {
                 #[cfg(debug_assertions)]
                 iroha_logger::trace!("Not sending message to myself");
@@ -14896,36 +14974,42 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 "peer session missing",
             );
         };
-        match self.flush_deferred_frames_for_peer(peer_id) {
-            DeferredFlushOutcome::Flushed => {}
-            DeferredFlushOutcome::PeerMissing => {
+        let ref_peer = if self.deferred_send_queue.is_idle() {
+            ref_peer
+        } else {
+            match self.flush_deferred_frames_for_peer(peer_id) {
+                DeferredFlushOutcome::Flushed => {}
+                DeferredFlushOutcome::PeerMissing => {
+                    return self.defer_missing_session_frame(
+                        peer_id,
+                        frame,
+                        topic,
+                        is_progress,
+                        "peer session missing after deferred flush",
+                    );
+                }
+                DeferredFlushOutcome::Backpressured(conn_id) => {
+                    return self.defer_frame(
+                        peer_id,
+                        frame,
+                        topic,
+                        Some(conn_id),
+                        false,
+                        "peer backpressured while flushing deferred frames",
+                    );
+                }
+            }
+            // Flushing may have disconnected the original session.
+            let Some(current) = self.peers.get(peer_id) else {
                 return self.defer_missing_session_frame(
                     peer_id,
                     frame,
                     topic,
                     is_progress,
-                    "peer session missing after deferred flush",
+                    "peer session disappeared before post",
                 );
-            }
-            DeferredFlushOutcome::Backpressured(conn_id) => {
-                return self.defer_frame(
-                    peer_id,
-                    frame,
-                    topic,
-                    Some(conn_id),
-                    false,
-                    "peer backpressured while flushing deferred frames",
-                );
-            }
-        }
-        let Some(ref_peer) = self.peers.get(peer_id) else {
-            return self.defer_missing_session_frame(
-                peer_id,
-                frame,
-                topic,
-                is_progress,
-                "peer session disappeared before post",
-            );
+            };
+            current
         };
         if !trust_gossip_allowed(topic, ref_peer.trust_gossip && self.trust_gossip) {
             let reason = if self.trust_gossip {
@@ -14936,7 +15020,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             Self::record_trust_gossip_skip(peer_id, TrustDirection::Outbound, reason);
             return false;
         }
-        let (conn_id, p2p_addr) = (ref_peer.conn_id, ref_peer.p2p_addr.clone());
+        let conn_id = ref_peer.conn_id;
         let mut frame = frame;
         self.sign_frame_for_hop(&mut frame, peer_id, ref_peer.relay_role);
         let (retry_frame, outcome) = match ref_peer.handle.post_recover(frame) {
@@ -14951,7 +15035,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 return true;
             }
             Err(RecoverPostError::Closed(frame)) => {
-                let peer = Peer::new(p2p_addr.clone(), peer_id.clone());
+                let peer = Peer::new(ref_peer.p2p_addr.clone(), peer_id.clone());
                 iroha_logger::error!(peer=%peer, "Peer channel closed; dropping peer");
                 (frame, Some(peer))
             }
@@ -14959,7 +15043,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 POST_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
                 inc_post_overflow_for_prio(topic, is_high);
                 if self.disconnect_on_post_overflow {
-                    let peer = Peer::new(p2p_addr.clone(), peer_id.clone());
+                    let peer = Peer::new(ref_peer.p2p_addr.clone(), peer_id.clone());
                     iroha_logger::warn!(
                         peer=%peer,
                         consensus=is_consensus,

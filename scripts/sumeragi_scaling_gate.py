@@ -34,6 +34,8 @@ each pair share fresh fixture identities independent of the recorded workload se
 keeps generated signing material, configs and raw daemon logs in a private temporary directory
 outside the report. With ``--keep-state``, only the validators' state directories are moved to a
 separate private directory whose path is recorded in ``run.json``.
+After shutdown, the console reports numeric phase summaries for the load command's
+wall-clock interval. These diagnostics are independent of the evidence ledger and verdict.
 
 Measurements (all exact rationals):
 
@@ -107,6 +109,7 @@ sys.path.insert(0, str(NEXUS_DIR))
 import resource_evidence_budget as budget  # noqa: E402
 import sumeragi_soak as soak  # noqa: E402
 import sumeragi_soak_logs as soak_logs  # noqa: E402
+import sumeragi_transfer_phases as phases  # noqa: E402
 
 PLAN_SCHEMA = "iroha.sumeragi.scaling.plan.v1"
 RUN_SCHEMA = "iroha.sumeragi.scaling.run.v1"
@@ -1861,10 +1864,35 @@ def run_one(
                         source.rename(state / net.node(index))
             record["finished_at_ms"] = soak.now_ms()
             finish_record(directory, record, options, load_window, net.log_dir)
+            if record["status"] == "complete":
+                print_phase_timings(record, load_window, net.log_dir)
         finally:
             shutil.rmtree(runtime)
     write_bounded_json(directory / "run.json", record, selected.run.run_receipt.max_bytes)
     return record
+
+
+def print_phase_timings(record: Mapping[str, Any], window: tuple[float, float], log_root: Path) -> None:
+    """Report stopped peers' timings without retaining raw logs or changing a run receipt."""
+    prefix = f"phases pair {record['pair_index']} {record['variant']}"
+    try:
+        lanes = record["lanes_after"]
+        if not lane_instances_running(lanes, LANES[record["variant"]]):
+            raise ValueError("unresolved lanes")
+        global_instance, = {record["status_after"][peer]["instance"] for peer in lanes}
+        lane_instances = {s["instance"]["instance"] for s in lanes["peer0"]}
+        # This harness permits no restarts. Never silently mix boots in the summary.
+        logs = [log_root / peer / "boot0.log" for peer in sorted(lanes)]
+        summary = phases.scaling_timings(logs, window, global_instance, lane_instances)
+        if not summary.get("global"):
+            raise ValueError("no global observations")
+        lines = [f"{prefix} {name} {json.dumps(series, sort_keys=True)}" for name, series in sorted(summary.items())]
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError):
+        # Log data and parse exceptions may contain private fixture material.
+        print(f"{prefix} unavailable")
+        return
+    for line in lines:
+        print(line)
 
 
 def finish_record(

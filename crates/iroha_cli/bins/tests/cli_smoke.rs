@@ -2354,7 +2354,7 @@ fn da_submit_no_submit_emits_request_artifacts() {
         .arg("--sequence")
         .arg("17")
         .arg("--blob-class")
-        .arg("governance")
+        .arg("governance_artifact")
         .arg("--blob-codec")
         .arg("text/plain")
         .arg("--chunk-size")

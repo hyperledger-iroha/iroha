@@ -13,7 +13,7 @@ use norito::codec::{Decode, Encode};
 use std::collections::BTreeMap;
 mod delegation;
 mod lots;
-pub use delegation::DelegationTerms;
+pub use delegation::{DelegationContract, DelegationTerms};
 /// Signature scope for exact staking effects, including network-independent genesis templates.
 #[derive(
     Debug,
@@ -358,7 +358,7 @@ pub struct PublicLaneValidatorRecord {
     pub total_stake: Quantity,
     /// Portion of stake supplied by the validator.
     pub self_stake: Quantity,
-    /// Immutable signed nomination terms (see [`DelegationTerms`]) and descriptive metadata.
+    /// Immutable signed nomination terms (see [`DelegationContract`]) and descriptive metadata.
     /// Omitting the commission permits self-stake only.
     pub metadata: Metadata,
     /// Current lifecycle state of the validator.

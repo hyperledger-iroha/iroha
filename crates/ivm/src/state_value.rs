@@ -27,10 +27,9 @@ use ivm_abi::sum::SumLayoutV1;
 use ivm_abi::{codec::encode_canonical_norito, list::ListLayoutV1};
 #[cfg(test)]
 use norito::{decode_from_bytes, to_bytes};
-const STATE_VALUE_GAS_BASE: u64 = 32;
 type AddressResolver = fn(&dyn crate::host::SyscallContext, u64) -> u64;
 fn gas(bytes: usize, words: usize) -> u64 {
-    STATE_VALUE_GAS_BASE
+    crate::gas::STATE_VALUE_CODEC_BASE
         .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX))
         .saturating_add(u64::try_from(words).unwrap_or(u64::MAX))
 }

@@ -813,6 +813,20 @@ fn typed_semantic_eq(initial: TypedEq<'_>) -> bool {
                     pending.push(TypedEq::Expr(left_key, right_key));
                     pending.push(TypedEq::Expr(left_map, right_map));
                 }
+                (
+                    TypedStatement::Ghost {
+                        name: a,
+                        value: left,
+                    },
+                    TypedStatement::Ghost {
+                        name: b,
+                        value: right,
+                    },
+                ) if a == b => {
+                    if left != right {
+                        return false;
+                    }
+                }
                 (TypedStatement::Prove(left), TypedStatement::Prove(right)) => {
                     if left != right {
                         return false;
@@ -1334,6 +1348,12 @@ fn clone_typed_semantic(initial: TypedCloneTask<'_>) -> TypedCloneValue {
                     pending.push(TypedCloneTask::Block(body));
                     pending.push(TypedCloneTask::Expr(map));
                 }
+                TypedStatement::Ghost { name, value } => {
+                    values.push(TypedCloneValue::Statement(TypedStatement::Ghost {
+                        name: name.clone(),
+                        value: value.clone(),
+                    }));
+                }
                 TypedStatement::Prove(clause) => {
                     values.push(TypedCloneValue::Statement(TypedStatement::Prove(
                         clause.clone(),
@@ -1651,6 +1671,7 @@ impl std::fmt::Debug for TypedStatement {
             Self::ForEachMap { .. } => "ForEachMap(..)",
             Self::MapSet { .. } => "MapSet(..)",
             Self::Prove(_) => "Prove(..)",
+            Self::Ghost { .. } => "Ghost(..)",
         })
     }
 }

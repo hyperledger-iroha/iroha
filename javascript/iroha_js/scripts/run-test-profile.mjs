@@ -3,12 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { buildDistribution } from "./build-dist.mjs";
+import { collectTestFiles } from "./run-tests.mjs";
 
 const SCRIPT_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const SDK_DIRECTORY = path.resolve(SCRIPT_DIRECTORY, "..");
@@ -36,28 +38,13 @@ const UNIT_EXCLUSIONS = new Set([
   ...PROFILE_FILES.heavy,
 ]);
 
-function discoverTests(directory, prefix = "") {
-  const files = [];
-  for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
-    const absolutePath = path.join(directory, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...discoverTests(absolutePath, relativePath));
-    } else if (
-      entry.isFile() &&
-      (entry.name.endsWith(".test.js") || entry.name.endsWith(".test.mjs"))
-    ) {
-      files.push(relativePath);
-    }
-  }
-  return files.sort();
-}
-
 function selectedTests(profile) {
   if (profile === "unit") {
-    return discoverTests(TEST_DIRECTORY).filter(
-      (relativePath) => !UNIT_EXCLUSIONS.has(relativePath),
-    );
+    // Profiles sort complete paths using the same separator on every platform.
+    return collectTestFiles(TEST_DIRECTORY)
+      .map((file) => path.relative(TEST_DIRECTORY, file).split(path.sep).join("/"))
+      .filter((file) => !UNIT_EXCLUSIONS.has(file))
+      .sort();
   }
   const files = PROFILE_FILES[profile];
   if (!files) {
@@ -70,28 +57,23 @@ function selectedTests(profile) {
   if (missing.length > 0) {
     throw new Error(`JavaScript test profile ${profile} names missing files: ${missing.join(", ")}`);
   }
-  return [...files];
+  return files;
 }
 
-function relayAndInspect(stream, destination, state) {
+function relayAndInspect(stream, destination, unsatisfied) {
   let pending = "";
+  function inspect(line) {
+    if (/# (?:SKIP|TODO)(?:\s|$)/u.test(line)) unsatisfied.push(line.trim());
+  }
+
   stream.setEncoding("utf8");
   stream.on("data", (chunk) => {
     destination.write(chunk);
-    pending += chunk;
-    const lines = pending.split(/\r?\n/u);
-    pending = lines.pop() ?? "";
-    for (const line of lines) {
-      if (/# (?:SKIP|TODO)(?:\s|$)/u.test(line)) {
-        state.unsatisfied.push(line.trim());
-      }
-    }
+    const lines = (pending + chunk).split(/\r?\n/u);
+    pending = lines.pop();
+    lines.forEach(inspect);
   });
-  stream.on("end", () => {
-    if (/# (?:SKIP|TODO)(?:\s|$)/u.test(pending)) {
-      state.unsatisfied.push(pending.trim());
-    }
-  });
+  stream.on("end", () => inspect(pending));
 }
 
 async function run(profile) {
@@ -99,45 +81,32 @@ async function run(profile) {
   if (files.length === 0) {
     throw new Error(`JavaScript test profile ${profile} selected no tests`);
   }
-  if (profile === "unit") {
-    // The unit corpus exercises shipped browser exports as well as source.
-    // Publish the current source before readers acquire the distribution lock.
-    await buildDistribution();
-  }
-
-  const state = { unsatisfied: [] };
   const testArguments = ["--test", "--test-reporter=tap"];
   if (profile === "unit") {
-    // Several release tests deliberately create and remove publication state.
-    // Keep source-provenance reads isolated from those filesystem mutations.
+    // Publish before readers start, then isolate tests that change publication state.
+    await buildDistribution();
     testArguments.push("--test-concurrency=1");
   }
   testArguments.push(...files.map((file) => path.join("test", file)));
-  const child = spawn(
-    process.execPath,
-    testArguments,
-    {
-      cwd: SDK_DIRECTORY,
-      env: process.env,
-      stdio: ["inherit", "pipe", "pipe"],
-    },
-  );
-  relayAndInspect(child.stdout, process.stdout, state);
-  relayAndInspect(child.stderr, process.stderr, state);
-
-  const outcome = await new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", (code, signal) => resolve({ code, signal }));
+  const child = spawn(process.execPath, testArguments, {
+    cwd: SDK_DIRECTORY,
+    stdio: ["inherit", "pipe", "pipe"],
   });
-  if (outcome.signal) {
-    throw new Error(`JavaScript test profile ${profile} terminated by ${outcome.signal}`);
+  const unsatisfied = [];
+  relayAndInspect(child.stdout, process.stdout, unsatisfied);
+  relayAndInspect(child.stderr, process.stderr, unsatisfied);
+
+  // Wait for both output streams to drain before checking the final TAP lines.
+  const [code, signal] = await once(child, "close");
+  if (signal) {
+    throw new Error(`JavaScript test profile ${profile} terminated by ${signal}`);
   }
-  if (outcome.code !== 0) {
-    throw new Error(`JavaScript test profile ${profile} exited with code ${outcome.code}`);
+  if (code !== 0) {
+    throw new Error(`JavaScript test profile ${profile} exited with code ${code}`);
   }
-  if (state.unsatisfied.length !== 0) {
+  if (unsatisfied.length !== 0) {
     throw new Error(
-      `JavaScript test profile ${profile} reported skipped or todo tests:\n${state.unsatisfied.join("\n")}`,
+      `JavaScript test profile ${profile} reported skipped or todo tests:\n${unsatisfied.join("\n")}`,
     );
   }
 }

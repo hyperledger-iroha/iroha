@@ -5507,10 +5507,14 @@ impl Actor {
         // were admitted. No snapshot survives a sync, a barrier or a new drain.
         const BATCH_LIMIT: usize = 16;
         let mut batch = Vec::new();
-        while self.handle.recv_many(&mut batch, BATCH_LIMIT).await != 0 {
+        loop {
+            let received = self.handle.recv_many(&mut batch, BATCH_LIMIT).await;
+            if received == 0 {
+                break;
+            }
             #[cfg(feature = "telemetry")]
             let mut classified = None;
-            for message in batch.drain(..) {
+            for message in batch.drain(..received) {
                 #[cfg(feature = "telemetry")]
                 if !matches!(message, Message::Status { .. }) {
                     classified = None;

@@ -215,6 +215,55 @@ fn receipt_migration_retains_every_canonical_byte_and_uses_disjoint_codecs() {
 }
 
 #[test]
+fn nested_receipt_preserves_the_callers_decode_refusal() {
+    use norito::core::{DecodeAttemptErrorKind, classify_decode_attempt};
+
+    let retained = InstalledReceiptFrameV1 {
+        canonical: norito::encode_canonical(&receipt()).unwrap(),
+    };
+    // Call the validation hook on the already-read outer frame. Only the
+    // nested decoder can hit the enclosing limit here.
+    let limits = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+    let refusal = norito::with_decode_limits_scope(limits, || {
+        classify_decode_attempt(|| retained.clone().checked())
+    })
+    .unwrap_err();
+    assert_eq!(refusal.kind(), DecodeAttemptErrorKind::EnclosingLimit);
+    // The JSON field is an array of integers, with no length-delimited
+    // strings. This same limit therefore reaches the nested binary frame.
+    let array = json::to_json(&retained.canonical).unwrap();
+    let read_array = |text: &str| {
+        classify_decode_attempt(|| {
+            receipt_frame_json::deserialize(&mut json::Parser::new(text))
+                .map_err(json::Error::into_core_error)
+        })
+    };
+    let refusal = norito::with_decode_limits_scope(limits, || read_array(&array)).unwrap_err();
+    assert_eq!(refusal.kind(), DecodeAttemptErrorKind::EnclosingLimit);
+    assert_eq!(read_array(&array).unwrap(), retained.canonical);
+    let mut invalid = retained.checked().unwrap();
+    invalid.canonical.pop();
+    let malformed = classify_decode_attempt(|| invalid.checked()).unwrap_err();
+    assert_eq!(malformed.kind(), DecodeAttemptErrorKind::Invalid);
+}
+
+#[test]
+fn receipt_json_refuses_unfunded_storage_before_checking_inner_bytes() {
+    use norito::core::{DecodeAttemptErrorKind, classify_decode_attempt};
+
+    let read = || {
+        classify_decode_attempt(|| {
+            receipt_frame_json::deserialize(&mut json::Parser::new("[0]"))
+                .map_err(json::Error::into_core_error)
+        })
+    };
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let refusal = norito::with_decode_limits_scope(limits, read).unwrap_err();
+    assert_eq!(refusal.kind(), DecodeAttemptErrorKind::EnclosingLimit);
+    assert_eq!(read().unwrap_err().kind(), DecodeAttemptErrorKind::Invalid);
+}
+
+#[test]
 fn nested_retained_frame_is_checked_by_binary_and_json_decoders() {
     let mut old = receipt();
     old.legs[1].commit.aggregate_signature[0] ^= 1;

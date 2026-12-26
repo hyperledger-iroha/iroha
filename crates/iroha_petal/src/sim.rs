@@ -65,7 +65,7 @@ pub struct CaptureConfig {
 }
 
 impl CaptureConfig {
-    /// A recent phone in good light: 1080p, sharp, quiet.
+    /// A recent phone capturing a sharp, low-noise 720p image in good light.
     #[must_use]
     pub fn modern() -> Self {
         Self {

@@ -10,8 +10,10 @@
 
 use std::cmp::Ordering;
 
-use iroha_data_model::NetworkId;
-use iroha_data_model::runtime::obligation::{MigrationRecordV1, MigrationStatusV1};
+use iroha_data_model::{
+    NetworkId,
+    runtime::obligation::{MigrationRecordV1, MigrationStatusV1},
+};
 use norito::{
     codec,
     core::{DecodeAttemptError, DecodeAttemptErrorKind, WireLayout, classify_decode_attempt},
@@ -19,6 +21,7 @@ use norito::{
 
 mod definitions;
 mod evidence;
+mod preflight;
 mod tables;
 pub use definitions::draft;
 
@@ -71,21 +74,16 @@ fn copy_leaf(bytes: &[u8]) -> Result<Vec<u8>, MigrationError> {
     Ok(copy)
 }
 
-fn leaf<T: codec::Decode>(bytes: &[u8], invalid: MigrationError) -> Result<T, MigrationError> {
+fn leaf<T: codec::Decode>(bytes: &[u8]) -> Result<T, DecodeAttemptError> {
     classify_decode_attempt(|| {
         let decoded = codec::decode_bare_with_layout(bytes, WireLayout::Compact)?;
         codec::verify_exact_payload_with_layout(&decoded, bytes, WireLayout::Compact)?;
         Ok(decoded)
     })
-    .map_err(|error| classify(error, invalid))
 }
 
 fn source<T: codec::Decode>(bytes: &[u8]) -> Result<T, MigrationError> {
-    leaf(bytes, MigrationError::InvalidSource)
-}
-
-fn target<T: codec::Decode>(bytes: &[u8]) -> Result<T, MigrationError> {
-    leaf(bytes, MigrationError::InvalidTarget)
+    leaf(bytes).map_err(|error| classify(error, MigrationError::InvalidSource))
 }
 
 /// A complete canonical key and value from the source storage owner.
@@ -153,18 +151,21 @@ pub fn stage(
     if rows.len() > limit + 1 {
         return Err(MigrationError::StageLimit);
     }
+    // The cursor survives cutover. Even a drain of an empty table must not
+    // carry an invalid source key forward into the retirement record.
+    if !record.cursor.is_empty() {
+        (table.compare)(&record.cursor, &record.cursor)?;
+    }
     let mut previous = if drain {
         &[][..]
     } else {
         record.cursor.as_slice()
     };
-    if !previous.is_empty() {
-        evidence::validate_key(namespace, previous)?;
-        (table.compare)(previous, previous)?;
-    }
-    let mut effects = Vec::with_capacity(rows.len().min(limit));
+    let mut effects = Vec::new();
+    effects
+        .try_reserve_exact(rows.len().min(limit))
+        .map_err(|_| MigrationError::Deferred(DecodeAttemptErrorKind::Allocator))?;
     for (index, row) in rows.iter().enumerate() {
-        evidence::validate_key(namespace, row.key)?;
         if !previous.is_empty() && (table.compare)(previous, row.key)? != Ordering::Less {
             return Err(MigrationError::InvalidOrder);
         }
@@ -220,14 +221,13 @@ pub fn barrier(
     if !record.barrier_holds() {
         return Err(MigrationError::WrongPhase);
     }
-    evidence::validate_key(namespace, key)?;
-    if !record.staged() && !record.cursor.is_empty() {
-        evidence::validate_key(namespace, &record.cursor)?;
-    }
-    (table.compare)(key, key)?;
-    if !record.staged()
-        && (record.cursor.is_empty() || (table.compare)(key, &record.cursor)? == Ordering::Greater)
-    {
+    let copied = if record.cursor.is_empty() {
+        (table.compare)(key, key)?;
+        false
+    } else {
+        (table.compare)(key, &record.cursor)? != Ordering::Greater
+    };
+    if !record.staged() && !copied {
         return Ok(None);
     }
     Ok(Some(Mutation {

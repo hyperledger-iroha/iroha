@@ -145,6 +145,7 @@ pub use self::{
     progress::{AdvanceToNativeSlotErrorV1, AdvanceToNativeSlotV1},
     purpose::{
         ParliamentBallotPurposeErrorV1, ParliamentBallotPurposeV1, ParliamentNetworkBootstrapV1,
+        TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
         TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
     },
     qualification::{

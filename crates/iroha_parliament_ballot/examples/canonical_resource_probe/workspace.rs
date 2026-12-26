@@ -4,8 +4,10 @@
 //! driver performs no concurrent work during the synchronous raw-pthread invocation.
 //! Direct System/TLS/native behavior remains outside this routing guarantee.
 
+#[path = "workspace/journal.rs"]
 mod journal;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "workspace/native_requests.rs"]
 mod native_requests;
 
 use std::{

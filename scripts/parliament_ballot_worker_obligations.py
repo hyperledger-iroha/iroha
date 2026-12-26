@@ -6,8 +6,10 @@ dyld_info, and one directory with the evidence of a build of the current checkou
 
     DIR/{accel,portable}/canonical_resource_probe   the finished worker
     DIR/{accel,portable}/build-record.json          its build, source.sha256 and features.json
+    DIR/{rustc,cargo,tree-MODE,build-MODE}.*        raw command.json, stdout, stderr and exit
     DIR/{accel,portable}/campaign/                  check_parliament_ballot_canonical_resources.py
     DIR/{accel,portable}/sites.json                 parliament_ballot_site_counts.py
+    DIR/{accel,portable}/refusals/                  parliament_ballot_worker_refusals.py
     DIR/{accel,portable}/shapes.json                parliament_ballot_worker_shapes.py
     DIR/site_counter.dylib                          the library that counted
 
@@ -27,7 +29,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
-from types import SimpleNamespace
+import tomllib
 
 if __package__:
     from . import (check_parliament_ballot_canonical_resources as probe,
@@ -37,6 +39,7 @@ if __package__:
                    parliament_ballot_verifier_schedule as schedule,
                    parliament_ballot_worker_allocations as allocations,
                    parliament_ballot_worker_image as worker_image,
+                   parliament_ballot_worker_refusals as refusals,
                    parliament_ballot_worker_shapes as worker_shapes)
 else:
     import check_parliament_ballot_canonical_resources as probe
@@ -46,6 +49,7 @@ else:
     import parliament_ballot_verifier_schedule as schedule
     import parliament_ballot_worker_allocations as allocations
     import parliament_ballot_worker_image as worker_image
+    import parliament_ballot_worker_refusals as refusals
     import parliament_ballot_worker_shapes as worker_shapes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +58,8 @@ FIXTURES = {name: int(name[1:].partition("-")[0]) for name in cold.FULL}
 WORKER = "crates/iroha_parliament_ballot/examples/canonical_resource_probe"
 BUILD = ("cargo build --jobs 1 --locked --release -p iroha_parliament_ballot "
          "--example canonical_resource_probe --example canonical_resource_fixtures --message-format json")
+TARGET = "aarch64-apple-darwin"
+BUILD_PATHS = ("HOME", "PATH", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "DEVELOPER_DIR")
 GUARD = 16384  # One native page of an Apple ARM64 system on each side of the stack.
 # Imports requiring storage analysis. The Darwin callbacks observe a subset
 # after the request. An import inventory alone does not bound that storage.
@@ -110,7 +116,12 @@ def checked_manifest(raw: bytes, root: Path, *, exhaustive: bool) -> dict[str, s
         members[name] = value
     require(members, "empty evidence manifest")
     if exhaustive:
-        files = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+        files = set()
+        for p in root.rglob("*"):
+            require(not p.is_symlink() and (p.is_dir() or p.is_file()),
+                    f"campaign inventory omits or aliases an entry: {p}")
+            if p.is_file():
+                files.add(p.relative_to(root).as_posix())
         require(files == members.keys() | {"SHA256SUMS"} and "SHA256SUMS" not in members,
                 "campaign inventory omits evidence or contains unexpected files")
     return members
@@ -132,12 +143,13 @@ def check_features(mode: str, rows: list[dict]) -> None:
         require(found == [(manifest, expected)], f"{mode}: {target} provider or features differ")
 
 
-def check_invocation(invocation: dict, case: probe.Case, manifest: dict, folder: Path) -> None:
+def check_invocation(invocation: dict, case: probe.Case, manifest: dict, folder: Path,
+                     *, worker: Path | None = None) -> None:
     """Derive every argument again, including options that induce the refusal."""
     options = {"--network": manifest["network_id"], "--body": manifest["body_instance_id"]}
     options.update(zip(case.options[::2], case.options[1::2]))
     options["--journal"] = str(folder / "journal.bin")
-    arguments = [str(folder.parents[1] / "canonical_resource_probe")]
+    arguments = [str(worker or folder.parents[1] / "canonical_resource_probe")]
     for name, content in (("envelope", case.envelope), ("context", case.context)):
         arguments.append("--borrowed-oversize" if content is None else str(folder / (name + ".norito")))
     arguments.extend(part for pair in options.items() for part in pair)
@@ -145,6 +157,39 @@ def check_invocation(invocation: dict, case: probe.Case, manifest: dict, folder:
                 "expected_outcome": case.outcome, "expected_stage": case.stage}
     require(json.dumps(invocation, sort_keys=True) == json.dumps(expected, sort_keys=True),
             f"{folder.name}: invocation differs from the required case")
+
+
+def replay_case(case_root: Path, case: probe.Case, manifest: dict, worker: Path) -> tuple[dict, Path | None]:
+    """Check a retained child against the expected executable, inputs and command."""
+    for part, content in (("envelope", case.envelope), ("context", case.context)):
+        path = case_root / f"{part}.norito"
+        require(not path.is_symlink(), f"{case_root}: input alias")
+        if content is None or (part == case.staging_input and case.stage == "staging_open"):
+            require(not path.exists(), f"{case_root}: unexpected input")
+        elif part == case.staging_input and case.stage == "staging_not_regular":
+            require(path.is_dir() and not any(path.iterdir()), f"{case_root}: expected an empty directory")
+        else:
+            require(path.is_file() and path.read_bytes() == content, f"{case_root}: input differs")
+    check_invocation(probe.strict_json((case_root / "invocation.json").read_text()),
+                     case, manifest, case_root, worker=worker)
+    raw = probe.strict_json((case_root / "raw.json").read_text())
+    result = worker_shapes.replay_child(raw, case)
+    require(result.stdout == (case_root / "stdout.txt").read_text()
+            and result.stderr == (case_root / "stderr.txt").read_text(), "changed supervisor output")
+    report = probe.validate(case, result)
+    journal = case_root / "journal.bin"
+    if case.code not in (3, 73):
+        trace = journal.read_bytes()
+        probe.validate_journal(report, trace)
+        worker_shapes.input_lifetimes(trace, case)
+    else:
+        require(not journal.exists(), "unexpected partial journal")
+    saved = probe.strict_json((case_root / "result.json").read_text())
+    require(saved["pass"] is True and type(saved["returncode"]) is int
+            and saved["returncode"] == case.code and saved["case"] == case.name
+            and counts.canonical(saved["report"]) == counts.canonical(report),
+            f"{case_root}: result differs from raw observation")
+    return saved, journal if journal.is_file() else None
 
 
 class Mode:
@@ -161,8 +206,10 @@ class Mode:
     @cached_property
     def image(self) -> worker_image.Image:
         """The parsed executable, bound to the build record."""
+        expected = self.json("build-record.json")["worker_sha256"]
+        require(probe.digest(self.worker) == expected, f"{self.name}: worker differs from its build record")
         image = worker_image.Image.load(self.directory / "canonical_resource_probe")
-        require(image.sha256 == probe.digest(self.worker) == self.json("build-record.json")["worker_sha256"],
+        require(image.sha256 == expected,
                 f"{self.name}: worker differs from its build record")
         return image
 
@@ -170,6 +217,13 @@ class Mode:
     def sites(self) -> list[counts.Site]:
         """All kernel blocks of the executable."""
         return counts.inventory(self.image, self.name)
+
+    @cached_property
+    def stamp_sweep(self) -> dict:
+        """Reconstruct the stamp refusals from the same campaign as the accepted input."""
+        base = next(row["case"] for row in self.campaign
+                    if row["fixture"] == "s3-valid" and row["case"].name == "original")
+        return worker_shapes.check(self.json("shapes.json"), self.image.sha256, base.context, base.envelope)
 
     @cached_property
     def campaign(self) -> list[dict]:
@@ -180,7 +234,11 @@ class Mode:
                 f"{self.name}: campaign records another build")
         members = checked_manifest((root / "SHA256SUMS").read_bytes(), root, exhaustive=True)
         summary = self.json("campaign/summary.json")
-        require(summary["pass"] is True and summary["worker_sha256"] == probe.digest(self.worker)
+        require(summary["schema"] == "parliament-canonical-resource-campaign-v1"
+                and all(summary[key] is False for key in ("all_inputs_covered", "all_native_allocations_covered",
+                        "complete_workspace_certificate", "chain_history_authenticated", "protocol_effect"))
+                and summary["validity_only"] is True and summary["supplied_cases_pass"] is True
+                and summary["pass"] is True and summary["worker_sha256"] == probe.digest(self.worker)
                 and summary["build_mode_label"] == self.name and summary["worker_unchanged"] is True
                 and summary["complete_required_fixture_set"] is True and summary["profile_qualified"] is False,
                 f"{self.name}: incomplete or inconsistent campaign summary")
@@ -199,27 +257,33 @@ class Mode:
                 case_root = folder / case.name
                 require(all(f"{name}/{case.name}/{part}" in members for part in ("raw.json", "stdout.txt", "invocation.json")),
                         f"{self.name}: missing case {name}/{case.name}")
-                for part, content in (("envelope", case.envelope), ("context", case.context)):
-                    require(content is None or (case_root / f"{part}.norito").read_bytes() == content,
-                            f"{self.name}: {name}/{case.name} ran on other input")
-                check_invocation(probe.strict_json((case_root / "invocation.json").read_text()),
-                                 case, manifest, case_root)
-                raw = probe.strict_json((case_root / "raw.json").read_text())
-                result = SimpleNamespace(returncode=raw["raw_exit"], stdout=(case_root / "stdout.txt").read_text(),
-                                         stderr=(case_root / "stderr.txt").read_text(), supervisor_evidence=raw)
-                report = probe.validate(case, result)
-                journal = case_root / "journal.bin"
-                if case.code not in (3, 73):
-                    probe.validate_journal(report, journal.read_bytes() if journal.is_file() else None)
-                else:
-                    require(not journal.exists(), "unexpected partial journal")
-                saved = probe.strict_json((case_root / "result.json").read_text())
-                require(saved["pass"] is True and saved["returncode"] == case.code and saved["case"] == case.name
-                        and saved["report"] == report and summary["cases"][len(rows)] == {"fixture": name, **saved},
-                        f"{self.name}: {name}/{case.name} result differs from raw observation")
-                rows.append({"fixture": name, "seats": seats, "case": case, "report": report,
-                             "journal": journal if journal.is_file() else None})
+                saved, journal = replay_case(case_root, case, manifest, root / "canonical_resource_probe")
+                require(counts.canonical(summary["cases"][len(rows)]) == counts.canonical({"fixture": name, **saved}),
+                        f"{self.name}: {name}/{case.name} differs from campaign summary")
+                rows.append({"fixture": name, "seats": seats, "case": case, "report": saved["report"],
+                             "journal": journal})
         require(len(rows) == summary["observations"] == len(summary["cases"]), "campaign count differs")
+        return rows
+
+    @cached_property
+    def boundaries(self) -> list[dict]:
+        """Replay supplementary semantic refusals and exact allocation boundaries."""
+        root = self.directory / "refusals"
+        checked_manifest((root / "SHA256SUMS").read_bytes(), root, exhaustive=True)
+        summary = self.json("refusals/summary.json")
+        require(summary["mode"] == self.name and summary["worker_sha256"] == probe.digest(self.worker)
+                and summary["pass"] is True and summary["profile_qualified"] is False,
+                "supplementary controls for another worker or incomplete capture")
+        rows = []
+        for name, manifest, original, controls in refusals.inputs(self):
+            for case in controls:
+                folder = root / name / case.name
+                saved, journal = replay_case(folder, case, manifest, self.directory / "canonical_resource_probe")
+                if case.code == 0:
+                    require(journal.read_bytes() == original.read_bytes(), "exact peak changed the allocation sequence")
+                rows.append({"fixture": name, "case": case, "report": saved["report"], "journal": journal})
+        require({row["fixture"] for row in rows} == {name for name in FIXTURES if name.endswith("-valid")},
+                "supplementary fixture coverage differs")
         return rows
 
 
@@ -228,7 +292,7 @@ class Evidence:
 
     def __init__(self, root: Path | None, repo: Path):
         require(root is not None, "no worker executables were supplied (--workers DIR)")
-        self.root, self.repo = Path(root), repo
+        self.root, self.repo = Path(root).resolve(), repo.resolve()
         self.modes = [Mode(self.root, mode) for mode in MODES]
 
     @cached_property
@@ -240,60 +304,171 @@ class Evidence:
 # Obligations. Each returns its facts or raises with the reason why it is open. ---------
 
 
+def build_commands(mode: str) -> dict[str, list[str]]:
+    """Exact toolchain, dependency inventory and serialized release invocations."""
+    require(mode in MODES, "unknown build mode")
+    features = ["--features", "accel"] if mode == "accel" else []
+    return {"rustc": ["rustc", "-vV"], "cargo": ["cargo", "-Vv"],
+            f"tree-{mode}": ["cargo", "tree", "--locked", "-p", "iroha_parliament_ballot",
+                             "--prefix", "none", "--format", "{p}", *features],
+            f"build-{mode}": [*BUILD.split(), *features]}
+
+
+def build_environment(root: Path, inherited) -> dict[str, str]:
+    """Reconstruct the approved environment without inheriting flags or compiler overrides."""
+    env = {key: inherited[key] for key in BUILD_PATHS if key in inherited}
+    require({"HOME", "PATH"} <= env.keys() and all(isinstance(value, str) and value and "\0" not in value
+            and all(Path(item).is_absolute() for item in value.split(":")) for value in env.values()),
+            "missing or relative build environment path")
+    return dict(env, CARGO_BUILD_JOBS="1", CARGO_NET_OFFLINE="true",
+                CARGO_TARGET_DIR=str(root.resolve() / "target"), RUSTUP_AUTO_INSTALL="0")
+
+
+def checked_compiler(repo: Path, rustc: str, cargo: str) -> None:
+    """Require unambiguous version output, a pinned Rust revision and a matching host."""
+    channel = tomllib.loads((repo / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    for tool, output in (("rustc", rustc), ("cargo", cargo)):
+        lines = output.splitlines()
+        require(lines and lines[0].startswith(tool + " "), f"missing {tool} version output")
+        fields = {}
+        for line in lines[1:]:
+            key, sep, value = line.partition(": ")
+            require(sep and key not in fields, f"ambiguous {tool} version")
+            fields[key] = value
+        version, revision = fields.get("release", ""), fields.get("commit-hash", "")
+        require(fields.get("host") == TARGET and re.fullmatch(r"[0-9a-f]{40}", revision)
+                and lines[0].startswith(f"{tool} {version} ({revision[:9]} ")
+                and re.fullmatch(r"\d+\.\d+\.\d+", version)
+                and version.split(".")[:2] == channel.split(".")[:2], f"wrong {tool} release or host")
+        if tool == "rustc":
+            require(version == channel and revision == model.RUST_REVISION and fields.get("binary") == "rustc",
+                    "compiler differs from the reviewed Rust target or revision")
+
+
+def build_transcript(root: Path, repo: Path, mode: str) -> tuple[dict[str, str], dict[str, bytes]]:
+    """Replay the toolchain and build commands, retaining a digest of every raw log."""
+    hashes, outputs = {}, {}
+    environment = None
+    root = root.resolve()
+    for label, argv in build_commands(mode).items():
+        parts = {}
+        for suffix in ("command.json", "exit", "out", "err"):
+            path = root / f"{label}.{suffix}"
+            require(path.resolve() == path and path.is_file(), f"missing or linked build evidence: {path.name}")
+            parts[suffix] = path.read_bytes()
+            hashes[path.name] = probe.digest(parts[suffix])
+        command = probe.strict_json(parts["command.json"].decode())
+        if environment is None:
+            environment = build_environment(root, command["env"])
+        require(command == {"argv": argv, "cwd": str(repo.resolve()), "env": environment},
+                f"{label}: command, working directory or environment differs")
+        require(parts["exit"] == b"0\n" and parts["out"], f"{label}: unsuccessful or empty build step")
+        outputs[label] = parts["out"]
+    checked_compiler(repo, outputs["rustc"].decode(), outputs["cargo"].decode())
+    return hashes, outputs
+
+
+def tree_packages(repo: Path, tree: str) -> set[Path]:
+    """Recover the local build roots from Cargo's unindented package list."""
+    roots = set()
+    for line in tree.splitlines():
+        _, sep, tail = line.removesuffix(" (*)").partition(f" ({repo}/")
+        if sep:
+            require(tail.endswith(")"), "malformed local cargo tree entry")
+            path = repo / tail[:-1]
+            require(path.resolve() == path and path.is_relative_to(repo), "ambiguous package path")
+            roots.add(path)
+    require({repo / "crates" / name for name in ("iroha_parliament_ballot", "iroha_parliament_ballot_proof",
+            "iroha_zkp_vole", "iroha_data_model", "norito")} | {repo / "vendor/aes"} <= roots,
+            "incomplete local cargo tree")
+    return roots
+
+
+def build_artifacts(log: bytes, root: Path, repo: Path, mode: str,
+                    packages: set[Path]) -> tuple[list[dict], dict[str, Path]]:
+    """Derive the feature table and both fresh release binaries from Cargo's raw stream."""
+    artifacts = [probe.strict_json(line) for line in log.decode().splitlines()]
+    require(artifacts and all(isinstance(e, dict) for e in artifacts)
+            and all(e.get("reason") in ("compiler-artifact", "compiler-message", "build-script-executed")
+                    for e in artifacts[:-1])
+            and artifacts[-1].get("reason") == "build-finished" and artifacts[-1]["success"] is True,
+            "unsuccessful or truncated Cargo build")
+    observed, binaries = [], {}
+    for event in artifacts:
+        if event["reason"] != "compiler-artifact":
+            continue
+        path = Path(event["manifest_path"])
+        local = path.is_relative_to(repo)
+        if local:
+            require(path.parent in packages and path.name == "Cargo.toml"
+                    and event["package_id"].partition("#")[0] == "path+" + path.parent.as_uri(),
+                    "artifact package differs from local dependency inventory")
+        else:
+            require(path.is_absolute() and event["package_id"].startswith("registry+"),
+                    "unrecorded external dependency")
+        observed.append({"target": event["target"]["name"], "package": event["package_id"],
+                         "manifest": str(path.relative_to(repo)) if local else None,
+                         "features": event["features"]})
+        if event["target"]["name"] in ("canonical_resource_fixtures", "canonical_resource_probe"):
+            profile = event["profile"]
+            require(profile["opt_level"] == "3" and profile["debug_assertions"] is False
+                    and profile["overflow_checks"] is False and profile["test"] is False,
+                    "unexpected example release profile")
+            name = event["target"]["name"]
+            executable = root.resolve() / "target/release/examples" / name
+            require(name not in binaries and event["fresh"] is False and event["target"]["kind"] == ["example"]
+                    and event["target"]["src_path"] == str(path.parent / "examples" / (name + ".rs"))
+                    and event["executable"] == str(executable), "stale or mismatched example")
+            binaries[name] = executable
+    check_features(mode, observed)
+    return observed, binaries
+
+
 def current_executables(evidence: Evidence) -> dict:
     """Both workers were built from exactly the files in this checkout, in the two reviewed ways."""
     facts = {}
     for mode in evidence.modes:
+        for name in ("build-record.json", "source.sha256", "features.json",
+                     "canonical_resource_probe", "canonical_resource_fixtures"):
+            path = mode.directory / name
+            require(path.resolve() == path and path.is_file() and path.stat().st_size,
+                    f"{mode.name}: missing, empty or linked build member: {name}")
         record = mode.json("build-record.json")
-        command = BUILD.split() + (["--features", "accel"] if mode.name == "accel" else [])
-        require(record["mode"] == mode.name and record["build"] == command and record["profile"] == "release",
+        command = build_commands(mode.name)[f"build-{mode.name}"]
+        require(record.keys() == {"mode", "build", "profile", "compiler", "target", "qualification",
+                                  "worker_sha256", "generator_sha256", "source_manifest_sha256",
+                                  "features_sha256", "cargo_output_sha256", "build_inputs_sha256"}
+                and record["mode"] == mode.name and record["build"] == command and record["profile"] == "release",
                 f"{mode.name}: unexpected build")
         raw = (mode.directory / "source.sha256").read_bytes()
         features = (mode.directory / "features.json").read_bytes()
         require(probe.digest(raw) == record["source_manifest_sha256"]
                 and probe.digest(features) == record["features_sha256"], f"{mode.name}: build record is incomplete")
-        require(record["target"] == "aarch64-apple-darwin" and record["qualification"] is False
-                and f"commit-hash: {model.RUST_REVISION}" in record["compiler"].splitlines()
-                and "host: aarch64-apple-darwin" in record["compiler"].splitlines(),
+        hashes, outputs = build_transcript(evidence.root, evidence.repo, mode.name)
+        require(record["build_inputs_sha256"] == hashes, f"{mode.name}: changed build transcript")
+        require(record["target"] == TARGET and record["qualification"] is False
+                and record["compiler"] == outputs["rustc"].decode(),
                 f"{mode.name}: wrong compiler or target")
+        packages = tree_packages(evidence.repo, outputs[f"tree-{mode.name}"].decode())
         require(probe.digest((mode.directory / "canonical_resource_fixtures").read_bytes()) == record["generator_sha256"],
                 f"{mode.name}: generator changed")
-        log = (evidence.root / f"build-{mode.name}.out").read_bytes()
+        log = outputs[f"build-{mode.name}"]
         require(probe.digest(log) == record["cargo_output_sha256"], f"{mode.name}: changed Cargo log")
-        artifacts = [probe.strict_json(line) for line in log.decode().splitlines()]
-        require((evidence.root / f"build-{mode.name}.exit").read_text() == "0\n"
-                and artifacts and all(e.get("reason") != "build-finished" for e in artifacts[:-1])
-                and artifacts[-1].get("reason") == "build-finished" and artifacts[-1]["success"] is True,
-                "unsuccessful or truncated Cargo build")
-        feature_rows = probe.strict_json(features.decode())
-        check_features(mode.name, feature_rows)
-        observed = []
-        for event in artifacts:
-            if event["reason"] != "compiler-artifact":
-                continue
-            path = Path(event["manifest_path"])
-            local = path.is_relative_to(evidence.repo)
-            require(local or event["package_id"].startswith("registry+"), "unrecorded external dependency")
-            observed.append({"target": event["target"]["name"], "package": event["package_id"],
-                             "manifest": str(path.relative_to(evidence.repo)) if local else None,
-                             "features": event["features"]})
-            if event["target"]["name"] in ("canonical_resource_fixtures", "canonical_resource_probe"):
-                require(event["fresh"] is False and event["target"]["kind"] == ["example"]
-                        and Path(event["executable"]) == evidence.root.resolve() / "target/release/examples" / event["target"]["name"],
-                        "stale or mismatched example")
-        require(observed == feature_rows, f"{mode.name}: feature evidence differs from Cargo")
+        observed, _ = build_artifacts(log, evidence.root, evidence.repo, mode.name, packages)
+        require(counts.canonical(observed) == counts.canonical(probe.strict_json(features.decode())),
+                f"{mode.name}: feature evidence differs from Cargo")
         listed = checked_manifest(raw, evidence.repo, exhaustive=False)
         needed = {*model.SOURCE_MANIFESTS, *cold.REQUIRED_SOURCES, ".cargo/config.toml", WORKER + ".rs",
                   WORKER + "/site_counter.c", WORKER + "/site_counter_test.c",
                   "crates/iroha_parliament_ballot/examples/canonical_resource_fixtures.rs"}
-        for row in feature_rows:
-            if row["manifest"] is None:
-                continue
-            package = (evidence.repo / row["manifest"]).parent
-            needed.add(row["manifest"])
+        for package in packages:
+            needed.add(str((package / "Cargo.toml").relative_to(evidence.repo)))
             if (package / "build.rs").is_file():
                 needed.add(str((package / "build.rs").relative_to(evidence.repo)))
-            for folder in ("src", "native"):
+            directories = ["src", "native"]
+            if package.name in ("iroha_parliament_ballot", "iroha_parliament_ballot_proof"):
+                directories.append("examples")
+            for folder in directories:
                 needed.update(str(p.relative_to(evidence.repo)) for p in (package / folder).rglob("*") if p.is_file())
         for directory in (*model.SOURCE_DIRECTORIES, WORKER, "crates/iroha_parliament_ballot/src",
                           "crates/iroha_data_model/src", "crates/norito/src"):
@@ -317,39 +492,128 @@ def kernel_inventory(evidence: Evidence) -> dict:
     return facts
 
 
-def counter_test(evidence: Evidence) -> str:
-    """Replay all six counts, including the refusal to reuse an armed page."""
-    root = evidence.root
-    for stage in ("compile-counter", "compile-test", "test-address", "counter-test", "reject-stale"):
-        expected = "75\n" if stage == "reject-stale" else "0\n"
-        require((root / f"{stage}.exit").read_text() == expected, f"failed counter control: {stage}")
+def counter_commands(root: Path, repo: Path) -> dict[str, tuple[list, dict, int]]:
+    """Exact compiler and self-test commands. Only the three observed calls load the library."""
+    clang = ["xcrun", "clang", "-arch", "arm64", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2"]
+    library, test = root / "site_counter.dylib", root / "site_counter_test"
+    observer = {"SITE_COUNTER_FILE": str(root / "counter-test.bin"), "DYLD_INSERT_LIBRARIES": str(library)}
+    branch = {**observer, "SITE_COUNTER_FILE": str(root / "counter-branch.bin")}
+    return {
+        "clang": (["xcrun", "clang", "--version"], {}, 0),
+        "compile-counter": ([*clang, "-dynamiclib", repo / WORKER / "site_counter.c", "-o", library], {}, 0),
+        "compile-test": ([*clang, repo / WORKER / "site_counter_test.c", "-o", test], {}, 0),
+        "test-address": ([test], {}, 0),
+        "counter-test": ([test], observer, 0),
+        "reject-stale": ([test], observer, 75),
+        "reject-branch": ([test], branch, 76),
+    }
+
+
+def counter_transcript(root: Path, repo: Path) -> dict[str, str]:
+    """Bind the native counter and both controls to one build environment and observer."""
+    hashes = {}
+    environment = None
+    for stage, (command, observer, status) in counter_commands(root, repo).items():
+        parts = {}
+        for suffix in ("command.json", "exit", "out", "err"):
+            path = root / f"{stage}.{suffix}"
+            require(path.resolve() == path and path.is_file(), f"missing or linked counter record: {path.name}")
+            parts[suffix] = path.read_bytes()
+            hashes[path.name] = probe.digest(parts[suffix])
+        recorded = probe.strict_json(parts["command.json"].decode())
+        if environment is None:
+            environment = build_environment(root, recorded["env"])
+        require(recorded == {"argv": list(map(str, command)), "cwd": str(repo), "env": {**environment, **observer}},
+                f"counter command or environment differs: {stage}")
+        require(parts["exit"] == f"{status}\n".encode(), f"failed counter control: {stage}")
+        if stage == "clang":
+            require(parts["out"].startswith(b"Apple clang version "), "missing Apple clang version")
+        elif stage == "test-address":
+            require(re.fullmatch(rb"[0-9a-f]{1,16}\n", parts["out"]), "invalid test address")
+        else:
+            require(not parts["out"], f"unexpected output from {stage}")
+    return hashes
+
+
+def checked_counter(root: Path, repo: Path) -> str:
+    """Require known hits and independent refusals of stale and non-fall-through observations."""
+    hashes = counter_transcript(root, repo)
+    for name in ("site_counter.dylib", "site_counter_test", "counter.json", "counter-test.bin", "counter-branch.bin"):
+        path = root / name
+        require(path.resolve() == path and path.is_file() and path.stat().st_size,
+                f"missing, linked or empty counter member: {name}")
     start = int((root / "test-address.out").read_text(), 16)
     require(0 < start < 1 << 64 and start % 4 == 0, "invalid test address")
     addresses = [start + 4 * i for i in range(counts.SLOTS)]
     hits = counts.read_page((root / "counter-test.bin").read_bytes(), addresses)
+    branch = start + 4 * counts.SLOTS
+    require(counts.read_page((root / "counter-branch.bin").read_bytes(), [branch]) == {branch: 0},
+            "counter credited a non-fall-through step")
     counter = probe.strict_json((root / "counter.json").read_text())
     library = probe.digest((root / "site_counter.dylib").read_bytes())
     require(hits == dict.fromkeys(addresses, 9)
-            and counter["counts"] == {str(address): count for address, count in hits.items()}
+            and counts.canonical(counter["counts"]) == counts.canonical({str(a): c for a, c in hits.items()})
             and counter["counter_sha256"] == library
-            and counter["source_sha256"] == probe.digest((evidence.repo / WORKER / "site_counter.c").read_bytes())
+            and counter["transcript_sha256"] == hashes
+            and counter["source_sha256"] == probe.digest((repo / WORKER / "site_counter.c").read_bytes())
+            and counter["test_source_sha256"] == probe.digest((repo / WORKER / "site_counter_test.c").read_bytes())
             and counter["test_sha256"] == probe.digest((root / "site_counter_test").read_bytes()),
             "counter self-test or source differs")
     return library
 
 
+def fixture_permutations(case: probe.Case, seats: int, upper: dict[str, int]) -> dict[str, int]:
+    """Specialize the maximum-policy schedule to the counted call's actual frame lengths."""
+    stage = case.stage
+    if stage is None:
+        require(case.name == "empty_arena", "no exact kernel schedule for a partial allocation failure")
+        return upper
+    if upper[stage] == 0:
+        return upper
+    # The primary campaign has a complete context by this point. In
+    # particular a malformed envelope still follows the whole context check.
+    stamped = stage in ("stamp", "proof", "complete")
+    require(stamped or stage in ("envelope_decode", *allocations.BEFORE_STAMP),
+            f"no exact kernel schedule for {stage}")
+    context = worker_shapes.Context.read(case.context)
+    roster, bodies, bond, _ = context.shape
+    require(roster == seats, "counted context has another roster size")
+    policy = worker_shapes.frame("FrozenBallotPolicyV1", worker_shapes.join(list(context.policy)))
+    require(len(policy) == allocations.policy_bytes(bodies, bond)
+            and len(case.context) == allocations.wire.context_bytes(seats, bodies, bond),
+            "counted context or policy width differs from its shape")
+
+    def variable_work(body_count: int, bond_width: int) -> int:
+        width = allocations.policy_bytes(body_count, bond_width)
+        policy_frame = schedule.front.frame_charge(b"PARL/POLICY/v1", (16, width), "hash")
+        work = model.sponge_permutations(policy_frame["frame_bytes"], 64, 72)
+        if stamped:
+            size = allocations.wire.context_bytes(seats, body_count, bond_width)
+            payload = schedule.front.frame_charge(b"PARL/STAMP-PAYLOAD/v1", (allocations.AUTHORIZATION, size), "hash")
+            work += model.sponge_permutations(payload["frame_bytes"], 64, 72)
+        return work
+
+    widest = variable_work(allocations.BODIES[-1], allocations.BOND[-1])
+    actual = variable_work(bodies, bond)
+    require(0 < actual <= widest <= upper[stage], "inconsistent canonical hash schedule")
+    return {**upper, stage: upper[stage] - widest + actual}
+
+
 def kernel_counts(evidence: Evidence) -> dict:
-    """In every campaign case the workers ran exactly the scheduled cipher and hash work."""
+    """Compiled providers implement the reviewed work for registration and voting in both modes."""
     facts = {}
+    library = checked_counter(evidence.root, evidence.repo)
     for mode in evidence.modes:
         data = mode.json("sites.json")
         require(data["schema"] == "parliament-ballot-site-counts-v2"
                 and data["worker_sha256"] == mode.image.sha256 and data["mode"] == mode.name,
                 f"{mode.name}: counts of another worker")
-        require(data["counter_sha256"] == counter_test(evidence), f"{mode.name}: counts of another library")
+        require(data["counter_sha256"] == library, f"{mode.name}: counts of another library")
         listed = [{**row, "address": int(row["address"], 16)} for row in data["sites"]]
-        require(listed == [{"address": s.address, "function": s.function, "depth": s.depth, "units": s.units}
-                           for s in mode.sites], f"{mode.name}: counted sites differ from the executable")
+        actual = [{"address": s.address, "function": s.function, "depth": s.depth, "units": s.units}
+                  for s in mode.sites]
+        require(counts.canonical(listed) == counts.canonical(actual),
+                f"{mode.name}: counted sites differ from the executable")
         rows = {(row["fixture"], row["case"]): row for row in data["cases"]}
         expected = {(row["fixture"], row["case"].name): row for row in mode.campaign}
         require(rows.keys() == expected.keys() and len(rows) == len(data["cases"]), f"{mode.name}: cases are missing")
@@ -363,14 +627,19 @@ def kernel_counts(evidence: Evidence) -> dict:
             require(row["outcome"] == case.outcome and row["stage"] == case.stage
                     and row["seats"] == expected[key]["seats"], "counted case or outcome differs")
             require(all(address == f"{int(address, 16):#x}" for address in row["counts"]), "noncanonical site address")
-            measured = counts.totals(mode.sites, counts.verify_pages(row, mode.sites, case))
-            wanted = counts.required(case, evidence.permutations[expected[key]["seats"]])
+            measured = counts.totals(mode.sites, counts.verify_pages(row, mode.sites, case, data))
+            seats = expected[key]["seats"]
+            wanted = counts.required(case, fixture_permutations(case, seats, evidence.permutations[seats]))
             try:
                 seen["/".join(key)] = counts.compare(mode.name, measured, wanted)
             except ValueError as error:
                 raise ValueError(f"{mode.name}: {'/'.join(key)}: {error}") from error
         facts[mode.name] = seen
-    return facts
+    # The canonical executable accepts vote envelopes only. Scalar product
+    # counts in portable reports are supplied by the source schedule. Zero
+    # PMULL instructions is consistent with any number of scalar operations.
+    raise Unproven("Only vote sites were measured. Compiled registration and portable scalar work "
+                   "lack independent correspondence evidence.", facts)
 
 
 def kernel_maximum(evidence: Evidence) -> dict:
@@ -391,12 +660,31 @@ def kernel_maximum(evidence: Evidence) -> dict:
         require(bounds["aes256_keys"] <= backend["prg"]["aes256_keys_upper_bound"]
                 and bounds["aes256_blocks"] <= backend["prg"]["aes256_input_blocks_upper_bound"]
                 and arithmetic == backend["arithmetic"], f"{role}: schedule differs from the derived maximum")
-        facts[role] = {**bounds, **arithmetic}
-        if role == "vote":
-            require(bounds == counts.maximum(), "counted vote schedule differs")
-    largest = [evidence.permutations[n]["complete"] for n in sorted(set(FIXTURES.values()))]
-    require(largest == sorted(largest), "hash work is not monotone in the list size")
-    facts["vote"]["keccak_f1600"] = largest[-1]
+        canonical, = (path for path in case["paths"] if path["entry"] == "canonical_v1")
+        ceiling = canonical["all_hashes_including_backend"]["keccak_f1600"]
+        facts[role] = {**bounds, **arithmetic, "keccak_f1600": ceiling}
+        if role == "registration":
+            continue
+        require(bounds == counts.maximum(), "counted vote schedule differs")
+        # The candidate backend sponge inputs depend on the proof row and
+        # role. Only front-end framing depends on the roster. Use the widest
+        # policy at each size, including both sides of compact length changes.
+        previous = {}
+        for seats in allocations.SEATS:
+            path = schedule._path("candidate", "vote", seats, "canonical_v1", backend)
+            outcomes = path["diagnostic_worker"]["outcome_bounds"]
+            work = {name: row["keccak_f1600"] for name, row in outcomes.items()}
+            require(work["complete"] == path["all_hashes_including_backend"]["keccak_f1600"]
+                    and max(work.values()) <= work["complete"] <= ceiling,
+                    f"unbounded canonical hash work at {seats} seats")
+            require(not previous or (work.keys() == previous.keys()
+                    and all(value >= previous[key] for key, value in work.items())),
+                    f"hash schedule changed or decreased at {seats} seats")
+            if seats in evidence.permutations:
+                require(evidence.permutations[seats] == work, f"fixture hash schedule differs at {seats} seats")
+            previous = work
+        require(previous["complete"] == ceiling, "maximum roster hash schedule differs")
+        facts[role].update(roster_sizes_checked=len(allocations.SEATS), scheduled_outcomes=len(previous))
     return facts
 
 
@@ -422,6 +710,19 @@ def single_entry(image: worker_image.Image, sites: list[counts.Site]) -> dict:
             if caller not in reach:
                 reach.add(caller)
                 work.append(caller)
+    # A branch into the middle of a function can bypass both the entry
+    # breakpoint and the caller check. Include data fixups and direct edges.
+    def check_target(address: int) -> None:
+        if address in image.text:
+            start = image.function_at(address)
+            require(start not in reach or start == address,
+                    f"unproved interior target {address:#x} on a kernel path")
+
+    for target in image.pointers | image.references:
+        check_target(target)
+    for owner in image.functions.values():
+        for _, target, _ in owner.calls:
+            check_target(target)
     entries = reach & image.taken
     require(len(entries) == 1, f"{len(entries)} functions that lead to a kernel can be called indirectly: "
             + ", ".join(sorted(image.functions[start].name[:60] for start in entries)))
@@ -431,6 +732,22 @@ def single_entry(image: worker_image.Image, sites: list[counts.Site]) -> dict:
     uses = image.materialized(entry)
     require(len(uses) == 1, "the thread entry is used in more than one place")
     function, address = uses[0]
+    # Proving that the block is outside a loop is insufficient if an outer
+    # caller can execute the entire launch routine more than once.
+    launch = function
+    visited = set()
+    while True:
+        require(launch.start not in visited and launch.start not in image.taken,
+                "recursive or address-taken thread launcher")
+        visited.add(launch.start)
+        sources = callers.get(launch.start, ())
+        if not sources:
+            require(launch.name in ("main", "_main"), "thread launch is not rooted at main")
+            break
+        require(len(sources) == 1, "multiple calls to the thread launcher")
+        _, site = sources[0]
+        launch, launch_block = image.block_of(site)
+        require(worker_image.repeated(launch)[launch_block] == 0, "thread launcher called inside a loop")
     _, block = image.block_of(address)
     require(worker_image.repeated(function)[block] == 0, "thread creation is inside a loop")
     op, operands = image.code[address]
@@ -513,7 +830,7 @@ def native_storage(evidence: Evidence) -> dict:
     facts = {}
     for mode in evidence.modes:
         require(HOOKS <= mode.image.imports, f"{mode.name}: the native meter is not linked")
-        rows = [row["report"] for row in mode.campaign if row["case"].code not in (3, 73)]
+        rows = [row["report"] for row in (*mode.campaign, *mode.boundaries) if row["case"].code not in (3, 73)]
         require(rows, "missing native observations")
         charges = []
         for report in rows:
@@ -523,8 +840,18 @@ def native_storage(evidence: Evidence) -> dict:
                     and report["native_allowance_bytes"] == allowance and sum(values) <= allowance
                     and report["native_storage_enforced"] is False, "missing or inconsistent native observation")
             charges.append(sum(values))
+        sweep = mode.stamp_sweep
+        require(sweep["stamp_native_observations"] == sweep["shapes"] > 0,
+                f"{mode.name}: missing native observations in stamp sweep")
+        # The template is a static per-thread extent. A callback may already
+        # include it in a larger allocation. Do not infer independent charges.
+        tls = mode.image.thread_storage
+        require(0 < tls["template_bytes"] <= rows[0]["native_allowance_bytes"],
+                "one main-image TLS template exceeds the native allowance")
         facts[mode.name] = {"allowance_bytes": rows[0]["native_allowance_bytes"],
-                            "largest_observed_bytes": max(charges), "observations": len(rows)}
+                            "largest_observed_bytes": max(max(charges), sweep["largest_stamp_native_bytes"]),
+                            "observations": len(rows) + sweep["stamp_native_observations"],
+                            "main_image_tls": tls}
     raise Unproven("Darwin callbacks run after acquisition. TLS, unreported storage and pre-admission remain unbounded.",
                    facts)
 
@@ -535,13 +862,17 @@ def heap_containment(evidence: Evidence) -> dict:
     require(bound["prefix_upper_bytes"] <= 32 << 20, "typed buddy placement exceeds the heap")
     facts = {}
     for mode in evidence.modes:
-        rows = [row["report"] for row in mode.campaign if row["case"].code not in (2, 3, 73)]
+        rows = [row["report"] for row in (*mode.campaign, *mode.boundaries) if row["case"].code not in (2, 3, 73)]
         require(rows and all(row["arena_max_block_end"] <= row["heap_reserved_bytes"] for row in rows),
                 "observed arena prefix exceeds the reservation")
+        sweep = mode.stamp_sweep
+        prefix = max(sweep["largest_stamp_prefix_bytes"], max(report["arena_max_block_end"] for report in rows))
+        require(prefix <= rows[0]["heap_reserved_bytes"], "stamp prefix exceeds the reservation")
         facts[mode.name] = {"reserved_bytes": rows[0]["heap_reserved_bytes"],
                             "typed_prefix_upper_bytes": bound["prefix_upper_bytes"],
-                            "largest_prefix_bytes": max(report["arena_max_block_end"] for report in rows),
-                            "largest_sum_of_requests_bytes": max(report["arena_total_block_bytes"] for report in rows)}
+                            "largest_prefix_bytes": prefix,
+                            "largest_sum_of_requests_bytes": max(sweep["largest_stamp_total_block_bytes"],
+                                                                 max(r["arena_total_block_bytes"] for r in rows))}
     return facts
 
 
@@ -568,9 +899,10 @@ def stack_containment(evidence: Evidence) -> dict:
     for mode in evidence.modes:
         largest = max(mode.image.functions.values(), key=lambda function: function.frame)
         require(largest.frame < GUARD, f"{mode.name}: {largest.name[:60]} needs {largest.frame} bytes in one step")
-        rows = [row["report"] for row in mode.campaign if row["case"].code not in (3, 73)]
+        rows = [row["report"] for row in (*mode.campaign, *mode.boundaries) if row["case"].code not in (3, 73)]
         require(rows and all(r["guard_bytes"] == 2 * GUARD for r in rows), "wrong guard size")
-        observed = max(r["stack_observed_bytes"] for r in rows)
+        observed = max(mode.stamp_sweep["largest_stamp_stack_sample_bytes"],
+                       max(r["stack_observed_bytes"] for r in rows))
         usable = rows[0]["stack_usable_bytes"]
         graph = stack_graph(mode.image)
         require(0 < observed <= usable and graph["maximum_acyclic_direct_bytes"] <= usable, "stack size exceeded")
@@ -585,10 +917,16 @@ def refusal_outcomes(evidence: Evidence) -> dict:
     """Every refusal is covered by a checked outcome or a proof of unreachability."""
     facts = {}
     for mode in evidence.modes:
-        outcomes = Counter(f"exit {row['case'].code} {row['case'].outcome}" for row in mode.campaign)
-        stages = {row["case"].stage or row["case"].outcome for row in mode.campaign}
-        missing = sorted(evidence.permutations[1000].keys() - stages)
-        facts[mode.name] = {"cases": len(mode.campaign), "outcomes": dict(sorted(outcomes.items())),
+        samples = [*mode.campaign, *mode.boundaries]
+        outcomes = Counter(f"exit {row['case'].code} {row['case'].outcome}" for row in samples)
+        stages = {row["case"].stage or row["case"].outcome for row in samples}
+        if mode.stamp_sweep["shapes"]:
+            stages.add("stamp")
+        scheduled = set().union(*(table.keys() for table in evidence.permutations.values()))
+        missing = sorted(scheduled - stages)
+        facts[mode.name] = {"cases": len(samples), "boundary_cases": len(mode.boundaries),
+                            "outcomes": dict(sorted(outcomes.items())),
+                            "stamp_refusals": mode.stamp_sweep["shapes"],
                             "unwitnessed_campaign_stages": missing}
     if any(f["unwitnessed_campaign_stages"] for f in facts.values()):
         raise Unproven("Campaign controls do not cover all scheduled exits. See unwitnessed stages.", facts)
@@ -596,26 +934,39 @@ def refusal_outcomes(evidence: Evidence) -> dict:
 
 
 def allocation_sequence(evidence: Evidence) -> dict:
-    """The compiled workers made exactly the requests of the typed source model."""
+    """Every admitted input follows the typed request sequence through its terminal stage."""
     allocations.report(evidence.repo)  # Refuses unreviewed source.
     facts = {}
     for mode in evidence.modes:
-        complete = {}
-        for row in mode.campaign:
-            stage = row["case"].stage
-            if row["journal"] is None or stage not in allocations.STAGES:
+        complete, prefixes = {}, {}
+        # A deliberately damaged list digest cannot be decoded as a
+        # self-consistent Context. Its fixed-width mutation was reconstructed
+        # by boundaries from the same checked original, so use that shape.
+        originals = {r["fixture"]: worker_shapes.Context.read(r["case"].context).shape
+                     for r in mode.campaign if r["case"].name == "original"}
+        require(originals.keys() == FIXTURES.keys(), "missing original fixture for allocation replay")
+        for row in (*mode.campaign, *mode.boundaries):
+            case = row["case"]
+            stage = "list_digest" if case.name == "bad_list_digest" else case.stage
+            if stage not in allocations.STAGES:
                 continue
-            shape = worker_shapes.Context.read(row["case"].context).shape
+            name = f"{row['fixture']}/{case.name}"
+            require(row["journal"] is not None, f"{mode.name}: {name}: missing typed journal")
+            shape = originals[row["fixture"]]
+            require(shape[0] == FIXTURES[row["fixture"]], f"{mode.name}: {name}: wrong roster size")
+            if stage != "list_digest":
+                require(worker_shapes.Context.read(case.context).shape == shape,
+                        f"{mode.name}: {name}: context shape differs")
             wanted = allocations.requests(*shape, stage)
             found = worker_shapes.difference(row["journal"].read_bytes(), wanted)
-            name = f"{row['fixture']}/{row['case'].name}"
             require(found is None, f"{mode.name}: {name}: {found}")
-            complete[name] = {"shape": shape, "requests": len(wanted)}
-        require({name.partition("/")[0] for name in complete} == set(FIXTURES), f"{mode.name}: a fixture has no journal")
-        base = (mode.directory / "campaign/s3-valid/original/context.norito").read_bytes()
-        facts[mode.name] = {"whole_inputs": complete,
-                            **worker_shapes.check(mode.json("shapes.json"), mode.image.sha256, base,
-                                                  (mode.directory / "campaign/s3-valid/original/envelope.norito").read_bytes())}
+            target = complete if stage in ("proof", "complete") else prefixes
+            target[name] = {"shape": shape, "stage": stage, "requests": len(wanted)}
+        require(all(f"{name}/original" in complete for name in FIXTURES), f"{mode.name}: a fixture has no journal")
+        facts[mode.name] = {"whole_inputs": complete, "refusal_prefixes": prefixes, **mode.stamp_sweep}
+    if any(not row["all_shape_combinations_observed"] for row in facts.values()):
+        raise Unproven("The shape sweep ends at stamp refusal. Full proof paths on the other shapes "
+                       "and allocations on malformed paths still need correspondence evidence.", facts)
     return facts
 
 

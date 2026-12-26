@@ -147,6 +147,48 @@ pub(crate) fn live_proposal_instructions_for_approval(
     }
     Ok(Some((proposal.multisig_account_id, proposal.instructions)))
 }
+/// Read only the proposal currently being dispatched for this authority. At this
+/// point execute_approve has finalized it and pruned the pending row, but the
+/// execution outcome is deliberately not published until all instructions succeed.
+pub(crate) fn executing_proposal_instructions(
+    state: &StateTransaction<'_, '_>,
+    authority: &AccountId,
+) -> Result<Option<Vec<InstructionBox>>, Attempt<ValidationFail>> {
+    let Some((account, id)) = state.multisig_deferred_execution_stack.last() else {
+        return Ok(None);
+    };
+    if account != authority {
+        return Ok(None);
+    }
+    let key = multisig_proposal_terminal_state_key(account, id);
+    let Some(bytes) = state.world.smart_contract_state.get(&key) else {
+        return Err(invalid_proposal_binding().into());
+    };
+    let terminal = norito::core::classify_decode_attempt(|| {
+        norito::decode_from_bytes::<MultisigProposalTerminalState>(bytes).map_err(|error| {
+            match error {
+                norito::Error::Json(original) => original.into_core_error(),
+                original => original,
+            }
+        })
+    })
+    .map_err(multisig_decode_attempt)?;
+    validate_terminal_occurrence(&terminal)?;
+    if terminal.multisig_account_id != *account
+        || terminal.proposal_id != *id
+        || terminal.proposal.network_id != state.network_id
+        || terminal.status != MultisigProposalTerminalStatus::Finalized
+        || state
+            .world
+            .smart_contract_state
+            .get(&multisig_proposal_state_key(account, id))
+            .is_some()
+    {
+        return Err(invalid_proposal_binding().into());
+    }
+    Ok(Some(terminal.proposal.instructions))
+}
+
 pub(crate) fn is_reserved_multisig_metadata_key(key: &Name) -> bool {
     let literal = key.as_ref();
     literal == spec_key().as_ref()

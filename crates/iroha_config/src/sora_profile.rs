@@ -132,11 +132,49 @@ mod tests {
     }
 
     #[test]
+    fn taira_fastpq_storage_applies_to_sora_validators_and_observers() {
+        use crate::{
+            base::toml::Writer,
+            node_config::{NodeConfigOptions, open_node_config_source},
+            parameters::{
+                actual::NodeRole,
+                defaults::{kura, taira},
+            },
+        };
+        for (role, expected) in [
+            ("validator", NodeRole::Validator),
+            ("observer", NodeRole::Observer),
+        ] {
+            let mut table: toml::Table =
+                include_str!("../tests/fixtures/base.toml").parse().unwrap();
+            Writer::new(&mut table)
+                .write(["chain"], TAIRA_CHAIN_ID)
+                .write(["chain_discriminant"], i64::from(TAIRA_CHAIN_DISCRIMINANT))
+                .write(["sumeragi", "role"], role);
+            let selection = SoraProfileSelection::from_table(&table);
+            let node = open_node_config_source(
+                TomlSource::inline(table),
+                NodeConfigOptions { sora: true },
+            )
+            .unwrap();
+            let loaded = SoraProfileSelection::from_reader(node.reader());
+            assert_eq!(loaded, selection);
+            let mut config = node.read().unwrap().0.parse().unwrap();
+            assert_eq!(config.kura.fastpq_artifacts, kura::FASTPQ_ARTIFACT_POLICY);
+            loaded.apply(&mut config);
+            assert_eq!(config.sumeragi.role, expected);
+            assert_eq!(config.kura.fastpq_artifacts, taira::FASTPQ_ARTIFACT_POLICY);
+        }
+    }
+
+    #[test]
     fn taira_artifact_capacity_requires_both_identifiers_and_respects_time_policy() {
         use crate::parameters::defaults::{kura, taira};
         let table: toml::Table = include_str!("../tests/fixtures/base.toml").parse().unwrap();
         let mut config = actual::Root::from_toml_source(TomlSource::inline(table)).unwrap();
-        let explicit_time = "[nts]\nenforcement_mode = 'warn'".parse().unwrap();
+        let explicit_time = "[nts]\nenforcement_mode = 'warn'\n[kura.fastpq_artifacts]"
+            .parse()
+            .unwrap();
         let selection = SoraProfileSelection::from_table(&explicit_time);
         config.common.chain_discriminant =
             crate::base::WithOrigin::inline(TAIRA_CHAIN_DISCRIMINANT);

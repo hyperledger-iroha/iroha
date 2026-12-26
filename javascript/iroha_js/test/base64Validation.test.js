@@ -77,7 +77,7 @@ test("long hexadecimal text is judged by its content, not by the size of the pat
         signer: "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245",
         signature: long,
       },
-    }), Error],
+    }), /manifestProvenance\.signature must contain at most 4627 bytes/u],
   ];
   for (const [call, expected] of refusals) {
     assert.throws(call, (error) => {

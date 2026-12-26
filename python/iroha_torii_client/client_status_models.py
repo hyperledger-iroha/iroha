@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from decimal import Decimal
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, TypeVar, Union
 
 
 @dataclass(frozen=True)
@@ -510,6 +510,27 @@ class PeerTelemetryInfo:
     connected_peers: Optional[List[str]]
 
 
+_Section = TypeVar("_Section")
+
+
+def _optional_section(
+    value: object, parse: Callable[[Mapping[str, Any]], _Section]
+) -> Optional[_Section]:
+    return parse(value) if isinstance(value, Mapping) else None
+
+
+def _numeric_section(
+    payload: Mapping[str, Any], model: type, section: str, missing: str
+) -> Dict[str, int]:
+    """Read the declared fields of an all-integer configuration section in order."""
+    if not isinstance(payload, Mapping):
+        raise RuntimeError(f"{section} section must be an object")
+    try:
+        return {field.name: int(payload[field.name]) for field in fields(model)}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"{section} section {missing}") from exc
+
+
 @dataclass(frozen=True)
 class LoggerConfig:
     """Logger configuration fragment exposed via ``/v1/configuration``."""
@@ -525,18 +546,12 @@ class LoggerConfig:
         if not isinstance(level, str) or not level:
             raise RuntimeError("logger section missing `level`")
         filter_value = payload.get("filter")
-        if filter_value is None:
-            filter_str = None
-        elif isinstance(filter_value, str):
-            filter_str = filter_value
-        else:
+        if filter_value is not None and not isinstance(filter_value, str):
             raise RuntimeError("logger section `filter` must be a string when present")
-        return cls(level=level, filter=filter_str)
+        return cls(level=level, filter=filter_value)
 
     def to_payload(self) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"level": self.level}
-        payload["filter"] = self.filter
-        return payload
+        return {"level": self.level, "filter": self.filter}
 
 
 @dataclass(frozen=True)
@@ -550,21 +565,10 @@ class NetworkConfig:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "NetworkConfig":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("network section must be an object")
-        try:
-            block_gossip_size = int(payload["block_gossip_size"])
-            block_gossip_period_ms = int(payload["block_gossip_period_ms"])
-            transaction_gossip_size = int(payload["transaction_gossip_size"])
-            transaction_gossip_period_ms = int(payload["transaction_gossip_period_ms"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("network section is missing numeric gossip fields") from exc
-        return cls(
-            block_gossip_size=block_gossip_size,
-            block_gossip_period_ms=block_gossip_period_ms,
-            transaction_gossip_size=transaction_gossip_size,
-            transaction_gossip_period_ms=transaction_gossip_period_ms,
+        values = _numeric_section(
+            payload, NetworkConfig, "network", "is missing numeric gossip fields"
         )
+        return cls(**values)
 
 
 @dataclass(frozen=True)
@@ -575,13 +579,8 @@ class QueueConfig:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "QueueConfig":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("queue section must be an object")
-        try:
-            capacity = int(payload["capacity"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("queue section missing numeric `capacity`") from exc
-        return cls(capacity=capacity)
+        values = _numeric_section(payload, QueueConfig, "queue", "missing numeric `capacity`")
+        return cls(**values)
 
 
 @dataclass(frozen=True)
@@ -596,32 +595,13 @@ class ConfidentialGasSchedule:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "ConfidentialGasSchedule":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("confidential gas section must be an object")
-        try:
-            proof_base = int(payload["proof_base"])
-            per_public_input = int(payload["per_public_input"])
-            per_proof_byte = int(payload["per_proof_byte"])
-            per_nullifier = int(payload["per_nullifier"])
-            per_commitment = int(payload["per_commitment"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("confidential gas section missing numeric fields") from exc
-        return cls(
-            proof_base=proof_base,
-            per_public_input=per_public_input,
-            per_proof_byte=per_proof_byte,
-            per_nullifier=per_nullifier,
-            per_commitment=per_commitment,
+        values = _numeric_section(
+            payload, ConfidentialGasSchedule, "confidential gas", "missing numeric fields"
         )
+        return cls(**values)
 
     def to_payload(self) -> Dict[str, Any]:
-        return {
-            "proof_base": self.proof_base,
-            "per_public_input": self.per_public_input,
-            "per_proof_byte": self.per_proof_byte,
-            "per_nullifier": self.per_nullifier,
-            "per_commitment": self.per_commitment,
-        }
+        return {field.name: getattr(self, field.name) for field in fields(ConfidentialGasSchedule)}
 
 
 @dataclass(frozen=True)
@@ -670,13 +650,11 @@ class TransportConfig:
     def from_payload(cls, payload: Mapping[str, Any]) -> "TransportConfig":
         if not isinstance(payload, Mapping):
             raise RuntimeError("transport section must be an object")
-        norito_section = payload.get("norito_rpc")
-        norito_rpc = (
-            TransportNoritoRpcConfig.from_payload(norito_section)
-            if isinstance(norito_section, Mapping)
-            else None
+        return cls(
+            norito_rpc=_optional_section(
+                payload.get("norito_rpc"), TransportNoritoRpcConfig.from_payload
+            )
         )
-        return cls(norito_rpc=norito_rpc)
 
 
 @dataclass(frozen=True)
@@ -697,29 +675,15 @@ class ConfigurationSnapshot:
         public_key = payload.get("public_key")
         if not isinstance(public_key, str) or not public_key:
             raise RuntimeError("configuration response missing `public_key`")
-        logger = LoggerConfig.from_payload(payload.get("logger", {}))
-        network = NetworkConfig.from_payload(payload.get("network", {}))
-        queue_section = payload.get("queue")
-        queue = QueueConfig.from_payload(queue_section) if isinstance(queue_section, Mapping) else None
-        gas_section = payload.get("confidential_gas")
-        confidential_gas = (
-            ConfidentialGasSchedule.from_payload(gas_section)
-            if isinstance(gas_section, Mapping)
-            else None
-        )
-        transport_section = payload.get("transport")
-        transport = (
-            TransportConfig.from_payload(transport_section)
-            if isinstance(transport_section, Mapping)
-            else None
-        )
         return cls(
             public_key_hex=public_key,
-            logger=logger,
-            network=network,
-            queue=queue,
-            confidential_gas=confidential_gas,
-            transport=transport,
+            logger=LoggerConfig.from_payload(payload.get("logger", {})),
+            network=NetworkConfig.from_payload(payload.get("network", {})),
+            queue=_optional_section(payload.get("queue"), QueueConfig.from_payload),
+            confidential_gas=_optional_section(
+                payload.get("confidential_gas"), ConfidentialGasSchedule.from_payload
+            ),
+            transport=_optional_section(payload.get("transport"), TransportConfig.from_payload),
         )
 
 # Keep the public model identity stable even though definitions live in this

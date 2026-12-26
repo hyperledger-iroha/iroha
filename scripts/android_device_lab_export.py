@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Export Android device-lab reservations into weekly ICS + JSON artefacts."""
+"""Export Android device-lab reservations into weekly ICS and JSON files.
+
+Requires Python 3.11+ and an ICS path, stdin or URL. No environment variables
+are required. The current UTC week is used by default. Existing exports for
+the selected week are replaced under artifacts/android/device_lab.
+"""
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
 import datetime as dt
+from itertools import chain
 import json
 from pathlib import Path
 import sys
 import urllib.request
-from typing import Iterable, Sequence
+from typing import Sequence
 
 UTC = dt.timezone.utc
 
@@ -41,7 +47,7 @@ class CalendarExportResult:
     iso_week: int
     calendar_name: str
     ics_path: Path
-    json_path: Path | None
+    json_path: Path
     events: list[CalendarEvent]
 
 
@@ -107,43 +113,15 @@ def unfold_ics_lines(text: str) -> list[str]:
     """Collapse folded ICS lines per RFC 5545."""
 
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = cleaned.split("\n")
     unfolded: list[str] = []
-    for raw in lines:
-        if raw == "":
-            unfolded.append("")
-            continue
-        if raw.startswith(" ") or raw.startswith("\t"):
+    for raw in cleaned.split("\n"):
+        if raw.startswith((" ", "\t")):
             if not unfolded:
                 raise ValueError("Encountered folded line without a parent line")
-            unfolded[-1] = unfolded[-1] + raw[1:]
+            unfolded[-1] += raw[1:]
         else:
             unfolded.append(raw)
     return unfolded
-
-
-def split_calendar_sections(lines: Iterable[str]) -> tuple[list[str], list[list[str]], list[str]]:
-    header: list[str] = []
-    footer: list[str] = []
-    events: list[list[str]] = []
-    current: list[str] | None = None
-    for line in lines:
-        if line == "BEGIN:VEVENT":
-            current = [line]
-            continue
-        if line == "END:VEVENT" and current is not None:
-            current.append(line)
-            events.append(current)
-            current = None
-            continue
-        if current is not None:
-            current.append(line)
-            continue
-        if events:
-            footer.append(line)
-        else:
-            header.append(line)
-    return header, events, footer
 
 
 def decode_ics_text(value: str | None) -> str | None:
@@ -181,7 +159,7 @@ def parse_event(lines: list[str]) -> CalendarEvent:
         field = key.split(";", 1)[0].upper()
         props[field] = value
     start = parse_dt(props.get("DTSTART", "19700101T000000"))
-    end = parse_dt(props.get("DTEND", props.get("DTSTART", "19700101T000000")))
+    end = parse_dt(props["DTEND"]) if "DTEND" in props else start
     return CalendarEvent(
         start=start,
         end=end,
@@ -193,10 +171,29 @@ def parse_event(lines: list[str]) -> CalendarEvent:
     )
 
 
+def parse_calendar(text: str) -> tuple[list[str], list[CalendarEvent], list[str]]:
+    """Parse complete events, retaining non-event lines around the event list."""
+    header: list[str] = []
+    footer: list[str] = []
+    events: list[CalendarEvent] = []
+    current: list[str] | None = None
+    for line in unfold_ics_lines(text):
+        if line == "BEGIN:VEVENT":
+            current = [line]
+        elif current is not None:
+            current.append(line)
+            if line == "END:VEVENT":
+                events.append(parse_event(current))
+                current = None
+        elif events:
+            footer.append(line)
+        else:
+            header.append(line)
+    return header, events, footer
+
+
 def iso_week_bounds(iso_year: int, iso_week: int) -> tuple[dt.datetime, dt.datetime]:
-    week_start = dt.datetime.fromisocalendar(iso_year, iso_week, 1).replace(
-        tzinfo=UTC, hour=0, minute=0, second=0, microsecond=0
-    )
+    week_start = dt.datetime.fromisocalendar(iso_year, iso_week, 1).replace(tzinfo=UTC)
     return week_start, week_start + dt.timedelta(days=7)
 
 
@@ -209,32 +206,25 @@ def export_calendar_week(
     calendar_name: str,
     pretty_json: bool = False,
 ) -> CalendarExportResult:
-    lines = unfold_ics_lines(ics_text)
-    header, event_blocks, footer = split_calendar_sections(lines)
-    events = [parse_event(block) for block in event_blocks]
+    header, events, footer = parse_calendar(ics_text)
     week_start, week_end = iso_week_bounds(iso_year, iso_week)
-    filtered_blocks: list[list[str]] = []
-    filtered_events: list[CalendarEvent] = []
-    for event, block in zip(events, event_blocks):
-        if event.overlaps(week_start, week_end):
-            filtered_blocks.append(block)
-            filtered_events.append(event)
+    selected = [event for event in events if event.overlaps(week_start, week_end)]
 
     out_dir.mkdir(parents=True, exist_ok=True)
     week_label = f"{iso_year}-W{iso_week:02d}"
     ics_path = out_dir / f"{week_label}-calendar.ics"
     json_path = json_summary_path or out_dir / f"{week_label}-calendar.json"
 
-    ics_lines = header + [line for block in filtered_blocks for line in block] + footer
-    ics_content = "\r\n".join(line for line in ics_lines if line is not None) + "\r\n"
-    ics_path.write_text(ics_content, encoding="utf-8")
+    event_lines = (line for event in selected for line in event.raw_lines)
+    ics_content = "\r\n".join(chain(header, event_lines, footer))
+    ics_path.write_text(ics_content + "\r\n", encoding="utf-8")
 
     summary = {
         "calendar": calendar_name,
         "iso_year": iso_year,
         "iso_week": iso_week,
         "generated_at": dt.datetime.now(tz=UTC).isoformat(),
-        "event_count": len(filtered_events),
+        "event_count": len(selected),
         "events": [
             {
                 "start": event.start.isoformat(),
@@ -244,7 +234,7 @@ def export_calendar_week(
                 "uid": event.uid,
                 "description": event.description,
             }
-            for event in filtered_events
+            for event in selected
         ],
     }
     json_kwargs = (
@@ -260,7 +250,7 @@ def export_calendar_week(
         calendar_name=calendar_name,
         ics_path=ics_path,
         json_path=json_path,
-        events=filtered_events,
+        events=selected,
     )
 
 
@@ -299,8 +289,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"Exported {len(result.events)} events to {result.ics_path} "
         f"(week {result.iso_year}-W{result.iso_week:02d})."
     )
-    if result.json_path:
-        print(f"Wrote summary JSON to {result.json_path}.")
+    print(f"Wrote summary JSON to {result.json_path}.")
     for event in result.events:
         summary = event.summary or event.uid or "(no summary)"
         print(f"- {event.start.isoformat()} → {event.end.isoformat()} :: {summary}")

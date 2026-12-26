@@ -537,6 +537,69 @@ fn header_at(height: u64) -> iroha_data_model::block::BlockHeader {
 }
 
 #[test]
+fn npos_kernel_stays_fixed_while_the_election_binding_requires_every_incumbent() {
+    use crate::runtime::{catalog::additions::NPOS_ELECTION, nomination_weighted_election};
+
+    // Start from only what a founding root published. A complete release catalog
+    // would hide a draft that failed to publish the new implementation.
+    let current = baseline();
+    let original = published();
+    let view = original.view();
+    let published = PublishedDefinitions(&view);
+    let change = release_catalog()
+        .unwrap()
+        .activation(
+            NPOS_ELECTION.module,
+            &current,
+            &published,
+            network(),
+            200,
+            [7; 32],
+        )
+        .expect("draft from the installed predecessor");
+    let id = admit(
+        &change,
+        &network(),
+        100,
+        notice(),
+        &current,
+        &BTreeMap::new(),
+        &published,
+    )
+    .expect("the proposal is admissible");
+    assert_eq!(id, change.id().unwrap());
+    assert!(!change.publish.is_empty());
+    let next = change.apply(&current, &published).unwrap().selection;
+    assert_eq!(next.kernel, current.kernel);
+    assert_eq!(next.installed_storage, current.installed_storage);
+    assert!(!nomination_weighted_election(&current).unwrap());
+    assert!(nomination_weighted_election(&next).unwrap());
+    for support in [3, 4] {
+        // The fixture supplies an already scheduled change. A CommitQC quorum
+        // can certify a block but cannot replace the fourth upgrade attestation.
+        let state = scheduled_state(&change, &validators(), support);
+        let block = state
+            .try_block(header_at(200))
+            .expect("process due election change");
+        let actual = block.world.runtime_selection.get();
+        assert_eq!(actual, if support == 4 { &next } else { &current });
+        assert_eq!(nomination_weighted_election(actual).unwrap(), support == 4);
+        let record = block.world.runtime_change_sets.get(&id).unwrap();
+        assert_eq!(
+            record.status == ChangeSetStatusV1::Activated(200),
+            support == 4
+        );
+        drop(block);
+        let restored = state.world.runtime_selection.view();
+        assert_eq!(
+            restored.get(),
+            &current,
+            "discarded block cannot leak a rule"
+        );
+    }
+}
+
+#[test]
 fn block_start_activates_a_supported_change_set_at_its_height() {
     let change = test_support::deprecate_baseline_bundle(network(), 150);
     let id = change.id().unwrap();

@@ -41,6 +41,7 @@ def context : BallotBinding.AuthenticatedContext := {
   global := true
   qualification := none
   ownerAuthorization := 51
+  otherOwnerAuthorization := 52
   activeBootstrap := some 52
   selected := true
   hashes := {

@@ -1227,8 +1227,9 @@ pub fn civic_genesis_instructions(
 }
 
 /// The genesis instruction that creates SCCP with the Taira defaults under `reset_nonce`
-/// (`specs/sccp.md` §4.1, §4.18): its parameters, reset nonce, four route escrows and an empty
-/// registry. Native Sumeragi consensus certificates authenticate SCCP finality.
+/// (`specs/sccp.md` §4.1, §4.18). It installs the parameters and nonce, creates the route
+/// escrows selected by the signed foundation and initializes an empty registry.
+/// Native Sumeragi consensus certificates authenticate SCCP finality.
 ///
 /// # Errors
 /// Returns an error for a zero reset nonce.
@@ -1267,6 +1268,7 @@ fn other_founding_recipe(
         catalog::sccp_genesis_parameter_v1()?,
         catalog::citizen_referenda_genesis_parameter_v1()?,
         catalog::sccp_citizen_referenda_genesis_parameter_v1()?,
+        catalog::npos_election_genesis_parameter_v1()?,
     ]
     .into_iter()
     .find(|recipe| recipe.id() != selected.id() && parameters.custom().contains_key(recipe.id())))

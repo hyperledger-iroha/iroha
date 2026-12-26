@@ -1575,9 +1575,10 @@ pub(crate) fn process_finalized_service(
                         "missing serviced validator".into(),
                     )
                 })?;
-            let terms = iroha_data_model::nexus::DelegationTerms::read(&record.metadata).map_err(
-                |reason| crate::state::ExecutionOutputAttemptError::Owner(reason.into()),
-            )?;
+            let terms = iroha_data_model::nexus::DelegationContract::read(&record.metadata)
+                .map_err(|reason| {
+                    crate::state::ExecutionOutputAttemptError::Owner(reason.into())
+                })?;
             commissions.insert(key, terms.map_or(0, |terms| terms.commission_bps));
         }
     }

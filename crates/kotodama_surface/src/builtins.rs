@@ -2,31 +2,62 @@
 //!
 //! The parser still sees raw identifiers, but semantic analysis, lowering, and effect checks should
 //! agree on the canonical builtin set through this enum instead of open-coded string matching.
-// Declare each variant once: the same tokens define the enum and its ordered inventory.
-// A tuple variant supplies the value used by `iter`; `Builtin::all` expands pointer payloads.
-macro_rules! iterable_enum {
+// Declare each variant and its compiler spelling together. A payload variant delegates
+// name lookup to its own enum and supplies the placeholder used by `iter`.
+macro_rules! named_enum {
     (
         $(#[$enum_meta:meta])*
         pub enum $name:ident {
-            $($(#[$variant_meta:meta])* $variant:ident $(($payload:ty = $default:expr))?),* $(,)?
+            $(
+                @delegate
+                $(#[$payload_meta:meta])*
+                $payload:ident($default:expr),
+            )?
+            $($(#[$variant_meta:meta])* $variant:ident => $spelling:literal),+ $(,)?
         }
     ) => {
         $(#[$enum_meta])*
         pub enum $name {
-            $($(#[$variant_meta])* $variant $(($payload))?),*
+            $($(#[$payload_meta])* $payload($payload),)?
+            $($(#[$variant_meta])* $variant),+
         }
 
         impl $name {
             /// Iterate in declaration order, using the declared default for a payload variant.
             pub fn iter() -> std::iter::Copied<std::slice::Iter<'static, Self>> {
-                const VALUES: &[$name] = &[$($name::$variant $(($default))?),*];
+                const VALUES: &[$name] = &[
+                    $($name::$payload($default),)?
+                    $($name::$variant),+
+                ];
                 VALUES.iter().copied()
+            }
+
+            /// Resolve a compiler-internal spelling. Source calls must use
+            /// [`Builtin::from_source_name`] to enforce source visibility.
+            pub fn from_name(name: &str) -> Option<Self> {
+                $(
+                    if let Some(value) = $payload::from_name(name) {
+                        return Some(Self::$payload(value));
+                    }
+                )?
+                match name {
+                    $($spelling => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            /// Return the canonical compiler-internal spelling used by typed HIR and lowering.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$payload(value) => value.name(),)?
+                    $(Self::$variant => $spelling,)+
+                }
             }
         }
     };
 }
 
-iterable_enum! {
+named_enum! {
 /// Typed pointer ABI constructors recognized by compiler lowering.
 ///
 /// Only constructors whose enclosing [`Builtin`] has a source-visible surface
@@ -35,85 +66,40 @@ iterable_enum! {
 pub enum PointerConstructor {
     /// Parse an account identity into an `AccountId` pointer.
     #[default]
-    AccountId,
+    AccountId => "account_id",
     /// Parse an asset definition identity into an `AssetDefinitionId` pointer.
-    AssetDefinition,
+    AssetDefinition => "asset_definition",
     /// Parse an asset identity into an `AssetId` pointer.
-    AssetId,
+    AssetId => "asset_id",
     /// Parse an NFT identity into an `NftId` pointer.
-    NftId,
+    NftId => "nft_id",
     /// Parse a validated ledger `Name` pointer.
-    Name,
+    Name => "name",
     /// Parse a `Json` pointer from its string representation.
-    Json,
+    Json => "json",
     /// Internal constructor for a `DomainId` pointer.
-    Domain,
+    Domain => "domain",
     /// Parse a domain identity into a `DomainId` pointer.
-    DomainId,
+    DomainId => "domain_id",
     /// Internal constructor for a byte-buffer pointer.
-    Blob,
+    Blob => "blob",
     /// Internal constructor for Norito-encoded bytes.
-    NoritoBytes,
+    NoritoBytes => "norito_bytes",
     /// Parse a dataspace identity into a `DataSpaceId` pointer.
-    DataSpaceId,
+    DataSpaceId => "dataspace_id",
     /// Parse an atomic cross-dataspace transaction descriptor.
-    AxtDescriptor,
+    AxtDescriptor => "axt_descriptor",
     /// Parse a V1 anchored-spend descriptor for an atomic cross-dataspace transaction.
-    AxtAnchoredSpendV1,
+    AxtAnchoredSpendV1 => "axt_anchored_spend_v1",
     /// Internal constructor for an opaque proof pointer.
-    ProofBlob,
+    ProofBlob => "proof_blob",
     /// Internal constructor for a typed Soracloud host request.
-    SoracloudRequest,
+    SoracloudRequest => "soracloud_request",
     /// Internal constructor for a typed Soracloud host response.
-    SoracloudResponse,
+    SoracloudResponse => "soracloud_response",
 }
 }
 impl PointerConstructor {
-    /// Resolve a pointer constructor by its compiler-internal spelling.
-    ///
-    /// Source visibility is determined by the enclosing [`Builtin`] registry entry.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "account_id" => Self::AccountId,
-            "asset_definition" => Self::AssetDefinition,
-            "asset_id" => Self::AssetId,
-            "nft_id" => Self::NftId,
-            "name" => Self::Name,
-            "json" => Self::Json,
-            "domain" => Self::Domain,
-            "domain_id" => Self::DomainId,
-            "blob" => Self::Blob,
-            "norito_bytes" => Self::NoritoBytes,
-            "dataspace_id" => Self::DataSpaceId,
-            "axt_descriptor" => Self::AxtDescriptor,
-            "axt_anchored_spend_v1" => Self::AxtAnchoredSpendV1,
-            "proof_blob" => Self::ProofBlob,
-            "soracloud_request" => Self::SoracloudRequest,
-            "soracloud_response" => Self::SoracloudResponse,
-            _ => return None,
-        })
-    }
-    /// Return the canonical compiler-internal spelling of this constructor.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::AccountId => "account_id",
-            Self::AssetDefinition => "asset_definition",
-            Self::AssetId => "asset_id",
-            Self::NftId => "nft_id",
-            Self::Name => "name",
-            Self::Json => "json",
-            Self::Domain => "domain",
-            Self::DomainId => "domain_id",
-            Self::Blob => "blob",
-            Self::NoritoBytes => "norito_bytes",
-            Self::DataSpaceId => "dataspace_id",
-            Self::AxtDescriptor => "axt_descriptor",
-            Self::AxtAnchoredSpendV1 => "axt_anchored_spend_v1",
-            Self::ProofBlob => "proof_blob",
-            Self::SoracloudRequest => "soracloud_request",
-            Self::SoracloudResponse => "soracloud_response",
-        }
-    }
     const fn return_type_name(self) -> &'static str {
         match self {
             Self::AccountId => "AccountId",
@@ -346,516 +332,517 @@ pub struct BuiltinSpec {
     /// Source argument policy.
     pub call_policy: BuiltinCallPolicy,
 }
-iterable_enum! {
+named_enum! {
 /// Canonical Kotodama helper/builtin calls that are part of the current source
 /// surface and are worth classifying centrally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Builtin {
+    @delegate
     /// Construct the selected typed pointer-ABI value from a string.
-    PointerConstructor(PointerConstructor = PointerConstructor::AccountId),
+    PointerConstructor(PointerConstructor::AccountId),
     /// Check whether a durable state map contains a key.
-    Contains,
+    Contains => "contains",
     /// Return a durable state map value, first writing the supplied default when the key is absent.
-    GetOrInsert,
+    GetOrInsert => "get_or_insert",
     /// Remove a durable state map entry and return its previous optional value.
-    StateMapRemove,
+    StateMapRemove => "remove",
     /// Internal bounded key scan of an integer-keyed state map.
-    KeysTake2,
+    KeysTake2 => "keys_take2",
     /// Internal bounded value scan of an integer-valued state map.
-    ValuesTake2,
+    ValuesTake2 => "values_take2",
     /// Internal bounded key/value scan of an integer state map.
-    KeysValuesTake2,
+    KeysValuesTake2 => "keys_values_take2",
     /// Read the byte value at a durable state path.
-    StateGet,
+    StateGet => "state_get",
     /// Write a byte value at a durable state path.
-    StateSet,
+    StateSet => "state_set",
     /// Delete the value at a durable state path.
-    StateDel,
+    StateDel => "state_del",
     /// Check whether a durable state path exists.
-    StateHas,
+    StateHas => "state_has",
     /// Read the length reported by the durable state path syscall.
-    StateLen,
+    StateLen => "state_len",
     /// Count entries under a durable state path.
-    StateCount,
+    StateCount => "state_count",
     /// Internal execution of a Norito-encoded host query.
-    QueryExecuteNorito,
+    QueryExecuteNorito => "query_execute_norito",
     /// Query the optional projected view of an account.
-    QueryGetAccount,
+    QueryGetAccount => "query_get_account",
     /// Query the optional projected view of an asset.
-    QueryGetAsset,
+    QueryGetAsset => "query_get_asset",
     /// Query the optional projected view of an asset definition.
-    QueryGetAssetDefinition,
+    QueryGetAssetDefinition => "query_get_asset_definition",
     /// Query the optional projected view of a domain.
-    QueryGetDomain,
+    QueryGetDomain => "query_get_domain",
     /// Query the optional projected view of an NFT.
-    QueryGetNft,
+    QueryGetNft => "query_get_nft",
     /// Query a bounded page of projected account views.
-    QueryPageAccounts,
+    QueryPageAccounts => "query_page_accounts",
     /// Query a bounded page of projected asset views.
-    QueryPageAssets,
+    QueryPageAssets => "query_page_assets",
     /// Query a bounded asset page filtered by its exact account owner.
-    QueryPageAssetsOf,
+    QueryPageAssetsOf => "query_page_assets_of",
     /// Query a bounded page of projected asset definition views.
-    QueryPageAssetDefinitions,
+    QueryPageAssetDefinitions => "query_page_asset_definitions",
     /// Query a bounded page of projected domain views.
-    QueryPageDomains,
+    QueryPageDomains => "query_page_domains",
     /// Query a bounded page of projected NFT views.
-    QueryPageNfts,
+    QueryPageNfts => "query_page_nfts",
     /// Query a named ledger parameter.
-    QueryGetParameter,
-    /// Query an encoded seiyaku manifest.
-    QueryGetContractManifest,
-    /// Query a named seiyaku instance.
-    QueryGetContractInstance,
+    QueryGetParameter => "query_get_parameter",
+    /// Query a seiyaku manifest by the canonical Norito encoding of its ContractArtifactId.
+    QueryGetContractManifest => "query_get_contract_manifest",
+    /// Query a seiyaku instance by Name alias or a canonical Norito ContractAddress.
+    QueryGetContractInstance => "query_get_contract_instance",
     /// Internal execution of an encoded smart-contract query.
-    ExecuteQuery,
+    ExecuteQuery => "execute_query",
     /// Submit the encoded governance ballot instruction.
-    ScExecuteSubmitBallot,
+    ScExecuteSubmitBallot => "sc_execute_submit_ballot",
     /// Register this authenticated contract's bounded kernel obligation.
-    RegisterRuntimeObligation,
+    RegisterRuntimeObligation => "register_runtime_obligation",
     /// End this authenticated contract's own kernel obligation.
-    CompleteRuntimeObligation,
+    CompleteRuntimeObligation => "complete_runtime_obligation",
     /// Queue a canonical X509 presentation request against signed attachment custody.
-    PresentX509,
+    PresentX509 => "present_x509",
     /// Resolve an account alias to its canonical account identity.
-    ResolveAccountAlias,
+    ResolveAccountAlias => "resolve_account_alias",
     /// Bill the active host-managed subscription.
-    SubscriptionBill,
+    SubscriptionBill => "subscription_bill",
     /// Record usage for the active host-managed subscription.
-    SubscriptionRecordUsage,
+    SubscriptionRecordUsage => "subscription_record_usage",
     /// Read the quantity held by an account for an asset definition.
-    GetAccountBalance,
+    GetAccountBalance => "get_account_balance",
     /// Read a named public input as bytes.
-    GetPublicInput,
+    GetPublicInput => "get_public_input",
     /// Internal integer debug-output syscall.
-    DebugPrint,
+    DebugPrint => "debug_print",
     /// Internal string debug-log syscall.
-    DebugLog,
+    DebugLog => "debug_log",
     /// Assert a condition in a local test build.
-    Assert,
+    Assert => "assert",
     /// Reject contract execution with a typed error when a condition is false.
-    Require,
+    Require => "require",
     /// Emit an informational debug record for a string or integer.
-    Info,
+    Info => "info",
     /// Assert that two values of one equality-comparable type are equal in a local test build.
-    AssertEq,
+    AssertEq => "assert_eq",
     /// Invoke a runtime kotoage from a test using the current caller.
-    TestInvokeEntrypoint,
+    TestInvokeEntrypoint => "invoke_entrypoint",
     /// Invoke a runtime kotoage from a test as a fixture actor.
-    TestInvokeEntrypointAs,
+    TestInvokeEntrypointAs => "invoke_entrypoint_as",
     /// Require a fixture-actor invocation to produce the expected rejection.
-    TestExpectRejectAs,
+    TestExpectRejectAs => "expect_reject_as",
     /// Require a fixture-actor invocation to reject.
-    TestExpectAnyRejectAs,
+    TestExpectAnyRejectAs => "expect_any_reject_as",
     /// Read a fixture actor's canonical account identity.
-    TestActorAccount,
+    TestActorAccount => "actor_account",
     /// Read a fixture actor's public key bytes.
-    TestActorPublicKey,
+    TestActorPublicKey => "actor_public_key",
     /// Sign a payload with a fixture actor's test key.
-    TestActorSign,
+    TestActorSign => "actor_sign",
     /// Set the block height seen by later seiyaku calls in a local test.
-    TestSetBlockHeight,
+    TestSetBlockHeight => "set_block_height",
     /// Advance the block height seen by later seiyaku calls in a local test.
-    TestAdvanceBlocks,
+    TestAdvanceBlocks => "advance_blocks",
     /// Set the transaction time (milliseconds) seen by later seiyaku calls in a local test.
-    TestSetTransactionTimeMs,
+    TestSetTransactionTimeMs => "set_transaction_time_ms",
     /// Set one JSON metadata entry on an account.
-    SetAccountMetadata,
+    SetAccountMetadata => "set_account_metadata",
     /// Mint an asset quantity for an account.
-    MintAsset,
+    MintAsset => "mint_asset",
     /// Burn an asset quantity held by an account.
-    BurnAsset,
+    BurnAsset => "burn_asset",
     /// Transfer an asset quantity between accounts, optionally scoped to a dataspace.
-    TransferAsset,
+    TransferAsset => "transfer_asset",
     /// Update an account asset's transfer availability at an expected revision.
-    SetAssetTransferAvailability,
+    SetAssetTransferAvailability => "set_asset_transfer_availability",
     /// Set or remove an account asset's daily transfer cap.
-    SetAssetTransferDailyLimit,
+    SetAssetTransferDailyLimit => "set_asset_transfer_daily_limit",
     /// Set or remove an account asset's holding limit.
-    SetAssetHoldingLimit,
+    SetAssetHoldingLimit => "set_asset_holding_limit",
     /// Propose an alias account-recovery replacement controller (canonical Norito
     /// `AccountController` bytes) for a request generation.
-    AccountRecoveryPropose,
+    AccountRecoveryPropose => "account_recovery_propose",
     /// Approve an alias account-recovery request generation.
-    AccountRecoveryApprove,
+    AccountRecoveryApprove => "account_recovery_approve",
     /// Cancel an alias account-recovery request generation.
-    AccountRecoveryCancel,
+    AccountRecoveryCancel => "account_recovery_cancel",
     /// Finalize an alias account-recovery request generation.
-    AccountRecoveryFinalize,
+    AccountRecoveryFinalize => "account_recovery_finalize",
     /// Mint an NFT for its owner.
-    NftMintAsset,
+    NftMintAsset => "nft_mint_asset",
     /// Set one JSON metadata entry on an NFT.
-    NftSetMetadata,
+    NftSetMetadata => "nft_set_metadata",
     /// Burn an NFT.
-    NftBurnAsset,
+    NftBurnAsset => "nft_burn_asset",
     /// Transfer an NFT between accounts.
-    NftTransferAsset,
+    NftTransferAsset => "nft_transfer_asset",
     /// Register a ledger domain.
-    RegisterDomain,
+    RegisterDomain => "register_domain",
     /// Unregister a ledger domain.
-    UnregisterDomain,
+    UnregisterDomain => "unregister_domain",
     /// Transfer ownership of a ledger domain between accounts.
-    TransferDomain,
+    TransferDomain => "transfer_domain",
     /// Register a canonical account identity.
-    RegisterAccount,
+    RegisterAccount => "register_account",
     /// Unregister an account.
-    UnregisterAccount,
+    UnregisterAccount => "unregister_account",
     /// Register an asset definition with its display name, numeric spec and mintability.
-    RegisterAsset,
+    RegisterAsset => "register_asset",
     /// Unregister an asset definition.
-    UnregisterAsset,
+    UnregisterAsset => "unregister_asset",
     /// Register a peer described by JSON.
-    RegisterPeer,
+    RegisterPeer => "register_peer",
     /// Unregister a peer described by JSON.
-    UnregisterPeer,
+    UnregisterPeer => "unregister_peer",
     /// Register a trigger described by JSON.
-    RegisterTrigger,
+    RegisterTrigger => "register_trigger",
     /// Unregister a named trigger.
-    UnregisterTrigger,
+    UnregisterTrigger => "unregister_trigger",
     /// Change a named trigger's enabled state.
-    SetTriggerEnabled,
+    SetTriggerEnabled => "set_trigger_enabled",
     /// Register a named role with a JSON permission set.
-    RegisterRole,
+    RegisterRole => "register_role",
     /// Unregister a named role.
-    UnregisterRole,
+    UnregisterRole => "unregister_role",
     /// Grant a role to an account.
-    GrantRole,
+    GrantRole => "grant_role",
     /// Revoke a role from an account.
-    RevokeRole,
+    RevokeRole => "revoke_role",
     /// Grant a permission to an account.
-    GrantPermission,
+    GrantPermission => "grant_permission",
     /// Revoke a permission from an account.
-    RevokePermission,
+    RevokePermission => "revoke_permission",
     /// Grant an account a declared permission of the executing seiyaku instance.
-    GrantContractPermission,
+    GrantContractPermission => "grant_contract_permission",
     /// Revoke an account's declared permission of the executing seiyaku instance.
-    RevokeContractPermission,
+    RevokeContractPermission => "revoke_contract_permission",
     /// Open a native asset lock controlled by the executing contract, retaining its payer.
-    AssetLockOpen,
+    AssetLockOpen => "asset_lock_open",
     /// Draw down a controlled native lock using an exact expected remainder.
-    AssetLockDrawdown,
+    AssetLockDrawdown => "asset_lock_drawdown",
     /// Cancel a controlled native lock using an exact expected remainder.
-    AssetLockCancel,
+    AssetLockCancel => "asset_lock_cancel",
     /// Refund an expired controlled native lock.
-    AssetLockExpire,
+    AssetLockExpire => "asset_lock_expire",
     /// Read controller-authorized beneficial holdings and required incoming overflow.
-    AssetUidHoldingQuote,
+    AssetUidHoldingQuote => "asset_uid_holding_quote",
     /// Transfer to the owner-approved linked FI under exact policy and link revisions.
-    TransferToLinkedFi,
+    TransferToLinkedFi => "fi_transfer_linked",
     /// Draw a controlled lock with owner-consented native overflow settlement.
-    AssetLockDrawdownWaterfall,
+    AssetLockDrawdownWaterfall => "asset_lock_drawdown_waterfall",
     /// Cancel a controlled lock with owner-consented native overflow settlement.
-    AssetLockCancelWaterfall,
+    AssetLockCancelWaterfall => "asset_lock_cancel_waterfall",
     /// Expire a controlled lock with owner-consented native overflow settlement.
-    AssetLockExpireWaterfall,
+    AssetLockExpireWaterfall => "asset_lock_expire_waterfall",
     /// Read the current owner-approved FI-link revision after exact FI equality.
-    FiLinkRevision,
+    FiLinkRevision => "fi_link_revision",
     /// Compare two native retail memberships without revealing their UID.
-    AssetSameUid,
+    AssetSameUid => "asset_same_uid",
     /// Open an escrow offer with an asset quantity and optional evidence.
-    EscrowOpenOffer,
+    EscrowOpenOffer => "escrow_open_offer",
     /// Accept a named escrow offer.
-    EscrowAccept,
+    EscrowAccept => "escrow_accept",
     /// Mark payment as sent for a named escrow offer.
-    EscrowMarkPaymentSent,
+    EscrowMarkPaymentSent => "escrow_mark_payment_sent",
     /// Release a named escrow offer.
-    EscrowRelease,
+    EscrowRelease => "escrow_release",
     /// Cancel a named escrow offer.
-    EscrowCancel,
+    EscrowCancel => "escrow_cancel",
     /// Open a dispute for an escrow offer with optional evidence.
-    EscrowOpenDispute,
+    EscrowOpenDispute => "escrow_open_dispute",
     /// Resolve an escrow dispute with buyer and seller quantities.
-    EscrowResolveDispute,
+    EscrowResolveDispute => "escrow_resolve_dispute",
     /// Read a private numeric input in ZK mode.
-    GetPrivateInput,
+    GetPrivateInput => "get_private_input",
     /// Commit the current output in ZK mode.
-    CommitOutput,
+    CommitOutput => "commit_output",
     /// Request host creation of NFTs for all users.
-    CreateNftsForAllUsers,
+    CreateNftsForAllUsers => "create_nfts_for_all_users",
     /// Internal mutation of the host execution-depth limit.
-    SetExecutionDepth,
+    SetExecutionDepth => "set_execution_depth",
     /// Lower a bounded list of asset transfers to a host-managed batch.
-    TransferBatch,
+    TransferBatch => "transfer_batch",
     /// Begin an atomic cross-dataspace transaction using its descriptor.
-    AxtBegin,
+    AxtBegin => "axt_begin",
     /// Declare a dataspace touch and its manifest in an atomic transaction.
-    AxtTouch,
+    AxtTouch => "axt_touch",
     /// Stage a V1 anchored spend in an atomic cross-dataspace transaction.
-    StageAnchoredSpend,
+    StageAnchoredSpend => "axt_stage_anchored_spend",
     /// Internal verification of a dataspace proof.
-    VerifyDsProof,
+    VerifyDsProof => "verify_ds_proof",
     /// Commit the active atomic cross-dataspace transaction.
-    AxtCommit,
+    AxtCommit => "axt_commit",
     /// Internal request to deactivate a seiyaku instance.
-    DeactivateContractInstance,
+    DeactivateContractInstance => "deactivate_contract_instance",
     /// Internal request to remove registered seiyaku code bytes.
-    RemoveSmartContractBytes,
+    RemoveSmartContractBytes => "remove_smart_contract_bytes",
     /// Internal request to register seiyaku code.
-    RegisterSmartContractCode,
+    RegisterSmartContractCode => "register_smart_contract_code",
     /// Internal request to register seiyaku bytecode.
-    RegisterSmartContractBytes,
+    RegisterSmartContractBytes => "register_smart_contract_bytes",
     /// Internal request to activate a seiyaku instance.
-    ActivateContractInstance,
+    ActivateContractInstance => "activate_contract_instance",
     /// Read encoded roots from the host ZK registry.
-    ZkRootsGet,
+    ZkRootsGet => "zk_roots_get",
     /// Read an encoded governance vote tally.
-    ZkVoteGetTally,
+    ZkVoteGetTally => "zk_vote_get_tally",
     /// Ask the host to verify an encoded ZK proof batch.
-    ZkVerifyBatch,
+    ZkVerifyBatch => "zk_verify_batch",
     /// Ask the host to verify an encoded governance ballot.
-    ZkVoteVerifyBallot,
+    ZkVoteVerifyBallot => "zk_vote_verify_ballot",
     /// Ask the host to verify an encoded governance tally.
-    ZkVoteVerifyTally,
+    ZkVoteVerifyTally => "zk_vote_verify_tally",
     /// Build an encoded governance ballot instruction from its proof fields.
-    BuildSubmitBallotInline,
+    BuildSubmitBallotInline => "build_submit_ballot_inline",
     /// Read an encoded VRF epoch seed.
-    VrfEpochSeed,
+    VrfEpochSeed => "vrf_epoch_seed",
     /// Verify an encoded VRF request and return its response.
-    VrfVerify,
+    VrfVerify => "vrf_verify",
     /// Verify an encoded batch of VRF requests and return its response.
-    VrfVerifyBatch,
+    VrfVerifyBatch => "vrf_verify_batch",
     /// Hash bytes with SM3.
-    Sm3Hash,
+    Sm3Hash => "sm3_hash",
     /// Hash bytes with SHA-256.
-    Sha256Hash,
+    Sha256Hash => "sha256_hash",
     /// Hash bytes with SHA-3.
-    Sha3Hash,
+    Sha3Hash => "sha3_hash",
     /// Hash bytes with BLAKE2b-256.
-    Blake2b256Hash,
+    Blake2b256Hash => "blake2b256_hash",
     /// Hash bytes with Keccak-256.
-    Keccak256Hash,
+    Keccak256Hash => "keccak256_hash",
     /// Hash bytes with the canonical Iroha hash operation.
-    IrohaHash,
+    IrohaHash => "iroha_hash",
     /// Verify an SM2 signature with an optional distinguishing identifier.
-    Sm2Verify,
+    Sm2Verify => "sm2_verify",
     /// Verify a signature under a compile-time `SignatureScheme` value.
-    VerifySignature,
+    VerifySignature => "verify_signature",
     /// Seal bytes using SM4-GCM with nonce and associated data.
-    Sm4GcmSeal,
+    Sm4GcmSeal => "sm4_gcm_seal",
     /// Open authenticated bytes using SM4-GCM.
-    Sm4GcmOpen,
+    Sm4GcmOpen => "sm4_gcm_open",
     /// Seal bytes using SM4-CCM with an optional tag length.
-    Sm4CcmSeal,
+    Sm4CcmSeal => "sm4_ccm_seal",
     /// Open authenticated bytes using SM4-CCM.
-    Sm4CcmOpen,
+    Sm4CcmOpen => "sm4_ccm_open",
     /// Internal heap allocation helper.
-    Alloc,
+    Alloc => "alloc",
     /// Read the encoded execution summary.
-    ExecutionSummary,
+    ExecutionSummary => "execution_summary",
     /// Internal heap-growth helper.
-    GrowHeap,
+    GrowHeap => "grow_heap",
     /// Verify an encoded proof through the host.
-    VerifyProof,
+    VerifyProof => "verify_proof",
     /// Internal memory Merkle-path extraction helper.
-    GetMerklePath,
+    GetMerklePath => "get_merkle_path",
     /// Internal compact memory Merkle-path extraction helper.
-    GetMerkleCompact,
+    GetMerkleCompact => "get_merkle_compact",
     /// Internal compact register Merkle-path extraction helper.
-    GetRegisterMerkleCompact,
+    GetRegisterMerkleCompact => "get_register_merkle_compact",
     /// Internal Soracloud committed-state read request.
-    SoracloudReadCommittedState,
+    SoracloudReadCommittedState => "soracloud_read_committed_state",
     /// Internal Soracloud state-mutation request.
-    SoracloudEmitStateMutation,
+    SoracloudEmitStateMutation => "soracloud_emit_state_mutation",
     /// Internal Soracloud mailbox-message emission request.
-    SoracloudEmitMailboxMessage,
+    SoracloudEmitMailboxMessage => "soracloud_emit_mailbox_message",
     /// Internal Soracloud journal-append request.
-    SoracloudAppendJournal,
+    SoracloudAppendJournal => "soracloud_append_journal",
     /// Internal Soracloud checkpoint-publication request.
-    SoracloudPublishCheckpoint,
+    SoracloudPublishCheckpoint => "soracloud_publish_checkpoint",
     /// Internal Soracloud configuration read request.
-    SoracloudReadConfig,
+    SoracloudReadConfig => "soracloud_read_config",
     /// Internal Soracloud secret-envelope read request.
-    SoracloudReadSecretEnvelope,
+    SoracloudReadSecretEnvelope => "soracloud_read_secret_envelope",
     /// Add a signatory to an account.
-    AddSignatory,
+    AddSignatory => "add_signatory",
     /// Remove a signatory from an account.
-    RemoveSignatory,
+    RemoveSignatory => "remove_signatory",
     /// Set an account's signature quorum.
-    SetAccountQuorum,
+    SetAccountQuorum => "set_account_quorum",
     /// Build a durable state path key through its receiver method.
-    Path,
+    Path => "path",
     /// Internal decoding of a ledger `Name` from bytes.
-    NameDecode,
+    NameDecode => "name_decode",
     /// Internal equality check of two pointer-ABI values.
-    TlvEq,
+    TlvEq => "tlv_eq",
     /// Internal length query for a pointer-ABI value.
-    TlvLen,
+    TlvLen => "tlv_len",
     /// Read the length of a byte value.
-    BytesLen,
+    BytesLen => "bytes_len",
     /// Encode a public value using its canonical typed Norito record.
-    ValueEncode,
+    ValueEncode => "value_encode",
     /// Concatenate two byte values.
-    BytesConcat,
+    BytesConcat => "bytes_concat",
     /// Concatenate two UTF-8 strings.
-    StringConcat,
+    StringConcat => "string_concat",
     /// Return the UTF-8 byte length of a string.
-    StringLen,
+    StringLen => "string_len",
     /// Expose the UTF-8 bytes of a string.
-    StringAsBytes,
+    StringAsBytes => "string_as_bytes",
     /// Validate UTF-8 bytes and return an optional string.
-    StringFromBytes,
+    StringFromBytes => "string_from_bytes",
     /// Render a public scalar as its canonical string.
-    StringFrom,
+    StringFrom => "string_from",
 
     /// Internal encoding of a pointer-ABI value as Norito bytes.
-    PointerToNorito,
+    PointerToNorito => "pointer_to_norito",
     /// Create an empty JSON object.
-    JsonObject,
+    JsonObject => "json_object",
     /// Internal scalar integer setter for a JSON object.
-    JsonSetInt,
+    JsonSetInt => "json_set_int",
     /// Set an account identity in a JSON object.
-    JsonSetAccountId,
+    JsonSetAccountId => "json_set_account_id",
     /// Internal encoding of JSON to bytes.
-    EncodeJson,
+    EncodeJson => "encode_json",
     /// Internal decoding of JSON from bytes.
-    DecodeJson,
+    DecodeJson => "decode_json",
     /// Internal encoding of JSON according to a named schema.
-    SchemaEncode,
+    SchemaEncode => "encode_schema",
     /// Internal decoding of bytes according to a named schema.
-    SchemaDecode,
+    SchemaDecode => "decode_schema",
     /// Internal query of a named schema's JSON description.
-    SchemaInfo,
+    SchemaInfo => "schema_info",
     /// Internal exact conversion of a wide numeric value to an integer.
-    NumericToInt,
+    NumericToInt => "numeric_to_int",
     /// Internal lowering of integer or decimal negation.
-    NumericNeg,
+    NumericNeg => "numeric_neg",
     /// Internal lowering of wide numeric addition.
-    NumericAdd,
+    NumericAdd => "numeric_add",
     /// Internal lowering of wide numeric subtraction.
-    NumericSub,
+    NumericSub => "numeric_sub",
     /// Internal lowering of wide numeric multiplication.
-    NumericMul,
+    NumericMul => "numeric_mul",
     /// Internal lowering of wide numeric division.
-    NumericDiv,
+    NumericDiv => "numeric_div",
     /// Internal lowering of integer remainder.
-    NumericRem,
+    NumericRem => "numeric_rem",
     /// Internal lowering of wide numeric equality.
-    NumericEq,
+    NumericEq => "numeric_eq",
     /// Internal lowering of wide numeric inequality.
-    NumericNe,
+    NumericNe => "numeric_ne",
     /// Internal lowering of wide numeric less-than comparison.
-    NumericLt,
+    NumericLt => "numeric_lt",
     /// Internal lowering of wide numeric less-than-or-equal comparison.
-    NumericLe,
+    NumericLe => "numeric_le",
     /// Internal lowering of wide numeric greater-than comparison.
-    NumericGt,
+    NumericGt => "numeric_gt",
     /// Internal lowering of wide numeric greater-than-or-equal comparison.
-    NumericGe,
+    NumericGe => "numeric_ge",
     /// Internal instruction-only numeric-to-integer helper.
-    NumericToIntDirect,
+    NumericToIntDirect => "numeric_to_int_direct",
     /// Internal instruction-only numeric addition helper.
-    NumericAddDirect,
+    NumericAddDirect => "numeric_add_direct",
     /// Internal instruction-only numeric subtraction helper.
-    NumericSubDirect,
+    NumericSubDirect => "numeric_sub_direct",
     /// Internal instruction-only numeric multiplication helper.
-    NumericMulDirect,
+    NumericMulDirect => "numeric_mul_direct",
     /// Internal instruction-only numeric division helper.
-    NumericDivDirect,
+    NumericDivDirect => "numeric_div_direct",
     /// Internal instruction-only numeric remainder helper.
-    NumericRemDirect,
+    NumericRemDirect => "numeric_rem_direct",
     /// Internal instruction-only numeric negation helper.
-    NumericNegDirect,
+    NumericNegDirect => "numeric_neg_direct",
     /// Internal instruction-only numeric equality helper.
-    NumericEqDirect,
+    NumericEqDirect => "numeric_eq_direct",
     /// Internal instruction-only numeric inequality helper.
-    NumericNeDirect,
+    NumericNeDirect => "numeric_ne_direct",
     /// Internal instruction-only numeric less-than comparison helper.
-    NumericLtDirect,
+    NumericLtDirect => "numeric_lt_direct",
     /// Internal instruction-only numeric less-than-or-equal comparison helper.
-    NumericLeDirect,
+    NumericLeDirect => "numeric_le_direct",
     /// Internal instruction-only numeric greater-than comparison helper.
-    NumericGtDirect,
+    NumericGtDirect => "numeric_gt_direct",
     /// Internal instruction-only numeric greater-than-or-equal comparison helper.
-    NumericGeDirect,
+    NumericGeDirect => "numeric_ge_direct",
     /// Explicit modulo-2^512 `int` addition.
-    WrappingAdd,
+    WrappingAdd => "wrapping_add",
     /// Explicit modulo-2^512 `int` subtraction.
-    WrappingSub,
+    WrappingSub => "wrapping_sub",
     /// Explicit modulo-2^512 `int` multiplication.
-    WrappingMul,
+    WrappingMul => "wrapping_mul",
     /// Explicit modulo-2^512 `int` negation.
-    WrappingNeg,
+    WrappingNeg => "wrapping_neg",
     /// Compute the integer square root.
-    Isqrt,
+    Isqrt => "isqrt",
     /// Compute an integer's absolute value.
-    Abs,
+    Abs => "abs",
     /// Select the smaller of two integers.
-    Min,
+    Min => "min",
     /// Select the larger of two integers.
-    Max,
+    Max => "max",
     /// Divide integers with rounding toward positive infinity.
-    DivCeil,
+    DivCeil => "div_ceil",
     /// Compute the greatest common divisor of two integers.
-    Gcd,
+    Gcd => "gcd",
     /// Compute the integer mean of two integers.
-    Mean,
+    Mean => "mean",
     /// Internal public-key generation helper over a scalar register value.
-    Pubkgen,
+    Pubkgen => "pubkgen",
     /// Commit secret numeric values in ZK mode.
-    Valcom,
+    Valcom => "valcom",
     /// Read an optional integer field from JSON.
-    GetInt,
+    GetInt => "get_int",
     /// Read an optional decimal field from JSON.
-    GetDecimal,
+    GetDecimal => "get_decimal",
     /// Read an optional quantity field from JSON.
-    GetQuantity,
+    GetQuantity => "get_quantity",
     /// Read an optional nested JSON field.
-    GetJson,
+    GetJson => "get_json",
     /// Read an optional ledger name field from JSON.
-    GetName,
+    GetName => "get_name",
     /// Read an optional account identity field from JSON.
-    GetAccountId,
+    GetAccountId => "get_account_id",
     /// Read an optional asset definition identity field from JSON.
-    GetAssetDefinitionId,
+    GetAssetDefinitionId => "get_asset_definition_id",
     /// Read an optional NFT identity field from JSON.
-    GetNftId,
+    GetNftId => "get_nft_id",
     /// Read an optional byte field encoded as hexadecimal in JSON.
-    GetBytesHex,
+    GetBytesHex => "get_bytes_hex",
     /// Read an optional string field from JSON.
-    GetString,
+    GetString => "get_string",
     /// Read an optional boolean field from JSON.
-    GetBool,
+    GetBool => "get_bool",
     /// Read the current trigger event as JSON.
-    TriggerEvent,
+    TriggerEvent => "trigger_event",
     /// Read the current execution authority.
-    Authority,
+    Authority => "authority",
     /// Read the current seiyaku subject account.
-    ContractSubject,
+    ContractSubject => "contract_subject",
     /// Read the signer-supplied transaction creation time in milliseconds.
-    TransactionTimeMs,
+    TransactionTimeMs => "transaction_time_ms",
     /// Read the current block height.
-    BlockHeight,
+    BlockHeight => "block_height",
     /// Internal `SYSVAR_BLOCK_TIME_MS` read; hosts bind it to the same logical
     /// time as [`Self::TransactionTimeMs`], so it is not a source clock.
-    BlockTimeMs,
+    BlockTimeMs => "block_time_ms",
     /// Read the encoded chain identity.
-    ChainId,
+    ChainId => "chain_id",
     /// Read the encoded seiyaku address.
-    ContractAddress,
+    ContractAddress => "contract_address",
     /// Read the current kotoage name as bytes.
-    Entrypoint,
+    Entrypoint => "entrypoint",
     /// Internal system-variable read of the execution authority.
-    SysvarAuthority,
+    SysvarAuthority => "sysvar_authority",
     /// Compile-time `NumericSpec` that accepts any scale.
-    NumericSpecUnconstrained,
+    NumericSpecUnconstrained => "numeric_spec_unconstrained",
     /// Compile-time `NumericSpec` that accepts integers only.
-    NumericSpecInteger,
+    NumericSpecInteger => "numeric_spec_integer",
     /// Compile-time `NumericSpec` that accepts at most the given decimal scale.
-    NumericSpecFractional,
+    NumericSpecFractional => "numeric_spec_fractional",
     /// Compile-time `Mintable` value for elastic supply.
-    MintableInfinitely,
+    MintableInfinitely => "mintable_infinitely",
     /// Compile-time `Mintable` value allowing exactly one mint.
-    MintableOnce,
+    MintableOnce => "mintable_once",
     /// Compile-time `Mintable` value forbidding mints.
-    MintableNot,
+    MintableNot => "mintable_not",
     /// Compile-time `Mintable` value allowing a limited number of mints.
-    MintableLimited,
+    MintableLimited => "mintable_limited",
     /// Compile-time `SignatureScheme` value selecting Ed25519.
-    SignatureSchemeEd25519,
+    SignatureSchemeEd25519 => "signature_scheme_ed25519",
     /// Compile-time `SignatureScheme` value selecting secp256k1 ECDSA.
-    SignatureSchemeSecp256k1,
+    SignatureSchemeSecp256k1 => "signature_scheme_secp256k1",
     /// Compile-time `SignatureScheme` value selecting ML-DSA.
-    SignatureSchemeMlDsa,
+    SignatureSchemeMlDsa => "signature_scheme_ml_dsa",
 }
 }
 impl Builtin {
@@ -875,526 +862,6 @@ impl Builtin {
     /// class, allowed mode, lowering class, and complete operation syscall set.
     pub fn registry() -> impl Iterator<Item = (Self, BuiltinSpec)> {
         Self::all().map(|builtin| (builtin, builtin.spec()))
-    }
-    /// Resolve a builtin from its canonical compiler-internal spelling.
-    ///
-    /// Source resolution must use [`Self::from_source_name`] so an internal
-    /// lowering name cannot accidentally become a public language feature.
-    pub fn from_name(name: &str) -> Option<Self> {
-        if let Some(constructor) = PointerConstructor::from_name(name) {
-            return Some(Self::PointerConstructor(constructor));
-        }
-        Some(match name {
-            "contains" => Self::Contains,
-            "get_or_insert" => Self::GetOrInsert,
-            "remove" => Self::StateMapRemove,
-            "keys_take2" => Self::KeysTake2,
-            "values_take2" => Self::ValuesTake2,
-            "keys_values_take2" => Self::KeysValuesTake2,
-            "state_get" => Self::StateGet,
-            "state_set" => Self::StateSet,
-            "state_del" => Self::StateDel,
-            "state_has" => Self::StateHas,
-            "state_len" => Self::StateLen,
-            "state_count" => Self::StateCount,
-            "query_execute_norito" => Self::QueryExecuteNorito,
-            "query_get_account" => Self::QueryGetAccount,
-            "query_get_asset" => Self::QueryGetAsset,
-            "query_get_asset_definition" => Self::QueryGetAssetDefinition,
-            "query_get_domain" => Self::QueryGetDomain,
-            "query_get_nft" => Self::QueryGetNft,
-            "query_page_accounts" => Self::QueryPageAccounts,
-            "query_page_assets" => Self::QueryPageAssets,
-            "query_page_assets_of" => Self::QueryPageAssetsOf,
-            "query_page_asset_definitions" => Self::QueryPageAssetDefinitions,
-            "query_page_domains" => Self::QueryPageDomains,
-            "query_page_nfts" => Self::QueryPageNfts,
-            "query_get_parameter" => Self::QueryGetParameter,
-            "query_get_contract_manifest" => Self::QueryGetContractManifest,
-            "query_get_contract_instance" => Self::QueryGetContractInstance,
-            "execute_query" => Self::ExecuteQuery,
-            "sc_execute_submit_ballot" => Self::ScExecuteSubmitBallot,
-            "register_runtime_obligation" => Self::RegisterRuntimeObligation,
-            "complete_runtime_obligation" => Self::CompleteRuntimeObligation,
-            "present_x509" => Self::PresentX509,
-            "resolve_account_alias" => Self::ResolveAccountAlias,
-            "subscription_bill" => Self::SubscriptionBill,
-            "subscription_record_usage" => Self::SubscriptionRecordUsage,
-            "get_account_balance" => Self::GetAccountBalance,
-            "get_public_input" => Self::GetPublicInput,
-            "debug_print" => Self::DebugPrint,
-            "debug_log" => Self::DebugLog,
-            "assert" => Self::Assert,
-            "require" => Self::Require,
-            "info" => Self::Info,
-            "assert_eq" => Self::AssertEq,
-            "invoke_entrypoint" => Self::TestInvokeEntrypoint,
-            "invoke_entrypoint_as" => Self::TestInvokeEntrypointAs,
-            "expect_reject_as" => Self::TestExpectRejectAs,
-            "expect_any_reject_as" => Self::TestExpectAnyRejectAs,
-            "actor_account" => Self::TestActorAccount,
-            "actor_public_key" => Self::TestActorPublicKey,
-            "actor_sign" => Self::TestActorSign,
-            "set_block_height" => Self::TestSetBlockHeight,
-            "advance_blocks" => Self::TestAdvanceBlocks,
-            "set_transaction_time_ms" => Self::TestSetTransactionTimeMs,
-            "set_account_metadata" => Self::SetAccountMetadata,
-            "mint_asset" => Self::MintAsset,
-            "burn_asset" => Self::BurnAsset,
-            "transfer_asset" => Self::TransferAsset,
-            "set_asset_transfer_availability" => Self::SetAssetTransferAvailability,
-            "set_asset_transfer_daily_limit" => Self::SetAssetTransferDailyLimit,
-            "set_asset_holding_limit" => Self::SetAssetHoldingLimit,
-            "account_recovery_propose" => Self::AccountRecoveryPropose,
-            "account_recovery_approve" => Self::AccountRecoveryApprove,
-            "account_recovery_cancel" => Self::AccountRecoveryCancel,
-            "account_recovery_finalize" => Self::AccountRecoveryFinalize,
-            "nft_mint_asset" => Self::NftMintAsset,
-            "nft_set_metadata" => Self::NftSetMetadata,
-            "nft_burn_asset" => Self::NftBurnAsset,
-            "nft_transfer_asset" => Self::NftTransferAsset,
-            "register_domain" => Self::RegisterDomain,
-            "unregister_domain" => Self::UnregisterDomain,
-            "transfer_domain" => Self::TransferDomain,
-            "register_account" => Self::RegisterAccount,
-            "unregister_account" => Self::UnregisterAccount,
-            "register_asset" => Self::RegisterAsset,
-            "unregister_asset" => Self::UnregisterAsset,
-            "register_peer" => Self::RegisterPeer,
-            "unregister_peer" => Self::UnregisterPeer,
-            "register_trigger" => Self::RegisterTrigger,
-            "unregister_trigger" => Self::UnregisterTrigger,
-            "set_trigger_enabled" => Self::SetTriggerEnabled,
-            "register_role" => Self::RegisterRole,
-            "unregister_role" => Self::UnregisterRole,
-            "grant_role" => Self::GrantRole,
-            "revoke_role" => Self::RevokeRole,
-            "grant_permission" => Self::GrantPermission,
-            "revoke_permission" => Self::RevokePermission,
-            "grant_contract_permission" => Self::GrantContractPermission,
-            "revoke_contract_permission" => Self::RevokeContractPermission,
-            "asset_lock_open" => Self::AssetLockOpen,
-            "asset_lock_drawdown" => Self::AssetLockDrawdown,
-            "asset_lock_cancel" => Self::AssetLockCancel,
-            "asset_lock_expire" => Self::AssetLockExpire,
-            "asset_uid_holding_quote" => Self::AssetUidHoldingQuote,
-            "fi_transfer_linked" => Self::TransferToLinkedFi,
-            "asset_lock_drawdown_waterfall" => Self::AssetLockDrawdownWaterfall,
-            "asset_lock_cancel_waterfall" => Self::AssetLockCancelWaterfall,
-            "asset_lock_expire_waterfall" => Self::AssetLockExpireWaterfall,
-            "fi_link_revision" => Self::FiLinkRevision,
-            "asset_same_uid" => Self::AssetSameUid,
-            "escrow_open_offer" => Self::EscrowOpenOffer,
-            "escrow_accept" => Self::EscrowAccept,
-            "escrow_mark_payment_sent" => Self::EscrowMarkPaymentSent,
-            "escrow_release" => Self::EscrowRelease,
-            "escrow_cancel" => Self::EscrowCancel,
-            "escrow_open_dispute" => Self::EscrowOpenDispute,
-            "escrow_resolve_dispute" => Self::EscrowResolveDispute,
-            "get_private_input" => Self::GetPrivateInput,
-            "commit_output" => Self::CommitOutput,
-            "create_nfts_for_all_users" => Self::CreateNftsForAllUsers,
-            "set_execution_depth" => Self::SetExecutionDepth,
-            "transfer_batch" => Self::TransferBatch,
-            "axt_begin" => Self::AxtBegin,
-            "axt_touch" => Self::AxtTouch,
-            "axt_stage_anchored_spend" => Self::StageAnchoredSpend,
-            "verify_ds_proof" => Self::VerifyDsProof,
-            "axt_commit" => Self::AxtCommit,
-            "deactivate_contract_instance" => Self::DeactivateContractInstance,
-            "remove_smart_contract_bytes" => Self::RemoveSmartContractBytes,
-            "register_smart_contract_code" => Self::RegisterSmartContractCode,
-            "register_smart_contract_bytes" => Self::RegisterSmartContractBytes,
-            "activate_contract_instance" => Self::ActivateContractInstance,
-            "zk_roots_get" => Self::ZkRootsGet,
-            "zk_vote_get_tally" => Self::ZkVoteGetTally,
-            "zk_verify_batch" => Self::ZkVerifyBatch,
-            "zk_vote_verify_ballot" => Self::ZkVoteVerifyBallot,
-            "zk_vote_verify_tally" => Self::ZkVoteVerifyTally,
-            "build_submit_ballot_inline" => Self::BuildSubmitBallotInline,
-            "vrf_epoch_seed" => Self::VrfEpochSeed,
-            "vrf_verify" => Self::VrfVerify,
-            "vrf_verify_batch" => Self::VrfVerifyBatch,
-            "sm3_hash" => Self::Sm3Hash,
-            "sha256_hash" => Self::Sha256Hash,
-            "sha3_hash" => Self::Sha3Hash,
-            "blake2b256_hash" => Self::Blake2b256Hash,
-            "keccak256_hash" => Self::Keccak256Hash,
-            "iroha_hash" => Self::IrohaHash,
-            "sm2_verify" => Self::Sm2Verify,
-            "verify_signature" => Self::VerifySignature,
-            "sm4_gcm_seal" => Self::Sm4GcmSeal,
-            "sm4_gcm_open" => Self::Sm4GcmOpen,
-            "sm4_ccm_seal" => Self::Sm4CcmSeal,
-            "sm4_ccm_open" => Self::Sm4CcmOpen,
-            "alloc" => Self::Alloc,
-            "execution_summary" => Self::ExecutionSummary,
-            "grow_heap" => Self::GrowHeap,
-            "verify_proof" => Self::VerifyProof,
-            "get_merkle_path" => Self::GetMerklePath,
-            "get_merkle_compact" => Self::GetMerkleCompact,
-            "get_register_merkle_compact" => Self::GetRegisterMerkleCompact,
-            "soracloud_read_committed_state" => Self::SoracloudReadCommittedState,
-            "soracloud_emit_state_mutation" => Self::SoracloudEmitStateMutation,
-            "soracloud_emit_mailbox_message" => Self::SoracloudEmitMailboxMessage,
-            "soracloud_append_journal" => Self::SoracloudAppendJournal,
-            "soracloud_publish_checkpoint" => Self::SoracloudPublishCheckpoint,
-            "soracloud_read_config" => Self::SoracloudReadConfig,
-            "soracloud_read_secret_envelope" => Self::SoracloudReadSecretEnvelope,
-            "add_signatory" => Self::AddSignatory,
-            "remove_signatory" => Self::RemoveSignatory,
-            "set_account_quorum" => Self::SetAccountQuorum,
-            "path" => Self::Path,
-            "name_decode" => Self::NameDecode,
-            "tlv_eq" => Self::TlvEq,
-            "tlv_len" => Self::TlvLen,
-            "bytes_len" => Self::BytesLen,
-            "value_encode" => Self::ValueEncode,
-            "bytes_concat" => Self::BytesConcat,
-            "string_concat" => Self::StringConcat,
-            "string_len" => Self::StringLen,
-            "string_as_bytes" => Self::StringAsBytes,
-            "string_from_bytes" => Self::StringFromBytes,
-            "string_from" => Self::StringFrom,
-
-            "pointer_to_norito" => Self::PointerToNorito,
-            "json_object" => Self::JsonObject,
-            "json_set_int" => Self::JsonSetInt,
-            "json_set_account_id" => Self::JsonSetAccountId,
-            "encode_json" => Self::EncodeJson,
-            "decode_json" => Self::DecodeJson,
-            "encode_schema" => Self::SchemaEncode,
-            "decode_schema" => Self::SchemaDecode,
-            "schema_info" => Self::SchemaInfo,
-            "numeric_to_int" => Self::NumericToInt,
-            "numeric_neg" => Self::NumericNeg,
-            "numeric_add" => Self::NumericAdd,
-            "numeric_sub" => Self::NumericSub,
-            "numeric_mul" => Self::NumericMul,
-            "numeric_div" => Self::NumericDiv,
-            "numeric_rem" => Self::NumericRem,
-            "numeric_eq" => Self::NumericEq,
-            "numeric_ne" => Self::NumericNe,
-            "numeric_lt" => Self::NumericLt,
-            "numeric_le" => Self::NumericLe,
-            "numeric_gt" => Self::NumericGt,
-            "numeric_ge" => Self::NumericGe,
-            "numeric_to_int_direct" => Self::NumericToIntDirect,
-            "numeric_add_direct" => Self::NumericAddDirect,
-            "numeric_sub_direct" => Self::NumericSubDirect,
-            "numeric_mul_direct" => Self::NumericMulDirect,
-            "numeric_div_direct" => Self::NumericDivDirect,
-            "numeric_rem_direct" => Self::NumericRemDirect,
-            "numeric_neg_direct" => Self::NumericNegDirect,
-            "numeric_eq_direct" => Self::NumericEqDirect,
-            "numeric_ne_direct" => Self::NumericNeDirect,
-            "numeric_lt_direct" => Self::NumericLtDirect,
-            "numeric_le_direct" => Self::NumericLeDirect,
-            "numeric_gt_direct" => Self::NumericGtDirect,
-            "numeric_ge_direct" => Self::NumericGeDirect,
-            "wrapping_add" => Self::WrappingAdd,
-            "wrapping_sub" => Self::WrappingSub,
-            "wrapping_mul" => Self::WrappingMul,
-            "wrapping_neg" => Self::WrappingNeg,
-            "isqrt" => Self::Isqrt,
-            "abs" => Self::Abs,
-            "min" => Self::Min,
-            "max" => Self::Max,
-            "div_ceil" => Self::DivCeil,
-            "gcd" => Self::Gcd,
-            "mean" => Self::Mean,
-            "pubkgen" => Self::Pubkgen,
-            "valcom" => Self::Valcom,
-            "get_int" => Self::GetInt,
-            "get_decimal" => Self::GetDecimal,
-            "get_quantity" => Self::GetQuantity,
-            "get_json" => Self::GetJson,
-            "get_name" => Self::GetName,
-            "get_account_id" => Self::GetAccountId,
-            "get_asset_definition_id" => Self::GetAssetDefinitionId,
-            "get_nft_id" => Self::GetNftId,
-            "get_bytes_hex" => Self::GetBytesHex,
-            "get_string" => Self::GetString,
-            "get_bool" => Self::GetBool,
-            "trigger_event" => Self::TriggerEvent,
-            "authority" => Self::Authority,
-            "contract_subject" => Self::ContractSubject,
-            "transaction_time_ms" => Self::TransactionTimeMs,
-            "block_height" => Self::BlockHeight,
-            "block_time_ms" => Self::BlockTimeMs,
-            "chain_id" => Self::ChainId,
-            "contract_address" => Self::ContractAddress,
-            "entrypoint" => Self::Entrypoint,
-            "sysvar_authority" => Self::SysvarAuthority,
-            "numeric_spec_unconstrained" => Self::NumericSpecUnconstrained,
-            "numeric_spec_integer" => Self::NumericSpecInteger,
-            "numeric_spec_fractional" => Self::NumericSpecFractional,
-            "mintable_infinitely" => Self::MintableInfinitely,
-            "mintable_once" => Self::MintableOnce,
-            "mintable_not" => Self::MintableNot,
-            "mintable_limited" => Self::MintableLimited,
-            "signature_scheme_ed25519" => Self::SignatureSchemeEd25519,
-            "signature_scheme_secp256k1" => Self::SignatureSchemeSecp256k1,
-            "signature_scheme_ml_dsa" => Self::SignatureSchemeMlDsa,
-            _ => return None,
-        })
-    }
-    /// The canonical compiler-internal spelling used by typed HIR and lowering.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::PointerConstructor(constructor) => constructor.name(),
-            Self::Contains => "contains",
-            Self::GetOrInsert => "get_or_insert",
-            Self::StateMapRemove => "remove",
-            Self::KeysTake2 => "keys_take2",
-            Self::ValuesTake2 => "values_take2",
-            Self::KeysValuesTake2 => "keys_values_take2",
-            Self::StateGet => "state_get",
-            Self::StateSet => "state_set",
-            Self::StateDel => "state_del",
-            Self::StateHas => "state_has",
-            Self::StateLen => "state_len",
-            Self::StateCount => "state_count",
-            Self::QueryExecuteNorito => "query_execute_norito",
-            Self::QueryGetAccount => "query_get_account",
-            Self::QueryGetAsset => "query_get_asset",
-            Self::QueryGetAssetDefinition => "query_get_asset_definition",
-            Self::QueryGetDomain => "query_get_domain",
-            Self::QueryGetNft => "query_get_nft",
-            Self::QueryPageAccounts => "query_page_accounts",
-            Self::QueryPageAssets => "query_page_assets",
-            Self::QueryPageAssetsOf => "query_page_assets_of",
-            Self::QueryPageAssetDefinitions => "query_page_asset_definitions",
-            Self::QueryPageDomains => "query_page_domains",
-            Self::QueryPageNfts => "query_page_nfts",
-            Self::QueryGetParameter => "query_get_parameter",
-            Self::QueryGetContractManifest => "query_get_contract_manifest",
-            Self::QueryGetContractInstance => "query_get_contract_instance",
-            Self::ExecuteQuery => "execute_query",
-            Self::ScExecuteSubmitBallot => "sc_execute_submit_ballot",
-            Self::RegisterRuntimeObligation => "register_runtime_obligation",
-            Self::CompleteRuntimeObligation => "complete_runtime_obligation",
-            Self::PresentX509 => "present_x509",
-            Self::ResolveAccountAlias => "resolve_account_alias",
-            Self::SubscriptionBill => "subscription_bill",
-            Self::SubscriptionRecordUsage => "subscription_record_usage",
-            Self::GetAccountBalance => "get_account_balance",
-            Self::GetPublicInput => "get_public_input",
-            Self::DebugPrint => "debug_print",
-            Self::DebugLog => "debug_log",
-            Self::Assert => "assert",
-            Self::Require => "require",
-            Self::Info => "info",
-            Self::AssertEq => "assert_eq",
-            Self::TestInvokeEntrypoint => "invoke_entrypoint",
-            Self::TestInvokeEntrypointAs => "invoke_entrypoint_as",
-            Self::TestExpectRejectAs => "expect_reject_as",
-            Self::TestExpectAnyRejectAs => "expect_any_reject_as",
-            Self::TestActorAccount => "actor_account",
-            Self::TestActorPublicKey => "actor_public_key",
-            Self::TestActorSign => "actor_sign",
-            Self::TestSetBlockHeight => "set_block_height",
-            Self::TestAdvanceBlocks => "advance_blocks",
-            Self::TestSetTransactionTimeMs => "set_transaction_time_ms",
-            Self::SetAccountMetadata => "set_account_metadata",
-            Self::MintAsset => "mint_asset",
-            Self::BurnAsset => "burn_asset",
-            Self::TransferAsset => "transfer_asset",
-            Self::SetAssetTransferAvailability => "set_asset_transfer_availability",
-            Self::SetAssetTransferDailyLimit => "set_asset_transfer_daily_limit",
-            Self::SetAssetHoldingLimit => "set_asset_holding_limit",
-            Self::AccountRecoveryPropose => "account_recovery_propose",
-            Self::AccountRecoveryApprove => "account_recovery_approve",
-            Self::AccountRecoveryCancel => "account_recovery_cancel",
-            Self::AccountRecoveryFinalize => "account_recovery_finalize",
-            Self::NftMintAsset => "nft_mint_asset",
-            Self::NftSetMetadata => "nft_set_metadata",
-            Self::NftBurnAsset => "nft_burn_asset",
-            Self::NftTransferAsset => "nft_transfer_asset",
-            Self::RegisterDomain => "register_domain",
-            Self::UnregisterDomain => "unregister_domain",
-            Self::TransferDomain => "transfer_domain",
-            Self::RegisterAccount => "register_account",
-            Self::UnregisterAccount => "unregister_account",
-            Self::RegisterAsset => "register_asset",
-            Self::UnregisterAsset => "unregister_asset",
-            Self::RegisterPeer => "register_peer",
-            Self::UnregisterPeer => "unregister_peer",
-            Self::RegisterTrigger => "register_trigger",
-            Self::UnregisterTrigger => "unregister_trigger",
-            Self::SetTriggerEnabled => "set_trigger_enabled",
-            Self::RegisterRole => "register_role",
-            Self::UnregisterRole => "unregister_role",
-            Self::GrantRole => "grant_role",
-            Self::RevokeRole => "revoke_role",
-            Self::GrantPermission => "grant_permission",
-            Self::RevokePermission => "revoke_permission",
-            Self::GrantContractPermission => "grant_contract_permission",
-            Self::RevokeContractPermission => "revoke_contract_permission",
-            Self::AssetLockOpen => "asset_lock_open",
-            Self::AssetLockDrawdown => "asset_lock_drawdown",
-            Self::AssetLockCancel => "asset_lock_cancel",
-            Self::AssetLockExpire => "asset_lock_expire",
-            Self::AssetUidHoldingQuote => "asset_uid_holding_quote",
-            Self::TransferToLinkedFi => "fi_transfer_linked",
-            Self::AssetLockDrawdownWaterfall => "asset_lock_drawdown_waterfall",
-            Self::AssetLockCancelWaterfall => "asset_lock_cancel_waterfall",
-            Self::AssetLockExpireWaterfall => "asset_lock_expire_waterfall",
-            Self::FiLinkRevision => "fi_link_revision",
-            Self::AssetSameUid => "asset_same_uid",
-            Self::EscrowOpenOffer => "escrow_open_offer",
-            Self::EscrowAccept => "escrow_accept",
-            Self::EscrowMarkPaymentSent => "escrow_mark_payment_sent",
-            Self::EscrowRelease => "escrow_release",
-            Self::EscrowCancel => "escrow_cancel",
-            Self::EscrowOpenDispute => "escrow_open_dispute",
-            Self::EscrowResolveDispute => "escrow_resolve_dispute",
-            Self::GetPrivateInput => "get_private_input",
-            Self::CommitOutput => "commit_output",
-            Self::CreateNftsForAllUsers => "create_nfts_for_all_users",
-            Self::SetExecutionDepth => "set_execution_depth",
-            Self::TransferBatch => "transfer_batch",
-            Self::AxtBegin => "axt_begin",
-            Self::AxtTouch => "axt_touch",
-            Self::StageAnchoredSpend => "axt_stage_anchored_spend",
-            Self::VerifyDsProof => "verify_ds_proof",
-            Self::AxtCommit => "axt_commit",
-            Self::DeactivateContractInstance => "deactivate_contract_instance",
-            Self::RemoveSmartContractBytes => "remove_smart_contract_bytes",
-            Self::RegisterSmartContractCode => "register_smart_contract_code",
-            Self::RegisterSmartContractBytes => "register_smart_contract_bytes",
-            Self::ActivateContractInstance => "activate_contract_instance",
-            Self::ZkRootsGet => "zk_roots_get",
-            Self::ZkVoteGetTally => "zk_vote_get_tally",
-            Self::ZkVerifyBatch => "zk_verify_batch",
-            Self::ZkVoteVerifyBallot => "zk_vote_verify_ballot",
-            Self::ZkVoteVerifyTally => "zk_vote_verify_tally",
-            Self::BuildSubmitBallotInline => "build_submit_ballot_inline",
-            Self::VrfEpochSeed => "vrf_epoch_seed",
-            Self::VrfVerify => "vrf_verify",
-            Self::VrfVerifyBatch => "vrf_verify_batch",
-            Self::Sm3Hash => "sm3_hash",
-            Self::Sha256Hash => "sha256_hash",
-            Self::Sha3Hash => "sha3_hash",
-            Self::Blake2b256Hash => "blake2b256_hash",
-            Self::Keccak256Hash => "keccak256_hash",
-            Self::IrohaHash => "iroha_hash",
-            Self::Sm2Verify => "sm2_verify",
-            Self::VerifySignature => "verify_signature",
-            Self::Sm4GcmSeal => "sm4_gcm_seal",
-            Self::Sm4GcmOpen => "sm4_gcm_open",
-            Self::Sm4CcmSeal => "sm4_ccm_seal",
-            Self::Sm4CcmOpen => "sm4_ccm_open",
-            Self::Alloc => "alloc",
-            Self::ExecutionSummary => "execution_summary",
-            Self::GrowHeap => "grow_heap",
-            Self::VerifyProof => "verify_proof",
-            Self::GetMerklePath => "get_merkle_path",
-            Self::GetMerkleCompact => "get_merkle_compact",
-            Self::GetRegisterMerkleCompact => "get_register_merkle_compact",
-            Self::SoracloudReadCommittedState => "soracloud_read_committed_state",
-            Self::SoracloudEmitStateMutation => "soracloud_emit_state_mutation",
-            Self::SoracloudEmitMailboxMessage => "soracloud_emit_mailbox_message",
-            Self::SoracloudAppendJournal => "soracloud_append_journal",
-            Self::SoracloudPublishCheckpoint => "soracloud_publish_checkpoint",
-            Self::SoracloudReadConfig => "soracloud_read_config",
-            Self::SoracloudReadSecretEnvelope => "soracloud_read_secret_envelope",
-            Self::AddSignatory => "add_signatory",
-            Self::RemoveSignatory => "remove_signatory",
-            Self::SetAccountQuorum => "set_account_quorum",
-            Self::Path => "path",
-            Self::NameDecode => "name_decode",
-            Self::TlvEq => "tlv_eq",
-            Self::TlvLen => "tlv_len",
-            Self::BytesLen => "bytes_len",
-            Self::ValueEncode => "value_encode",
-            Self::BytesConcat => "bytes_concat",
-            Self::StringConcat => "string_concat",
-            Self::StringLen => "string_len",
-            Self::StringAsBytes => "string_as_bytes",
-            Self::StringFromBytes => "string_from_bytes",
-            Self::StringFrom => "string_from",
-
-            Self::PointerToNorito => "pointer_to_norito",
-            Self::JsonObject => "json_object",
-            Self::JsonSetInt => "json_set_int",
-            Self::JsonSetAccountId => "json_set_account_id",
-            Self::EncodeJson => "encode_json",
-            Self::DecodeJson => "decode_json",
-            Self::SchemaEncode => "encode_schema",
-            Self::SchemaDecode => "decode_schema",
-            Self::SchemaInfo => "schema_info",
-            Self::NumericToInt => "numeric_to_int",
-            Self::NumericNeg => "numeric_neg",
-            Self::NumericAdd => "numeric_add",
-            Self::NumericSub => "numeric_sub",
-            Self::NumericMul => "numeric_mul",
-            Self::NumericDiv => "numeric_div",
-            Self::NumericRem => "numeric_rem",
-            Self::NumericEq => "numeric_eq",
-            Self::NumericNe => "numeric_ne",
-            Self::NumericLt => "numeric_lt",
-            Self::NumericLe => "numeric_le",
-            Self::NumericGt => "numeric_gt",
-            Self::NumericGe => "numeric_ge",
-            Self::NumericToIntDirect => "numeric_to_int_direct",
-            Self::NumericAddDirect => "numeric_add_direct",
-            Self::NumericSubDirect => "numeric_sub_direct",
-            Self::NumericMulDirect => "numeric_mul_direct",
-            Self::NumericDivDirect => "numeric_div_direct",
-            Self::NumericRemDirect => "numeric_rem_direct",
-            Self::NumericNegDirect => "numeric_neg_direct",
-            Self::NumericEqDirect => "numeric_eq_direct",
-            Self::NumericNeDirect => "numeric_ne_direct",
-            Self::NumericLtDirect => "numeric_lt_direct",
-            Self::NumericLeDirect => "numeric_le_direct",
-            Self::NumericGtDirect => "numeric_gt_direct",
-            Self::NumericGeDirect => "numeric_ge_direct",
-            Self::WrappingAdd => "wrapping_add",
-            Self::WrappingSub => "wrapping_sub",
-            Self::WrappingMul => "wrapping_mul",
-            Self::WrappingNeg => "wrapping_neg",
-            Self::Isqrt => "isqrt",
-            Self::Abs => "abs",
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::DivCeil => "div_ceil",
-            Self::Gcd => "gcd",
-            Self::Mean => "mean",
-            Self::Pubkgen => "pubkgen",
-            Self::Valcom => "valcom",
-            Self::GetInt => "get_int",
-            Self::GetDecimal => "get_decimal",
-            Self::GetQuantity => "get_quantity",
-            Self::GetJson => "get_json",
-            Self::GetName => "get_name",
-            Self::GetAccountId => "get_account_id",
-            Self::GetAssetDefinitionId => "get_asset_definition_id",
-            Self::GetNftId => "get_nft_id",
-            Self::GetBytesHex => "get_bytes_hex",
-            Self::GetString => "get_string",
-            Self::GetBool => "get_bool",
-            Self::TriggerEvent => "trigger_event",
-            Self::Authority => "authority",
-            Self::ContractSubject => "contract_subject",
-            Self::TransactionTimeMs => "transaction_time_ms",
-            Self::BlockHeight => "block_height",
-            Self::BlockTimeMs => "block_time_ms",
-            Self::ChainId => "chain_id",
-            Self::ContractAddress => "contract_address",
-            Self::Entrypoint => "entrypoint",
-            Self::SysvarAuthority => "sysvar_authority",
-            Self::NumericSpecUnconstrained => "numeric_spec_unconstrained",
-            Self::NumericSpecInteger => "numeric_spec_integer",
-            Self::NumericSpecFractional => "numeric_spec_fractional",
-            Self::MintableInfinitely => "mintable_infinitely",
-            Self::MintableOnce => "mintable_once",
-            Self::MintableNot => "mintable_not",
-            Self::MintableLimited => "mintable_limited",
-            Self::SignatureSchemeEd25519 => "signature_scheme_ed25519",
-            Self::SignatureSchemeSecp256k1 => "signature_scheme_secp256k1",
-            Self::SignatureSchemeMlDsa => "signature_scheme_ml_dsa",
-        }
     }
     /// Canonical V1 source spelling, including the public namespace.
     pub const fn source_name(self) -> &'static str {
@@ -3404,6 +2871,24 @@ mod tests {
         assert_eq!(ANCHORED_SPEND, "axt_stage_anchored_spend");
         assert_eq!(POINTER, "asset_definition");
     }
+    #[test]
+    fn internal_lookup_requires_an_exact_spelling() {
+        for name in [
+            "",
+            "AccountId",
+            "AccountId::parse",
+            "account_id ",
+            "ACCOUNT_ID",
+        ] {
+            assert_eq!(PointerConstructor::from_name(name), None);
+            assert_eq!(Builtin::from_name(name), None);
+        }
+        assert_eq!(PointerConstructor::from_name("remove"), None);
+        assert_eq!(Builtin::from_name("remove"), Some(Builtin::StateMapRemove));
+        assert_eq!(Builtin::from_name("state_map_remove"), None);
+        assert_eq!(Builtin::from_name("ledger::asset::transfer"), None);
+    }
+
     #[test]
     fn registry_is_exhaustive_and_canonical_names_round_trip() {
         let mut variants = HashSet::new();

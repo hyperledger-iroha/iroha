@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # worker's suppression, signaling process shutdown before its JoinError was
 # handled.
 NO_BARE_BLOCKING = (
+    "crates/irohad/src/game_partition.rs",
     "crates/iroha_torii/src/lib.rs",
     "crates/iroha_torii/src/lib_pipeline_handlers.rs",
     "crates/iroha_torii/src/routing.rs",
@@ -246,6 +247,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor_bond_admission_tests.rs",
         "executor/resource_return_tests.rs",
         "executor/argument_refusal_tests.rs",
+        "executor/kotodama_settlement.rs",
         "executor/settlement_replay.rs",
         "executor/settlement_replay_tests.rs",
         "executor/root_scope.rs",
@@ -271,6 +273,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor/root_scope/tests/role_removal.rs",
         "executor/root_scope/tests/runtime_history.rs",
         "executor/root_scope/tests/decode_refusal.rs",
+        "executor/root_scope/tests/multisig_calls.rs",
         # Executor dispatch calls this State-owned unwind/restoration scope.
         # Method calls do not create a textual module edge from executor.rs.
         "state/trigger_lifecycle.rs",

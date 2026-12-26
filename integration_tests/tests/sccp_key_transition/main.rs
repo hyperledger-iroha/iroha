@@ -623,7 +623,7 @@ async fn run_key_change() -> Result<()> {
                 && preparation.last_height == TARGET_LAST
                 && preparation.authority_generation == 1
                 && target.len() == seats
-                && target == ranked_target(&preparation, &pool, &genesis_voters, seats)
+                && target == ranked_target(&preparation, &pool, None, seats)
                 && target.is_subset(&pool),
             "selection must freeze the exact stake-backed committee and 3f+1 size for the full candidate pool"
         );

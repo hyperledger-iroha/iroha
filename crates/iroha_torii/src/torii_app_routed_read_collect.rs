@@ -590,14 +590,49 @@ where
         budget,
     })
 }
+/// The public-lane DTO and every validator, stake or reward row name the lane.
+/// Check the already charged JSON graph before it can reach the response body.
+#[cfg(feature = "app_api")]
+fn public_lane_payload_matches(value: &Value, lane: LaneId) -> bool {
+    let matches_lane = |row: &Value| {
+        row.as_object()
+            .and_then(|object| object.get("lane_id"))
+            .and_then(Value::as_u64)
+            == Some(u64::from(lane))
+    };
+    matches_lane(value)
+        && value
+            .as_object()
+            .and_then(|object| object.get("items"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().all(matches_lane))
+}
 #[cfg(feature = "app_api")]
 async fn bound_torii_single_route_response(
     response: Response,
     response_format: ToriiProxyResponseFormatV1,
     budget: &mut ToriiRoutedReadMemoryBudget,
+    public_lane: Option<PublicLaneRead<'_>>,
 ) -> Result<Response, Response> {
     let status = response.status();
+    if public_lane.is_some() && public_lane_denial(status) {
+        return Err(routing::public_lane_not_found().into_response());
+    }
     let (mut parts, body) = response.into_parts();
+    if status.is_success()
+        && let Some(pin) = &public_lane
+    {
+        let mut claims = parts.headers.get_all(PUBLIC_LANE_INCARNATION).iter();
+        if !matches!(response_format, ToriiProxyResponseFormatV1::Json)
+            || !public_lane_headers_match(&parts.headers, pin.route)
+            || !claims
+                .next()
+                .is_some_and(|claim| claim.as_bytes() == pin.incarnation.to_string().as_bytes())
+            || claims.next().is_some()
+        {
+            return Err(invalid_public_lane_response());
+        }
+    }
     let body_limit = if status.is_success() {
         budget.route_body_limit()
     } else {
@@ -621,7 +656,17 @@ async fn bound_torii_single_route_response(
             budget.verify_json_value_usage(profile, usage)?;
             budget.retain_decode_usage(usage)?;
             drop(body);
+            if let Some(pin) = &public_lane
+                && !public_lane_payload_matches(&value, pin.route.lane_id)
+            {
+                return Err(invalid_public_lane_response());
+            }
             let canonical = budget.json_body(&value)?;
+            if let Some(pin) = public_lane
+                && check_public_lane_destination(pin.app, pin.route).ok() != Some(pin.incarnation)
+            {
+                return Err(routing::public_lane_not_found().into_response());
+            }
             parts.headers.remove(axum::http::header::CONTENT_LENGTH);
             parts.headers.insert(
                 axum::http::header::CONTENT_TYPE,

@@ -42,7 +42,7 @@ SOURCES = (
 # Review refusal ownership, Display literals, worker routing and allocation
 # policy on any change. The two macro package checks are independent of
 # unrelated workspace packages moving in Cargo.lock.
-REVIEWED = "0b6b412b09f883742f5529a53162ff9bea87cba6aec16ce5aa1464190003bbf3"
+REVIEWED = "6e3ba12a564f529827d0d8044843e97d48e5f91c65e1ae63e5a8a6031b15cc55"
 # The original inventory binds the conversion and rejection sites. Bind
 # the additional Message(String) producers and the policy path separately.
 MESSAGE_SOURCES = (
@@ -51,7 +51,7 @@ MESSAGE_SOURCES = (
     "crates/iroha_primitives/src/bigint.rs", "crates/iroha_primitives/src/numeric.rs",
     "crates/iroha_data_model/src/governance/types.rs", BALLOT + "policy.rs",
 )
-MESSAGE_REVIEWED = "86d32fa172a0f239aa4d2257bce7da2592b08e2c553d97dcc2e260d2835ac503"
+MESSAGE_REVIEWED = "0aac6307da27a32a428a75a08f919880fe46677658c35f9fe83039c0e996557c"
 NETWORK_INPUTS = {
     "crates/iroha_data_model/src/id.rs": "a12fbe3a0c552e309eca4823f91b031e757ce547740d193b6adf991e96c66267",
     "crates/iroha_crypto/src/hash.rs": "100cf531cbfe90c172d166f9624f1a59548153fd43f76a87fdd6aceafc7e390e",
@@ -59,7 +59,7 @@ NETWORK_INPUTS = {
 REFUSAL_INPUTS = {
     "crates/norito/src/core/budget_scope.rs": "0528fac469fe968664b9278ab0befad54a5ae396842f95213186093a92f321a0",
     "crates/iroha_parliament_ballot/src/ballot.rs": "0e207b40b1c5cb5d8bdbab599d902ecdc6c42bee9dac582735dba4b129d4bfd6",
-    "scripts/parliament_ballot_workspace_accounting.py": "82f24684a25c86eccd212dd0f94aa340db3cdec72b174fb8ea410959d8d61113",
+    "scripts/parliament_ballot_workspace_accounting.py": "c364f83b4a15ea2239554185536a4b0e4df925c12d1b34210f5c8d5d4f36502e",
 }
 DISPLAY_PACKAGES = {
     "thiserror": "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e",

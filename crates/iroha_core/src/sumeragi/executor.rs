@@ -99,7 +99,10 @@ use iroha_sumeragi::{
 use super::{
     block_store::{StagedBlock, Staging},
     commitment::{CertifiedResultV1, encode_result_preimage, execution_result, result_of_preimage},
-    driver::traits::{Executor, PublicationDeferral, PublicationError},
+    driver::{
+        ProposalStage, ProposalTiming,
+        traits::{Executor, PublicationDeferral, PublicationError},
+    },
     lanes,
     network_topology::Topology,
     payload::{self, Assembly},
@@ -3963,10 +3966,16 @@ impl<'s> Worker<'s> {
     ) -> Result<Option<iroha_sumeragi::proposal_admission::BuiltPayload>, PublicationError> {
         // The inner body acquires and retires its original State view and Queue
         // guards before same-pool refund callbacks can reenter either owner.
+        let mut timing = ProposalTiming::start();
         let budget = self.state.ivm_execution_budget();
-        budget.with_deferred_refund_notifications(|_| {
-            let payload =
-                self.build_with_original_refund_scope(height, view, max_bytes, exec_budget_ms)?;
+        let result = budget.with_deferred_refund_notifications(|_| {
+            let payload = self.build_with_original_refund_scope(
+                height,
+                view,
+                max_bytes,
+                exec_budget_ms,
+                &mut timing,
+            )?;
             // An empty response completes this offer. The next work notification can
             // request a new one at exactly the same parent and view. Keep the storage
             // interest, and never reset demand on a refusal or an encoded retry.
@@ -3979,7 +3988,9 @@ impl<'s> Worker<'s> {
             payload
                 .map(|payload| self.admit_built_payload(payload, height, view))
                 .transpose()
-        })
+        });
+        timing.finish(height, view, &result);
+        result
     }
 
     /// Borrow current source ownership inside the original operation pool's refund scope.
@@ -3993,6 +4004,7 @@ impl<'s> Worker<'s> {
         view: u64,
         max_bytes: u32,
         exec_budget_ms: u32,
+        timing: &mut ProposalTiming,
     ) -> Result<Option<PayloadBytes>, PublicationError> {
         if let Some(reason) = &self.recovery {
             self.assembly_parent_service = None;
@@ -4066,27 +4078,30 @@ impl<'s> Worker<'s> {
                 .map_err(|error| preparation::producer_deferral(error.into()))?;
         }
         // The first certified frame keeps its full charge (§4.2).
-        let merges =
-            match lanes::merge::propose(&current_view, &*self.context.lane_blocks, height, reads) {
-                Ok(merges) => merges,
-                Err(error) => {
-                    let error = match error {
-                        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
-                            return Err(preparation::producer_deferral(original.into()));
-                        }
-                        other => other,
-                    };
-                    let reason = format!("lane storage during payload selection: {error}");
-                    if matches!(
-                        error.io_kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) {
-                        return Err(PublicationError::Retryable(reason));
+        timing.enter(ProposalStage::Merge);
+        let selected =
+            lanes::merge::propose(&current_view, &*self.context.lane_blocks, height, reads);
+        timing.end_merge(selected.is_ok());
+        let merges = match selected {
+            Ok(merges) => merges,
+            Err(error) => {
+                let error = match error {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                        return Err(preparation::producer_deferral(original.into()));
                     }
-                    self.recovery = Some(reason.clone());
-                    return Err(PublicationError::RecoveryRequired(reason));
+                    other => other,
+                };
+                let reason = format!("lane storage during payload selection: {error}");
+                if matches!(
+                    error.io_kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) {
+                    return Err(PublicationError::Retryable(reason));
                 }
-            };
+                self.recovery = Some(reason.clone());
+                return Err(PublicationError::RecoveryRequired(reason));
+            }
+        };
         let parent_scope = OriginalPayloadScope::capture(
             &current_view,
             original_generation,
@@ -4171,18 +4186,21 @@ impl<'s> Worker<'s> {
             exec_budget_ms,
         );
         if self.retained_payload_build_is_current(scope, &parent, &current_view, &merges)? {
+            timing.enter(ProposalStage::Encoding);
             return self.finish_payload_build(None);
         }
         if merges.merges.is_empty() {
             if let Some(original) =
                 self.reusable_completed_payload(scope, &parent, &current_view)?
             {
+                timing.enter(ProposalStage::Encoding);
                 return Ok(Some(original));
             }
         } else {
             // Newly available mandatory lane work withdraws Queue-only reuse authority.
             self.completed_payload = None;
         }
+        timing.enter(ProposalStage::Selection);
         let queue = self.queue.as_ref().expect("original queue checked above");
         let max_bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX);
         let selection: Option<crate::queue::PendingPayloadSelection> =
@@ -4242,6 +4260,7 @@ impl<'s> Worker<'s> {
             queue.record_empty_native_payload();
             return Ok(None);
         }
+        timing.enter(ProposalStage::Assembly);
         if height > 2 {
             let (_, preparation) = self.assembly_parent_service.get_or_insert_with(|| {
                 (
@@ -4380,6 +4399,7 @@ impl<'s> Worker<'s> {
                     // Only this synchronous call owns the count of the exact
                     // selection above. Preparation funds the empty signature
                     // collection without changing its wire representation.
+                    timing.enter(ProposalStage::Encoding);
                     return self.finish_payload_build(Some(length));
                 }
                 Ok(_) if block.da_commitments().is_some() => {
@@ -4473,10 +4493,7 @@ impl<'s> Worker<'s> {
         // Only a new actual preparation probe may retire its previous refusal owner.
         drop(preparation_refusal);
         if job.source().block.lane_merge().is_some() {
-            let result = job.finish_retained(
-                |source| source.block.resultless_proposal_wire_len(),
-                |source, writer| source.block.write_resultless_proposal_wire(writer),
-            );
+            let result = job.finish_retained_proposal(fresh_wire_len, |source| &source.block);
             #[cfg(not(all(test, sumeragi_core_mutation = "HC199")))]
             {
                 // The actual source, mixed Queue lease, signature custody and

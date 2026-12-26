@@ -9,8 +9,9 @@
 //! `--json` emits a public receipt only after full verification. A handled submission
 //! absent from certified execution cannot contribute to the duplicate rejection count.
 //! For the disposable four-validator rehearsal only, insert `--governed CHANGE_SET_HEX
-//! DAEMON_SHA256` immediately after the offline proof directory. This separately checks
+//! DAEMON_SHA256 OPEN_BOARD.nrt` immediately after the offline proof directory. This checks
 //! signed genesis, scheduling, support and the signed proposal against the same history.
+//! The archived open board must match the canonical pre-cast record including the clock.
 
 use std::{ffi::OsString, fs::File, io::Read as _, num::NonZeroU64, path::Path};
 
@@ -72,7 +73,7 @@ fn pinned_genesis(
     Ok(verifier)
 }
 
-const USAGE: &str = "usage: parliament_ballot_verify [--json] ([--save-finality DIR] CLIENT.toml | --offline CHAIN_LABEL NETWORK_ID DIR [--governed CHANGE_SET_HEX DAEMON_SHA256]) CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION [OTHER_AUTHENTICATED_BOARD.nrt ...]";
+const USAGE: &str = "usage: parliament_ballot_verify [--json] ([--save-finality DIR] CLIENT.toml | --offline CHAIN_LABEL NETWORK_ID DIR [--governed CHANGE_SET_HEX DAEMON_SHA256 OPEN_BOARD.nrt]) CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION [OTHER_AUTHENTICATED_BOARD.nrt ...]";
 
 fn proof_name(height: u64) -> String {
     format!("height-{height:05}.nrt")
@@ -106,7 +107,17 @@ fn read_proof(dir: &Path, height: u64) -> Result<SumeragiFinalityProof, ReplaySo
         &bytes,
         norito::canonical_decode_limits(bytes.len()),
     )
-    .map_err(|error| unavailable(error.into()))?;
+    .map_err(|error| {
+        // The altered-proof control must distinguish payload damage from local
+        // resource refusals, file custody, and other failures at this height.
+        if matches!(error.error(), norito::Error::ChecksumMismatch) {
+            ReplaySourceErrorV1::Unavailable {
+                reason: format!("certified height {height}: canonical proof checksum mismatch"),
+            }
+        } else {
+            unavailable(error.into())
+        }
+    })?;
     if proof.height() != height {
         return Err(unavailable(eyre!("proof has height {}", proof.height())));
     }
@@ -305,6 +316,33 @@ mod tests {
             read_proof(&root, 3),
             Err(ReplaySourceErrorV1::Missing { height: 3 })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_damaged_payload_reports_the_canonical_proof_checksum_failure() -> Result<()> {
+        let native = NativeFinalityFixture::new();
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let path = root.join(proof_name(2));
+        let mismatch = || {
+            matches!(
+                read_proof(&root, 2),
+                Err(ReplaySourceErrorV1::Unavailable { reason })
+                    if reason == "certified height 2: canonical proof checksum mismatch"
+            )
+        };
+        assert!(!mismatch());
+        std::fs::write(&path, norito::encode_canonical(native.genesis_proof())?)?;
+        assert!(!mismatch());
+        let mut bytes = norito::encode_canonical(native.latest())?;
+        std::fs::write(&path, &bytes)?;
+        read_proof(&root, 2)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &bytes)?;
+        assert!(mismatch());
+        File::create(&path)?.set_len(u64::try_from(SUMERAGI_FINALITY_RESPONSE_MAX_BYTES)? + 1)?;
+        assert!(!mismatch());
         Ok(())
     }
 

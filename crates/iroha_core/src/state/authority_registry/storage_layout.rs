@@ -36,6 +36,7 @@ const FRESH_GENESIS_DELTA: &str = include_str!(concat!(
     "/../../specs/runtime_pq_genesis_storage_layouts.tsv"
 ));
 const DELTA_HEADER: &str = "# Fresh genesis only. No authority to migrate or reuse retained State.\n# namespace\tposition\tbaseline_sha256\tfresh_genesis_sha256\tchanged_rust_types\n";
+const SCCP_NETWORK: &str = "iroha_data_model::bridge::sccp::SccpNetworkV1";
 
 /// A type whose structure changed after the current local capture of `PINNED`.
 struct ChangedSincePin {
@@ -57,6 +58,13 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         >,
     },
     ChangedSincePin {
+        // Native escrow legs retain the debit owner's reviewed retail fee assessment.
+        name: "iroha_data_model::sumeragi_amx::AmxTransferLegV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::sumeragi_amx::AmxTransferLegV1,
+        >,
+    },
+    ChangedSincePin {
         // The transition additionally stores the target seats' PQ readiness proofs.
         name: "iroha_data_model::nexus::ValidatorCommitteeTransitionV1",
         reached_by: iroha_schema::MetaMap::contains_key::<
@@ -75,6 +83,34 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         name: "iroha_data_model::nexus::staking::PublicLaneValidatorStatus",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::nexus::PublicLaneValidatorStatus,
+        >,
+    },
+    ChangedSincePin {
+        // A second Taira route on TON testnet carries KUSD. SCCP tables are keyed by the network.
+        name: SCCP_NETWORK,
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::bridge::sccp::SccpNetworkV1,
+        >,
+    },
+    ChangedSincePin {
+        // An observation names the process and configuration generations it reports.
+        name: "iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1,
+        >,
+    },
+    ChangedSincePin {
+        // The `Suspended` status is removed.
+        name: "iroha_data_model::soracloud::SoraServiceLeaseStatusV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::soracloud::SoraServiceLeaseStatusV1,
+        >,
+    },
+    ChangedSincePin {
+        // Prepare barriers and finalized receipts carry suite-tagged quorum signatures.
+        name: "iroha_data_model::nexus::PrivateSettlementPhaseCertificateV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::PrivateSettlementPhaseCertificateV1,
         >,
     },
 ];
@@ -224,7 +260,14 @@ fn baseline_storage_layouts_stay_frozen() {
         let changes = changed_types(&structure);
         let new = structure::digest(structure);
         if old != new {
-            assert_eq!(position, "value", "unexpected key change at {namespace}");
+            // Only the SCCP network enum gained a key variant for fresh genesis.
+            // The exact positions and both digests must also match the reviewed delta.
+            if position == "key" {
+                assert!(
+                    namespace.starts_with("world.sccp_") && changes == [SCCP_NETWORK],
+                    "unexpected key change at {namespace}: {changes:?}"
+                );
+            }
             assert!(!changes.is_empty(), "unattributed drift at {namespace}");
             writeln!(
                 delta,
@@ -243,6 +286,18 @@ fn baseline_storage_layouts_stay_frozen() {
 
 #[test]
 fn governed_table_programs_cover_the_exact_source_and_target_positions() {
+    let fresh: BTreeMap<_, _> = FRESH_GENESIS_DELTA
+        .strip_prefix(DELTA_HEADER)
+        .unwrap()
+        .lines()
+        .map(|row| {
+            let [table, position, old, new, _] = row.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("invalid fresh-genesis storage evidence");
+            };
+            ((table, position), (old, new))
+        })
+        .collect();
+    assert_eq!(fresh.len(), 36);
     let pinned = std::fs::read_to_string(PINNED).unwrap();
     let installed: BTreeMap<_, _> = pinned
         .strip_prefix(HEADER)
@@ -272,7 +327,23 @@ fn governed_table_programs_cover_the_exact_source_and_target_positions() {
             "{source} {position}"
         );
         assert_eq!(changed, original != successor, "{source} {position}");
+        assert_eq!(
+            fresh.contains_key(&(source, position)),
+            changed,
+            "fresh and governed changed positions differ at {source} {position}"
+        );
         if changed {
+            let (baseline, direct) = fresh[&(source, position)];
+            assert_eq!(original, baseline, "{source} {position}");
+            // Only the governed receipt needs to distinguish an authenticated
+            // installed frame from a receipt issued after the transition.
+            let preserves_frame =
+                (source, position) == ("world.private_settlement_receipts", "value");
+            assert_eq!(
+                successor != direct,
+                preserves_frame,
+                "unexpected fresh/retained layout relationship at {source} {position}"
+            );
             writeln!(evidence, "{destination}\t{position}\t{successor}").unwrap();
         }
     }

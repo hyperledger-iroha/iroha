@@ -207,23 +207,14 @@ def summarize(samples):
     return result
 
 
-def cargo_evidence(lines, unit_count):
+def validate_cargo_evidence(messages):
     """Require a completed build with actual artifact evidence, not Cargo help."""
-    messages = []
-    for line in lines:
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict):
-            messages.append(value)
-    finishes = [value for value in messages if value.get("reason") == "build-finished"]
-    artifacts = [value for value in messages if value.get("reason") == "compiler-artifact"]
+    finishes = messages.finishes
+    artifacts = messages.artifacts
     if len(finishes) != 1 or finishes[0].get("success") is not True or not artifacts:
         raise ValueError("Cargo did not report one successful build with artifact evidence")
-    if len(artifacts) != unit_count or any(type(item.get("fresh")) is not bool for item in artifacts):
+    if len(artifacts) != len(messages.units) or any(type(item.get("fresh")) is not bool for item in artifacts):
         raise ValueError("Cargo artifact identity or freshness is incomplete")
-    return messages
 
 
 def git_environment(environment):
@@ -393,10 +384,10 @@ def run(argv, api):
                             elapsed = time.perf_counter() - started
                         lines = log.read_text().splitlines()
                         diagnostics = errors.read_text()
-                        units, fresh, compiled = api.parse_cargo_messages(lines)
+                        messages = api.parse_cargo_messages(lines)
                         sample = {"elapsed_seconds": elapsed, "returncode": result.returncode,
                                   "cargo_lock_notices": diagnostics.count("waiting for file lock"),
-                                  "fresh": fresh, "compiled": compiled, "units": units,
+                                  "fresh": messages.fresh, "compiled": messages.compiled, "units": messages.units,
                                   "load_before": before_load, "load_after": host_load(),
                                   "stdout": str(log), "stderr": str(errors)}
                         # A refused command can exit before Cargo produces timing evidence.
@@ -405,16 +396,16 @@ def run(argv, api):
                         if result.returncode:
                             raise ValueError(f"local command exited {result.returncode}; see {errors}")
                         sample.update({"cargo_seconds": elapsed} if args.direct else phase_times(diagnostics))
-                        messages = cargo_evidence(lines, len(units))
+                        validate_cargo_evidence(messages)
                         if record_dir:
                             captured = private_directory(Path(str(prefix) + ".compiler-records"))
                             for path in set(record_dir.iterdir()) - old_records:
                                 pinned_file(captured / path.name, path.read_bytes(), 0o600)
                             records = api.RUSTC_PROFILE.read_records(captured)
                             sample["compiler_measurements"] = api.RUSTC_PROFILE.reconcile_measurements(
-                                [message for message in messages if message.get("reason") == "compiler-artifact"],
+                                messages.artifacts,
                                 records, {"source": root, "target": target}, api.artifact_unit,
-                                build_script_messages=[message for message in messages if message.get("reason") == "build-script-executed"],
+                                build_script_messages=messages.build_scripts,
                             )
                     report.update(source_after=snapshot("after"),
                                   cache_after=target_size(target, expected=target_identity), load_after=host_load())

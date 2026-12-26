@@ -180,6 +180,30 @@ pub(crate) fn native_amx_funding_amount(
         .map_err(|_| invalid("native AMX principal and assessed fee overflow"))
 }
 
+// An open Yes must remain deliverable to either beneficiary or payer. The
+// principal and the retained payment fee must never touch sponsor backing.
+fn disjoint_from_private_sponsor_custody(
+    world: &impl WorldReadOnly,
+    leg: &AmxTransferLegV1,
+    treasury: Option<&AccountId>,
+) -> bool {
+    if !crate::executor::private_sponsorship_enabled(world) {
+        return true;
+    }
+    let Some(fees) = world.parameters().root_fees() else {
+        return false;
+    };
+    let vault = &fees.sponsor_vault_custody_account_id;
+    leg.source.definition() != &fees.fee_asset_id
+        || (leg.source.account() != vault
+            && &leg.destination != vault
+            && treasury != Some(vault)
+            && world
+                .sumeragi_amx_participant()
+                .canonical()
+                .is_none_or(|p| &p.custody != vault))
+}
+
 /// Check the reviewed payment without mutating balances, receipts or usage.
 /// Current direct owner approval commits to this complete leg via the transaction ID.
 /// The carrier's own fee metadata is never used as authority for the customer.
@@ -189,6 +213,9 @@ pub(crate) fn native_amx_leg_supported(
     height: u64,
     now_ms: u64,
 ) -> Result<bool, FeeReadError> {
+    if !disjoint_from_private_sponsor_custody(world, leg, None) {
+        return Ok(false);
+    }
     let source = &leg.source;
     let payer = account_state(world, source.account())?;
     let payee = account_state(world, &leg.destination)?;
@@ -210,6 +237,11 @@ pub(crate) fn native_amx_leg_supported(
         return Ok(false);
     };
     if assessment.account_id != *source.account()
+        || !disjoint_from_private_sponsor_custody(
+            world,
+            leg,
+            Some(&entry.policy.treasury_account_id),
+        )
         || source.account() == &entry.policy.treasury_account_id
         || now_ms >= assessment.expires_at_ms
         || assessment.payments_used_before == u64::MAX
@@ -299,6 +331,11 @@ fn collect_after_delivery(
         .ok_or_else(|| invalid("missing retained AMX earning policy"))?;
     let policy = &entry.policy;
     if policy.ds_asset_id != *record.leg.source.definition()
+        || !disjoint_from_private_sponsor_custody(
+            &stx.world,
+            &record.leg,
+            Some(&policy.treasury_account_id),
+        )
         || assessment.account_id != *payer
         || assessment.qualifying_payments != 1
         || record.custody == policy.treasury_account_id
@@ -395,6 +432,38 @@ mod tests {
     use super::*;
     use crate::retail_fee_tests::{START, account, fixture, request, seed};
     use iroha_data_model::sumeragi_amx::native_transfer_effects_hash;
+
+    #[test]
+    fn private_fee_sponsor_custody_cannot_be_an_amx_party_or_treasury() {
+        use iroha_data_model::block::BlockHeader;
+        use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+        let (state, ds, currency) = crate::executor::root_fees::private_sponsor_fixture();
+        let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1, 0));
+        let tx = block.transaction();
+        let custody = crate::executor::root_fees::sponsor_vault_custody(&tx).unwrap();
+        let leg = |payer: &AccountId, destination: &AccountId| AmxTransferLegV1 {
+            source: AssetId::with_scope(
+                currency.clone(),
+                payer.clone(),
+                AssetBalanceScope::Dataspace(ds),
+            ),
+            destination: destination.clone(),
+            amount: Quantity::one(),
+            retail_assessment: None,
+        };
+        let supported =
+            |leg: &AmxTransferLegV1| native_amx_leg_supported(&tx.world, leg, 2, 1).unwrap();
+        let ordinary = leg(&ALICE_ID, &BOB_ID);
+        assert!(supported(&ordinary));
+        assert!(!supported(&leg(custody, &BOB_ID)));
+        assert!(!supported(&leg(&ALICE_ID, custody)));
+        assert!(!disjoint_from_private_sponsor_custody(
+            &tx.world,
+            &ordinary,
+            Some(custody)
+        ));
+    }
 
     fn leg_for(
         stx: &StateTransaction<'_, '_>,

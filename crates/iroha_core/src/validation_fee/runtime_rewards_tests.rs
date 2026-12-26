@@ -16,7 +16,7 @@ use crate::sumeragi::test_chain::CertifiedTestChain;
 use iroha_data_model::{
     fee_evidence::{FeeEvidencePayloadV1, FeeEvidenceTrustAnchorV1, FeeEvidenceWindowProofV1},
     isi::staking::ClaimPublicLaneRewards,
-    nexus::{DelegationTerms, PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
+    nexus::{DelegationContract, PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
     oracle::{
         FeedConfigVersion, Observation, ObservationBody, ObservationOutcome, ObservationValue,
     },
@@ -110,9 +110,13 @@ fn reward_stake_config(
     *original = Parameter::Custom(staking.into_custom_parameter().unwrap());
     let terms = |operator: u8| {
         let mut metadata = Metadata::default();
+        metadata.insert(
+            DelegationContract::LIMIT.parse().unwrap(),
+            u64::from(STAKE_PER_VALIDATOR - SELF_BOND) * 1_000_000_000,
+        );
         let rate = if operator == 2 { commission_bps } else { 0 };
         metadata.insert(
-            DelegationTerms::COMMISSION.parse().unwrap(),
+            DelegationContract::COMMISSION.parse().unwrap(),
             u32::from(rate),
         );
         metadata
@@ -263,8 +267,12 @@ fn signed_reward_stake_uses_eligible_principal_and_original_nomination_lots() {
         );
         assert!(share.pending_unbonds.is_empty());
         if operator != seed {
-            let terms = DelegationTerms::read(&share.metadata).unwrap().unwrap();
+            let terms = DelegationContract::read(&share.metadata).unwrap().unwrap();
             assert_eq!(terms.commission_bps, COMMISSION_BPS);
+            assert_eq!(
+                terms.limit_xor_minor,
+                Some(u64::from(STAKE_PER_VALIDATOR - SELF_BOND) * 1_000_000_000)
+            );
         }
         assert!(
             world

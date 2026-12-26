@@ -41,6 +41,13 @@ fn recording_methods_return_unit_or_opaque_guards() {
     let _: fn(&AllocationCounter, u64) -> LiveBuffer = AllocationCounter::buffer;
     let _: fn(RunIdentity, &'static str, WorkerDeclaration, Box<dyn RecordSink>) -> Session =
         Session::begin;
+    let _: fn(
+        RunIdentity,
+        &'static str,
+        &'static str,
+        WorkerDeclaration,
+        Box<dyn RecordSink>,
+    ) -> Session = Session::begin_operation;
     let _: fn(&Session) -> SessionHandle = Session::handle;
     let _: fn(Session) = Session::finish;
     // Worker threads record through sendable handles and parent tokens.
@@ -207,9 +214,10 @@ fn every_public_recorder_function_and_field_is_on_the_reviewed_allowlist() {
     // Each row: name, parameters, return type. A recording method returns
     // nothing or an opaque guard, and takes only `&'static str` labels,
     // enumerated kinds and unsigned integers. `schema_pair` belongs to the
-    // declaration enum and maps it to two enumerated words; `begin`, `handle`
-    // and `finish` open, share and close the session.
-    let allowed: [(&str, &str, &str); 18] = [
+    // declaration enum and maps it to two enumerated words. The two constructors
+    // differ only by a static operation label. `handle` and `finish` share and
+    // close the session.
+    let allowed: [(&str, &str, &str); 19] = [
         ("allocated", "&self, bytes: u64", ""),
         (
             "allocation_counter",
@@ -220,6 +228,12 @@ fn every_public_recorder_function_and_field_is_on_the_reviewed_allowlist() {
             "begin",
             "identity: RunIdentity, root: &'static str, workers: WorkerDeclaration, \
              sink: Box<dyn RecordSink>",
+            "Self",
+        ),
+        (
+            "begin_operation",
+            "identity: RunIdentity, root: &'static str, operation: &'static str, \
+             workers: WorkerDeclaration, sink: Box<dyn RecordSink>",
             "Self",
         ),
         ("buffer", "&self, bytes: u64", "LiveBuffer"),

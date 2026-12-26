@@ -352,7 +352,6 @@ jobs:
           mobile_python="$("$SETUP_PYTHON_PATH" -I -S -c 'import pathlib,sys; print(pathlib.Path(sys.executable).resolve(strict=True))')"
           [[ "$("$mobile_python" -I -S -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" == "3.12" ]]
           echo "MOBILE_SDK_PYTHON_BINARY=$mobile_python" >> "$GITHUB_ENV"
-          echo "PRIVACY_SWIFT_SDK_PYTHON_BIN=$mobile_python" >> "$GITHUB_ENV"
       - name: Install host-qualified privacy Swift Rust toolchain
         shell: bash
         run: |

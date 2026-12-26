@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
-    block::{BlockHeader, SignedBlock},
+    block::{BlockHeader, CommitCertificate, SignedBlock},
     fastpq::FastpqPublicTransferDeltaV1,
     nexus::{
         AxtAnchoredSpendV1, AxtFinalizedSpendAnchorV1, AxtProofEnvelope,
@@ -60,6 +60,9 @@ pub enum FinalizedAxtSourceTransferErrorV1 {
     /// Network, height, header, ordered inputs or executing data space differ.
     #[error("AXT source anchor differs from the authenticated execution block")]
     SourceAnchor,
+    /// Submitted quorum, signed availability or incumbent committee differs from the anchor.
+    #[error("AXT certificate evidence differs from the signed anchor")]
+    CertificateBinding,
     /// The claimed complete State roots differ from the original certified execution.
     #[error("AXT source roots differ from the certified complete World roots")]
     StateRoots,
@@ -187,9 +190,11 @@ impl State {
     /// Check a public transfer and its FASTPQ proof against the committed source.
     ///
     /// This off-chain diagnostic authenticates the original execution through
-    /// the native tip, including both complete block roots. It cannot authorize
-    /// a spend. The selected QC, committee, signed DA manifest, transaction
-    /// intermediate root, complete effects and issuer require independent evidence.
+    /// the native tip and verifies the supplied QC and signed availability
+    /// under its scheduled committee. It cannot authorize a spend. The
+    /// transaction intermediate root, complete effects and issuer require
+    /// independent evidence. The cumulative limits cover the witness, source
+    /// frames and execution rows.
     ///
     /// # Errors
     /// Rejects a different network, invalid or unavailable finalized history,
@@ -198,23 +203,65 @@ impl State {
     pub fn verify_finalized_axt_transfer_claim_v1(
         &self,
         spend: &AxtAnchoredSpendV1,
-        max_work: u64,
-        max_bytes: u64,
+        witness: &CommitCertificate,
+        mut max_work: u64,
+        mut max_bytes: u64,
     ) -> Result<(), FinalizedAxtSourceTransferErrorV1> {
-        use crate::execution_attempt::ExecutionAttemptError;
+        use crate::{
+            execution_attempt::{ExecutionAttemptError, norito_decode_attempt_error},
+            sumeragi::certified_chain::CertifiedChain,
+        };
         use FinalizedAxtSourceTransferErrorV1 as Error;
+        use iroha_data_model::query::error::QueryExecutionFail;
         let anchor = &spend.authorization.anchor;
-        let height = source_height(&self.view(), anchor)?;
+        let view = self.view();
+        let height = source_height(&view, anchor)?;
         let proof = spend.draft.proof.as_ref().ok_or(Error::InvalidClaim)?;
         if crate::fastpq::axt_proof_payload_exceeds_decode_limit(&proof.payload) {
             return Err(Error::SourceProof);
         }
-        let committed = self
-            .read_committed_execution(height, max_work, max_bytes)
-            .map_err(|error| match error {
-                ExecutionAttemptError::Deferred(original) => Error::Deferred(original),
-                ExecutionAttemptError::Rejected(_) => Error::FinalizedCarrier,
-            })?;
+        let capacity = || {
+            ExecutionAttemptError::<QueryExecutionFail>::Deferred(
+                ivm::error::ExecutionDeferral::CanonicalHistoryCapacity.into(),
+            )
+        };
+        let source_error = |error| match error {
+            ExecutionAttemptError::Deferred(original) => Error::Deferred(original),
+            ExecutionAttemptError::Rejected(_) => Error::FinalizedCarrier,
+        };
+        let mut admit = |work, bytes| {
+            max_work = max_work.checked_sub(work).ok_or_else(capacity)?;
+            max_bytes = max_bytes.checked_sub(bytes).ok_or_else(capacity)?;
+            Ok(())
+        };
+        admit(1, witness.payload_len() as u64).map_err(source_error)?;
+        if Hash::new(witness.commit_qc()) != anchor.quorum_certificate_digest
+            || Hash::new(witness.availability()) != anchor.da_manifest_digest
+        {
+            return Err(Error::CertificateBinding);
+        }
+        let reader =
+            CertifiedChain::new_with_source_admission(&view, &mut admit).map_err(source_error)?;
+        let committed = reader
+            .witnessed_execution(height, witness, &mut admit)
+            .map_err(source_error)?;
+        let rows = committed
+            .block()
+            .network_entrypoint_count()
+            .max(committed.block().execution_outputs().len())
+            .max(1);
+        admit(rows as u64, 0).map_err(source_error)?;
+        let epoch_id = committed
+            .commitment()
+            .schedule
+            .current
+            .context_id()
+            .map_err(|_| Error::FinalizedCarrier)?;
+        if anchor.committee_digest.as_ref() != &epoch_id {
+            return Err(Error::CertificateBinding);
+        }
+        drop(reader);
+        drop(view);
         let execution = &committed.commitment().execution;
         if execution.parent_world_state_root != anchor.pre_state_root
             || execution.world_state_root != anchor.post_state_root
@@ -222,8 +269,13 @@ impl State {
             return Err(Error::StateRoots);
         }
         Self::verify_axt_source_transfer_in_block_v1(committed.block(), spend)?;
-        let envelope = norito::decode_canonical::<AxtProofEnvelope>(&proof.payload)
-            .map_err(|_| Error::SourceProof)?;
+        let envelope =
+            norito::decode_canonical::<AxtProofEnvelope>(&proof.payload).map_err(|error| {
+                match norito_decode_attempt_error(error, |_| Error::SourceProof) {
+                    ExecutionAttemptError::Deferred(original) => Error::Deferred(original),
+                    ExecutionAttemptError::Rejected(error) => error,
+                }
+            })?;
         fastpq_prover::verify_axt_proof_envelope_against_anchor_and_claimed_source_v1(
             &envelope,
             proof.expiry_slot,

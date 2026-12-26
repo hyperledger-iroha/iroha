@@ -2943,7 +2943,9 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    committee equality. Context IDs never depend on which exact quorum produced a local receipt.
    Ordinary candidate admission, activation, rebinding and election use the incumbent voting
    algorithm. Each election filters by one algorithm before selecting the largest allowed
-   `3f+1` committee with [nomination-weighted sequential Phragmén](npos_election.md).
+   `3f+1` committee. The baseline ranks eligible seats by the authenticated
+   seed and peer ID. A root selecting `iroha.npos.election.v1` uses
+   [nomination-weighted sequential Phragmén](npos_election.md).
    Stake affects the selection only. Each seat has one vote. Fewer than four eligible
    seats yield no preparation.
 
@@ -3382,6 +3384,9 @@ Native validator propagation reads durable source exports and original certified
 archives, verifies the identical import predicate before signing, and submits an
 ordinary fee-paying import with the current validator key. No operator relay key,
 sidecar journal, external keeper or execution-proof producer authorizes progress.
+The daemon bounds each HTTP response before handing it to a recoverable worker.
+A panic during decoding, validation or import submission defers delivery to a
+later poll. Committee checks and the polling loop remain supervised.
 A missing/corrupt original archive is a retryable delivery failure, never evidence
 that the unit can be restored at source. Test setup funds validator accounts;
 automatic production fee-budget management is not implemented. The finite scheduled

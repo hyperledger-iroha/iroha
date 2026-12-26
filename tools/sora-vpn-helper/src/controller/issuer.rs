@@ -16,7 +16,7 @@ pub(crate) const ISSUER_KEY_PATH: &str =
 const LABEL: &str = "helper-ticket issuer public key";
 const KEY_BYTES: usize = 32;
 
-/// Ed25519 public key. Its only text form has 64 lowercase hexadecimal characters.
+/// Ed25519 public key. Its only text form is 64 lowercase hexadecimal characters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IssuerKey {
     key: PublicKey,
@@ -74,6 +74,7 @@ mod tests {
         write_private_file(&path, text.as_bytes(), LABEL).expect("write");
         let key = IssuerKey::load(&path).expect("key");
         assert_eq!(key, test_policy::issuer());
+        assert_eq!(IssuerKey::parse(&text).as_ref(), Some(&key));
 
         for wrong in [
             format!("{text}\n"),

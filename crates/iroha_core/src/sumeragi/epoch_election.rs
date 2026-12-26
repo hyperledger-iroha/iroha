@@ -136,8 +136,17 @@ pub(super) struct CheckedElectionView<'a> {
     policy: &'a ValidatorElectionPolicyV1,
     primary: ChargedBuffer<CheckedSeat<'a>>,
     keys: ChargedBuffer<&'a ConsensusKeyRecord>,
-    nominations: ChargedBuffer<&'a PublicLaneStakeShare>,
-    budget: AllocationBudget,
+    rule: ElectionRule<'a>,
+}
+
+// The authenticated eligibility cut chooses the rule even when there are no nominations.
+// Only the weighted implementation retains a nomination index and needs solver scratch.
+enum ElectionRule<'a> {
+    SeedRank,
+    NominationWeighted {
+        nominations: ChargedBuffer<&'a PublicLaneStakeShare>,
+        budget: AllocationBudget,
+    },
 }
 #[derive(Clone, Copy)]
 struct CheckedSeat<'a> {
@@ -253,22 +262,31 @@ impl<'a> CheckedElectionView<'a> {
         }
         keys.as_mut_slice()
             .sort_unstable_by(|a, b| a.public_key.cmp(&b.public_key));
-        let third_party = || {
-            world
-                .public_lane_stake_shares()
-                .iter()
-                .filter(|(key, _)| key.0 == LaneId::SINGLE && key.1 != key.2)
+        let rule = if crate::runtime::nomination_weighted_election(world.runtime_selection())
+            .map_err(|error| BoundaryCaptureError::Invalid(error.to_string()))?
+        {
+            let third_party = || {
+                world
+                    .public_lane_stake_shares()
+                    .iter()
+                    .filter(|(key, _)| key.0 == LaneId::SINGLE && key.1 != key.2)
+            };
+            let mut nominations = ChargedBuffer::new(third_party().count(), budget)
+                .map_err(BoundaryCaptureError::from)?;
+            for (_, share) in third_party() {
+                nominations
+                    .try_push(share)
+                    .map_err(|_| "nomination source changed during capture")?;
+            }
+            ElectionRule::NominationWeighted {
+                nominations,
+                budget: budget.clone(),
+            }
+        } else {
+            ElectionRule::SeedRank
         };
-        let mut nominations = ChargedBuffer::new(third_party().count(), budget)
-            .map_err(BoundaryCaptureError::from)?;
-        for (_, share) in third_party() {
-            nominations
-                .try_push(share)
-                .map_err(|_| "nomination source changed during capture")?;
-        }
         Ok(Self {
-            nominations,
-            budget: budget.clone(),
+            rule,
             policy,
             primary,
             keys,
@@ -442,8 +460,18 @@ impl<'a> CheckedElectionView<'a> {
         let target_epoch = selection_epoch
             .checked_add(preparation_delay)
             .ok_or("target epoch overflows")?;
-        let mut candidates = ChargedBuffer::new(self.primary.as_slice().len(), &self.budget)
-            .map_err(BoundaryCaptureError::from)?;
+        let mut ranked = SelectedCommittee::empty();
+        let mut weighted = match &self.rule {
+            ElectionRule::SeedRank => None,
+            ElectionRule::NominationWeighted {
+                nominations,
+                budget,
+            } => {
+                let candidates = ChargedBuffer::new(self.primary.as_slice().len(), budget)
+                    .map_err(BoundaryCaptureError::from)?;
+                Some((candidates, nominations, budget))
+            }
+        };
         for seat in self.primary.as_slice() {
             let record = seat.record;
             // Filter before ranking and truncation. Foreign seats must never displace a
@@ -477,29 +505,41 @@ impl<'a> CheckedElectionView<'a> {
                 election_seed,
                 &record.peer_id,
             )?;
-            let share = seat
-                .self_share
-                .ok_or("eligible candidate lacks self custody")?;
-            candidates
-                .try_push(phragmen::Candidate::new(
-                    RankedSeat {
-                        record,
-                        proof,
-                        rank,
-                    },
-                    share,
-                    first,
-                )?)
-                .map_err(|_| "candidate source changed during selection")?;
+            let candidate = RankedSeat {
+                record,
+                proof,
+                rank,
+            };
+            if let Some((candidates, _, _)) = &mut weighted {
+                let share = seat
+                    .self_share
+                    .ok_or("eligible candidate lacks self custody")?;
+                candidates
+                    .try_push(phragmen::Candidate::new(candidate, share, first)?)
+                    .map_err(|_| "candidate source changed during selection")?;
+            } else {
+                ranked.insert_ranked(candidate, self.policy.max_validators as usize);
+            }
         }
-        phragmen::elect(
-            candidates.as_mut_slice(),
-            self.nominations.as_slice(),
-            self.policy,
-            first,
-            &self.budget,
-        )
+        if let Some((mut candidates, nominations, budget)) = weighted {
+            return phragmen::elect(
+                candidates.as_mut_slice(),
+                nominations.as_slice(),
+                self.policy,
+                first,
+                budget,
+            );
+        }
+        ranked.count = committee_size(ranked.count);
+        ranked.seats[ranked.count..].fill(None);
+        ranked.finish();
+        Ok(ranked)
     }
+}
+
+/// Largest valid 3f+1 committee within the eligible pool and the signed ceiling.
+fn committee_size(cap: usize) -> usize {
+    if cap < 4 { 0 } else { 1 + 3 * ((cap - 1) / 3) }
 }
 
 /// An ordered borrowed target seat. The original prestate owns its identities and real proof.
@@ -521,6 +561,20 @@ impl<'a> SelectedCommittee<'a> {
             seats: [None; MAX_VALIDATORS],
             count: 0,
         }
+    }
+    // The baseline retains only the best `cap` candidates while scanning the full pool.
+    fn insert_ranked(&mut self, seat: RankedSeat<'a>, cap: usize) {
+        let position = self.seats[..self.count].partition_point(|entry| {
+            let current = entry.as_ref().expect("initialized rank prefix");
+            (current.rank, &current.record.peer_id) < (seat.rank, &seat.record.peer_id)
+        });
+        if position >= cap {
+            return;
+        }
+        self.count = (self.count + 1).min(cap);
+        self.seats
+            .copy_within(position..self.count - 1, position + 1);
+        self.seats[position] = Some(seat);
     }
     fn finish(&mut self) {
         let count = self.count;

@@ -938,7 +938,8 @@ pub fn funded_xor_state_with_network(
 /// Register the component's protocol escrows inside its initial genesis transaction.
 pub(crate) fn create_empty_routes(stx: &mut crate::state::StateTransaction<'_, '_>) {
     super::store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-    super::escrow::create_route_escrows(stx).expect("register SCCP route escrows at genesis");
+    super::escrow::create_escrows_for(stx, &super::escrow::FOUNDATION_ROUTES)
+        .expect("register all five component fixture escrows");
 }
 
 /// Register protocol accounts at genesis for tests that add revisions in later blocks.

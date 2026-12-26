@@ -1,12 +1,12 @@
 """Regression checks for the captured ARM64 provider call paths."""
 
 import json
-from pathlib import Path
 import struct
 
 import pytest
 
 import parliament_ballot_worker_dispatch as audit
+from parliament_ballot_measurement import measured_tool_digest
 
 
 @pytest.mark.parametrize("mode", ["accel", "portable"])
@@ -20,7 +20,7 @@ def test_measured_images_cover_both_graphs_and_every_successor(mode):
         assert receipt[flag] is False
     assert set(receipt["tool_sha256"]) == set(audit.TOOLS)
     for name, sha in receipt["tool_sha256"].items():
-        assert audit.digest(Path(audit.__file__).with_name(name).read_bytes()) == sha
+        assert measured_tool_digest(name) == sha
     timing = (audit.FOLDER / "timing.json").read_bytes()
     assert receipt["timing_sha256"] == audit.TIMING == audit.digest(timing)
     sources = {}

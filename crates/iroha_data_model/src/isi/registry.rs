@@ -56,8 +56,8 @@ impl core::fmt::Debug for BuiltInInstructionSchema {
     }
 }
 
-/// Every built-in instruction of this release, in registry order. The live-upgrade baseline
-/// publishes one interface definition for each (`specs/live_runtime_upgrades.md` §3.1).
+/// Every built-in instruction of this release, in registry order. The root's
+/// selection determines which of these wire IDs have executable bindings.
 pub fn built_in_instruction_schemas() -> impl Iterator<Item = BuiltInInstructionSchema> {
     wire_ids::ALL.iter().map(|entry| BuiltInInstructionSchema {
         wire_id: entry.wire_id,
@@ -500,16 +500,21 @@ mod tests {
 
     #[test]
     fn baseline_instruction_layouts_stay_frozen() {
+        use std::fmt::Write as _;
+
         use sha2::{Digest, Sha256};
 
-        // Every installed row remains frozen, including the original game checkpoint.
+        // Preserve the installed source evidence independently of the first-release registry.
         assert_eq!(
             hex::encode(Sha256::digest(BASELINE_LAYOUTS.as_bytes())),
             "ce3d0d145ece20967bb4e7a7757d142395a313b0bec2a5bf58b03fc9f3c00a3f",
             "preserve the original baseline instruction inventory"
         );
+        let compiled = baseline_instruction_layouts();
         let mut installed = BASELINE_LAYOUTS.lines();
-        for row in baseline_instruction_layouts().lines() {
+        let mut changes = crate::isi::layout_successors::LAYOUTS.iter().peekable();
+        let mut targets = String::new();
+        for row in compiled.lines() {
             let (wire_id, layout) = row.split_once('\t').expect("instruction layout");
             let (id, original) = installed
                 .next()
@@ -517,12 +522,35 @@ mod tests {
                 .split_once('\t')
                 .expect("pinned instruction layout");
             assert_eq!(wire_id, id, "baseline instruction list changed");
+            // A fresh genesis uses the reviewed target shapes. This comparison
+            // grants no authority to reinterpret an installed instruction.
+            if let Some(pair) = changes.next_if(|pair| pair.installed == id) {
+                assert_ne!(
+                    layout, original,
+                    "expected the first-release layout for {id}"
+                );
+                writeln!(targets, "{}\t{layout}", pair.successor).unwrap();
+                continue;
+            }
             assert_eq!(
                 layout, original,
                 "unexpected layout for {id}. A live network requires a governed addition under a distinct wire ID"
             );
         }
         assert!(installed.next().is_none(), "missing baseline instruction");
+        assert!(
+            changes.next().is_none(),
+            "missing first-release instruction"
+        );
+        assert_eq!(
+            targets,
+            include_str!("../../../../specs/runtime_successor_instruction_layouts.tsv")
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(compiled.as_bytes())),
+            "751c0e302b3b9ed9f43589898165b096fa29b7dd977baccc01574ddf21268b75",
+            "first-release instruction inventory changed"
+        );
     }
 
     #[test]
@@ -553,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "prints the layout table that specs/runtime_baseline_instruction_layouts.tsv pins"]
+    #[ignore = "prints the compiled first-release layouts for comparison with the pinned capture"]
     fn print_baseline_instruction_layouts() {
         print!("{}", baseline_instruction_layouts());
     }

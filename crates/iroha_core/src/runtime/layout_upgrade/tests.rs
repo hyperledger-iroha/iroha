@@ -152,6 +152,108 @@ fn mirror_keeps_writes_and_deletions_through_faults_and_completion() {
 }
 
 #[test]
+fn completed_mirrors_and_drains_validate_the_retained_cursor() {
+    let root = network(1);
+    let mut record = MigrationRecordV1::started(1);
+    let valid = key(1);
+    let row = Row {
+        key: &valid,
+        value: &[],
+    };
+    // An empty table can complete without a cursor. Later insertions and
+    // deletions must still mirror even though there is no copied prefix.
+    record.status = MigrationStatusV1::Complete(2);
+    assert!(
+        barrier(&root, COUNTS, &record, &valid, None)
+            .unwrap()
+            .is_some()
+    );
+    for cursor in [
+        valid[..valid.len() - 1].to_vec(),
+        compact(&(Network::TonTestnetKusd, 1_u32)).unwrap(),
+    ] {
+        record.cursor = cursor;
+        record.status = MigrationStatusV1::Complete(2);
+        assert_eq!(
+            barrier(&root, COUNTS, &record, &valid, None),
+            Err(MigrationError::InvalidSource)
+        );
+        record.status = MigrationStatusV1::CutOver(3);
+        for rows in [&[][..], &[row][..]] {
+            assert_eq!(
+                stage(&root, COUNTS, &record, rows),
+                Err(MigrationError::InvalidSource)
+            );
+        }
+    }
+    // A valid drain starts at the first remaining key even if that key
+    // precedes the last copied key. It preserves the cursor exactly.
+    record.cursor = key(2);
+    let drained = stage(&root, COUNTS, &record, &[row]).unwrap();
+    assert_eq!(drained.cursor, record.cursor);
+    assert_eq!(drained.effects.len(), 1);
+    assert_eq!(drained.effects[0].key, valid);
+    assert!(drained.effects[0].value.is_none());
+}
+
+#[test]
+fn replica_tombstones_and_cursors_require_the_storage_owners_key() {
+    const REPLICAS: &str = "world.soracloud_inrou_replica_runtime";
+    let key = |service: &str, version: &str, slot: &str| {
+        compact(&(service.to_owned(), version.to_owned(), slot.to_owned())).unwrap()
+    };
+    let root = network(1);
+    let valid = key("portal", "2026.4", "10");
+    let mut record = MigrationRecordV1::started(1);
+    for malformed in [
+        key("", "2026.4", "1"),
+        key("portal", "", "1"),
+        key("portal", "bad version", "1"),
+        key("portal", "v\0", "1"),
+        key("portal", "2026.4", ""),
+        key("portal", "2026.4", "0"),
+        key("portal", "2026.4", "+1"),
+        key("portal", "2026.4", "01"),
+        key("portal", "2026.4", "65536"),
+    ] {
+        record.cursor = malformed.clone();
+        assert_eq!(
+            stage(&root, REPLICAS, &record, &[]),
+            Err(MigrationError::InvalidSource)
+        );
+        assert_eq!(
+            barrier(&root, REPLICAS, &record, &valid, None),
+            Err(MigrationError::InvalidSource)
+        );
+        record.cursor.clear();
+        record.status = MigrationStatusV1::Complete(3);
+        assert_eq!(
+            barrier(&root, REPLICAS, &record, &malformed, None),
+            Err(MigrationError::InvalidSource)
+        );
+        record.status = MigrationStatusV1::CutOver(4);
+        let row = Row {
+            key: &malformed,
+            value: &[],
+        };
+        assert_eq!(
+            stage(&root, REPLICAS, &record, &[row]),
+            Err(MigrationError::InvalidSource)
+        );
+        record.status = MigrationStatusV1::Running;
+    }
+    record.cursor = key("portal", "2026.4", "65535");
+    assert!(stage(&root, REPLICAS, &record, &[]).unwrap().exhausted);
+    // "10" precedes "2" in the installed storage order.
+    record.cursor = key("portal", "2026.4", "2");
+    let deletion = barrier(&root, REPLICAS, &record, &valid, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(deletion.key, valid);
+    assert!(deletion.value.is_none());
+}
+
+#[test]
 fn every_table_rejects_a_noncanonical_key_before_emitting_an_effect() {
     let record = MigrationRecordV1::started(1);
     let mut namespaces = std::collections::BTreeSet::new();

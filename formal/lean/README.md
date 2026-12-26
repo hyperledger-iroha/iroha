@@ -10,7 +10,7 @@ and is never linked into a node, an SDK or a contract.
 | `Iroha.Isi` | One model per registered instruction (and per variant of a boxed instruction) with its theorems |
 | `Kotodama` | The obligation logic, the certificate checker and its soundness proof |
 | `Sumeragi` | Certificate and chain agreement, signed RS16 payload custody and repair, lost-record recovery and conditional consensus progress |
-| `Fastpq` | Complete-effect arithmetic, caller-bound bundles, q77 sampling, FRI fold and terminal algebra, and progress of the ordinary artifact worker |
+| `Fastpq` | Complete-effect arithmetic, caller-bound bundles, q77 sampling, FRI algebra, conditional soundness and zero-knowledge reductions, and ordinary artifact progress |
 | `Amx` | Global decision progress, cross-root settlement agreement, and preservation of decision authority across committee handoffs |
 | `ParliamentUpgrade` | Anonymous jury decisions, certified runtime enactment, validator attestations, activation and preservation of registered obligations |
 | `Conformance` | Conformance vectors: concrete runs of registered models that the Rust handlers replay |
@@ -48,6 +48,18 @@ the opening block, staking preserves live peer bindings and eligibility at
 the original prepared self-bond floor. The [opening examples](Iroha/Isi/Witness/StakingOpening.lean)
 exercise both directions of that threshold, a submitted slash and renewal
 after a cancelled attempt. Signature and seat proof verification are inputs.
+
+The [registration model](Iroha/Isi/Finance/StakingRegistration.lean) checks
+whether new delegation contracts must include a limit or specify commission
+alone. [Nomination admission](Iroha/Isi/Finance/StakingFunded.lean) checks the
+nominator's consent against the retained contract. The theorem
+`admitNomination_retains_contract` shows that a change to the registration
+selection alone leaves this check unchanged. The
+[staking witnesses](Iroha/Isi/Witness/Staking.lean) cover both registration
+rules, the inclusive cap, and pending withdrawals of delegated and self stake.
+The models assume canonical metadata decoding, a checked selection and
+consistent custody rows. Snapshot validation and Rust refinement remain
+separate checks.
 
 ## Private settlement capsule padding
 
@@ -129,7 +141,11 @@ deployment-bootstrap purpose and four distinct validator statements. Negative co
 missing Confirmation, a substituted proposal, an ineligible purpose, an unavailable receipt owner,
 a changed head and a missing validator. Separate ISI models cover proposal creation, baseline
 Parliament instructions, child-root administrator thresholds and nonces, and permanent retirement.
-The Taira bootstrap schedule has its own one-use certificate and handler in the ISI catalog.
+The SORA Parliament bootstrap schedule has its own one-use certificate and handler in the ISI catalog.
+The deployment check for this schedule includes the Taira ledger beginning with `2536`.
+For that ledger the certificate predicate assumes the exact chain, decision digest, predecessor,
+notice and proposer digest checked by Rust. The other Taira schedules have their own narrower
+deployment checks. Neither public genesis contains a candidate testing grant.
 An ordinary runtime proposer needs the explicit permission. The bootstrap exception admits only
 the operator named by a retained certificate whose exact change and notice match the activated
 row at or before the current height (`BootstrapAuthority.proposer_requires_activated_plan`).
@@ -1441,14 +1457,21 @@ Run from the repository root with the pinned toolchain.
 
 ```sh
 (cd formal/lean && lake build Fastpq Amx && lake env leanchecker Fastpq && lake env leanchecker Amx)
+(cd formal/lean && lake env lean tools/FastpqSecurityAudit.lean)
 python3 -B scripts/formal/fastpq_amx_contract.py --check
 python3 -B scripts/formal/fastpq_public_replay.py
 python3 -B scripts/formal/fastpq_degree_replay.py
+python3 -B scripts/formal/fastpq_challenge_replay.py
+python3 -B scripts/formal/fastpq_decoder_refinement.py --check
+python3 -B scripts/formal/fastpq_schedule_refinement.py --check
+python3 -B scripts/formal/fastpq_merkle_refinement.py --check
+python3 -B scripts/formal/fastpq_walk_refinement.py --check
+python3 -B scripts/formal/fastpq_payload_refinement.py --check
 python3 -B scripts/formal/fastpq_transform_replay.py
 python3 -B scripts/formal/amx_reservation_replay.py
 python3 -B scripts/formal/amx_decision_replay.py
 python3 -B scripts/formal/amx_relay_replay.py
-pytest -q pytests/scripts/fastpq_amx_contract_test.py
+pytest -q pytests/scripts/fastpq_amx_contract_test.py pytests/scripts/fastpq_*_refinement_test.py pytests/scripts/fastpq_export_test.py
 ```
 
 Each target audits its theorems' transitive axiom dependencies. The source checker follows imports from the two targets, checks every proof module is included, and pins the Rust items listed in its `-- Rust:` comments. After a relevant change, review the model and its assumptions, then record the review with `python3 -B scripts/formal/fastpq_amx_contract.py --refresh`.
@@ -1483,7 +1506,18 @@ the installed successor and conflicting successors. DM62 accepts any prior-epoch
 certificate as a stale replay. Certification and successor validation are inputs to
 these cases. The signed Rust tests exercise those checks with actual certificates.
 
-The degree replay compiles the Rust hash gadget and checks each emitted register's structural degree and masked width, followed by every hash output slot's width, against Lean. The public-column replay compiles the checkout's Rust projection and SMT constructor. It compares both index tables and all 512 phases to Lean and checks the schedule across 65,536 physical rows. Two distinct statements exercise all 704 stored addresses and all 49 values per address. Clearing each of the six digest markers independently checks the rejection path. The field fixture checks six scalar operand pairs, six full-width reductions and five quartic products. The protocol fixture pairs six q77 tapes with their expected outputs and 27 AMX block closures with their expected decision writes and row retention. It exercises both signed boundaries and prior Commit, Abort and pending states. Check the expectations in Lean and replay the checked-in fixtures against Rust with the following commands.
+The degree replay compares 3,682 compiled Rust registers and 680 hash slots
+with Lean. It grades the honest masked trace, an arbitrary low-degree
+candidate, and dependence on private next-row cells. The maximum slot
+widths are 196,803, 327,551 and 2 coefficients respectively. Six negative
+controls change one register or slot width in each grading. The challenge
+replay compares all ten q77 tapes, 3,720 limbs, 77 positions and 46 boundary
+cases with Rust. It builds `fastpq_isi` offline with the locked `zeroize`
+dependency in Cargo's cache. The [regression test](../../pytests/scripts/fastpq_amx_contract_test.py)
+counts the distinct prefixes in the seven trees independently. The reference
+transcript needs 5,630 calls including the ten tapes.
+
+The public-column replay compiles the checkout's Rust projection and SMT constructor. It compares both index tables and all 512 phases to Lean and checks the schedule across 65,536 physical rows. Two distinct statements exercise all 704 stored addresses and all 49 values per address. Clearing each of the six digest markers independently checks the rejection path. The field fixture checks six scalar operand pairs, six full-width reductions and five quartic products. The protocol fixture pairs six q77 tapes with their expected outputs and 27 AMX block closures with their expected decision writes and row retention. It exercises both signed boundaries and prior Commit, Abort and pending states. Check the expectations in Lean and replay the checked-in fixtures against Rust with the following commands.
 
 ```sh
 (cd formal/lean && lake env lean --run tools/FastpqAmxVectors.lean --check && lake env lean --run tools/FastpqFieldVectors.lean --check)
@@ -1517,7 +1551,7 @@ cargo test --locked -p iroha_data_model --test iroha_data_model_group_01 fastpq_
 
 Names in this table are under `Fastpq`. The arithmetic starts with correctly decoded, typed, common-scale quantities. The bundle proofs assume canonical decoding, resource admission, the expected statement from the caller, and the indicated child verification contract. An AXT envelope's own claims cannot establish finalized source execution. For the worker, service includes access to the original source, successful proving or verified recovery, persistence and a representable next height. Polls that always encounter resource refusal can leave the job pending indefinitely.
 
-With independent uniform pads, the bijection gives identical distributions of the honest witnesses' algebraic answers for each fixed choice of independent verifier coins. The proof uses the quartic Frobenius and fixed-field laws. The compiler checks that its graph has total degree two. Lean derives the masked degree bound from that check for every pad and challenge. Trace validity requires each of the 923 equations to vanish on every unmasked base-field row. `FixedAirInputs.valid_of_rows` carries these checks into the verifier field for every choice of the 923 challenges. Both witnesses use the same compiled hash ledger, checked SMT statement and public challenges. The two statement updates determine all 49 fixed-column values at each of the 704 stored positions. The model derives agreement between the sampled numerator and this evaluator on the whole field. Lean derives the off-subgroup and distinct-point conditions from the LDE constants and a non-base OOD challenge. It covers overlapping current and next rows and quadratic OOD challenges. The five-round FRI completeness result assumes authenticated openings and exact field laws. The CPU fiber transform is checked for arities 2, 4, 8 and 16. The correspondence between the BLAKE2b specification and the gadget’s generated hash equations remains open. The scalar CPU transform proof follows the Rust loops on a representable power-of-two domain with a generator of exact order and invertible length. Compiler and machine-code correspondence, a concrete field instance for the whole verifier, accelerator equivalence, source entropy and side channels remain open. The algebraic proofs also leave hash binding, adaptive Fiat–Shamir transcripts, a numerical soundness bound and wall-clock proving time open. [FASTPQ DEEP protocol](../../specs/fastpq_deep_protocol_contract.md) · [Masking construction](../../specs/fastpq_deep_hiding_construction.md)
+With independent uniform pads, the bijection gives identical distributions of the honest witnesses' algebraic answers for each fixed choice of independent verifier coins. The proof uses the quartic Frobenius and fixed-field laws. The compiler checks that its graph has total degree two. Lean derives the masked degree bound from that check for every pad and challenge. Trace validity requires each of the 923 equations to vanish on every unmasked base-field row. `FixedAirInputs.valid_of_rows` carries these checks into the verifier field for every choice of the 923 challenges. Both witnesses use the same compiled hash ledger, checked SMT statement and public challenges. The two statement updates determine all 49 fixed-column values at each of the 704 stored positions. The model derives agreement between the sampled numerator and this evaluator on the whole field. Lean derives the off-subgroup and distinct-point conditions from the LDE constants and a non-base OOD challenge. It covers overlapping current and next rows and quadratic OOD challenges. The five-round FRI completeness result assumes authenticated openings and exact field laws. The CPU fiber transform is checked for arities 2, 4, 8 and 16. The correspondence between the BLAKE2b specification and the gadget’s generated hash equations remains open. The scalar CPU transform proof follows the Rust loops on a representable power-of-two domain with a generator of exact order and invertible length. The [concrete field model](Fastpq/Security/FieldRealization.lean) supplies the base and quartic fields, the embedding and both enumerations. Compiler and machine-code correspondence, accelerator equivalence, source entropy and side channels remain open. The following section covers adaptive queries and numerical bounds in the ideal-oracle model. Concrete hash security and wall-clock proving time remain open. [FASTPQ DEEP protocol](../../specs/fastpq_deep_protocol_contract.md) · [Masking construction](../../specs/fastpq_deep_hiding_construction.md)
 
 The native checks below exercise the scalar, quartic and masked transforms, including the opt-in 8,388,608-point run. The final diagnostic runs the complete q77 witness, prover and verifier and reports proof size, elapsed time and verifier work.
 
@@ -1526,6 +1560,197 @@ cargo test --locked -p fastpq_prover --lib -- cyclotomic::tests:: backend::polyn
 cargo test --locked -p fastpq_prover --lib -- backend::polynomial_transform::tests::explicit_deep_transform_full_four_lane_fft_matches_coefficient_oracle --exact --ignored
 cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tests::complete_smt_prover_diagnostic --exact --ignored --nocapture
 ```
+
+#### FASTPQ security reductions
+
+[Appendix C](../../specs/whitepaper/sora_nexus_whitepaper.tex) uses the
+q77 transfer profile. The following theorems are in `Fastpq.Security`.
+The [audit](tools/FastpqSecurityAudit.lean) prints their inputs alongside
+their transitive axiom dependencies. The results are conditional on the
+models below. An upper bound applies to one proof at the stated query
+budget. A whole raw tape counts as one oracle call.
+
+| Experiment | Bound | Lean theorem |
+| --- | --- | --- |
+| False AIR acceptance with ten independent challenges | $<2^{-198}$ | [`Concrete.indexed`](Fastpq/Security/ConcreteExecution.lean) |
+| Classical Fiat–Shamir, $t=2^{40}$ calls | $<2^{-157}$ | [`ReceiptGame.example_bound`](Fastpq/Security/ReceiptGame.lean) |
+| Quantum Fiat–Shamir, $t=2^{40}$ calls | $\le 2^{-114}$ | [`DeepEndToEnd.quantum`](Fastpq/Security/DeepEndToEnd.lean) |
+| Sampling failure in one independent attempt | $<2^{-139}$ | [`SimulatorLaw.stream_bound`](Fastpq/Security/SimulatorLaw.lean) |
+| Absolute difference in output probabilities for one simulated reply at $t=2^{40}$ | $<2^{-72}$ | [`AdaptiveReplies.one_request`](Fastpq/Security/AdaptiveReplies.lean) |
+| Adaptive schedule of $m$ replies at $t=2^{40}$ | $\le\min(1,m2^{-72})$ | [`AdaptiveReplies.example_bound`](Fastpq/Security/AdaptiveReplies.lean) |
+
+**Soundness.** [`Compiled.Satisfiable`](Fastpq/Security/Compiled.lean) asks for base-valued
+rows that make all 923 constraints vanish on the trace subgroup. When this
+is impossible, every low-degree candidate has a violating row. The proof
+bounds the candidate list by 12 before drawing the next challenge. It
+counts the mixing coefficients that can cancel a violation, then bounds
+the out-of-domain, batching and five folding exceptions. A surviving
+path must also pass the [93-word sampler](Fastpq/Security/Sampling.lean).
+Adaptive choices may depend on all earlier raw words, including rejected words.
+
+[`Agreement.profile_bounds`](Fastpq/Security/Agreement.lean) checks the
+reduced rates, ceiling and exact squared threshold at all six lengths.
+[`Agreement.reindex`](Fastpq/Security/Agreement.lean) sums the surviving
+starts by domain point, preserving multiplicity at every merged position.
+The cap $1/n$ on point mass turns each successful match set into at least
+$n/6$ distinct positions. On the four larger domains, the standard-library
+build uses the given-set result of [Ben-Sasson et al., Theorems 4.2–4.3](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=27)
+via `Agreement.Correlated`. Using the same match set when restoring
+multiplicities is essential. An arbitrary set of size $n/6$ can have no live starts.
+
+For $(n,b)=(512,8)$ and $(128,2)$, [`Agreement.small`](Fastpq/Security/AgreementSets.lean)
+proves the result directly. After choosing $j<b$ shared interpolation
+positions, each surviving set still has at least $n/6-j$ unused points.
+Since $42(b-1)\le n$, some point belongs to at least a seventh of the
+remaining sets. After $b$ choices we retain more than $nm$ scalars,
+where $m$ is the largest batching exponent. At most $nm$ scalars can
+touch a point covered by at most $m$ sets. On every point of one
+remaining set, more than $m$ evaluations therefore identify all $m+1$
+coefficients. This proves joint agreement on that entire set.
+
+**Verifier and oracle access.** [`DeepIndexed`](Fastpq/Security/DeepIndexed.lean)
+takes arbitrary indexed prover tables. Each table is fixed before its
+challenge. [`DeepGeometry.fold`](Fastpq/Security/DeepGeometry.lean) relates
+interpolation to the bit-reversed fold. The compressed opening at index
+$i$ uses group $i\bmod w$ and entry $\lfloor i/w\rfloor$ in a round of
+width $w$. [`DeepPaths.accepted`](Fastpq/Security/DeepPaths.lean) follows
+every original query through the five folds and the full terminal check.
+
+[`LeafReader.stable`](Fastpq/Security/LeafReader.lean) proves that replaying
+a longer prefix preserves earlier leaf reads, including missing leaves.
+[`DeepReader`](Fastpq/Security/DeepReader.lean) pins every authenticated
+and successfully decoded entry. [`DeepReplay.semantic`](Fastpq/Security/DeepReplay.lean)
+turns a single successful replay into legality of all branches required
+by the transcript argument. The classical player chooses the context
+and transcript after adaptive reads. Repeated addresses reuse an answer.
+[`VerifierLog`](Fastpq/Security/VerifierLog.lean) counts the uncontracted
+verifier calls and derives the 5,993 limit. The quantum proof follows a
+finite real-amplitude circuit through two reflections per XOR query,
+a copied verifier log and projection onto accepting outcomes. Both
+budgets include preprocessing and verification.
+
+[`DeepDraws`](Fastpq/Security/DeepDraws.lean) recovers the challenge
+vectors and nine roots from an accepted prefix. [`MerkleExecution`](Fastpq/Security/MerkleExecution.lean)
+derives the log permutation for serial and parallel frontiers.
+[`DeepEndToEnd.replay`](Fastpq/Security/DeepEndToEnd.lean) reconstructs the
+initial values, all five queried groups along each path and the terminal
+check from those calls and the decoded payload equations. The same proof
+applies when the verifier log is contained in a larger table. It needs
+distinct tagged outputs only for replay. The probability bounds already
+account for collisions.
+
+[`DeepPayload.Codec.exact`](Fastpq/Security/DeepPayload.lean) proves
+that a payload label decodes to a value exactly when it is the value's
+canonical encoding. The [byte-level proof](Fastpq/Security/PayloadBytes.lean)
+also shows that every string of the prescribed length whose little-endian
+words are below the modulus has a unique typed interpretation. The
+[payload checker](../../scripts/formal/fastpq_payload_refinement.py)
+compares the field order and width calculations with the Rust routines.
+The row, quotient and mask, out-of-domain answers
+and terminal vector occupy 2,408, 96, 19,328 and 4,096 bytes respectively.
+A group of arity $a$ occupies $32a$ bytes. [`DeepWire.logged`](Fastpq/Security/WireReceipt.lean)
+uses the unique reading of the transcript, public position labels, the
+923-term [residue loop](Fastpq/Security/DeepOOD.lean) and the
+[terminal scan](Fastpq/Security/TerminalSource.lean) to establish the
+receipt equations from the actual per-leaf inputs and computations.
+
+**Zero knowledge.** [`compiledSimulation`](Fastpq/Security/Privacy.lean)
+gives equal event counts for the honest openings and a witness-free simulator
+at fixed successful challenges. [`Retention.uniform`](Fastpq/Security/Retention.lean)
+proves that disclosing the quotient pieces and the entire composition polynomial
+leaves exactly one completion per compatible trace pad. The 78 high values
+fix the quotient mask by interpolation. Subtracting the DEEP polynomial
+then fixes the composition mask. [`Disclosure.independent`](Fastpq/Security/Disclosure.lean)
+proves that the conditional trace-pad lists at any two batching scalars
+are permutations. This permits guesses to depend on the scalar.
+
+[`ProverCoins.uniform`](Fastpq/Security/ProverCoins.lean) counts the raw
+preimages of every mask triple in Rust order. Conditional on successful
+sampling each has probability $p^{-573362}$. The exponent is
+$301\cdot162+4(78+131072)$. [`MaskLawSchedule.counts`](Fastpq/Security/MaskLawSchedule.lean)
+retains the ten public tapes and all six FRI coefficient lists.
+[`MaskLawEndpoint`](Fastpq/Security/MaskLawEndpoint.lean) proves exact
+equality for a common abort response and charges at most the sampling
+failure probability for differing aborts.
+
+For $m$ sequential adaptive requests with no intervening observer queries
+during a reply, [`AdaptiveReplies.sequential`](Fastpq/Security/AdaptiveReplies.lean)
+bounds the absolute difference in output probabilities by
+$\min(1,m(272u+2tv+\epsilon_{\rm abort}))$. Here $k=p^4$, $L=2^{23}$,
+$u,v\ge0$, $u^2\ge t/k$ and $v^2\ge(1+40L)/k$. The terms cover 136
+programming batches, at most $t$ later reads and sampling failure.
+Count each child and each retry as a request.
+
+[`RawExecution`](Fastpq/Security/RawExecution.lean) evaluates the original
+and replacement operations on a common sample space. A cut specifies how
+the samples partition into histories and local coins, the gate action on
+each sample and the measurement. The two descriptions at an internal cut
+then give equal probabilities. [`RequestIteration`](Fastpq/Security/RequestIteration.lean)
+works backwards from the final decision. Averaging the same transition
+cannot increase the maximum difference between two future tests. Replacing
+one more reply therefore adds at most the one-request error, even if the
+histories reached in the two experiments differ.
+
+[`AdaptiveReplies.tested_example`](Fastpq/Security/BooleanReplies.lean)
+needs circuit realizations only for Boolean decisions on the next
+history. For finite output laws $P,Q$, a score $0\le f\le1$ obeys
+$\sum_h f(h)(P(h)-Q(h))\le\sum_{h:P(h)\ge Q(h)}(P(h)-Q(h))$.
+[`BooleanTests.maximize`](Fastpq/Security/BooleanTests.lean) groups
+repeated outputs before taking this sum. Exchanging the laws proves the
+other direction with the same budget. A single witness is fixed for each
+history before the decision is chosen.
+
+[`AdaptiveReplies.success_sequential`](Fastpq/Security/SuccessTests.lean)
+also gives $\min(1,m2^{-72})$ without matching the two abort flags.
+Here the circuit must realize the event “the real run succeeds and the
+test accepts.” Write $A$ for acceptance, $U$ for a successful real reply,
+and $P,Q$ for the real and simulated history laws. The simulator includes
+its abort response. For $b=2^{-72}$, the one-sided estimate gives
+$P(A)\ge P(A\cap U)>Q(A)-b$. Applying it to the complementary test
+gives $P(A)<Q(A)+b$. This argument uses the same error budget even when
+the real abort response depends on history.
+
+**Scope of the checks.** The main Lean project keeps the coding premise
+explicit. The [curve interface](Fastpq/Security/Curve.lean) and
+[`Agreement.correlated`](Fastpq/Security/MeasuredAgreement.lean) isolate
+the unweighted result from the q77 verifier. A kernel audit of this project
+alone does not discharge that premise.
+
+Run `bash formal/fastpq_ark/check.sh` from the repository root with Lean
+4.36.0 available to check the coding premise. The script stages the model
+in a separate directory and builds the pinned ArkLib curve theorem.
+[`Curve.proved`](../fastpq_ark/CurveProof.lean) connects that theorem to
+the four larger domains. [The Appendix C results](../fastpq_ark/Verified.lean)
+use the same interface as the standalone model. The script checks the
+export for every requested theorem and permits only `propext`,
+`Classical.choice` and `Quot.sound`. It then runs
+`leanchecker --from-export` to replay the proofs and their mathematical
+dependencies in an empty kernel.
+
+* For each accepted Rust execution, [`Verified.Encoded`](../fastpq_ark/Verified.lean)
+  requires the actual callback trace, decoded challenges, canonical
+  payloads and computations for the five folds. [`DeepWire.logged`](Fastpq/Security/WireReceipt.lean)
+  derives the typed receipt from these inputs. The source checks cover
+  individual translated functions. Applying the AIR result to ledger
+  validity also requires correspondence between the ledger rules and
+  the AIR relation.
+* The circuit model assumes the indicated basis, work operations and copied
+  output representation. Compiling arbitrary adversary code to that circuit
+  is outside this proof.
+* The simulation uses uniform independent raw draws, typed fresh targets,
+  conditional populations after disclosure and isometric continuations.
+  [`AdaptiveReplies.Certified`](Fastpq/Security/AdaptiveReplies.lean) requires
+  the sampler's abort behavior and a circuit realization for every history
+  and bounded continuation. The alternative [`Tested`](Fastpq/Security/BooleanReplies.lean)
+  condition restricts these obligations to supported draws and Boolean
+  tests. The [batch](Fastpq/Security/RawPartition.lean)
+  and [later read](Fastpq/Security/RawReadPartition.lean) constructors
+  derive the weights from finite sample layouts. An implementation still
+  needs to supply the layouts and prove its pointwise gate operations.
+
+The results concern ideal oracles. Concrete SHA3/SHAKE security, entropy,
+side channels and knowledge extraction are outside these claims. The
+displayed bounds do not establish 128-bit security for the whole protocol.
 
 ### Native AMX
 

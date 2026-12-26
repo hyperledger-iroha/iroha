@@ -1,4 +1,4 @@
-//! Genesis dataspace declaration and certified-cut checks over genuine signed genesis.
+//! Genesis data space declaration and certified-cut checks over genuine signed genesis.
 use super::*;
 use crate::{
     isi::{InstructionBox, RegisterBox},
@@ -536,42 +536,35 @@ fn taira_genesis_declares_public_lane_five() {
 }
 
 #[test]
-fn pre_policy_genesis_declares_its_dataspace_through_the_retired_context_tail() {
-    let context = NexusAmxContextFixture::taira();
-    let preimage = context.pre_policy_preimage();
-    let declare_pre_policy = |extra: Vec<InstructionBox>| {
+fn signed_genesis_cannot_select_the_archived_taira_context_layout() {
+    use crate::{
+        block::consensus::PublicLaneStakingPolicy, crypto_admission_policy::CryptoAdmissionPolicyV1,
+    };
+    let preimage = include_bytes!("../../tests/fixtures/taira_20261022_nexus_amx_context_v1.bin");
+    for id in [
+        None,
+        Some(CryptoAdmissionPolicyV1::parameter_id()),
+        Some(PublicLaneStakingPolicy::parameter_id()),
+    ] {
+        let mut instructions = vec![policy_instruction()];
+        if let Some(id) = id {
+            instructions.push(
+                SetParameter::new(Parameter::Custom(CustomParameter::new(
+                    id,
+                    iroha_primitives::json::Json::new(norito::json::Value::Null),
+                )))
+                .into(),
+            );
+        }
         let fixture = NativeFinalityFixture::start_with_genesis_extension(
             CHAIN,
-            context.pre_policy_context_hash(),
-            extra,
+            Hash::new(preimage).into(),
+            instructions,
         );
         let (wire, pins) = pins(&fixture);
-        authenticate_signed_genesis_v1(&wire, &pins).unwrap()
-    };
-    let genesis = declare_pre_policy(vec![policy_instruction()]);
-    let authority = verify_genesis_dataspace_v1(&genesis, &preimage, &public_selector()).unwrap();
-    assert_eq!(
-        authority.dataspace_id(),
-        DataSpaceId::new(3_023_328_293_465_740_382)
-    );
-    assert_eq!(authority.lane_id(), LaneId::new(5));
-    assert_eq!(
-        authority.nexus_amx_context_sha256(),
-        <[u8; 32]>::from(Sha256::digest(&preimage))
-    );
-    // A genesis that signs either policy committed the current tail.
-    for id in [
-        CryptoAdmissionPolicyV1::parameter_id(),
-        PublicLaneStakingPolicy::parameter_id(),
-    ] {
-        let policy = SetParameter::new(Parameter::Custom(CustomParameter::new(
-            id,
-            iroha_primitives::json::Json::new(norito::json::Value::Null),
-        )))
-        .into();
-        let genesis = declare_pre_policy(vec![policy_instruction(), policy]);
+        let genesis = authenticate_signed_genesis_v1(&wire, &pins).unwrap();
         assert!(matches!(
-            verify_genesis_dataspace_v1(&genesis, &preimage, &public_selector()),
+            verify_genesis_dataspace_v1(&genesis, preimage, &public_selector()),
             Err(GenesisDataspaceError::Context(
                 NexusAmxContextError::UnexpectedTag {
                     expected: crate::nexus::tag::STAKING_MAX_VALIDATORS,
@@ -609,7 +602,6 @@ fn signed_genesis_without_policy_refuses_an_incomplete_retired_context_tail() {
     );
     let (wire, pins) = pins(&fixture);
     let genesis = authenticate_signed_genesis_v1(&wire, &pins).unwrap();
-    // A genesis that signs neither policy may commit the retired tail, but only complete.
     assert!(matches!(
         verify_genesis_dataspace_v1(&genesis, &preimage, &public_selector()),
         Err(GenesisDataspaceError::Context(

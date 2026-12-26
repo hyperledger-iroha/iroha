@@ -33,7 +33,11 @@ impl GossipPath {
         if length < 16 * 1024 && self != Self::Delayed {
             None
         } else if length >= 128 * 1024 || (length >= 64 * 1024 && self == Self::Short) {
-            Some(-1)
+            Some(-7)
+        } else if length >= 64 * 1024 && self == Self::Unknown {
+            // Variable waits also include local scheduling. Avoid a long
+            // synchronous encode here, keeping denser matches on delayed links.
+            Some(-3)
         } else {
             Some(1)
         }
@@ -404,9 +408,18 @@ impl PreparedRecord {
         payload: &impl Pload,
         topic: crate::network::message::Topic,
         path: GossipPath,
+        recycled: Vec<u8>,
     ) -> Result<Self, Error> {
         let mut header = request.with_kind(Kind::Data);
-        let mut record = Self::new::<E>(&header, length, |out, prefix| {
+        // A flushed raw allocation includes the envelope. Compressed
+        // allocations always fit within the canonical length. Only reuse
+        // storage, never the previous prefix, body, nonce or tag.
+        let (raw, mut packed) = if recycled.capacity() > length {
+            (recycled, Vec::new())
+        } else {
+            (Vec::new(), recycled)
+        };
+        let mut record = Self::new::<E>(&header, length, raw, |out, prefix| {
             run::receive_credit_encode_with_prefix(payload, out, prefix)
         })?;
         if topic != crate::network::message::Topic::TxGossip {
@@ -428,14 +441,28 @@ impl PreparedRecord {
         // The required savings pay for its prefix, nonce and tag, so the
         // two buffers together still fit 2 * length + ENVELOPE_BYTES.
         let capacity = record.sealed_start + encrypted_len::<E>(limit)?;
-        let mut packed = Vec::new();
+        packed.clear();
         if capacity > length || packed.try_reserve_exact(capacity).is_err() {
             return Ok(record);
         }
         packed.extend_from_slice(&record.bytes[..start]);
         let mut destination = std::io::Cursor::new(&mut packed);
         destination.set_position(start as u64);
-        let Ok(n) = zstd_safe::compress(&mut destination, canonical, level) else {
+        // Limit setup and cache pressure for independent fast frames.
+        // The largest records use the smaller table with level -7.
+        let hash_log = if length >= 128 * 1024 { 10 } else { 12 };
+        let Some(mut codec) = zstd_safe::CCtx::try_create() else {
+            return Ok(record);
+        };
+        use zstd_safe::CParameter;
+        if codec
+            .set_parameter(CParameter::CompressionLevel(level))
+            .is_err()
+            || (level < 0 && codec.set_parameter(CParameter::HashLog(hash_log)).is_err())
+        {
+            return Ok(record);
+        }
+        let Ok(n) = codec.compress2(&mut destination, canonical) else {
             return Ok(record);
         };
         if n > limit {
@@ -459,6 +486,7 @@ impl PreparedRecord {
     pub(super) fn new<E: Enc>(
         header: &Header,
         plaintext_len: usize,
+        mut bytes: Vec<u8>,
         encode: impl FnOnce(&mut Vec<u8>, &[u8]) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         let expected = header.body_len()?;
@@ -477,7 +505,7 @@ impl PreparedRecord {
                 .map_err(|_| Error::Format)?
                 .to_be_bytes(),
         );
-        let mut bytes = Vec::new();
+        bytes.clear();
         bytes
             .try_reserve_exact(total)
             .map_err(|_| Error::FrameTooLarge)?;
@@ -509,13 +537,51 @@ impl PreparedRecord {
     }
 }
 
-/// Seal transport controls and pre-encoded test or benchmark bodies.
+/// Fill a single bounded write with independently authenticated controls.
+/// Each empty body has its own nonce, tag and associated header.
+pub(super) fn seal_controls<E: Enc>(
+    crypto: &cryptographer::Cryptographer<E>,
+    headers: &[Header],
+) -> Result<Vec<u8>, Error> {
+    let header_len = Header::layout()?.frame_len();
+    let overhead = encrypted_len::<E>(0)?;
+    if headers.is_empty() || header_len > HEADER_CAP || overhead > MAX_CRYPTO_OVERHEAD {
+        return Err(Error::Format);
+    }
+    let width = 4 + header_len + overhead;
+    if headers.len() > ENVELOPE_BYTES / width {
+        return Err(Error::FrameTooLarge);
+    }
+    let mut bytes = Vec::new();
+    let total = width * headers.len();
+    bytes
+        .try_reserve_exact(total)
+        .map_err(|_| Error::FrameTooLarge)?;
+    bytes.resize(total, 0);
+    let prefix = u32::try_from(header_len)
+        .map_err(|_| Error::FrameTooLarge)?
+        .to_be_bytes();
+    for (slot, header) in bytes.chunks_exact_mut(width).zip(headers) {
+        let (head, body) = slot.split_at_mut(4 + header_len);
+        head[..4].copy_from_slice(&prefix);
+        if header.body_len()? != 0 || header.write_into(&mut head[4..])? != header_len {
+            return Err(Error::Format);
+        }
+        with_aad(&head[4..], |aad| {
+            crypto.encryptor.encrypt_easy_in_place(aad, body)
+        })?;
+    }
+    Ok(bytes)
+}
+
+/// Seal pre-encoded test or benchmark bodies.
+#[cfg(any(test, feature = "bench"))]
 pub(in crate::peer) fn seal_record<E: Enc>(
     crypto: &cryptographer::Cryptographer<E>,
     header: &Header,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    PreparedRecord::new::<E>(header, plaintext.len(), |out, prefix| {
+    PreparedRecord::new::<E>(header, plaintext.len(), Vec::new(), |out, prefix| {
         out.extend_from_slice(prefix);
         out.extend_from_slice(plaintext);
         Ok(())
@@ -774,8 +840,15 @@ mod gossip_tests {
         let canonical = norito::encode_canonical(payload).unwrap();
         let class = Class::ordinary_for_topic(topic);
         let request = Header::request([5; 32], class, 1, canonical.len()).unwrap();
-        let record =
-            PreparedRecord::data::<Cipher>(request, canonical.len(), payload, topic, path).unwrap();
+        let record = PreparedRecord::data::<Cipher>(
+            request,
+            canonical.len(),
+            payload,
+            topic,
+            path,
+            Vec::new(),
+        )
+        .unwrap();
         let length = header_len_prefix(record.bytes()).unwrap();
         let data = Header::decode(&record.bytes()[4..4 + length]).unwrap();
         assert_eq!(data.plaintext, request.plaintext);
@@ -814,11 +887,13 @@ mod gossip_tests {
     #[test]
     fn compressed_records_fit_the_second_buffer_and_preserve_wire_bytes() {
         let cipher = crypto();
-        for (size, path, level) in [
-            (4096, GossipPath::Delayed, 1),
-            (64 * 1024, GossipPath::Short, -1),
-            (128 * 1024, GossipPath::Delayed, -1),
-            (256 * 1024, GossipPath::Unknown, -1),
+        for (size, path, level, hash_log) in [
+            (4096, GossipPath::Delayed, 1, None),
+            (64 * 1024, GossipPath::Short, -7, Some(12)),
+            (64 * 1024, GossipPath::Unknown, -3, Some(12)),
+            (64 * 1024, GossipPath::Delayed, 1, None),
+            (128 * 1024, GossipPath::Delayed, -7, Some(10)),
+            (256 * 1024, GossipPath::Unknown, -7, Some(10)),
         ] {
             // A partly opaque frame exercises both the output bound and a
             // nontrivial compressed body behind the fixed header.
@@ -826,7 +901,15 @@ mod gossip_tests {
             StdRng::from_seed([54; 32]).fill_bytes(&mut payload[size / 4..]);
             let (header, record, canonical) = prepared_on_path(&payload, Topic::TxGossip, path);
             let mut expected = Vec::with_capacity(compressed_limit(canonical.len()).unwrap());
-            zstd_safe::compress(&mut expected, &canonical, level).unwrap();
+            let mut reference = zstd::bulk::Compressor::new(level).unwrap();
+            if let Some(hash_log) = hash_log {
+                reference
+                    .set_parameter(zstd_safe::CParameter::HashLog(hash_log))
+                    .unwrap();
+            }
+            reference
+                .compress_to_buffer(&canonical, &mut expected)
+                .unwrap();
             assert_eq!(header.zstd_len as usize, expected.len());
             assert!(record.bytes.capacity() <= canonical.len());
             let allocation = record.bytes.as_ptr();
@@ -935,12 +1018,13 @@ mod gossip_tests {
     #[test]
     fn large_gossip_uses_fast_matching_even_when_grants_are_delayed() {
         let threshold = 128 * 1024;
+        assert_eq!(GossipPath::Unknown.level(threshold - 1), Some(-3));
+        assert_eq!(GossipPath::Delayed.level(threshold - 1), Some(1));
         for path in [GossipPath::Unknown, GossipPath::Delayed] {
-            assert_eq!(path.level(threshold - 1), Some(1));
-            assert_eq!(path.level(threshold), Some(-1));
-            assert_eq!(path.level(1024 * 1024), Some(-1));
+            assert_eq!(path.level(threshold), Some(-7));
+            assert_eq!(path.level(1024 * 1024), Some(-7));
         }
-        assert_eq!(GossipPath::Short.level(threshold), Some(-1));
+        assert_eq!(GossipPath::Short.level(threshold), Some(-7));
     }
 
     #[test]
@@ -948,8 +1032,9 @@ mod gossip_tests {
         let large = 64 * 1024;
         assert_eq!(GossipPath::Short.level(4096), None);
         assert_eq!(GossipPath::Short.level(large - 1), Some(1));
-        assert_eq!(GossipPath::Short.level(large), Some(-1));
-        assert_eq!(GossipPath::Unknown.level(large), Some(1));
+        assert_eq!(GossipPath::Short.level(large), Some(-7));
+        assert_eq!(GossipPath::Unknown.level(large - 1), Some(1));
+        assert_eq!(GossipPath::Unknown.level(large), Some(-3));
         assert_eq!(GossipPath::Delayed.level(large), Some(1));
         let payload = (0..=u8::MAX).cycle().take(large).collect();
         let (data, record, canonical) =
@@ -959,7 +1044,11 @@ mod gossip_tests {
         let mut wire = record.seal(&cipher).unwrap();
         let start = 4 + header_len_prefix(&wire).unwrap();
         let packed = open(&cipher, &data.bytes().unwrap(), &mut wire[start..]).unwrap();
-        assert_eq!(packed, zstd::bulk::compress(&canonical, -1).unwrap());
+        let mut reference = zstd::bulk::Compressor::new(-7).unwrap();
+        reference
+            .set_parameter(zstd_safe::CParameter::HashLog(12))
+            .unwrap();
+        assert_eq!(packed, reference.compress(&canonical).unwrap());
         let mut scratch = Vec::new();
         assert_eq!(
             expand_gossip(packed, canonical.len(), 8, &mut scratch).unwrap(),

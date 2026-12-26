@@ -1,0 +1,12 @@
+name = "iroha_formal"
+version = "0.1.0"
+defaultTargets = ["Fastpq"]
+
+[[lean_lib]]
+name = "Sumeragi"
+globs = ["Sumeragi.AvailabilityInterpolation"]
+weakLeanArgs = ["-M6144"]
+
+[[lean_lib]]
+name = "Fastpq"
+weakLeanArgs = ["-M6144"]

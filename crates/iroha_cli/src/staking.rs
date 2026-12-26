@@ -19,7 +19,7 @@ use iroha::data_model::{
     prelude::AccountId,
 };
 use iroha_crypto::{Hash, SignatureOf};
-use iroha_data_model::nexus::DelegationTerms;
+use iroha_data_model::nexus::DelegationContract;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::peer::PeerId;
 use iroha_model_base::topology::LaneId;
@@ -132,19 +132,22 @@ pub struct DelegationArgs {
     pub operator_commission_bps: Option<u16>,
 }
 impl DelegationArgs {
-    fn signed_metadata(self, path: Option<&Path>) -> Result<(Metadata, Option<DelegationTerms>)> {
+    fn signed_metadata(
+        self,
+        path: Option<&Path>,
+    ) -> Result<(Metadata, Option<DelegationContract>)> {
         let mut metadata = match path {
             Some(path) => load_staking_json::<Metadata>(path, "--metadata")?,
             None => Metadata::default(),
         };
         if let Some(rate) = self.operator_commission_bps {
             eyre::ensure!(
-                metadata.get(DelegationTerms::COMMISSION).is_none(),
+                metadata.get(DelegationContract::COMMISSION).is_none(),
                 "provide the commission once via --operator-commission-bps or --metadata"
             );
-            metadata.insert(DelegationTerms::COMMISSION.parse()?, u32::from(rate));
+            metadata.insert(DelegationContract::COMMISSION.parse()?, u32::from(rate));
         }
-        let terms = DelegationTerms::read(&metadata).map_err(|reason| eyre!("{reason}"))?;
+        let terms = DelegationContract::read(&metadata).map_err(|reason| eyre!("{reason}"))?;
         Ok((metadata, terms))
     }
 }
@@ -1147,9 +1150,40 @@ mod tests {
             .downcast_ref::<BondPublicLaneStake>()
             .unwrap();
         assert_eq!(
-            DelegationTerms::read(&bond.metadata).unwrap(),
-            Some(DelegationTerms { commission_bps: 0 })
+            DelegationContract::read(&bond.metadata).unwrap(),
+            Some(DelegationContract {
+                commission_bps: 0,
+                limit_xor_minor: None
+            })
         );
+    }
+
+    #[test]
+    fn signed_metadata_preserves_bounded_nomination_consent() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            file.path(),
+            r#"{"delegation_limit_xor_minor":100000000000}"#,
+        )
+        .unwrap();
+        let args = |rate| DelegationArgs {
+            operator_commission_bps: rate,
+        };
+        assert!(args(None).signed_metadata(Some(file.path())).is_err());
+        assert!(
+            args(Some(10_000))
+                .signed_metadata(Some(file.path()))
+                .is_err()
+        );
+        let (metadata, terms) = args(Some(500)).signed_metadata(Some(file.path())).unwrap();
+        assert_eq!(
+            terms,
+            Some(DelegationContract {
+                commission_bps: 500,
+                limit_xor_minor: Some(100_000_000_000),
+            })
+        );
+        assert_eq!(DelegationContract::read(&metadata).unwrap(), terms);
     }
 
     #[test]

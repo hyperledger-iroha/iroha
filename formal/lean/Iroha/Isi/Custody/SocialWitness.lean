@@ -77,6 +77,8 @@ def numericState (other : Numeric.State) : Numeric.State := {other with
   custody, callHash := some txHash, transcript := journal
   routing := {selectorHash := fun _ => 0, deriveSpace := fun _ => none, canonicalName := some}
   maintenance := {other.maintenance with
+    -- A global payment outside AMX has no reserved incoming or refund credit.
+    amx := {other.maintenance.amx with participant := none}
     now := 1, height := 1, wallets := fun _ => .ok none, reserve := fun _ _ => .ok none
     registry := .ok none, indices, credits := [], transcripts := []
     controls := {other.maintenance.controls with raw := fun _ => .ok none, now := 1}}

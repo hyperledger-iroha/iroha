@@ -189,16 +189,23 @@ def compare(lean, rust):
 def main():
     lean_dir = ROOT / "formal/lean"
     subprocess.run(["lake", "build", "Fastpq.PublicColumns", "Fastpq.SmtFixedRows"], cwd=lean_dir, check=True)
-    inputs = statements()
     with tempfile.TemporaryDirectory(prefix="fastpq-columns-") as directory:
         work = Path(directory)
         source = work / "replay.rs"
         executable = work / "replay"
         source.write_text(harness())
         subprocess.run(["rustc", "--edition=2024", str(source), "-o", str(executable)], cwd=ROOT, check=True)
-        rust = subprocess.check_output([executable], input=inputs, text=True)
-    lean = subprocess.check_output(["lake", "env", "lean", "--run", "tools/FastpqPublicColumns.lean"],
-                                   cwd=lean_dir, input=inputs, text=True)
+        # Both runners can print the columns before reading any statements.
+        # File-backed stdin avoids blocking both ends on full pipes.
+        inputs = work / "statements.txt"
+        inputs.write_text(statements(), encoding="ascii")
+        with inputs.open("rb") as stream:
+            rust = subprocess.check_output([executable], stdin=stream, text=True)
+            stream.seek(0)
+            lean = subprocess.check_output(
+                ["lake", "env", "lean", "--run", "tools/FastpqPublicColumns.lean"],
+                cwd=lean_dir, stdin=stream, text=True,
+            )
     compare(lean, rust)
     print("Rust and Lean agree on both q77 index tables, all 512 public phases across 65,536 "
           "physical rows, all 704 × 49 sparse SMT cells for each of two statements, "

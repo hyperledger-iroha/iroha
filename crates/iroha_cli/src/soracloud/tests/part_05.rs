@@ -1564,9 +1564,7 @@ fn exercise_split_app_readiness(ready: bool) {
         return;
     }
     let (dir, _) = split_app_fixture("split_app_release_run");
-    let build_script = dir.join("build-and-sync.sh");
-    fs::write(&build_script, STATIC_ASSETS_V1[6]).expect("write release build script");
-    mark_template_file_executable(&build_script).expect("mark release build script executable");
+    install_split_release_build(&dir, STATIC_ASSETS_V1[6]);
     // The host advert binds the signed guest bytes before the mock network starts.
     AppBuildAndSyncArgs {
         manifest: dir.join("app_manifest.json"),
@@ -1711,9 +1709,7 @@ fn app_release_rejects_prepublished_inrou_guest_image_artifacts() {
         return;
     }
     let (dir, _) = split_app_fixture("split_app_release_reuse_guest_images");
-    let build_script = dir.join("build-and-sync.sh");
-    fs::write(&build_script, STATIC_ASSETS_V1[7]).expect("write release build script");
-    mark_template_file_executable(&build_script).expect("mark release build script executable");
+    install_split_release_build(&dir, STATIC_ASSETS_V1[7]);
     let live_container_path = dir.join("services/live/container_manifest.json");
     let mut live_container: Value = load_json(&live_container_path).expect("live container");
     let guest_images = live_container
@@ -1735,13 +1731,7 @@ fn app_release_rejects_prepublished_inrou_guest_image_artifacts() {
             );
     }
     write_json(&live_container_path, &live_container).expect("write live container manifest");
-    fs::create_dir_all(dir.join("services/live/build")).expect("create live build dir");
     fs::create_dir_all(dir.join("services/vault/build")).expect("create vault build dir");
-    fs::write(
-        dir.join("services/live/build/live-api.tgz"),
-        b"release-live-bundle",
-    )
-    .expect("write live bundle");
     fs::write(
         dir.join("services/vault/build/vault-api.to"),
         b"release-vault-bundle",

@@ -1,11 +1,9 @@
 //! `GET /v1/gov/citizenship/release` and `UnregisterCitizen` give one answer for every citizen.
 
 use core::num::NonZeroU64;
-use std::{
-    collections::{BTreeMap, HashSet},
-    error::Error as _,
-};
+use std::{collections::BTreeMap, error::Error as _};
 
+use indexmap::IndexSet;
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId, Registrable as _,
@@ -430,7 +428,7 @@ fn a_bond_is_releasable_exactly_when_the_next_block_releases_it() {
         .map(|citizen| citizen.account.clone())
         .collect();
     let released = releases(&state, &accounts);
-    let mut codes = HashSet::new();
+    let mut codes = IndexSet::new();
     for ((index, citizen), released) in citizens.iter().enumerate().zip(&released) {
         let shown = format!(
             "own {:?}, ballot {:?}, attempt {:?}",

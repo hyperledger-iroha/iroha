@@ -1,7 +1,7 @@
 {
   "assumptions": [
-    "the instance was first deployed with this code, or its previous code maintained the same invariants (this seiyaku declares no kaizen)",
-    "ledger statements are about the effects this invocation queues; network fees, admission fees and triggers are applied outside it"
+    "invariants cover fresh deployment only. For replacement, supply --upgrade-from to check retained state or define a kaizen that establishes the invariants",
+    "executable ledger reads use the invocation snapshot. Ledger postconditions project queued principal effects conditional on successful settlement. Host authorization, admission fees, network fees, triggers and final settlement need separate checks"
   ],
   "checkers": [
     {
@@ -15,15 +15,92 @@
       "version": "1"
     }
   ],
+  "entries": [
+    {
+      "bytecode_obligations": 0,
+      "ensures": 0,
+      "implicit_faults": false,
+      "invariants": 1,
+      "kind": "hajimari",
+      "name": "hajimari",
+      "nontrivial_ensures": 0,
+      "requires": 0,
+      "source_obligations": 1,
+      "success": "model",
+      "transitions": 0
+    },
+    {
+      "bytecode_obligations": 0,
+      "ensures": 2,
+      "implicit_faults": false,
+      "invariants": 1,
+      "kind": "kotoage",
+      "name": "deposit",
+      "nontrivial_ensures": 2,
+      "requires": 1,
+      "source_obligations": 3,
+      "success": "model",
+      "transitions": 0
+    },
+    {
+      "bytecode_obligations": 0,
+      "ensures": 2,
+      "implicit_faults": false,
+      "invariants": 1,
+      "kind": "kotoage",
+      "name": "withdraw",
+      "nontrivial_ensures": 2,
+      "requires": 2,
+      "source_obligations": 3,
+      "success": "model",
+      "transitions": 0
+    },
+    {
+      "bytecode_obligations": 0,
+      "ensures": 5,
+      "implicit_faults": false,
+      "invariants": 1,
+      "kind": "kotoage",
+      "name": "move_between",
+      "nontrivial_ensures": 5,
+      "requires": 2,
+      "source_obligations": 6,
+      "success": "model",
+      "transitions": 0
+    },
+    {
+      "bytecode_obligations": 0,
+      "ensures": 1,
+      "implicit_faults": false,
+      "invariants": 0,
+      "kind": "view",
+      "name": "balance_of",
+      "nontrivial_ensures": 1,
+      "requires": 0,
+      "source_obligations": 1,
+      "success": "model",
+      "transitions": 0
+    }
+  ],
+  "proved": true,
   "schema": "iroha.proof_report.v1",
+  "specified": true,
   "subject": {
+    "callees": [],
+    "compiler": "8cad0344dbdf2a682823de79bf3a2b9ce4da49dd24599f1e49e3610b3749b3a1",
+    "compiler_policy": "5ce95ee3e65c7f34bef0efe427584b749d5a27b38a9525ffe9133c96deaf354b",
+    "graph_hash": "2d1baa48da0711f2b34e8715c064ddb8016d66060b74306bf4bfafded8186915",
+    "host_profile": "iroha.ivm.c10.v1",
+    "invariant_scope": "fresh_only",
     "kind": "seiyaku",
     "name": "Savings",
+    "queued_ledger": false,
+    "require_coverage": false,
     "source": "savings.ko",
-    "source_hash": "e3682bc8e0ed9066a69c40b8bc8d211f49c38b9d660cc03437a1051f20254cf1"
+    "source_hash": "6544c023453775d726b04416d02d82661f33ca30509dd549a5e59ccfeaa39085"
   },
   "totals": {
-    "proved": 10,
+    "proved": 14,
     "refuted": 0,
     "unknown": 0,
     "unsupported": 0
@@ -35,7 +112,7 @@
       "obligations": [
         {
           "certificate": {
-            "digest": "6389d5d060dfdead5ce60daf664c6fd4d852275525ea4c17440cfce75a5a916b",
+            "digest": "7d5a2e23a8d01b153fdb040cb8dfb4a064e6352e944d11ab6078b01f7827e277",
             "nodes": 1
           },
           "counterexample": null,
@@ -92,7 +169,7 @@
         },
         {
           "certificate": {
-            "digest": "9075f5ea6320c5131a04fe95baf8a76c1a5758ce1ddeb7e94d44eb754c9b3ef3",
+            "digest": "23f1a75d24938ce1638136d863ff478d331c701c42dba76b8b335c0752497f0d",
             "nodes": 35
           },
           "counterexample": null,
@@ -149,7 +226,7 @@
         },
         {
           "certificate": {
-            "digest": "77f4615b03ce9ce71620d5091a2af32dc9225e800f4a550d2ce80d73ccd59609",
+            "digest": "a8a5a6e52e5a333d449bbfb8a116dc4220150f2fb0ca1a77b775cbeb0c289e49",
             "nodes": 29
           },
           "counterexample": null,
@@ -189,12 +266,80 @@
         },
         {
           "certificate": {
-            "digest": "23ffa7db24e0a72d89e4d811ee5760e1544594acc3dc3094cd49bc0ac2fbf707",
+            "digest": "0e54668fce98ed692edc3da9e5f9740ed2ae6af94f5951570116d109b25ed6df",
+            "nodes": 23
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::move_between/ensures/1",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 44
+          },
+          "status": "proved",
+          "title": "implies(source != destination, balances.get(source).unwrap_or(0) == old(balances.get(source).unwrap_or(0)) - amount)"
+        },
+        {
+          "certificate": {
+            "digest": "0a00ac29189542359e2c44874a63dc7670a3efc55f19226a4d3ea60f7b61c8b9",
+            "nodes": 52
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::move_between/ensures/2",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 45
+          },
+          "status": "proved",
+          "title": "implies(source != destination, balances.get(destination).unwrap_or(0) == old(balances.get(destination).unwrap_or(0)) + amount)"
+        },
+        {
+          "certificate": {
+            "digest": "29999dc8701a02b89b953d142ffc8042f9bcf9ff1c1b1a9025fa48cfa67f7b9f",
+            "nodes": 36
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::move_between/ensures/3",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 46
+          },
+          "status": "proved",
+          "title": "implies(source == destination, balances.get(source).unwrap_or(0) == old(balances.get(source).unwrap_or(0)))"
+        },
+        {
+          "certificate": {
+            "digest": "f1f4c5a6d448623a42721239cbe1aea0d864d0b5e0fab2927038ee544118bd4d",
+            "nodes": 45
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::move_between/ensures/4",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 47
+          },
+          "status": "proved",
+          "title": "forall(AccountId other: implies(other != source && other != destination, balances.get(other) == old(balances.get(other))))"
+        },
+        {
+          "certificate": {
+            "digest": "12c7b2c2fce83eb6896ebe00ce681d80e3b4c846d2b5e3240f6adc3ffd7b004d",
             "nodes": 60
           },
           "counterexample": null,
           "detail": null,
-          "id": "Savings::move_between/invariant/1",
+          "id": "Savings::move_between/invariant/5",
           "kind": "invariant",
           "location": {
             "column": 22,
@@ -212,7 +357,7 @@
       "obligations": [
         {
           "certificate": {
-            "digest": "51c8954d2358c2f2649bfcb1ff5f2d760f49105e1506a669944c7a419e87bb53",
+            "digest": "15fdcd7d6787b361e8a53f730a349a3231b7ae6648ac067e49e72272801d08c9",
             "nodes": 22
           },
           "counterexample": null,
@@ -222,7 +367,7 @@
           "location": {
             "column": 17,
             "file": "savings.ko",
-            "line": 50
+            "line": 55
           },
           "status": "proved",
           "title": "result <= total"

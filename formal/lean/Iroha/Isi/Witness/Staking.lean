@@ -146,14 +146,52 @@ witness "iroha.instruction.v1::staking::SlashPublicLaneValidator" := slash_succe
 theorem missing_terms_refused : (bond ⟨7⟩ ⟨shareKey, 10 * Q, 0, bondPlan⟩).succeeds w0 = false := by
   decide +kernel
 
+/-- The registration owner governs new contracts. Self-only registrations
+have neither field. A broken binding cannot authorize delegation. -/
+theorem registration_contract :
+    let accepts := fun (owner : Option Bool) (terms : Option DelegationContract) =>
+      let s := {state0 with commissionOnly := owner, terms := fun _ => .ok terms}
+      (registrationTerms s 1).isOk
+    accepts (some false) none = true ∧ accepts (some true) none = true ∧
+      accepts (some false) (some ⟨some 100,0⟩) = true ∧
+      accepts (some false) (some ⟨some 0,0⟩) = false ∧
+      accepts (some false) (some ⟨some 100,10000⟩) = false ∧
+      accepts (some false) (some ⟨none,500⟩) = false ∧
+      accepts (some true) (some ⟨some 100,500⟩) = false ∧
+      accepts (some true) (some ⟨none,10000⟩) = true ∧
+      accepts none (some ⟨none,500⟩) = false := by
+  decide +kernel
+
 /-- Zero commission opts in. The nominator must sign the exact registered rate. -/
 theorem nomination_commission :
-    let accepts := fun registered signed =>
-      let s := {state0 with commissionBps := fun m => .ok (if m == 1 then registered else signed)}
-      (admitNomination s validator5 2).isOk
+    let accepts := fun (registered signed : Option Nat) =>
+      let s := {state0 with
+        commissionOnly := some true
+        terms := fun m => .ok ((if m == 1 then registered else signed).map (DelegationContract.mk none))}
+      (admitNomination s validator5 ⟨shareKey,10 * Q,2,bondPlan⟩).isOk
     accepts (some 0) (some 0) = true ∧ accepts (some 9999) (some 9999) = true ∧
       accepts none none = false ∧ accepts (some 0) (some 1) = false ∧
       accepts (some 10000) (some 10000) = true ∧ accepts (some 10001) (some 10001) = false := by
+  decide +kernel
+
+/-- Under the new registration owner, schedule a withdrawal on a retained
+tenure and try to add ten nano-XOR with the supplied consent. -/
+def topUpAfterScheduling (key : ShareKey) (limit : Nat) (signed : Option Nat) : Except Err Unit := do
+  let s := {state0 with
+    commissionOnly := some true
+    terms := fun m => .ok (some ⟨if m == 1 then some limit else signed,500⟩)}
+  let (_,w) ← (scheduleUnbond key.2.2 {unbondRequest with key := key}).run (world s)
+  let v ← valAt w.fam validator5.key
+  admitNomination w.fam v ⟨shareKey,10 * Q,2,bondPlan⟩
+
+/-- Of 100 held, 40 remain delegated after either withdrawal. The inclusive
+limit of 50 allows the additional ten only under exactly matching consent. -/
+theorem nomination_capacity :
+    (topUpAfterScheduling shareKey 50 (some 50)).isOk = true ∧
+    (topUpAfterScheduling shareKey 49 (some 49)).isOk = false ∧
+    (topUpAfterScheduling ownKey 50 (some 50)).isOk = true ∧
+    (topUpAfterScheduling shareKey 50 (some 51)).isOk = false ∧
+    (topUpAfterScheduling shareKey 50 none).isOk = false := by
   decide +kernel
 
 /-- Only the surviving lots liable at the original height can absorb a debit. -/

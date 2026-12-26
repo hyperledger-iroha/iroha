@@ -22,7 +22,8 @@ from functools import cache
 import hashlib
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
+import json
+import subprocess
 
 if __package__:
     from . import (check_parliament_ballot_canonical_resources as probe,
@@ -199,9 +200,37 @@ def shapes() -> list[Shape]:
                for policy in policies if policy != widest])
 
 
-def words(requests: list[allocations.Request]) -> bytes:
-    """The ordered allocation projection, independent of addresses and free order."""
-    return b"".join((size << 8 | align.bit_length() - 1).to_bytes(8, "little") for _, size, align in requests)
+def replay_child(raw: dict, case: probe.Case) -> subprocess.CompletedProcess:
+    """Derive the supervisor verdict again, including the exclusive fatal channel."""
+    child = subprocess.CompletedProcess([], raw["raw_exit"], raw["raw_stdout"], raw["raw_stderr"])
+    result = probe.supervisor.finish(child, bytes.fromhex(raw["fatal_control_hex"]), sum(case.lengths))
+    if json.dumps(raw, sort_keys=True) != json.dumps(result.supervisor_evidence, sort_keys=True):
+        raise ValueError("supervisor record differs from raw child output and control page")
+    return result
+
+
+def input_lifetimes(journal: bytes, case: probe.Case) -> None:
+    """Check the initial to_vec copies and their explicit drops around the entire verification."""
+    if len(journal) > probe.JOURNAL_BYTES or len(journal) % probe.EVENT.size:
+        raise ValueError("invalid input journal length")
+    events = list(probe.EVENT.iter_unpack(journal))
+    # Empty slices have no allocation. A rejected reservation never activates routing.
+    sizes = [] if case.code == 2 else [size for size in case.lengths if size]
+    if not sizes:
+        if events and case.code == 2:
+            raise ValueError("input allocation before reservation")
+        return
+    count = len(sizes)
+    copies = events[:count]
+    if (len(events) < 2 * count or [word for word, _ in copies] != [size << 8 for size in sizes]
+            or any(offset & 1 for _, offset in copies)):
+        raise ValueError("journal does not begin with the exact input copies")
+    owners = {offset for _, offset in copies}
+    # Matching the last two events alone would allow a free and a same-size
+    # reallocation at the original offset in the middle of the call.
+    if (len(owners) != count or any((location & ~1) in owners for _, location in events[count:-count])
+            or events[-count:] != [(word, offset | 1) for word, offset in reversed(copies)]):
+        raise ValueError("input owners did not survive verification in drop order")
 
 
 def difference(journal: bytes, wanted: list[allocations.Request]) -> str | None:
@@ -237,6 +266,7 @@ def sweep(worker: Path, fixture: Path, timeout: float) -> dict:
                 input_bytes=sum(case.lengths), timeout=timeout)
             report, journal = probe.validate(case, result), paths["journal"].read_bytes()
             probe.validate_journal(report, journal)
+            input_lifetimes(journal, case)
             rows.append({"shape": list(shape), "context_sha256": probe.digest(context),
                          "journal_sha256": probe.digest(journal), "journal_hex": journal.hex(),
                          "supervisor": result.supervisor_evidence,
@@ -258,24 +288,33 @@ def check(data: dict, worker_sha256: str, original: bytes, envelope: bytes) -> d
     if (rows.keys() != set(shapes()) or len(rows) != len(data["rows"])
             or any(type(n) is not int for shape in rows for n in shape)):
         raise ValueError("the sweep does not cover every scheduled shape once")
-    max_prefix = 0
+    max_prefix = max_total = max_stack = max_native = native_samples = 0
     for shape, row in rows.items():
         context = synthesize(base, shape).write()
         if row["context_sha256"] != probe.digest(context):
             raise ValueError(f"shape {shape} ran on another context")
-        raw = row["supervisor"]
-        result = SimpleNamespace(returncode=raw["raw_exit"], stdout=raw["raw_stdout"],
-                                 stderr=raw["raw_stderr"], supervisor_evidence=raw)
-        report = probe.validate(probe.Case("shape", envelope, context, (), 1, "rejected", "stamp"), result)
+        case = probe.Case("shape", envelope, context, (), 1, "rejected", "stamp")
+        report = probe.validate(case, replay_child(row["supervisor"], case))
         journal = bytes.fromhex(row["journal_hex"])
         if probe.digest(journal) != row["journal_sha256"]:
             raise ValueError(f"shape {shape}: changed journal")
         probe.validate_journal(report, journal)
+        input_lifetimes(journal, case)
         found = difference(journal, allocations.requests(*shape, "stamp"))
         if found is not None or row["difference"] is not None:
             raise ValueError(f"shape {shape}: {found or 'inconsistent difference'}")
         max_prefix = max(max_prefix, report["arena_max_block_end"])
+        max_total = max(max_total, report["arena_total_block_bytes"])
+        max_stack = max(max_stack, report["stack_observed_bytes"])
+        # validate_journal accepts a pair of absent counters on platforms
+        # without the observer. Keep that distinct from an observed zero.
+        if report.get("native_malloc_bytes") is not None:
+            native_samples += 1
+            max_native = max(max_native, report["native_malloc_bytes"] + report["native_mapping_bytes"])
     return {"shapes": len(rows), "largest_stamp_prefix_bytes": max_prefix,
+            "largest_stamp_total_block_bytes": max_total, "largest_stamp_stack_sample_bytes": max_stack,
+            "stamp_native_observations": native_samples,
+            "largest_stamp_native_bytes": max_native if native_samples else None,
             "all_shape_combinations_observed": False}
 
 

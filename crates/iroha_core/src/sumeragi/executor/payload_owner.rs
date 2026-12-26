@@ -2528,6 +2528,61 @@ mod tests {
     }
 
     #[test]
+    fn retained_merge_uses_one_fresh_count_and_keeps_the_charged_output_on_refusal() {
+        use crate::sumeragi::driver::payload_build::PayloadBuild;
+        use iroha_allocation::AllocationBudget;
+
+        lanes::merge::with_original_lane_merge_fixture(|chain, stores, certify, [first, _]| {
+            super::super::publication_tests::with_worker_chain(
+                chain,
+                ConsensusMode::Permissioned,
+                stores,
+                |chain, worker, _blocks, _events| {
+                    let height = chain.height() + 1;
+                    let (_queue, _clock, time) = attach_queue(chain, worker);
+                    certify(1, chain.height(), vec![first]);
+                    advance_custody_fixture_clock(chain, worker, time.now());
+                    let built = worker.build(height, 0, 1 << 20, 100).unwrap().unwrap();
+                    let expected = built.payload.as_slice();
+                    let source = &worker.payload_build.as_ref().unwrap().job.source().block;
+                    assert_eq!(source.lane_merge().unwrap().merged_count, 0);
+                    let len = source.resultless_proposal_wire_len().unwrap();
+                    assert_eq!(len, expected.len());
+                    let budget = AllocationBudget::new(len);
+                    let mut job = PayloadBuild::new(source, budget.clone(), len);
+                    let reads = std::cell::Cell::new(0);
+                    let refusal = job
+                        .finish_retained_proposal(Some(len), |block| {
+                            reads.set(reads.get() + 1);
+                            *block
+                        })
+                        .expect_err("only the exact backing fits");
+                    assert!(refusal.is_local_refusal());
+                    assert_eq!(
+                        reads.get(),
+                        1,
+                        "only the canonical writer revisits the proposal"
+                    );
+                    let bytes = job.encoded_backing_for_test().unwrap();
+                    assert_eq!(bytes, expected);
+                    let original = bytes.as_ptr();
+                    budget.set_limit_bytes(len + 4096);
+                    let lent = job
+                        .finish_retained_proposal(None, |_| panic!("already encoded"))
+                        .unwrap();
+                    assert_eq!(lent.as_slice().as_ptr(), original);
+                    assert!(job.owns_output(&lent));
+                    assert!(lent.admitted_to(&budget));
+                    drop(job);
+                    assert_eq!(lent.as_slice(), expected);
+                    drop(lent);
+                    assert_eq!(budget.reserved_bytes(), 0);
+                },
+            );
+        });
+    }
+
+    #[test]
     fn completed_certified_lane_payload_keeps_original_output_across_same_scope_build_retry() {
         lanes::merge::with_original_lane_merge_fixture(
             |chain, lane_blocks, certify, [first, _second]| {
@@ -2607,7 +2662,13 @@ mod tests {
                         let budget = worker.state.ivm_execution_budget();
                         budget.with_deferred_refund_notifications(|_| {
                             let encoded = worker
-                                .build_with_original_refund_scope(height, 0, 1 << 20, 100)
+                                .build_with_original_refund_scope(
+                                    height,
+                                    0,
+                                    1 << 20,
+                                    100,
+                                    &mut ProposalTiming::start(),
+                                )
                                 .unwrap()
                                 .unwrap();
                             let source = worker.payload_build.as_ref().unwrap();

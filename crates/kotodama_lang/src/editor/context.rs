@@ -141,7 +141,7 @@ fn opens_specification(block: Option<&Block>, run: &[&TokenKind]) -> bool {
                 head.contains(&&TokenKind::RParen)
                     && (is_ident(last, "requires") || is_ident(last, "ensures"))
             } else {
-                matches!((head, last), ([keyword], TokenKind::Ident(_)) if is_ident(keyword, "invariant"))
+                matches!((head, last), ([keyword], TokenKind::Ident(_)) if is_ident(keyword, "invariant") || is_ident(keyword, "transition") || is_ident(keyword, "progress"))
             }
         }
         Some(Block::Function) => {
@@ -290,7 +290,10 @@ pub(super) fn completion_site(tokens: &[Token], offset: u32) -> CompletionSite {
             kind => run.push(kind),
         }
     }
-    if parens > 0 && specification {
+    if (parens > 0 && specification)
+        || (matches!(stack.last(), Some(Block::Function))
+            && matches!(run.as_slice(), [keyword, TokenKind::Let, TokenKind::Ident(_), TokenKind::Equal, ..] if is_ident(keyword, "ghost")))
+    {
         return CompletionSite::Specification;
     }
     match stack.last() {
@@ -324,6 +327,24 @@ pub(super) fn completion_site(tokens: &[Token], offset: u32) -> CompletionSite {
         },
         Some(Block::Other) => CompletionSite::Nothing,
     }
+}
+
+/// Settlement expressions occur only inside `ensures` and outside `old`.
+/// The caller has already established that this is a specification position.
+pub(super) fn settlement_position(tokens: &[Token], offset: u32) -> bool {
+    let before = tokens.partition_point(|token| token.range.end <= offset);
+    let mut closed = 0usize;
+    for index in (1..before).rev() {
+        match tokens[index].kind {
+            TokenKind::RParen => closed += 1,
+            TokenKind::LParen if closed > 0 => closed -= 1,
+            TokenKind::LParen if is_ident(&tokens[index - 1].kind, "old") => return false,
+            TokenKind::LParen if is_ident(&tokens[index - 1].kind, "ensures") => return true,
+            TokenKind::Semicolon | TokenKind::LBrace | TokenKind::RBrace => break,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether `run` is a complete `for name in range(...)` header, with or without clauses.
@@ -475,12 +496,16 @@ const SPECIFICATION_DOCS: &[(&str, &str)] = &[
         "`prove(condition);` states a fact that holds whenever execution reaches it. Emits no code; once proved it may be used afterwards.",
     ),
     (
+        "lemma",
+        "`#[lemma]` proves a private boolean predicate for all scalar inputs. Use its name only in proof expressions.",
+    ),
+    (
         "verified",
         "`#[verified]` proves that no reachable implicit fault exists in the function: out-of-domain or inexact arithmetic, division by zero, `quantity` underflow, an out-of-range list operation or a read of absent durable state.",
     ),
     (
         "old",
-        "`old(e)`: the value of `e` at function entry. Available in `ensures`, loop `invariant` and `prove`.",
+        "`old(e)`: the value of `e` at function entry. Available in `ensures`, `transition`, loop `invariant`, `ghost let` and `prove`.",
     ),
     (
         "result",
@@ -497,6 +522,34 @@ const SPECIFICATION_DOCS: &[(&str, &str)] = &[
     (
         "exists",
         "`exists(Type name, ...: condition)`: the condition holds for some value of the variables.",
+    ),
+    (
+        "settlement::balance",
+        "Global account balance after applying or reverting this invocation and burning the supplied actual fee from its payer.",
+    ),
+    (
+        "settlement::total_supply",
+        "Global asset supply after applying or reverting this invocation and burning the supplied fee in its fee asset.",
+    ),
+    (
+        "unchanged",
+        "Proves that a durable value or every key and value in a StateMap is unchanged since entry.",
+    ),
+    (
+        "unchanged_except",
+        "Proves that keys other than one or two exceptions retain both their presence and their values.",
+    ),
+    (
+        "transition",
+        "Checks a relation between entry and exit state for every kotoage, including rollback.",
+    ),
+    (
+        "progress",
+        "A nonnegative integer rank never grows. While positive it must decrease on the named verified kotoage. Reaching zero requires fair submission and settlement.",
+    ),
+    (
+        "ghost",
+        "`ghost let name = expression;` captures an immutable value for subsequent proofs in this scope.",
     ),
     (
         "sum",
@@ -563,11 +616,6 @@ pub(super) fn specification_name_at(tokens: &[Token], offset: u32) -> Option<&'s
         .find(|(candidate, _)| *candidate == name)?;
     let next = |offset: usize| tokens.get(last + offset).map(|token| &token.kind);
     let called = next(1) == Some(&TokenKind::LParen);
-    let declares = |function: &str| {
-        tokens
-            .windows(2)
-            .any(|pair| pair[0].kind == TokenKind::Fn && is_ident(&pair[1].kind, function))
-    };
     let previous = first.checked_sub(1).map(|index| &tokens[index].kind);
     let site = completion_site(tokens, tokens[first].range.start);
     let applies = match *name {
@@ -581,8 +629,16 @@ pub(super) fn specification_name_at(tokens: &[Token], offset: u32) -> Option<&'s
             }
             _ => false,
         },
-        "prove" => called && site == CompletionSite::Statement && !declares("prove"),
-        "verified" => site == CompletionSite::Attribute,
+        "transition" | "progress" => {
+            matches!(
+                site,
+                CompletionSite::ItemStart(UnitKind::Seiyaku | UnitKind::Fragment)
+            ) && matches!(next(1), Some(TokenKind::Ident(_)))
+                && next(2) == Some(&TokenKind::LParen)
+        }
+        "ghost" => site == CompletionSite::Statement && next(1) == Some(&TokenKind::Let),
+        "prove" => called && site == CompletionSite::Statement,
+        "verified" | "lemma" => site == CompletionSite::Attribute,
         "result" => {
             !called && site == CompletionSite::Specification && previous != Some(&TokenKind::Dot)
         }
@@ -633,9 +689,16 @@ fn function_clause_items(public: bool) -> Vec<EditorCompletion> {
     ]
 }
 
-/// The `prove` statement.
-pub(super) fn prove_item() -> EditorCompletion {
-    specification_snippet("prove", "stated fact", "prove(${1:condition});")
+/// Code-free proof statements.
+pub(super) fn proof_statement_items() -> [EditorCompletion; 2] {
+    [
+        specification_snippet(
+            "ghost",
+            "proof snapshot",
+            "ghost let ${1:name} = ${2:expression};",
+        ),
+        specification_snippet("prove", "stated fact", "prove(${1:condition});"),
+    ]
 }
 
 /// Forms available only inside a specification. `namespace` is the path already written before
@@ -657,6 +720,12 @@ pub(super) fn specification_items(namespace: &str) -> Vec<EditorCompletion> {
                 "exists(${1:int} ${2:name}: ${3:condition})",
             ),
             specification_snippet("sum", "sum of a StateMap", "sum(${1:map})"),
+            specification_snippet("unchanged", "state frame", "unchanged(${1:state})"),
+            specification_snippet(
+                "unchanged_except",
+                "map frame",
+                "unchanged_except(${1:map}, ${2:key})",
+            ),
         ];
     }
     [
@@ -665,6 +734,14 @@ pub(super) fn specification_items(namespace: &str) -> Vec<EditorCompletion> {
             "total_supply(asset_definition: ${1:asset_definition})",
         ),
         ("ledger::nft::owner", "owner(nft: ${1:nft})"),
+        (
+            "settlement::balance",
+            "balance(account: ${1:account}, payer: ${2:payer}, asset_definition: ${3:asset_definition}, fee_asset: ${4:fee_asset}, applied: ${5:applied}, charge: ${6:charge})",
+        ),
+        (
+            "settlement::total_supply",
+            "total_supply(asset_definition: ${1:asset_definition}, fee_asset: ${2:fee_asset}, applied: ${3:applied}, charge: ${4:charge})",
+        ),
     ]
     .into_iter()
     .filter_map(|(path, body)| {
@@ -856,6 +933,16 @@ pub(super) fn item_start_items(unit: UnitKind) -> Vec<EditorCompletion> {
             "durable-state invariant",
             "invariant ${1:name}(${2:condition});",
         ));
+        items.push(specification_snippet(
+            "transition",
+            "transaction property",
+            "transition ${1:name}(${2:condition});",
+        ));
+        items.push(specification_snippet(
+            "progress",
+            "progress under fair settlement",
+            "progress ${1:name}(${2:rank}, ${3:driver});",
+        ));
         items.extend(branded_pair(
             "kotoage",
             " fn",
@@ -899,6 +986,23 @@ pub(super) fn modifier_items(site: CompletionSite) -> Vec<EditorCompletion> {
             "invariant(${1:condition})",
         )],
         CompletionSite::Attribute => vec![
+            snippet(
+                "asset",
+                "seiyaku struct attribute",
+                r#"asset("${1:definition}")"#.into(),
+                "Binds a struct with one `quantity value` field to a literal asset definition for mint, burn and transfer.".into(),
+            ),
+            snippet(
+                "effects",
+                "function attribute",
+                "effects(${1})".into(),
+                "Limits direct and transitive effects to a subset of `state`, `ledger`, `event`, `call` and `host`. An empty list forbids all five.".into(),
+            ),
+            keyword_item(
+                "lemma",
+                "proof-only function attribute",
+                specification_documentation("lemma").unwrap_or_default().to_owned(),
+            ),
             keyword_item(
                 "test",
                 "function attribute",
@@ -1025,6 +1129,18 @@ mod tests {
         );
         assert_eq!(site("seiyaku A { #[| }"), CompletionSite::Attribute);
         assert_eq!(
+            site("seiyaku A { transition preserves(| }"),
+            CompletionSite::Specification
+        );
+        assert_eq!(
+            site("seiyaku A { progress drains(| }"),
+            CompletionSite::Specification
+        );
+        assert_eq!(
+            site("seiyaku A { fn f() { ghost let before = | } }"),
+            CompletionSite::Specification
+        );
+        assert_eq!(
             site("seiyaku A { fn f() { | } }"),
             CompletionSite::Statement
         );
@@ -1134,6 +1250,27 @@ mod tests {
         ] {
             assert!(!is_keyword(&kind) && !is_branded_keyword(&kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn progress_is_contextual_and_describes_the_settlement_assumption() {
+        let source = "seiyaku A { progress done(n, tick); fn progress() {} }";
+        let tokens = tokens(source);
+        let names: Vec<_> = tokens
+            .iter()
+            .filter_map(|token| specification_name_at(&tokens, token.range.start))
+            .collect();
+        assert_eq!(names, ["progress"]);
+        assert!(
+            item_start_items(UnitKind::Seiyaku)
+                .iter()
+                .any(|item| item.label == "progress" && item.insert_text.contains("driver"))
+        );
+        assert!(
+            specification_documentation("progress")
+                .unwrap()
+                .contains("settlement")
+        );
     }
 
     #[test]

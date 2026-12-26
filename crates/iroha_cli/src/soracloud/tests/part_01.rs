@@ -2606,6 +2606,25 @@ fn single_api_fixture(temp_name: &str) -> (PathBuf, AppInitOutput) {
 fn split_app_fixture(temp_name: &str) -> (PathBuf, AppInitOutput) {
     app_fixture(temp_name, AppInitTemplate::SplitApp)
 }
+/// Pack the scaffold's real entrypoint once. Every build during preseed and release
+/// must retain these exact archive bytes without invoking a separately built CLI.
+fn install_split_release_build(root: &Path, script: &str) {
+    let live = root.join("services/live");
+    BundlePackArgs {
+        source: live.join("app/server.mjs"),
+        archive_path: "app/server.mjs".to_owned(),
+        output: live.join("build/live-api.tgz"),
+        executable: true,
+    }
+    .run()
+    .expect("pack split app live bundle");
+    install_build_script(root, script);
+}
+fn install_build_script(root: &Path, script: &str) {
+    let path = root.join("build-and-sync.sh");
+    fs::write(&path, script).expect("write release build script");
+    mark_template_file_executable(&path).expect("mark release build script executable");
+}
 fn assert_request_has_no_inline_signing_fields(request: &impl JsonSerialize) {
     let Value::Object(body) = norito::json::to_value(request).expect("serialize Soracloud request")
     else {

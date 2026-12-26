@@ -18,9 +18,8 @@ fn leaf(value: &impl Encode) -> Vec<u8> {
     encode_bare_with_layout(value, WireLayout::Compact).unwrap()
 }
 
-#[test]
-fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_inputs() {
-    let row = cloud::SoraServiceDeploymentStateV1 {
+fn deployment() -> cloud::SoraServiceDeploymentStateV1 {
+    cloud::SoraServiceDeploymentStateV1 {
         schema_version: soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
         service_name: "portal".parse().unwrap(),
         current_service_version: "2026.4".into(),
@@ -38,10 +37,63 @@ fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_in
         last_rollout: None,
         service_lease: None,
         lease_volume_states: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn suspended_lease_requires_resolution_in_both_inspection_and_copy() {
+    let mut row = deployment();
+    let economics = soracloud::SoraHttpServiceEconomicsV1::default();
+    row.service_lease = Some(cloud::SoraServiceLeaseStateV1 {
+        schema_version: soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
+        economic_clock: soracloud::SoraServiceLeaseClockV1::CanonicalBlockHeight,
+        status: cloud::SoraServiceLeaseStatusV1::Suspended,
+        quota_class: economics.quota_class,
+        replica_count: std::num::NonZeroU16::new(2).unwrap(),
+        deployment_deposit: economics.deployment_deposit,
+        prepaid_runtime_balance: economics.prepaid_runtime_balance,
+        runtime_price_per_block: economics.runtime_price_per_block,
+        storage_price_per_gib_block: economics.storage_price_per_gib_block,
+        egress_price_per_mib: economics.egress_price_per_mib,
+        lease_started_height: 10,
+        lease_expires_height: 15,
+        reporting_epoch: 2,
+        settled_egress_bytes: 42,
+        egress_reporter_checkpoints: vec![],
+        accounted_egress_bytes: 42,
+        last_status_reason: Some("policy hold".into()),
+    });
+    let key = leaf(&row.service_name);
+    let value = leaf(&row);
+    assert!(matches!(
+        check(DEPLOYMENTS, &key, &value),
+        Err(Attempt::Rejected(MigrationError::DrainRequired))
+    ));
+    assert_eq!(
+        migrate(DEPLOYMENTS, &key, &value),
+        Err(MigrationError::DrainRequired)
+    );
+}
+
+#[test]
+fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_inputs() {
+    let row = deployment();
     let key = leaf(&row.service_name);
     let value = leaf(&row);
     let migrated = migrate(DEPLOYMENTS, &key, &value).unwrap();
+    check(DEPLOYMENTS, &key, &value).unwrap();
+    let limits = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+    assert!(matches!(
+        norito::with_decode_limits_scope(limits, || check(DEPLOYMENTS, &key, &value)),
+        Err(Attempt::Deferred(reason)) if reason.decode_refusal().is_some()
+    ));
+    assert_eq!(
+        norito::with_decode_limits_scope(limits, || migrate(DEPLOYMENTS, &key, &value)),
+        Err(MigrationError::Deferred(
+            norito::core::DecodeAttemptErrorKind::EnclosingLimit
+        ))
+    );
+    check(DEPLOYMENTS, &key, &value).unwrap();
     let expected = row.clone().migrate(&row.service_name).unwrap();
     assert_eq!(migrated, leaf(&expected));
     let framed_key = norito::encode_canonical(&row.service_name).unwrap();
@@ -64,6 +116,10 @@ fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_in
         assert!(matches!(
             migrate(DEPLOYMENTS, key, value),
             Err(MigrationError::InvalidSource)
+        ));
+        assert!(matches!(
+            check(DEPLOYMENTS, key, value),
+            Err(Attempt::Rejected(MigrationError::InvalidSource))
         ));
     }
     assert!(matches!(
@@ -109,6 +165,14 @@ fn replica_slot_must_be_canonical_and_a_live_report_requires_drain() {
     assert!(matches!(
         migrate(REPLICAS, &key("1"), &value),
         Err(MigrationError::DrainRequired)
+    ));
+    assert!(matches!(
+        check(REPLICAS, &key("01"), &value),
+        Err(Attempt::Rejected(MigrationError::InvalidSource))
+    ));
+    assert!(matches!(
+        check(REPLICAS, &key("1"), &value),
+        Err(Attempt::Rejected(MigrationError::DrainRequired))
     ));
     assert!(matches!(
         cloud_error(cloud::MigrationError::SuspendedLease),
@@ -206,17 +270,23 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
     let id = receipt.manifest.bundle_id;
     let original = leaf(&receipt);
     let original_frame = norito::encode_canonical(&receipt).unwrap();
-    assert!(matches!(
-        migrate(RECEIPTS, &leaf(&id), &original_frame),
-        Err(MigrationError::InvalidSource)
-    ));
+    let key = leaf(&id);
     let oversized = vec![0; iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 + 1];
-    assert!(matches!(
-        migrate(RECEIPTS, &leaf(&id), &oversized),
-        Err(MigrationError::InvalidSource)
-    ));
-    let migrated = migrate(RECEIPTS, &leaf(&id), &original).unwrap();
-    let PrivateSettlementReceiptRecordV1::Installed(retained) = target(&migrated).unwrap() else {
+    for invalid in [&original_frame, &oversized] {
+        assert_eq!(
+            migrate(RECEIPTS, &key, invalid),
+            Err(MigrationError::InvalidSource)
+        );
+        assert!(matches!(
+            check(RECEIPTS, &key, invalid),
+            Err(Attempt::Rejected(MigrationError::InvalidSource))
+        ));
+    }
+    check(RECEIPTS, &key, &original).unwrap();
+    let migrated = migrate(RECEIPTS, &key, &original).unwrap();
+    let PrivateSettlementReceiptRecordV1::Installed(retained) =
+        super::super::leaf(&migrated).unwrap()
+    else {
         panic!("installed public evidence must retain its frame")
     };
     assert_eq!(retained.canonical_bytes(), original_frame);
@@ -233,6 +303,10 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
     assert!(matches!(
         migrate(RECEIPTS, &leaf(&id), &leaf(&bad)),
         Err(MigrationError::InvalidSource)
+    ));
+    assert!(matches!(
+        check(RECEIPTS, &leaf(&id), &leaf(&bad)),
+        Err(Attempt::Rejected(MigrationError::InvalidSource))
     ));
 
     let prepared_bundle_digest = receipt.legs[0].commit.body.prepared_bundle_digest;
@@ -262,6 +336,10 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
             migrate(LOCKS, key, value),
             Err(MigrationError::DrainRequired)
         ));
+        assert!(matches!(
+            check(LOCKS, key, value),
+            Err(Attempt::Rejected(MigrationError::DrainRequired))
+        ));
     }
     let other_key = leaf(&PrivateSettlementStagedLockKeyV1::Bundle(other));
     for (key, value) in [
@@ -272,6 +350,10 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
         assert!(matches!(
             migrate(LOCKS, key, value),
             Err(MigrationError::InvalidSource)
+        ));
+        assert!(matches!(
+            check(LOCKS, key, value),
+            Err(Attempt::Rejected(MigrationError::InvalidSource))
         ));
     }
 }
@@ -314,48 +396,6 @@ fn barrier_deletions_require_exact_compact_keys_for_every_evidence_table() {
                 Err(MigrationError::InvalidSource)
             );
         }
-    }
-}
-
-#[test]
-fn replica_cursor_and_deletion_require_the_installed_identity() {
-    use super::super::{MigrationRecordV1, MigrationStatusV1, NetworkId, barrier, stage};
-    let root = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
-        Hash::new(b"root"),
-    ));
-    let mut record = MigrationRecordV1::started(1);
-    let key = |service: &str, version: &str, slot: &str| {
-        leaf(&(service.to_owned(), version.to_owned(), slot.to_owned()))
-    };
-    assert_eq!(
-        validate_key(REPLICAS, &key("portal", "v1", "65535")),
-        Ok(())
-    );
-    let mut completed = MigrationRecordV1::started(1);
-    completed.status = MigrationStatusV1::Complete(2);
-    for bad in [
-        key("", "v1", "1"),
-        key("portal", "", "1"),
-        key("portal", "v 1", "1"),
-        key("portal", "v\0", "1"),
-        key("portal", "v1", "0"),
-        key("portal", "v1", "01"),
-        key("portal", "v1", "+1"),
-        key("portal", "v1", "65536"),
-    ] {
-        assert_eq!(
-            validate_key(REPLICAS, &bad),
-            Err(MigrationError::InvalidSource)
-        );
-        assert_eq!(
-            barrier(&root, REPLICAS, &completed, &bad, None),
-            Err(MigrationError::InvalidSource)
-        );
-        record.cursor = bad;
-        assert_eq!(
-            stage(&root, REPLICAS, &record, &[]),
-            Err(MigrationError::InvalidSource)
-        );
     }
 }
 

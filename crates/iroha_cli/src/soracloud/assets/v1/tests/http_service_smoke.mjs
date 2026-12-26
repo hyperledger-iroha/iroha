@@ -203,9 +203,11 @@ async function main() {
     );
 
     await assertMalformedRequestsAreAnswered(port, "/health");
-    const oversized = await jsonRequest(port, "POST", "/echo", { text: "x".repeat(3 * 1024 * 1024) });
-    assert(oversized.status === 400, `an oversized body got ${oversized.status}`);
-    assert(oversized.body.error === "request body exceeds 1 MiB", oversized.body.error);
+    for (const text of ["x".repeat(3 * 1024 * 1024), "é".repeat(512 * 1024)]) {
+      const oversized = await jsonRequest(port, "POST", "/echo", { text });
+      assert(oversized.status === 400, `an oversized body got ${oversized.status}`);
+      assert(oversized.body.error === "request body exceeds 1 MiB", oversized.body.error);
+    }
 
     const echo = await jsonRequest(port, "POST", "/echo", { message: "hello" });
     assert(echo.status === 200, `echo failed: ${JSON.stringify(echo)}`);

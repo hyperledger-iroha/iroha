@@ -5,6 +5,7 @@ from collections import Counter
 import pytest
 
 import parliament_ballot_worker_relocation as audit
+from parliament_ballot_measurement import historical_inputs
 from parliament_ballot_worker_relocation import reg, replay, thread
 
 
@@ -143,6 +144,9 @@ def test_wrong_image_and_reference_fail_without_output(tmp_path, monkeypatch):
     (tmp_path / "review").mkdir()
     route = tmp_path / "review/worker-routing.json"
     route.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="reference tool changed"):
+        audit.report(tmp_path, tmp_path)
+    historical_inputs(monkeypatch, tmp_path, audit, runtime=reg)
     with pytest.raises(ValueError, match="reference routing"):
         audit.report(tmp_path, tmp_path)
     monkeypatch.setattr(audit, "PRIOR", route)

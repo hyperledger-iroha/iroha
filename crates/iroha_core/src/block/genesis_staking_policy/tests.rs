@@ -617,52 +617,22 @@ fn combined_selection_requires_exactly_one_signed_crypto_and_staking_policy() {
     }
 }
 
-/// Guards the keyed State recipe in `signs_policy`. A node with configured legacy policies must
-/// refuse a genesis that carries the recipe, even when that genesis signs no policy of its own.
 #[test]
-fn configured_legacy_policies_refuse_a_genesis_that_carries_the_keyed_state_recipe() {
-    // The legacy policies are process-wide and cannot be removed. Install them only in a child.
-    if crate::unit_test_support::run_in_isolated_harness(
-        "block::genesis_staking_policy::tests::configured_legacy_policies_refuse_a_genesis_that_carries_the_keyed_state_recipe",
-    ) {
-        return;
-    }
+fn keyed_state_recipe_cannot_replace_signed_genesis_policies() {
     let (recipe, _) =
         crate::runtime::keyed_state::genesis::genesis_recipe([4, 5], [[0x43; 32], [0xac; 32]])
             .unwrap();
-    let log = || vec![Log::new(Level::INFO, "pre-policy genesis".into()).into()];
-    let unsigned = source(vec![log()]);
-    let keyed = source(vec![
-        log(),
+    let block = source(vec![
+        vec![Log::new(Level::INFO, "missing policies".into()).into()],
         vec![SetParameter::new(Parameter::Custom(recipe)).into()],
     ]);
-    crate::pipeline_gas_policy::install_legacy_genesis_policies(
-        crate::pipeline_gas_policy::LegacyGenesisPolicies {
-            crypto: iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
-                iroha_crypto::Algorithm::Ed25519,
-            ])
-            .unwrap(),
-            staking: policy(1_000),
-        },
-    )
-    .unwrap();
-    let selected = |block: &SignedBlock| {
-        authenticate_genesis_block_intents(block, &SAMPLE_GENESIS_ACCOUNT_ID)
-            .unwrap()
-            .initial_policies(block)
-    };
-    // The same genesis without the recipe keeps the configured policies.
-    assert!(selected(&unsigned).unwrap().is_none());
-    let refusal = selected(&keyed).unwrap_err();
-    assert!(
-        matches!(
-            &refusal,
-            BlockValidationError::InvalidGenesis(InvalidGenesisError::CryptoPolicy(reason))
-                if reason == "configured legacy genesis policies cannot accompany a genesis that \
-                              signs its own policy"
-        ),
-        "{refusal:?}"
-    );
+    let original = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+    assert!(matches!(
+        original.initial_policies(&block),
+        Err(BlockValidationError::InvalidGenesis(
+            InvalidGenesisError::CryptoPolicy(_)
+        ))
+    ));
 }
 
 #[test]
@@ -671,7 +641,7 @@ fn production_combined_bootstrap_installs_crypto_and_staking_at_one_pristine_cut
     let state = state();
     let block = combined_source();
     let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-    let mut initial = source.initial_policies(&block).unwrap();
+    let mut initial = Some(source.initial_policies(&block).unwrap());
     let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let generation = state.state_view_generation();
     let result = state.block_with_recorded_pristine_carrier_stage(
@@ -736,7 +706,7 @@ fn second_policy_decoder_refusal_keeps_both_original_capabilities_and_pristine_s
     let state = state();
     let block = combined_source();
     let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-    let mut initial = source.initial_policies(&block).unwrap();
+    let mut initial = Some(source.initial_policies(&block).unwrap());
     let crypto = source.initial_crypto_policy(&block).unwrap();
     let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let generation = state.state_view_generation();
@@ -835,7 +805,7 @@ fn combined_initialization_pool_refusal_keeps_both_capabilities_and_retries() {
         instruction(1_000),
     ]]);
     let original = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-    let mut selected = original.initial_policies(&block).unwrap();
+    let mut selected = Some(original.initial_policies(&block).unwrap());
     let source_bytes = block.canonical_wire().unwrap();
     let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let generation = state.state_view_generation();

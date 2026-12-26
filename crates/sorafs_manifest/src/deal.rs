@@ -25,7 +25,7 @@ pub const DEAL_LEDGER_VERSION_V1: u8 = 1;
 pub const DEAL_SETTLEMENT_VERSION_V1: u8 = 1;
 /// Basis points per unit probability (10_000 = 100%).
 pub const BASIS_POINTS_PER_UNIT: u16 = 10_000;
-/// Legacy micro-XOR scale used only by exact migration adapters and fixtures.
+/// Number of micro-XOR in one XOR for exact unit conversions.
 pub const MICRO_XOR_PER_XOR: u128 = 1_000_000;
 /// Maximum UTF-8 byte length of settlement audit notes.
 pub const MAX_DEAL_SETTLEMENT_AUDIT_NOTES_BYTES: usize = 1_024;

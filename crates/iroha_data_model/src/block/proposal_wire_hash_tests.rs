@@ -1039,6 +1039,48 @@ fn merged_projection_fixture() -> (SignedBlock, SignedBlock) {
 }
 
 #[test]
+fn unexpanded_ranges_fill_exact_proposal_backing_and_roundtrip() {
+    let (mut proposal, _) = merged_projection_fixture();
+    for mixed in [true, false] {
+        if !mixed {
+            proposal.payload.external_entrypoints.clear();
+            proposal
+                .payload
+                .execution_context
+                .as_mut()
+                .unwrap()
+                .external
+                .clear();
+            SignedBlock::refresh_entrypoint_roots(&mut proposal.payload);
+        }
+        assert_eq!(proposal.lane_merge().unwrap().merged_count, 0);
+        assert_exact_borrowed_proposal_wire(&proposal);
+        let expected = proposal.encode_wire().unwrap();
+        let mut bytes = vec![0xa5; expected.len()];
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            assert!(!proposal.try_write_resultless_proposal_wire_into(&mut bytes));
+        });
+        assert!(proposal.try_write_resultless_proposal_wire_into(&mut bytes));
+        assert_eq!(bytes, expected);
+        assert_eq!(decode_framed_signed_block(&bytes).unwrap(), proposal);
+    }
+    // Even an impossible suffix on a proposal without direct rows must
+    // require the checked projection. A clamped entry count would be zero.
+    proposal
+        .payload
+        .execution_context
+        .as_mut()
+        .unwrap()
+        .lane_merge
+        .as_mut()
+        .unwrap()
+        .merged_count = 1;
+    let mut bytes = vec![0; proposal.encode_wire().unwrap().len()];
+    assert!(!proposal.try_write_resultless_proposal_wire_into(&mut bytes));
+    assert!(proposal.resultless_proposal_wire_len().is_err());
+}
+
+#[test]
 fn merged_execution_projects_exact_original_signed_proposal_in_every_borrowed_operation() {
     let (original, mut expanded) = merged_projection_fixture();
     expanded.result = Some(BlockResult::default());

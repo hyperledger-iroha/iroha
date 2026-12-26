@@ -4,7 +4,7 @@ use super::*;
 use iroha_data_model::{
     isi::{InstructionBox, staking::BondPublicLaneStake},
     nexus::{
-        DelegationTerms, PublicLaneMonetaryBondV1, PublicLaneMonetaryPlanV1,
+        DelegationContract, PublicLaneMonetaryBondV1, PublicLaneMonetaryPlanV1,
         PublicLaneMonetaryPreconditionV1,
     },
 };
@@ -48,8 +48,16 @@ pub(super) fn payment_with_bond(
         account(6)
     };
     let mut terms = Metadata::default();
+    // Verify successful payments under both the original capped terms and
+    // the commission-only terms used by the overage case.
+    if case == BondCase::Paid {
+        terms.insert(
+            DelegationContract::LIMIT.parse().unwrap(),
+            2_000_000_000_u64,
+        );
+    }
     if case != BondCase::MissingConsent {
-        terms.insert(DelegationTerms::COMMISSION.parse().unwrap(), 100_u32);
+        terms.insert(DelegationContract::COMMISSION.parse().unwrap(), 100_u32);
     }
     let mut instructions = Vec::<InstructionBox>::new();
     if case != BondCase::MissingBond {

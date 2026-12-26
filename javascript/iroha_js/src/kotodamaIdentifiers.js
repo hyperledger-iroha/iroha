@@ -239,7 +239,7 @@ export function stateMapKeyTypePrefix(value, start = 0, initialDepth = 1) {
   let cursor = start;
   let nodes = 0;
   const parse = (depth) => {
-    if (++nodes > 256 || depth > 256) return false;
+    if (++nodes > KOTODAMA_V1_MAX_TYPE_NODES || depth > KOTODAMA_V1_MAX_TYPE_DEPTH) return false;
     if (value[cursor] === "(") {
       cursor += 1;
       if (!parse(depth + 1) || !value.startsWith(", ", cursor)) return false;
@@ -337,114 +337,55 @@ export function isCanonicalKotodamaStateTypeName(value, errorIdentities = null) 
     nodes += key.nodes;
     return name;
   };
-  const parseType = (allowStateMap, depth) => {
+  const parseType = (depth) => {
     nodes += 1;
     if (depth > KOTODAMA_V1_MAX_TYPE_DEPTH || nodes > KOTODAMA_V1_MAX_TYPE_NODES) {
-      return null;
+      return false;
     }
 
-    if (consume("()")) return "unit";
+    if (consume("()")) return true;
     const errorIdentity = /^[\p{L}\p{N}_:/@.-]+/u.exec(value.slice(cursor))?.[0];
     if (errorIdentity?.includes("::") && value[cursor + errorIdentity.length] !== "{" && new TextEncoder().encode(errorIdentity).byteLength <= 1024 && !errorIdentity.includes("__kotodama_link_")) {
-      if (errorIdentities !== null && !errorIdentities.has(errorIdentity)) return null;
+      if (errorIdentities !== null && !errorIdentities.has(errorIdentity)) return false;
       cursor += errorIdentity.length;
-      return "error";
+      return true;
     }
     if (consume("(")) {
-      if (parseType(false, depth + 1) === null || !consume(", ")) {
-        return null;
-      }
-      if (parseType(false, depth + 1) === null) {
-        return null;
-      }
-      while (consume(", ")) {
-        if (parseType(false, depth + 1) === null) {
-          return null;
-        }
-      }
-      return consume(")") ? "aggregate" : null;
+      if (!parseType(depth + 1) || !consume(", ")) return false;
+      do {
+        if (!parseType(depth + 1)) return false;
+      } while (consume(", "));
+      return consume(")");
     }
 
     const qualifiedStruct = /^[A-Za-z0-9_./@:-]+(?=\{)/u.exec(value.slice(cursor))?.[0];
     const name = qualifiedStruct?.includes("::") ? qualifiedStruct : identifier();
     if (qualifiedStruct?.includes("::")) cursor += qualifiedStruct.length;
-    if (name === null) {
-      return null;
-    }
-    if (KOTODAMA_V1_STATE_SCALAR_TYPES.has(name)) {
-      return name;
-    }
-    if (name === "Option") {
-      if (!consume("<") || parseType(false, depth + 1) === null || !consume(">")) {
-        return null;
-      }
-      return "aggregate";
-    }
-    if (name === "Result") {
-      if (
-        !consume("<") ||
-        parseType(false, depth + 1) === null ||
-        !consume(", ") ||
-        parseType(false, depth + 1) === null ||
-        !consume(">")
-      ) {
-        return null;
-      }
-      return "aggregate";
-    }
-    if (name === "List") {
-      if (
-        !consume("<") ||
-        parseType(false, depth + 1) === null ||
-        !consume(", ") ||
-        !listCapacity() ||
-        !consume(">")
-      ) {
-        return null;
-      }
-      return "aggregate";
+    if (name === null) return false;
+    if (KOTODAMA_V1_STATE_SCALAR_TYPES.has(name)) return true;
+    if (name === "Option" || name === "Result" || name === "List") {
+      if (!consume("<") || !parseType(depth + 1)) return false;
+      if (name === "Option") return consume(">");
+      if (!consume(", ")) return false;
+      const second = name === "Result" ? parseType(depth + 1) : listCapacity();
+      return second && consume(">");
     }
     if (name === "StateCursor") {
-      if (!consume("<")) return null;
-      const key = parseKey(depth + 1);
-      return key !== null && consume(">") ? name : null;
-    }
-    if (name === "StateMap") {
-      if (!allowStateMap || !consume("<")) {
-        return null;
-      }
-      const valueNodes = nodes - 1;
-      nodes = 0;
-      const keyType = parseKey(depth + 1);
-      nodes = valueNodes;
-      if (
-        keyType === null ||
-        !consume(", ") ||
-        parseType(false, depth + 1) === null ||
-        !consume(">")
-      ) {
-        return null;
-      }
-      return "aggregate";
+      return consume("<") && parseKey(depth + 1) !== null && consume(">");
     }
     if (name === "kotodama::StatePage") {
       nodes += 4; // List, Tuple, Option, StateCursor; both key occurrences count below.
       if (nodes > KOTODAMA_V1_MAX_TYPE_NODES || depth + 3 > KOTODAMA_V1_MAX_TYPE_DEPTH ||
-          !consume("{items: List<(")) return null;
+          !consume("{items: List<(")) return false;
       const key = parseKey(depth + 3);
       if (key === null || !consume(", ") ||
-          parseType(false, depth + 3) === null || !consume("), ") || !listCapacity() ||
-          !consume(">, next: Option<StateCursor<")) return null;
-      return parseKey(depth + 3) === key && consume(">>}") ? "aggregate" : null;
+          !parseType(depth + 3) || !consume("), ") || !listCapacity() ||
+          !consume(">, next: Option<StateCursor<")) return false;
+      return parseKey(depth + 3) === key && consume(">>}");
     }
-    if (
-      !isCanonicalKotodamaStructName(name) ||
-      !consume("{")
-    ) {
-      return null;
-    }
+    if (!isCanonicalKotodamaStructName(name) || !consume("{")) return false;
     // Empty products retain their validated nominal name and have no fields.
-    if (consume("}")) return isExactDurableBuiltinProduct(name, [], []) ? "aggregate" : null;
+    if (consume("}")) return isExactDurableBuiltinProduct(name, [], []);
     const fields = new Set();
     const types = [];
     while (true) {
@@ -455,24 +396,25 @@ export function isCanonicalKotodamaStateTypeName(value, errorIdentities = null) 
         fields.has(field) ||
         !consume(": ")
       ) {
-        return null;
+        return false;
       }
       fields.add(field);
       const childStart = cursor;
-      if (parseType(false, depth + 1) === null) {
-        return null;
-      }
+      if (!parseType(depth + 1)) return false;
       types.push(value.slice(childStart, cursor));
-      if (consume("}")) {
-        return isExactDurableBuiltinProduct(name, [...fields], types) ? "aggregate" : null;
-      }
-      if (!consume(", ")) {
-        return null;
-      }
+      if (consume("}")) return isExactDurableBuiltinProduct(name, [...fields], types);
+      if (!consume(", ")) return false;
     }
   };
 
-  return parseType(true, 1) !== null && cursor === value.length;
+  // Only a top-level StateMap gives the key and value independent node budgets.
+  if (consume("StateMap<")) {
+    const key = stateMapKeyTypePrefix(value, cursor, 2);
+    if (!key) return false;
+    cursor = key.end;
+    return consume(", ") && parseType(2) && consume(">") && cursor === value.length;
+  }
+  return parseType(1) && cursor === value.length;
 }
 
 /**

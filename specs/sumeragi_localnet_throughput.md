@@ -539,6 +539,12 @@ to the workers for each distinct next pair. Even when a group spans workers,
 each distinct prefix of complete pairs costs one permutation for its last
 pair. The call hash, delimiter and final padding stay in each row's suffix.
 
+For runs of at least 128 rows the planner can keep the rows in prefix
+order and index calls in the same scratch budget. A two-byte prefix
+chooses a starting slot. Each lookup checks the full call and the packed
+preimage. Duplicate calls, more than 48 probes or unavailable index
+storage select a full call sort and binary search for that run.
+
 A preimage of `w` words costs `floor(w / 2) + 1` rate-two Poseidon
 permutations in isolation. The last five words cover the call hash and byte
 delimiter, leaving `floor((w - 5) / 2)` complete pairs eligible for sharing.
@@ -706,6 +712,11 @@ the same scoped asset share one checked total. Distinct balances are checked
 in asset order to preserve the first refusal. Queue quotes and gas rejection
 tails still materialize the required reservation maps.
 
+Direct authority admission borrows the charge and the currently spendable
+balance from the active World overlay. Combining charges, deducting a
+reserve and exporting a quote still produce owned quantities. Settlement
+checks the actual debit against the signed asset and amount limit again.
+
 For the four nonnegative Nexus fee terms, settlement can align the rates
 to their greatest decimal scale and evaluate the dot product with counts
 `[1, bytes, instructions, gas]` in checked `u128` arithmetic. Every partial
@@ -826,11 +837,23 @@ the original first failure. Serial and parallel passes use the same
 inventory order and allocation credit.
 
 The recorder moves checked transcript bundles in key order into a private
-owner. Synthetic State writes can edit only the ordinary witness. An
+owner. The finalizer can bind its immutable recorder copy to the exact
+inventory that sealed it. First drain still checks recorder generation,
+ordered keys, shapes, identities and occurrence counts under the lock.
+It can reuse that public hash only at the same unmetered archive limit.
+Mutable access, appends, replacements and overlay merges discard the
+binding. A separately supplied map always runs the full seal check.
+Synthetic State writes can edit only the ordinary witness. An
 unmetered finish with the identical inventory can consume that check once.
 A different inventory or active meter repeats bundle verification. A dense
 sealed projection still compares all current data space bindings and the
 transaction-set hash on every access. The independent proof checks remain.
+
+After Network execution the Pipeline phase checks both the baseline
+and C10 trigger registries. With zero reserved candidates, no live
+Pipeline candidates and an unmetered codec root it can omit event
+construction. It still checks each signed input's source, output position
+and route. A newly registered candidate requires the full event pass.
 
 Before checking the original proposal commitments, the parent service can
 prepare external entrypoint hashes on the execution pool. This requires
@@ -1559,11 +1582,16 @@ graph. A caller already under a codec budget retains the original walks.
 State measures the certificate-free frame while sealing the actual execution
 outputs. Attachment validates the proposal, output leaves and cached Merkle
 nodes. With an exact proposal match and simple network successes, Norito can
-encode the bare result once for the length, checksum and hash passes. Scratch
-uses up to 1 KiB per output within the remaining wire limit and a separate
-32 MiB process-wide budget. Partial encodings are discarded. A scratch miss
-keeps the typed traversal, and metered calls always use it. The complete
-wire limits and hash cover the same bytes on both paths.
+encode the bare result once for the length, checksum and hash passes.
+When at least 256 outputs and the same number of transcript keys are
+present, Merkle workers can retain the exact output bytes they hash
+and encode one transcript entry each. The result writer consumes outputs
+in execution order and transcripts in sorted key order. It requires every
+slot to be complete and bound to the original immutable collections.
+Scratch including slot metadata uses up to 1 KiB per output within the
+remaining wire limit and a separate 32 MiB process-wide budget. A partial
+set releases its storage before serial encoding. Metered calls keep the
+typed traversal. The complete wire limits and hash cover the same bytes.
 
 The original validated block carries that length and hash until its
 first mutable borrow. Cloning the block discards the measurement. The recorder

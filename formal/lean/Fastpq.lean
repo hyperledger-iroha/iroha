@@ -5,11 +5,22 @@ import Fastpq.HonestVerifier
 import Fastpq.Geometry
 import Fastpq.Quotient
 import Fastpq.QuerySampler
+import Fastpq.Security.BooleanReplies
+import Fastpq.Security.ConcreteExecution
+import Fastpq.Security.DeepGame
+import Fastpq.Security.PayloadBytes
+import Fastpq.Security.RawReadPartition
+import Fastpq.Security.ReceiptGame
+import Fastpq.Security.SuccessTests
+import Fastpq.Security.Verifier
+import Fastpq.Security.WireReceipt
+import Fastpq.Security.ZeroKnowledge
 import Fastpq.Examples
 import Lean
 
-/-! Source-reviewed FASTPQ algebra, challenge sampling, bundle safety and conditional
-worker progress. Audit each imported FASTPQ theorem and its transitive dependencies. -/
+/-! Source-reviewed FASTPQ algebra, challenge sampling, conditional security
+reductions, bundle safety and worker progress. Audit every imported FASTPQ
+theorem and its transitive dependencies. -/
 
 open Lean Elab Command in
 run_cmd do

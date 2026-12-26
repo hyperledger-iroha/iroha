@@ -4,11 +4,10 @@ use ivm_abi::error::{VmErrorRef, VmTrap};
 mod contract_deployment;
 #[path = "contracts/ivm_proved.rs"]
 mod ivm_proved;
+use contract_deployment::contract_deployment_instructions;
 pub(crate) use contract_deployment::{
     contract_alias_management_permission, deploy_contract_locally_signed,
-};
-use contract_deployment::{
-    contract_deployment_instructions, deploy_contract_locally_signed_with_registration,
+    deploy_contract_locally_signed_with_registration,
 };
 use eyre::{Result, eyre};
 use integration_tests::{manifest::ManifestEncodingBudget, sandbox};
@@ -119,11 +118,11 @@ fn minimal_contract_artifact_binds_unit_entrypoint_to_canonical_callable() {
 
 // The 200-entry probe uses ordinary execution. Its caller signs the gas budget
 // for state writes and paginated reads. Only ZK artifacts declare a trace bound.
-const CONTRACT_STATE_PROBE_GAS_LIMIT: u64 = 10_000_000;
+pub(super) const CONTRACT_STATE_PROBE_GAS_LIMIT: u64 = 10_000_000;
 
 // Proposal selection reserves the full signed call bound. Grant this isolated
 // workload the same block budget in genesis, without changing node defaults.
-fn contract_probe_block_gas_parameter() -> Parameter {
+pub(super) fn contract_probe_block_gas_parameter() -> Parameter {
     Parameter::Custom(CustomParameter::new(
         CustomParameterId::new(
             "ivm_gas_limit_per_block"
@@ -1615,6 +1614,72 @@ pub(super) async fn verify_contract_finality_everywhere(
     height: u64,
     transaction_hash: Option<Hash>,
 ) -> Result<()> {
+    verify_contract_outcome_everywhere(
+        network,
+        height,
+        transaction_hash.map(|hash| (hash, ExpectedCall::Applied)),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Expected application disposition of an exact signed invocation.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ExpectedCall {
+    Applied,
+    Rejected {
+        contract: &'static str,
+        variant: &'static str,
+        code: u32,
+    },
+}
+
+impl ExpectedCall {
+    fn matches(
+        self,
+        result: iroha_data_model::block::execution_output::TransactionResultRef<'_>,
+    ) -> bool {
+        use iroha_data_model::{
+            ValidationFail,
+            block::execution_output::TransactionRejectionRef,
+            ivm_c10::{TransactionRejectionReasonC10V1, ValidationFailC10V1},
+            transaction::error::TransactionRejectionReason,
+        };
+        match (self, result.as_ref()) {
+            (Self::Applied, Ok(_)) => true,
+            (
+                Self::Rejected {
+                    contract,
+                    variant,
+                    code,
+                },
+                Err(reason),
+            ) => {
+                let rejection = match reason {
+                    TransactionRejectionRef::Baseline(TransactionRejectionReason::Validation(
+                        ValidationFail::ContractRejected(rejection),
+                    ))
+                    | TransactionRejectionRef::C10(TransactionRejectionReasonC10V1::Validation(
+                        ValidationFailC10V1::ContractRejected(rejection),
+                    )) => rejection,
+                    _ => return false,
+                };
+                rejection.contract.as_ref() == contract
+                    && rejection.name == variant
+                    && rejection.code == code
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Verify the exact transaction and outcome against each validator's certified tip.
+/// A receipt alone cannot authenticate a successful execution or a charged rejection.
+pub(super) async fn verify_contract_outcome_everywhere(
+    network: &sandbox::SerializedNetwork,
+    height: u64,
+    transaction: Option<(Hash, ExpectedCall)>,
+) -> Result<Option<iroha_data_model::block::consensus::NexusFeeReceipt>> {
     use iroha_data_model::sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier};
     let genesis = network.genesis().0;
     let validators = iroha_genesis::signed_genesis_validator_pops(&genesis)?
@@ -1637,7 +1702,7 @@ pub(super) async fn verify_contract_finality_everywhere(
                 .clone()
                 .with_request_deadline(deadline);
             let mut verifier = selected.clone();
-            move || -> Result<Hash> {
+            move || -> Result<_> {
                 let mut tip = None;
                 for current in 1..=height {
                     let proof = client.get_sumeragi_finality_proof(
@@ -1647,24 +1712,41 @@ pub(super) async fn verify_contract_finality_everywhere(
                     tip = Some(verifier.verify(&proof)?);
                 }
                 let tip = tip.ok_or_else(|| eyre!("finality height must be positive"))?;
-                if let Some(hash) = transaction_hash {
+                let mut receipt = None;
+                if let Some((hash, expected)) = transaction {
                     let details =
                         client.get_transaction_details(HashOf::from_untyped_unchecked(hash))?;
-                    tip.verify_committed_transaction(client.network_id(), &details.transaction)?;
+                    let committed = &details.transaction;
+                    tip.verify_transaction_execution(client.network_id(), committed)?;
+                    eyre::ensure!(
+                        Hash::from(*committed.entrypoint_hash()) == hash
+                            && expected.matches(committed.result()),
+                        "expected {expected:?} for {hash}, got {:?}",
+                        committed.result().as_ref().err()
+                    );
+                    if let Some(fee) = committed.result().nexus_fee_receipt() {
+                        fee.validate_for_network_input(committed.entrypoint(), height)
+                            .map_err(|error| {
+                                eyre!("invalid payment evidence for {hash}: {error}")
+                            })?;
+                        receipt = Some(fee.clone());
+                    }
                 }
-                Ok(tip.context_id())
+                Ok((tip.context_id(), receipt))
             }
         })
         .await?;
-        if let Some(expected) = common {
-            assert_eq!(
-                context, expected,
-                "validators disagree on the certified execution context"
+        if let Some(expected) = &common {
+            eyre::ensure!(
+                &context == expected,
+                "validators disagree on the certified execution context or fee receipt"
             );
         }
         common = Some(context);
     }
-    Ok(())
+    common
+        .map(|(_, receipt)| receipt)
+        .ok_or_else(|| eyre!("no validator certified the contract execution"))
 }
 
 fn dynamic_counter_args(key: i64, delta: i64) -> norito::json::Value {

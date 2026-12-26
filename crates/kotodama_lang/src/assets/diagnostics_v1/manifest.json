@@ -4,9 +4,9 @@
   "assets": [
     {
       "path": "diagnostic_explanations_v1.tsv",
-      "byte_length": 65016,
-      "sha256": "fb472dc86b78a04098916722ca5d8122f9e4f630bf129a72c3fee71c2c02269b",
-      "layout": "header and schema followed by 321 tab-separated code, phase, summary, help, bad-example, and fixed-example rows with backslash escapes; `-` marks an absent example",
+      "byte_length": 65348,
+      "sha256": "62ca428b2537edf603c6c6f811d874f747c360bd0d8df7405d212680c4f67c60",
+      "layout": "header and schema followed by 322 tab-separated code, phase, summary, help, bad-example, and fixed-example rows with backslash escapes; `-` marks an absent example",
       "source_preimages": [
         {
           "path": "../../../build.rs"

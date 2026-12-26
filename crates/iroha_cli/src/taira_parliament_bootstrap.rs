@@ -21,7 +21,6 @@ use iroha_crypto::{PrivateKey, PublicKey, Signature};
 use iroha_data_model::{
     NetworkId,
     account::{AccountAddress, AccountAddressError, AccountId},
-    governance::anonymous_ballot::TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
     isi::{InstructionBox, taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1},
     runtime::{
         lifecycle::{ChangeSetV1, RuntimeNoticeV1},
@@ -277,10 +276,7 @@ fn prepare(
         context.expires_at_unix_ms > now_ms,
         "Parliament bootstrap plan has expired"
     );
-    ensure!(
-        context.authorization_digest_hex == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1,
-        "the owner authorization is not the one this release names"
-    );
+    // Plan validation checks the deployment, owner decision and proposer together.
     let change_set: ChangeSetV1 = norito::json::from_slice(&read_pinned(
         &context.change_set_json,
         MAX_CERTIFICATE_BYTES,

@@ -1,24 +1,62 @@
 //! Physical reader ownership issued exclusively by the network connection owner.
 //! A cancelled operation drops its I/O and ledger before publishing release;
 //! already delivered messages retain their independent, shared `PeerId` owners.
+use futures::task::AtomicWaker;
 use std::{
     future::Future,
     pin::Pin,
-    task::{Context, Poll},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
 };
 use tokio::sync::{oneshot, watch};
 
+/// One wakeup source for the connection owner. Only an individual permit's
+/// closed channel identifies a reader whose I/O has finished.
+#[derive(Default)]
+pub(crate) struct ReaderReleases {
+    pending: AtomicBool,
+    waker: AtomicWaker,
+}
+impl ReaderReleases {
+    pub(crate) fn register(&self, waker: &Waker) {
+        self.waker.register(waker);
+    }
+    pub(crate) fn take_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) && self.pending.swap(false, Ordering::AcqRel)
+    }
+    pub(crate) fn mark_pending(&self) {
+        // Chain concurrent publications so one coalesced scan observes
+        // every preceding channel close, including across budget turns.
+        self.pending.swap(true, Ordering::AcqRel);
+    }
+}
+
+struct WakeOnRelease(Arc<ReaderReleases>);
+impl Drop for WakeOnRelease {
+    fn drop(&mut self) {
+        self.0.mark_pending();
+        self.0.waker.wake();
+    }
+}
+
 /// Non-cloneable permission for one authenticated connection to bind its reader.
 pub struct ReaderPermit {
+    // Fields drop in declaration order. Close the exact fence before waking
+    // the owner, even when a permit never reaches its reader.
     _released: oneshot::Sender<()>,
+    _wake: WakeOnRelease,
 }
 impl ReaderPermit {
     /// Create a permit and its exact physical-release observation.
-    pub(crate) fn channel() -> (Self, oneshot::Receiver<()>) {
+    pub(crate) fn channel(releases: Arc<ReaderReleases>) -> (Self, oneshot::Receiver<()>) {
         let (released, receiver) = oneshot::channel();
         (
             Self {
                 _released: released,
+                _wake: WakeOnRelease(releases),
             },
             receiver,
         )
@@ -56,10 +94,39 @@ pub async fn cancelled(receiver: &mut watch::Receiver<bool>) {
 mod tests {
     use super::*;
     use futures::FutureExt;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::Mutex;
+
+    #[test]
+    fn release_wakes_registered_owner_only_after_closing_the_exact_fence() {
+        struct CheckWake {
+            receiver: Mutex<oneshot::Receiver<()>>,
+            releases: std::sync::Weak<ReaderReleases>,
+            woken: AtomicBool,
+        }
+        impl std::task::Wake for CheckWake {
+            fn wake(self: Arc<Self>) {
+                assert!(matches!(
+                    self.receiver.lock().unwrap().try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ));
+                assert!(self.releases.upgrade().unwrap().take_pending());
+                self.woken.store(true, Ordering::Release);
+            }
+        }
+        let releases = Arc::new(ReaderReleases::default());
+        let (permit, receiver) = ReaderPermit::channel(Arc::clone(&releases));
+        let check = Arc::new(CheckWake {
+            receiver: Mutex::new(receiver),
+            releases: Arc::downgrade(&releases),
+            woken: AtomicBool::new(false),
+        });
+        releases.register(&Waker::from(Arc::clone(&check)));
+        assert!(!releases.take_pending());
+        drop(permit);
+        assert!(check.woken.load(Ordering::Acquire));
+        assert!(!releases.take_pending());
+    }
+
     struct PhysicalProbe {
         released: Arc<Mutex<oneshot::Receiver<()>>>,
         dropped: Arc<AtomicBool>,
@@ -82,7 +149,7 @@ mod tests {
         Arc<AtomicBool>,
         PhysicalProbe,
     ) {
-        let (permit, receiver) = ReaderPermit::channel();
+        let (permit, receiver) = ReaderPermit::channel(Arc::default());
         let receiver = Arc::new(Mutex::new(receiver));
         let dropped = Arc::new(AtomicBool::new(false));
         let probe = PhysicalProbe {

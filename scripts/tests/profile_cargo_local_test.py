@@ -287,6 +287,27 @@ def test_rejected_release_target_has_no_profiler_state_writes(measured_run):
     assert len(case.calls) == 1
 
 
+def test_local_log_is_decoded_once_and_keeps_build_scripts_in_order(measured_run, monkeypatch):
+    scripts = [{"reason": "build-script-executed", "package_id": name} for name in ("b", "a")]
+    lines = [json.dumps(item) for item in [
+        scripts[0], measured_run.artifact, {"reason": "compiler-message"}, scripts[1],
+        {"reason": "build-finished", "success": True},
+    ]]
+    decoded = []
+    loads = json.loads
+
+    def decode(line):
+        decoded.append(line)
+        return loads(line)
+
+    monkeypatch.setattr(api.json, "loads", decode)
+    messages = api.parse_cargo_messages(lines)
+    local.validate_cargo_evidence(messages)
+    assert decoded == lines
+    assert messages.artifacts == [measured_run.artifact]
+    assert messages.build_scripts == scripts
+
+
 @pytest.mark.parametrize("kind", ["empty", "unknown", "incomplete", "failed", "duplicate-finish",
                                   "mixed", "string-fresh", "missing-fresh"])
 def test_invalid_cargo_evidence_cannot_claim_a_fresh_success(measured_run, kind):

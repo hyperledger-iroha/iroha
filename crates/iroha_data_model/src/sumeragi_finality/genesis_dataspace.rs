@@ -1,30 +1,23 @@
-//! The one canonical verifier of a genesis-declared physical dataspace route.
+//! Verify a genesis-declared route for a data space with one physical lane.
 //!
-//! The physical Nexus catalog (lanes, dataspaces, routing rules and the autoscale range) is
+//! The physical Nexus catalog (lanes, data spaces, routing rules and the autoscale range) is
 //! fixed at genesis: signed genesis commits the Nexus/AMX context hash, every node refuses a
 //! genesis whose staged context differs, and later catalog transitions are additive only. The
 //! native lane policy, by contrast, is a governed custom parameter, so a light client must
 //! recheck it at every certified cut it relies on.
 //!
-//! [`verify_genesis_dataspace_v1`] binds one dataspace selector to an authenticated signed
+//! [`verify_genesis_dataspace_v1`] binds one data space selector to an authenticated signed
 //! genesis and its exact context preimage; [`GenesisDataspaceAuthorityV1::verify_cut`]
 //! rechecks the governed lane policy and the runtime catalog at one certified World cut.
-//! A genesis that signs neither the crypto-admission nor the staking policy predates
-//! genesis-authored policy, and its context may carry the retired pre-policy tail.
 use super::{AuthenticatedSignedGenesisV1, VerifiedSumeragiBlock, VerifiedWorldStateSnapshotV1};
 use crate::{
     NetworkId,
-    block::{
-        BlockHeader,
-        consensus::{PublicLaneStakingPolicy, SumeragiRootScope},
-    },
-    crypto_admission_policy::CryptoAdmissionPolicyV1,
+    block::{BlockHeader, consensus::SumeragiRootScope},
     isi::SetParameter,
     nexus::{
         LaneLifecycleParameterV1, LaneVisibility, MAX_NEXUS_AMX_CONTEXT_BYTES_V1,
         NexusAmxContextCatalogV1, NexusAmxContextError, NexusCatalogTransitionV1,
-        NexusCatalogValidationError, NexusRuntimeCatalogV1, decode_nexus_amx_context_any_layout_v1,
-        decode_nexus_amx_context_v1,
+        NexusCatalogValidationError, NexusRuntimeCatalogV1, decode_nexus_amx_context_v1,
     },
     parameter::{CustomParameter, Parameter, Parameters},
     sns::dataspace_id_for_alias,
@@ -39,19 +32,19 @@ use iroha_model_base::{
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 
-/// Diagnostic projection schema of a verified genesis dataspace authority.
+/// Diagnostic projection schema of a verified genesis data space authority.
 pub const GENESIS_DATASPACE_VERIFICATION_SCHEMA_V1: &str =
     "iroha.genesis-dataspace-verification.v1";
 const MAX_ACCOUNT_ROUTES: usize = 64;
 
-/// The dataspace a light client expects genesis to declare.
+/// The data space a light client expects genesis to declare.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenesisDataspaceSelectorV1 {
-    /// SNS dataspace alias.
+    /// SNS data space alias.
     pub alias: String,
-    /// Expected dataspace identity (the SNS dataspace-alias name hash).
+    /// Expected data space identity (the SNS data space-alias name hash).
     pub dataspace_id: DataSpaceId,
-    /// The dataspace's sole physical lane (never lane 0).
+    /// This verifier requires exactly one physical lane for the selected data space, excluding lane 0.
     pub lane_id: LaneId,
     /// Expected lane alias.
     pub lane_alias: String,
@@ -59,12 +52,12 @@ pub struct GenesisDataspaceSelectorV1 {
     pub visibility: LaneVisibility,
     /// Account matchers that must route to the lane through explicit physical rules.
     ///
-    /// Each must be scoped to the dataspace namespace (`label@alias` or `label@ns.alias`).
-    /// An empty list means the dataspace routes by target dataspace only.
+    /// Each must be scoped to the data space namespace (`label@alias` or `label@ns.alias`).
+    /// An empty list means the data space routes by target data space only.
     pub account_routes: Vec<String>,
 }
 
-/// Why a genesis dataspace declaration or certified cut was refused.
+/// Why a genesis data space declaration or certified cut was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum GenesisDataspaceError {
     /// The selector itself is malformed.
@@ -79,13 +72,13 @@ pub enum GenesisDataspaceError {
     /// The preimage is not a valid context.
     #[error(transparent)]
     Context(#[from] NexusAmxContextError),
-    /// The dataspace catalog differs from the selector.
+    /// The data space catalog differs from the selector.
     #[error("genesis dataspace catalog differs: {0}")]
     Dataspace(&'static str),
     /// The lane catalog differs from the selector.
     #[error("genesis lane catalog differs: {0}")]
     Lane(&'static str),
-    /// The physical routing policy can divert the dataspace.
+    /// The physical routing policy can divert the data space.
     #[error("genesis routing policy differs: {0}")]
     Routing(&'static str),
     /// The governed native lane policy differs.
@@ -97,18 +90,18 @@ pub enum GenesisDataspaceError {
     /// The certified cut differs from this authority.
     #[error("certified cut differs: {0}")]
     Cut(String),
-    /// The committed runtime catalog collides with the declared dataspace.
+    /// The committed runtime catalog collides with the declared data space.
     #[error("runtime catalog collides with the genesis dataspace: {0}")]
     RuntimeCatalog(&'static str),
     /// Original runtime catalog decoder or structural failure, including local resource provenance.
     #[error("runtime catalog validation: {0}")]
     Catalog(#[from] NexusCatalogValidationError),
-    /// A Restricted dataspace needs a per-height manifest witness that does not exist yet.
+    /// A Restricted data space needs a per-height manifest witness that does not exist yet.
     #[error("restricted dataspace manifest authority is unavailable")]
     RestrictedManifestAuthorityUnavailable,
 }
 
-/// One genesis-declared dataspace route, verified against signed genesis and its context.
+/// One genesis-declared data space route, verified against signed genesis and its context.
 ///
 /// It carries only values derived from the authenticated originals and has no decoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +121,7 @@ pub struct GenesisDataspaceAuthorityV1 {
     account_routes: Vec<String>,
 }
 
-/// A certified World cut at which the governed lane policy still serves the dataspace.
+/// A certified World cut at which the governed lane policy still serves the data space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedGenesisDataspaceCutV1 {
     height: u64,
@@ -149,7 +142,7 @@ impl VerifiedGenesisDataspaceCutV1 {
     pub fn context_id(&self) -> Hash {
         self.context_id
     }
-    /// The verified dataspace.
+    /// The verified data space.
     #[must_use]
     pub fn dataspace_id(&self) -> DataSpaceId {
         self.dataspace_id
@@ -166,7 +159,7 @@ impl VerifiedGenesisDataspaceCutV1 {
     }
 }
 
-/// Whether an account matcher (`label@namespace`) is scoped to the dataspace `alias`.
+/// Whether an account matcher (`label@namespace`) is scoped to the data space `alias`.
 fn scoped_to(matcher: &str, alias: &str) -> bool {
     matcher.rsplit_once('@').is_some_and(|(_, namespace)| {
         let namespace = namespace.trim().to_ascii_lowercase();
@@ -224,7 +217,7 @@ fn check_routing(
         last_required = last_required.max(Some(index));
     }
     // Physical routing is first-match: nothing before the last required route may match the
-    // dataspace's accounts. Only wildcard rules for foreign namespaces can precede it.
+    // data space's accounts. Only wildcard rules for foreign namespaces can precede it.
     if let Some(last) = last_required {
         for rule in &rules[..last] {
             let required = rule
@@ -324,38 +317,13 @@ fn decode_lane_policy(
         .map_err(GenesisDataspaceError::LanePolicy)
 }
 
-/// Whether signed genesis assigns its crypto-admission or staking policy.
-///
-/// Nodes write the pre-policy context tail only for a genesis that assigns neither; a genesis
-/// that assigns either commits the current tail.
-fn signs_genesis_policy(genesis: &AuthenticatedSignedGenesisV1) -> bool {
-    let crypto = CryptoAdmissionPolicyV1::parameter_id();
-    let staking = PublicLaneStakingPolicy::parameter_id();
-    genesis.block().external_transactions().any(|transaction| {
-        let Executable::Instructions(instructions) = transaction.instructions() else {
-            return false;
-        };
-        instructions.iter().any(|instruction| {
-            instruction
-                .as_any()
-                .downcast_ref::<SetParameter>()
-                .is_some_and(|set| {
-                    matches!(set.inner(), Parameter::Custom(custom)
-                        if custom.id() == &crypto || custom.id() == &staking)
-                })
-        })
-    })
-}
-
-/// Verify that authenticated signed genesis declares the selected dataspace and its lane.
+/// Verify that authenticated signed genesis declares the selected data space and its lane.
 ///
 /// # Errors
 /// A malformed selector; a non-Global root; a preimage that does not hash to the signed
-/// context or is not a valid context (the pre-policy tail is valid only for a genesis that
-/// signs neither the crypto-admission nor the staking policy); a dataspace, lane, autoscale or
-/// routing catalog that differs from the selector or can divert it; a missing, repeated or
-/// mismatched native lane policy; or any catalog transition, lane lifecycle or runtime
-/// catalog parameter in genesis.
+/// context or is not a valid context; a data space, lane, autoscale or routing catalog that
+/// differs from the selector or can divert it; a missing, repeated or mismatched native lane
+/// policy; or any catalog transition, lane lifecycle or runtime catalog parameter in genesis.
 pub fn verify_genesis_dataspace_v1(
     genesis: &AuthenticatedSignedGenesisV1,
     amx_preimage: &[u8],
@@ -372,11 +340,7 @@ pub fn verify_genesis_dataspace_v1(
     {
         return Err(GenesisDataspaceError::ContextHash);
     }
-    let catalog = if signs_genesis_policy(genesis) {
-        decode_nexus_amx_context_v1(amx_preimage)?
-    } else {
-        decode_nexus_amx_context_any_layout_v1(amx_preimage)?.1
-    };
+    let catalog = decode_nexus_amx_context_v1(amx_preimage)?;
     let mut named = catalog
         .dataspaces()
         .iter()
@@ -487,8 +451,8 @@ impl GenesisDataspaceAuthorityV1 {
     /// Restricted visibility (no manifest witness exists yet); a snapshot of another height or
     /// context; a tip outside this authority's Global network and chain; parameters that differ
     /// from the certified cell; a missing or invalid lane policy, or one that no longer pins the
-    /// lane to the dataspace with a committee drawn from the tip committee; or a runtime catalog
-    /// addition of this dataspace or of a manifest for its lane. Catalog decoding retains the
+    /// lane to the data space with a committee drawn from the tip committee; or a runtime catalog
+    /// addition of this data space or of a manifest for its lane. Catalog decoding retains the
     /// original typed malformed-input or resource cause for the caller's admission observer.
     pub fn verify_cut(
         &self,
@@ -600,17 +564,17 @@ impl GenesisDataspaceAuthorityV1 {
     pub fn nexus_amx_context_sha256(&self) -> [u8; 32] {
         self.nexus_amx_context_sha256
     }
-    /// Dataspace alias.
+    /// Data space alias.
     #[must_use]
     pub fn dataspace_alias(&self) -> &str {
         &self.dataspace_alias
     }
-    /// Dataspace identity.
+    /// Data space identity.
     #[must_use]
     pub fn dataspace_id(&self) -> DataSpaceId {
         self.dataspace_id
     }
-    /// The dataspace's lane.
+    /// The data space's lane.
     #[must_use]
     pub fn lane_id(&self) -> LaneId {
         self.lane_id

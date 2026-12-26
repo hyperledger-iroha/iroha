@@ -9,8 +9,7 @@ set activates the typed parameters `content_policy_v1` and
 G2"). The `[nexus.uploaded_models]` section and the two DA ingest quota
 ceilings of `[nexus.da]` are removed the same way, until a change set
 activates `nexus_quota_policy_v1`. G1 and the other typed parameters of G2 are
-not implemented. G2 as first written is superseded by the frozen-baseline
-constraint below.
+not implemented. The frozen-baseline constraint below applies to all G2 activations.
 
 ## Problem
 
@@ -220,20 +219,11 @@ Protocol change; completes F.4 for the G2 table, following the
 4. Compliance and lane-manifest policy sets stay content-addressed files the
    node loads; their digests stay bound until G.3 commits the sets in State.
 
-Activation without migration holds for a chain whose signed execution policy
-equals the digest over protocol defaults for every moved family:
-
-- Minamoto: its template sets no G2 key, so this is expected to hold. Before
-  G2 lands, a regression test must recompute Minamoto's signed
-  `execution_policy_hash` from protocol defaults plus its G1 context.
-- Taira: its template sets `[gov]`, `[nexus.governance]`, `[nexus.registry]`
-  and others, so its current genesis does not satisfy the rule. Taira adopts G2
-  at a public reset whose genesis authors the G2 parameters.
-- Kagami localnets are regenerated.
-
-A chain that fails the rule needs a new genesis. Keeping a node-configuration
-source for chains without the parameters would be a second source per fact and
-a compatibility path, which the first release prohibits.
+For Minamoto, test that the signed `execution_policy_hash` can be recomputed
+from protocol defaults plus the G1 context. The Taira template sets `[gov]`,
+`[nexus.governance]`, `[nexus.registry]` and other non-default values.
+A governed activation must preserve the values the network committed.
+Kagami may author the new parameters directly for fresh local networks.
 
 ## Frozen-baseline constraint on G2 (2026-11-11)
 
@@ -251,10 +241,9 @@ with one that does not while both execute the same selection. Two rules follow.
    policy of the lifecycle addition is the pattern
    (`crates/iroha_core/src/runtime/checkpoint.rs`, `admit_parameter`). Activation
    defines what happens to a value stored before it.
-2. Adoption is never a reset. The paragraphs above that tie Taira's adoption to a
-   public reset and prescribe a new genesis for a chain that fails the rule are
-   superseded: such a chain adopts by change set, with the addition's activation
-   installing the values its signed genesis bound.
+2. For a running network, activation occurs through a governed change set
+   that installs the values bound by the signed genesis. A new genesis is
+   only for a new network.
 
 Removing a node key and fixing its value at the former default is not new
 behaviour for a chain whose configuration never set the key: both binaries
@@ -403,14 +392,13 @@ behaviour too, so `CanPublishContentBundle`
   first-release policy reject.
 - Change protocol defaults to localnet values: Minamoto's genesis uses the
   current defaults (`exit_teu` 6000).
-- Typed parameters for the G1 fields: correct for new chains, but Minamoto's
-  genesis has none, so it would need a new genesis. G1 reaches the same node
-  file without one.
+- Typed parameters for the G1 fields would require governed activation on
+  Minamoto. G1 can derive the same values from its authenticated preimage.
 
 ## Decisions requested
 
 1. Adopt G1, including removal of the G1 keys from the `iroha3d` node schema.
 2. Adopt G2, under the frozen-baseline constraint, as the completion of F.4
    for `[gov]`, `[oracle]` and the Nexus service rows.
-3. Tie Taira's G2 adoption to its next public reset.
+3. Verify Taira's signed policy values before proposing its G2 change set.
 4. Approve the Minamoto recomputation test as the G2 activation gate.

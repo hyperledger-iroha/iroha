@@ -1711,6 +1711,14 @@ impl SharedByteBudget {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Try under the same lock as registration. This checks FIFO rank
+            // and the safety reserve without queueing an uncontended request.
+            // Leave sequence exhaustion to the checked reset path below.
+            if state.next_ticket != u64::MAX
+                && let Some(lease) = self.try_reserve_locked(&mut state, bytes, safety, None)
+            {
+                return Some(lease);
+            }
             let ticket = Self::allocate_waiter_ticket(&mut state)?;
             Self::class_waiters_mut(&mut state, safety).push_back(ticket);
             ticket
@@ -1999,6 +2007,11 @@ impl Drop for SharedByteLease {
                     .ordinary
                     .checked_sub(self.bytes)
                     .expect("ordinary byte lease must have matching ownership");
+            }
+            // Waiters register under this lock and retry after arming their
+            // notification. A later registration already sees the refund.
+            if state.ordinary_waiters.is_empty() && state.safety_waiters.is_empty() {
+                return;
             }
         }
         self.budget.released.notify_waiters();
@@ -2619,6 +2632,41 @@ impl<T> RetainedPost<T> {
 #[cfg(test)]
 mod shared_byte_budget_tests {
     use super::*;
+    #[tokio::test]
+    async fn uncontended_reservations_skip_waiter_tickets_and_release_wakes() {
+        use futures::FutureExt as _;
+
+        let budget = SharedByteBudget::new(2, 1).unwrap();
+        let ordinary = budget.reserve(2, false).await.unwrap();
+        let safety = budget.reserve(1, true).await.unwrap();
+        assert_eq!(budget.state.lock().unwrap().next_ticket, 0);
+        let released = budget.released.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        drop((ordinary, safety));
+        assert_eq!(budget.retained_total(), 0);
+        assert!(released.now_or_never().is_none());
+    }
+    #[tokio::test]
+    async fn releasing_bytes_wakes_either_waiting_class() {
+        use futures::FutureExt as _;
+
+        for safety in [false, true] {
+            let budget = SharedByteBudget::new(1, 1).unwrap();
+            let held = budget.try_reserve(2, true).unwrap();
+            let waiter = budget.reserve(1, safety);
+            tokio::pin!(waiter);
+            assert!(waiter.as_mut().now_or_never().is_none());
+            let released = budget.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            drop(held);
+            assert!(released.now_or_never().is_some());
+            let lease = waiter.await.unwrap();
+            assert_eq!(budget.retained_total(), 1);
+            drop(lease);
+        }
+    }
     #[test]
     fn ordinary_cannot_consume_the_safety_reserve() {
         let budget = SharedByteBudget::new(10, 3).expect("valid budget geometry");

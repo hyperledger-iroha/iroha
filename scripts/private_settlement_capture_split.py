@@ -35,15 +35,14 @@ OUTPUT_NAMES = {
     "public_p2p": "public-p2p.pcapng",
     "restricted_p2p": "restricted-p2p.pcapng",
 }
-TORII_DIRECTION_COUNT_NAMES = ("torii_requests", "torii_responses")
-PACKET_COUNT_FIELDS = {
-    "sanitized_packets": "sanitized",
-    "torii_packets": "torii",
-    "public_p2p_packets": "public_p2p",
-    "restricted_p2p_packets": "restricted_p2p",
-    "torii_request_packets": "torii_requests",
-    "torii_response_packets": "torii_responses",
-}
+PACKET_COUNT_FIELDS = (
+    "sanitized_packets",
+    "torii_packets",
+    "public_p2p_packets",
+    "restricted_p2p_packets",
+    "torii_request_packets",
+    "torii_response_packets",
+)
 PORT_MANIFEST_FIELDS = {
     "version",
     "torii_ports",
@@ -333,7 +332,7 @@ def _pcapng_packets(path: Path) -> tuple[int, list[bytes]]:
         stream.close()
 
 
-def derive_split_counts(
+def derive_split_packet_counts(
     output_dir: Path, groups: Mapping[str, Sequence[int]]
 ) -> dict[str, int]:
     """Independently replay final split files into their source-backed counts."""
@@ -347,8 +346,9 @@ def derive_split_counts(
     decoded = {name: _pcapng_packets(path) for name, path in paths.items()}
     if len({link_type for link_type, _packets in decoded.values()}) != 1:
         raise CaptureSplitError("split captures disagree on their link type")
-    counts = {name: len(packets) for name, (_link, packets) in decoded.items()}
-    counts.update({name: 0 for name in TORII_DIRECTION_COUNT_NAMES})
+    counts = dict.fromkeys(PACKET_COUNT_FIELDS, 0)
+    for name, (_link, packets) in decoded.items():
+        counts[f"{name}_packets"] = len(packets)
     torii_link, torii_packets = decoded["torii"]
     for packet in torii_packets:
         ports = packet_transport_ports(packet, torii_link)
@@ -357,8 +357,8 @@ def derive_split_counts(
         source_port, destination_port = ports
         if source_port not in normalized["torii"] and destination_port not in normalized["torii"]:
             raise CaptureSplitError("Torii capture contains a packet outside its port manifest")
-        counts["torii_requests"] += destination_port in normalized["torii"]
-        counts["torii_responses"] += source_port in normalized["torii"]
+        counts["torii_request_packets"] += destination_port in normalized["torii"]
+        counts["torii_response_packets"] += source_port in normalized["torii"]
     for name in ("public_p2p", "restricted_p2p"):
         link_type, packets = decoded[name]
         for packet in packets:
@@ -378,45 +378,9 @@ def derive_split_counts(
         raise CaptureSplitError(
             "sanitized capture is not the exact union of manifest-bound channels"
         )
-    if any(counts[name] == 0 for name in (*OUTPUT_NAMES, *TORII_DIRECTION_COUNT_NAMES)):
+    if any(count == 0 for count in counts.values()):
         raise CaptureSplitError(f"one or more replayed capture channels are empty: {counts}")
     return counts
-
-
-def packet_count_claims(legacy_counts: Mapping[str, int]) -> dict[str, int]:
-    """Rename V1 compatibility fields into explicit packet-count claims."""
-
-    if set(legacy_counts) != set(PACKET_COUNT_FIELDS.values()) or any(
-        isinstance(value, bool) or not isinstance(value, int) or value < 1
-        for value in legacy_counts.values()
-    ):
-        raise CaptureSplitError("split packet counts are incomplete or invalid")
-    return {
-        packet_name: legacy_counts[legacy_name]
-        for packet_name, legacy_name in PACKET_COUNT_FIELDS.items()
-    }
-
-
-def legacy_split_counts(packet_counts: Mapping[str, int]) -> dict[str, int]:
-    """Adapt explicit packet claims to the frozen V1 release-runner field names."""
-
-    if set(packet_counts) != set(PACKET_COUNT_FIELDS) or any(
-        isinstance(value, bool) or not isinstance(value, int) or value < 1
-        for value in packet_counts.values()
-    ):
-        raise CaptureSplitError("explicit packet counts are incomplete or invalid")
-    return {
-        legacy_name: packet_counts[packet_name]
-        for packet_name, legacy_name in PACKET_COUNT_FIELDS.items()
-    }
-
-
-def derive_split_packet_counts(
-    output_dir: Path, groups: Mapping[str, Sequence[int]]
-) -> dict[str, int]:
-    """Replay final split files into claims explicitly named as packet counts."""
-
-    return packet_count_claims(derive_split_counts(output_dir, groups))
 
 
 def _network_offset(packet: bytes, link_type: int) -> int | None:
@@ -568,10 +532,7 @@ def split_capture(
             output.write(
                 pcapng._interface_description(link_type, snaplen, timestamp_power)
             )
-        counts = {
-            **{name: 0 for name in OUTPUT_NAMES},
-            **{name: 0 for name in TORII_DIRECTION_COUNT_NAMES},
-        }
+        counts = dict.fromkeys(PACKET_COUNT_FIELDS, 0)
         source_packets = 0
         while True:
             packet_header = source_stream.read(pcapng.PCAP_PACKET_HEADER_BYTES)
@@ -603,9 +564,9 @@ def split_capture(
                     if source_port in allowed or destination_port in allowed:
                         selected.add(name)
                 if destination_port in normalized["torii"]:
-                    counts["torii_requests"] += 1
+                    counts["torii_request_packets"] += 1
                 if source_port in normalized["torii"]:
-                    counts["torii_responses"] += 1
+                    counts["torii_response_packets"] += 1
             if selected:
                 # The sanitized capture is the exact union of the manifest-bound APS
                 # channels.  Keeping unrelated loopback traffic would make the paired
@@ -613,7 +574,7 @@ def split_capture(
                 selected.add("sanitized")
             for name in selected:
                 outputs[name].write(encoded)
-                counts[name] += 1
+                counts[f"{name}_packets"] += 1
         _close_and_sync(outputs, output_dir)
         outputs = {}
         after = source.absolute().lstat()
@@ -623,10 +584,7 @@ def split_capture(
             for field in identity
         ):
             raise CaptureSplitError("capture source changed during split")
-        if any(
-            counts[name] == 0
-            for name in (*OUTPUT_NAMES, *TORII_DIRECTION_COUNT_NAMES)
-        ):
+        if any(count == 0 for count in counts.values()):
             raise CaptureSplitError(
                 f"one or more capture channels are empty: {counts}"
             )
@@ -663,9 +621,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         groups = load_port_manifest(arguments.port_manifest)
-        counts = packet_count_claims(
-            split_capture(arguments.source, arguments.output_dir, groups)
-        )
+        counts = split_capture(arguments.source, arguments.output_dir, groups)
     except (CaptureSplitError, pcapng.CaptureFormatError, OSError) as error:
         print(f"private-settlement capture split failed: {error}", file=sys.stderr)
         return 1

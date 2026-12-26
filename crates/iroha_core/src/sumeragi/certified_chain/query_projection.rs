@@ -351,6 +351,14 @@ pub(super) enum CertificateSource<'a> {
     Original(&'a CommittedBlock),
     Parent(&'a ParentCertificateSource<'a>),
     Projected(&'a ProjectedCertificateSource<'a>),
+    Witness(&'a WitnessCertificateSource<'a>),
+}
+
+/// Submitted finality evidence for an independently authenticated execution.
+/// Only the native signature and availability predicates consume this certificate.
+pub(super) struct WitnessCertificateSource<'a> {
+    pub(super) original: &'a CommittedBlock,
+    pub(super) certificate: &'a CommitCertificate,
 }
 
 /// An assembly parent retains the exact comparison made by its strict reader.
@@ -377,6 +385,10 @@ impl<'a> CertificateSource<'a> {
             Self::Original(original) => CheckedFrameRef::from_original(original),
             Self::Parent(source) => CheckedFrameRef::from_original(source.original),
             Self::Projected(source) => source.frame.borrowed(source.header),
+            Self::Witness(source) => CheckedFrameRef {
+                certificate: Some(source.certificate),
+                ..CheckedFrameRef::from_original(source.original)
+            },
         }
     }
 
@@ -385,6 +397,7 @@ impl<'a> CertificateSource<'a> {
             Self::Original(original) => original.block.canonical_wire_identity().ok(),
             Self::Parent(source) => source.original.block.canonical_wire_identity().ok(),
             Self::Projected(source) => Some(source.wire),
+            Self::Witness(source) => source.original.block.canonical_wire_identity().ok(),
         }
     }
 }

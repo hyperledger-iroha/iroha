@@ -55,8 +55,8 @@ python3 scripts/swift_status_export.py \
   `scripts/buildkite/swift_status_seed_meta.sh --parity-url <url> --ci-url <url> --slack-webhook <url>`
   (add `--dry-run` locally to preview commands).
 - Provide a Slack webhook using `SWIFT_STATUS_SLACK_WEBHOOK` (`_FILE`/`_META_KEY`
-  variants supported). The exporter posts a digest headline + preview once the
-  artefacts upload; override the preview line count with
+  variants supported). The exporter posts a digest headline and preview when
+  generating the Markdown report. Override the preview line count with
   `SWIFT_STATUS_SLACK_PREVIEW_LINES`. For local dry-runs, point the webhook at a
   `file://` target to capture the payload for inspection.
 - When feeds require headers (e.g., bearer tokens), extend the CI script to add
@@ -82,8 +82,7 @@ append pipeline metadata to the parity feed without mutating the source object.
 | Variable | Purpose |
 |----------|---------|
 | `SWIFT_PARITY_FEED_SHA256_URL` / `SWIFT_CI_FEED_SHA256_URL` | Explicit remote sidecar URLs. If omitted for a remote feed without a query string, the wrapper downloads `<feed-url>.sha256`. Query-bearing pre-signed URLs must provide explicit sidecar URLs because the signature usually covers the object path and query. `_FILE` and `_META_KEY` variants are supported. |
-| `SWIFT_PARITY_FEED_SHA256_PATH` / `SWIFT_CI_FEED_SHA256_PATH` | Explicit local sidecar paths when the feed path is local. Legacy `*_CHECKSUM_PATH` aliases are also accepted. |
-| `SWIFT_PARITY_FEED_CHECKSUM_URL` / `SWIFT_CI_FEED_CHECKSUM_URL` | Alias URL variables for pipelines that use “checksum” rather than “sha256” naming. |
+| `SWIFT_PARITY_FEED_SHA256_PATH` / `SWIFT_CI_FEED_SHA256_PATH` | Explicit local sidecar paths when the feed path is local. |
 
 Run the same validation locally with:
 
@@ -176,7 +175,8 @@ block. Provide one of the following input sets:
 1. **Automatic collection (preferred):**
    - `SWIFT_TELEMETRY_SALT_STATUS` — path to a JSON file with `salt_epoch` and
      `last_rotation` (e.g., exporter artifact or `dashboards/data/swift_salt_status.sample.json`).
-   - `SWIFT_TELEMETRY_OVERRIDES_STORE` — path to the override ledger produced by
+   - `SWIFT_TELEMETRY_OVERRIDES_STORE` — path to the JSON ledger managed by
+     `python3 scripts/swift_status_export.py telemetry-override`.
    - Optional `SWIFT_TELEMETRY_PROFILE_ALIGNMENT`, `SWIFT_TELEMETRY_SCHEMA_VERSION`,
      `SWIFT_TELEMETRY_NOTES_FILE`, and `SWIFT_TELEMETRY_NOTES` (newline-separated string)
      to add alignment status and operator notes.
@@ -186,10 +186,12 @@ block. Provide one of the following input sets:
    The collector (`scripts/swift_collect_redaction_status.py`) runs automatically and
    feeds its output to `scripts/swift_enrich_parity_feed.py`.
 
-2. **Manual overrides (fallback):**
-   Provide `SWIFT_TELEMETRY_SALT_EPOCH`, `SWIFT_TELEMETRY_SALT_ROTATION_HOURS`,
-   `SWIFT_TELEMETRY_OVERRIDES_OPEN`, and `SWIFT_TELEMETRY_PROFILE_ALIGNMENT`
-   directly; the script will inject them without calling the collector.
+2. **Precomputed telemetry and manual values**
+   Set `SWIFT_TELEMETRY_JSON` to a telemetry file when skipping collection.
+   The wrapper runs the collector if any collection inputs above are set and
+   uses its output in place of that file. Set `SWIFT_TELEMETRY_SALT_EPOCH`,
+   `SWIFT_TELEMETRY_SALT_ROTATION_HOURS`, or `SWIFT_TELEMETRY_OVERRIDES_OPEN`
+   to supply or override individual values during enrichment.
 
 Use `python3 scripts/swift_status_export.py telemetry-override …` during chaos drills to add/revoke
 overrides so the collector reflects real counts. For local dry-runs, point
@@ -197,11 +199,12 @@ overrides so the collector reflects real counts. For local dry-runs, point
 
 ### Pipeline metadata inputs
 
-  `SWIFT_PIPELINE_METADATA` / `MOBILE_PARITY_PIPELINE_METADATA` variables). When
-  pulling from a secret store, set `SWIFT_PIPELINE_METADATA_FEED_URL`,
+- Set `SWIFT_PIPELINE_METADATA_FEED_PATH` for a local Swift feed. If unset,
+  the wrapper uses `MOBILE_PARITY_PIPELINE_METADATA` shared with Android.
+- For a remote feed, set `SWIFT_PIPELINE_METADATA_FEED_URL`,
   `SWIFT_PIPELINE_METADATA_FEED_URL_FILE`, or
-  `SWIFT_PIPELINE_METADATA_FEED_URL_META_KEY`; the CI helper will download the
-  JSON to a scratch directory before enriching the parity feed.
+  `SWIFT_PIPELINE_METADATA_FEED_URL_META_KEY`. The CI helper downloads the
+  JSON to a scratch directory and uses it in preference to a local feed.
 - To share the resolved file with downstream steps, set
   `SWIFT_PIPELINE_METADATA_EXPORT_PATH` (and optionally
   `SWIFT_PIPELINE_METADATA_PATH_META_KEY` for Buildkite meta-data publishing).
@@ -226,8 +229,9 @@ overrides so the collector reflects real counts. For local dry-runs, point
 - The validator can write a lightweight health document suitable for publishing
   as `/healthz`. `ci/swift_status_export.sh` defaults this to
   `artifacts/swift_status/healthz.json`; override with
-  `SWIFT_STATUS_HEALTH_OUTPUT_PATH` (or `SWIFT_STATUS_HEALTHZ_PATH`) and publish
-  that artifact at the deployment edge. Set
+  `SWIFT_STATUS_HEALTH_OUTPUT_PATH` and publish that artifact at the
+  deployment edge. Set `SWIFT_STATUS_HEALTH_OUTPUT_META_KEY` to record
+  the output path in Buildkite. Set
   `SWIFT_STATUS_DISABLE_HEALTH_OUTPUT=1` to skip writing it in local jobs.
 - Health output contains per-feed `generated_at`, `age_seconds`, `fresh`,
   `sha256`, and `checksum_verified` fields plus a top-level `healthy` boolean.

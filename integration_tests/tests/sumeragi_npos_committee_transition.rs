@@ -1,9 +1,10 @@
 //! Disposable `NPoS` qualification of public onboarding, overfull pools and certified retention.
 //!
 //! Three or four unlisted observers sync from four founders and register funded candidates.
-//! In the contested election, overlapping nominations determine which three join after
-//! certified activation. The other scenarios use pools of five, eight or eleven.
-//! Sequential Phragmén freezes exactly four or seven seats two epochs ahead, bounded
+//! The three-observer and missing-incumbent scenarios keep the baseline's seeded draw.
+//! The other committee scenarios sign the sequential Phragmén recipe at genesis.
+//! Overlapping nominations determine which three of four unlisted observers join after
+//! certified activation. Both rules freeze four or seven seats two epochs ahead, bounded
 //! by the signed seven-seat ceiling. A selected seat withholds its beacon share in the
 //! retention cases; the eight-candidate case specifically withholds an incumbent. The
 //! current exact quorum must cancel that immutable attempt without losing finality.
@@ -20,6 +21,7 @@
 //! A four-voter network charges a self-bond in both XOR and a separate pipeline gas
 //! asset. It checks an unfunded attempt, the paid transfer, and every restarted peer.
 //! The four-peer governance scenario enacts payouts and pricing in separate Parliament votes.
+//! Each new proposal must reach the reading peer before the next release key targets a height.
 //! It checks payments before activation, restarts all peers and requires another finalized block.
 //! The resumable ledger repeats the votes on its own stores. Its price proposal allows two days
 //! for voting in addition to the thirty days of notice required from the enactment block.
@@ -47,8 +49,9 @@ use iroha::{
             },
         },
         nexus::{
-            AdmitValidatorCommitteeSeatV1, PrepareValidatorCommitteeCredentialsV1,
-            PublicLaneMonetaryBondV1, PublicLaneMonetaryPlanV1, PublicLaneMonetaryPreconditionV1,
+            AdmitValidatorCommitteeSeatV1, DelegationContract,
+            PrepareValidatorCommitteeCredentialsV1, PublicLaneMonetaryBondV1,
+            PublicLaneMonetaryPlanV1, PublicLaneMonetaryPreconditionV1,
             PublicLaneMonetaryRegistrationV1, PublicLaneMonetaryScopeV1,
             ValidatorCommitteeCredentialsV1, ValidatorCommitteeOperationV1,
             ValidatorCommitteePreparationV1,
@@ -858,7 +861,7 @@ fn verify_committee_observation(
 fn ranked_target(
     preparation: &ValidatorCommitteePreparationV1,
     pool: &BTreeSet<PeerId>,
-    founders: &BTreeSet<PeerId>,
+    lower_bond: Option<&BTreeSet<PeerId>>,
     seats: usize,
 ) -> BTreeSet<PeerId> {
     let mut ranked = pool
@@ -876,9 +879,13 @@ fn ranked_target(
                 &identity,
             ])
             .into();
-            // The non-overlapping fixtures have 2,000 XOR newcomers and 1,000 XOR
-            // founders. Their self-only votes use rank just within each equal group.
-            (founders.contains(peer), rank, peer.clone())
+            // Baseline elections use rank across the entire eligible pool. In self-only
+            // Phragmén fixtures, 2,000 XOR newcomers precede the 1,000 XOR founders.
+            (
+                lower_bond.is_some_and(|group| group.contains(peer)),
+                rank,
+                peer.clone(),
+            )
         })
         .collect::<Vec<_>>();
     ranked.sort();
@@ -889,15 +896,23 @@ fn ranked_target(
         .collect()
 }
 
-/// Retain an operator that signed a commission for nominations and treasury previews.
+/// Only the new operators signed delegation terms. One will be at capacity
+/// throughout the pending withdrawal. The other can still quote the treasury bond.
 #[cfg(unix)]
 fn returning_seats(target: &[PeerId], genesis: &BTreeSet<PeerId>) -> Result<BTreeSet<PeerId>> {
-    let nominee = target
+    let opted_in = target
         .iter()
-        .find(|peer| !genesis.contains(*peer))
-        .ok_or_else(|| eyre!("returning voters need an opted-in nomination target"))?;
-    let survivors = std::iter::once(nominee)
-        .chain(target.iter().filter(|peer| *peer != nominee))
+        .filter(|peer| !genesis.contains(*peer))
+        .take(2)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        opted_in.len() == 2,
+        "returning voters need distinct opted-in nomination and treasury targets"
+    );
+    let survivors = opted_in
+        .iter()
+        .chain(target.iter().filter(|peer| !opted_in.contains(*peer)))
         .take(4)
         .cloned()
         .collect::<BTreeSet<_>>();
@@ -910,7 +925,7 @@ fn returning_seats(target: &[PeerId], genesis: &BTreeSet<PeerId>) -> Result<BTre
 
 #[cfg(unix)]
 #[test]
-fn return_election_keeps_one_opted_in_operator_for_both_reads() -> Result<()> {
+fn return_election_keeps_independent_delegation_capacity_for_both_reads() -> Result<()> {
     let peers = (1_u8..=7)
         .map(|seed| {
             let key = KeyPair::from_seed(vec![seed; 32], iroha::crypto::Algorithm::Ed25519);
@@ -921,9 +936,9 @@ fn return_election_keeps_one_opted_in_operator_for_both_reads() -> Result<()> {
     let survivors = returning_seats(&peers, &genesis)?;
     assert_eq!(
         survivors,
-        BTreeSet::from([0, 1, 2, 4].map(|i| peers[i].clone()))
+        BTreeSet::from([0, 1, 4, 5].map(|i| peers[i].clone()))
     );
-    assert_eq!(returning_seats(&peers[..5], &genesis)?, survivors);
+    assert!(returning_seats(&peers[..5], &genesis).is_err());
     assert!(returning_seats(&peers[..4], &genesis).is_err());
     Ok(())
 }
@@ -1041,9 +1056,12 @@ fn admit_candidates(
     committee_status::submit_and_observe_until(admin, admin, Instant::now() + WAIT, |bounded| {
         bounded.submit_all(funding, FeePaymentIntent::authority(Vec::new(), None))
     })?;
-    let terms = committee_staking::nomination_terms()?;
+    let mut terms = committee_staking::nomination_terms()?;
     if nominated {
         ensure!(candidates.len() == 4, "expected exactly four challengers");
+        // The election recipe changes ranking only. Each nominee signs enough
+        // capacity for the one 100 XOR lot its distinct nominator will sign.
+        terms.insert(DelegationContract::LIMIT.parse()?, 100_000_000_000_u64);
     }
     for (index, operator) in candidates.iter().enumerate() {
         let stake = if nominated {
@@ -2973,7 +2991,12 @@ async fn run_custody_or_activation_scenario(
                 .iter()
                 .map(|seat| seat.validator.clone())
                 .collect::<BTreeSet<_>>()
-                == ranked_target(next, &available, genesis_voters, scenario.selected_seats()),
+                == ranked_target(
+                    next,
+                    &available,
+                    scenario.nomination_weighted().then_some(genesis_voters),
+                    scenario.selected_seats(),
+                ),
             "a missing seat must skip the next draw without weakening the retained committee"
         );
         let retained_input = prove_retained_successor_after_restart(
@@ -3182,11 +3205,17 @@ async fn run_custody_or_activation_scenario(
         .difference(&return_target)
         .next()
         .ok_or_else(|| eyre!("seven-seat committee has no departing validator"))?;
-    let nominee = return_target
-        .difference(genesis_voters)
+    let mut opted_in = return_target.difference(genesis_voters);
+    let nominee = opted_in
         .next()
         .and_then(|peer| operators.get(peer))
         .ok_or_else(|| eyre!("the nomination requires an opted-in returning validator"))?;
+    let reserve_validator = opted_in
+        .next()
+        .and_then(|peer| operators.get(peer))
+        .ok_or_else(|| {
+            eyre!("treasury observation requires another opted-in returning validator")
+        })?;
     let mut lifecycle = committee_staking::schedule_retained_withdrawal(
         network,
         admin,
@@ -3194,7 +3223,7 @@ async fn run_custody_or_activation_scenario(
             .get(departing)
             .ok_or_else(|| eyre!("departing seat has no real owner"))?,
         genesis_voters.contains(departing),
-        nominee,
+        reserve_validator,
         &return_preparation,
         signed_genesis_hash,
     )
@@ -3377,6 +3406,11 @@ enum QualificationScenario {
 
 #[cfg(unix)]
 impl QualificationScenario {
+    fn nomination_weighted(self) -> bool {
+        // Keep both an uncontested expansion and a contested draw on the baseline.
+        !matches!(self, Self::AdmitThree | Self::WithheldIncumbentCustody)
+    }
+
     fn unlisted(self) -> bool {
         matches!(self, Self::AdmitThree | Self::NominatedEight)
     }
@@ -3612,6 +3646,12 @@ async fn run_committee_qualification(scenario: QualificationScenario) -> Result<
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             npos.into_custom_parameter(),
         )));
+    let election = iroha_core::runtime::catalog::npos_election_genesis_parameter_v1()?;
+    let builder = if scenario.nomination_weighted() {
+        builder.with_genesis_instruction(SetParameter::new(Parameter::Custom(election.clone())))
+    } else {
+        builder
+    };
     let builder = if scenario == QualificationScenario::ActivateSevenThenReturnFour {
         committee_parliament::genesis(builder)?
     } else {
@@ -3622,10 +3662,29 @@ async fn run_committee_qualification(scenario: QualificationScenario) -> Result<
     })?;
     let result = Box::pin(async {
         let genesis_bundle = network.native_genesis_provisioning_bundle()?;
-        ensure!(
-            genesis_bundle.block_hash == network.genesis().0.hash(),
-            "genesis provisioners must consume the retained signed manifest and block"
-        );
+        {
+            let genesis = network.genesis();
+            ensure!(
+                genesis_bundle.block_hash == genesis.0.hash(),
+                "genesis provisioners must consume the retained signed manifest and block"
+            );
+            let mut signed = 0;
+            for transaction in genesis.0.external_transactions() {
+                for instruction in transaction.instructions().explicit_instructions() {
+                    if let Some(set) = instruction.as_any().downcast_ref::<SetParameter>()
+                        && let Parameter::Custom(custom) = set.inner()
+                        && custom.id() == election.id()
+                    {
+                        ensure!(custom == &election, "signed election selection differs");
+                        signed += 1;
+                    }
+                }
+            }
+            ensure!(
+                signed == usize::from(scenario.nomination_weighted()),
+                "signed genesis must select the election rule for {scenario:?}"
+            );
+        }
         let (genesis_dkg, genesis_catalogs) = boot_genesis_beacon_with_observers(
             &network,
             scenario.unlisted(),
@@ -3762,7 +3821,12 @@ async fn run_committee_qualification(scenario: QualificationScenario) -> Result<
             ensure!(expected.remove(&fresh_peers[1]), "missing candidate B");
             expected
         } else {
-            ranked_target(&preparation, &pool, &genesis_voters, seats)
+            ranked_target(
+                &preparation,
+                &pool,
+                scenario.nomination_weighted().then_some(&genesis_voters),
+                seats,
+            )
         };
         ensure!(
             preparation.network_id == network_id
@@ -4060,9 +4124,7 @@ fn exact_quorum_uses_only_three_f_plus_one_equal_vote_geometry() {
     assert!(exact_quorum(usize::MAX).is_err());
 }
 
-#[test]
-fn frozen_target_binds_epoch_height_interval_and_transition_id() -> Result<()> {
-    use iroha::data_model::nexus::ValidatorCommitteeTransitionV1;
+fn transition_fixture() -> Result<iroha::data_model::nexus::ValidatorCommitteeTransitionV1> {
     use norito::codec::DecodeAll as _;
 
     let encoded = include_str!("../../fixtures/validator_staking/norito_v1.tsv")
@@ -4070,7 +4132,38 @@ fn frozen_target_binds_epoch_height_interval_and_transition_id() -> Result<()> {
         .find_map(|line| line.strip_prefix("committee_transition\t"))
         .expect("committee transition fixture");
     let bytes = hex::decode(encoded)?;
-    let transition = ValidatorCommitteeTransitionV1::decode_all(&mut bytes.as_slice())?;
+    Ok(
+        iroha::data_model::nexus::ValidatorCommitteeTransitionV1::decode_all(
+            &mut bytes.as_slice(),
+        )?,
+    )
+}
+
+#[test]
+fn self_bond_priority_changes_a_contested_seeded_draw_only_for_unequal_bonds() -> Result<()> {
+    let preparation = transition_fixture()?.preparation;
+    let pool = (1_u8..=5)
+        .map(|seed| {
+            let key = KeyPair::from_seed(vec![seed; 32], iroha::crypto::Algorithm::Ed25519);
+            PeerId::new(key.public_key().clone())
+        })
+        .collect::<BTreeSet<_>>();
+    let seeded = ranked_target(&preparation, &pool, None, 4);
+    assert_eq!(seeded.len(), 4);
+    assert_eq!(ranked_target(&preparation, &pool, Some(&pool), 4), seeded);
+    // Lower the bond of one seeded winner. The fifth candidate now wins its seat.
+    let lower = BTreeSet::from([seeded.first().unwrap().clone()]);
+    let expected = pool.difference(&lower).cloned().collect::<BTreeSet<_>>();
+    assert_eq!(
+        ranked_target(&preparation, &pool, Some(&lower), 4),
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn frozen_target_binds_epoch_height_interval_and_transition_id() -> Result<()> {
+    let transition = transition_fixture()?;
     let target = transition.preparation;
     let mut next = transition.outcome.expect("activation fixture");
     // The SDK wire fixture uses a placeholder ID. Bind it to this exact preparation.

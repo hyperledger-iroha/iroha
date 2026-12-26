@@ -237,14 +237,71 @@ def test_delegation_metadata_distinguishes_zero_commission_from_self_stake_only(
     assert metadata == {"purpose": "nomination"}
 
 
-def test_delegation_terms_require_only_an_exact_commission():
+def test_delegation_terms_require_an_exact_commission():
     with pytest.raises(TypeError):
         StakingDelegationTermsV1()
     with pytest.raises(TypeError):
-        StakingDelegationTermsV1(limit_xor_minor=1, commission_bps=0)
+        StakingDelegationTermsV1(limit_xor_minor=1)
     for commission in (-1, 10_001, True, 1.0, "0", None):
         with pytest.raises(ValueError, match="operator commission"):
             StakingDelegationTermsV1(commission)
+
+
+def test_bounded_terms_preserve_exact_signed_integers_and_validate_both_fields():
+    from iroha_python.staking_instructions import _signed_metadata
+
+    metadata = {"purpose": "nomination"}
+    for limit in (1, (1 << 53) + 1, (1 << 64) - 1):
+        for rate in (0, 9_999):
+            terms = StakingDelegationTermsV1(commission_bps=rate, limit_xor_minor=limit)
+            assert _signed_metadata(metadata, terms) == {
+                "purpose": "nomination",
+                "delegation_limit_xor_minor": limit,
+                "operator_commission_bps": rate,
+            }
+    assert metadata == {"purpose": "nomination"}
+    for limit in (-1, 0, 1 << 64, False, True, 1.0, "1"):
+        with pytest.raises(ValueError, match="delegation limit"):
+            StakingDelegationTermsV1(commission_bps=0, limit_xor_minor=limit)
+    with pytest.raises(ValueError, match="operator commission"):
+        StakingDelegationTermsV1(commission_bps=10_000, limit_xor_minor=1)
+
+
+def test_nomination_capacity_compares_exact_xor_minor_units():
+    bounded = StakingDelegationTermsV1(commission_bps=9_999, limit_xor_minor=(1 << 53) + 1)
+    assert bounded.covers(KotodamaQuantity("9007199.254740993"))
+    assert not bounded.covers(KotodamaQuantity("9007199.254740994"))
+    assert bounded.covers(KotodamaQuantity("9007199"))
+    assert StakingDelegationTermsV1(10_000).covers(KotodamaQuantity("18446744073.709551616"))
+
+
+def test_bounded_registration_and_nomination_sign_capacity_and_reject_excess():
+    limit = (1 << 64) - 1
+    bounded = StakingDelegationTermsV1(commission_bps=9_999, limit_xor_minor=limit)
+    for build, (prepared, terms) in (
+        (register, _case("direct_registration", delegation=bounded)),
+        (bond, _nomination(delegation=bounded)),
+    ):
+        instruction = build(prepared, **terms)
+        frame = instruction.to_norito_bytes()
+        assert b"delegation_limit_xor_minor" in frame
+        assert str(limit).encode("ascii") in frame
+        assert bytes(instruction.to_instruction().to_norito_bytes()) == frame
+
+    prepared, terms = _nomination()
+    amount = KotodamaQuantity("1.000000001")
+    operation = replace(prepared.request.operation, amount=amount)
+    prepared = replace(
+        prepared,
+        request=replace(prepared.request, operation=operation),
+        plan=replace(prepared.plan, amount=amount),
+    )
+    small = StakingDelegationTermsV1(commission_bps=0, limit_xor_minor=1_000_000_000)
+    with pytest.raises(ValueError, match="exceeds the signed delegation limit"):
+        bond(prepared, **{**terms, "amount": amount, "delegation": small})
+    prepared, terms = _case("bond", delegation=bounded)
+    with pytest.raises(ValueError, match="self-bond cannot change"):
+        bond(prepared, **terms)
 
 
 def test_builders_refuse_reserved_delegation_fields():

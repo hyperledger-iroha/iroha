@@ -7542,7 +7542,7 @@ export interface RegisterZkAssetInstructionInput {
 
 export interface ScheduleConfidentialPolicyTransitionInstructionInput {
   assetDefinitionId: string;
-  newMode: "TransparentOnly" | "ShieldedOnly" | "Convertible" | string;
+  newMode: "TransparentOnly" | "ShieldedOnly" | "Convertible";
   effectiveHeight: NumericLike;
   transitionId: HashLike;
   conversionWindow?: NumericLike | null;
@@ -15992,11 +15992,13 @@ export interface StakingInstructionPinsV1 {
 }
 /** Nomination terms a validator registers and each nominator restates exactly. */
 export interface StakingDelegationTermsV1 {
-  /** Operator share of gross rewards in basis points, 0–10,000 inclusive. Zero accepts nominations. */
+  /** Operator share in basis points. Maximum 9,999 with a capacity and 10,000 without. */
   commissionBps: bigint | number;
+  /** Positive u64 capacity in billionths of XOR. Required for all bounded tenures. */
+  limitXorMinor?: bigint | number;
 }
 export interface StakingSignedTermsV1 {
-  /** Omit for self-stake only. Nominators must match the registered commission. */
+  /** Omit for self-stake only. Nominators must match all registered terms. */
   delegation?: StakingDelegationTermsV1 | null;
   /** Other signed metadata; the reserved delegation fields are refused here. */
   metadata?: { readonly [key: string]: StakingExactJsonV1 };

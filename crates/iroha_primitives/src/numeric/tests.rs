@@ -823,6 +823,20 @@ fn rounded_aggregate_decimal_product_rejects_more_than_sixty_four_factors() {
     );
 }
 #[test]
+fn quantity_order_matches_full_width_alignment_for_balances_and_reserves() {
+    let mut amounts = vec![Quantity::zero(), Quantity::one(), Quantity::from(u64::MAX)];
+    for scale in 0..=MAX_DECIMAL_SCALE {
+        for mantissa in [BigInt::from(1_u64), BigInt::from(123_u64), signed_maximum()] {
+            amounts.push(Quantity::from_canonical_numeric(Numeric::new(mantissa, scale)).unwrap());
+        }
+    }
+    for left in &amounts {
+        for right in &amounts {
+            assert_eq!(left.cmp(right), left.cmp_mul_u64(1, right, 1));
+        }
+    }
+}
+#[test]
 fn multiplied_quantity_comparison_never_materializes_bounded_products() {
     let maximum = Quantity::from_canonical_numeric(Numeric::new(signed_maximum(), 0))
         .expect("signed maximum is a quantity");

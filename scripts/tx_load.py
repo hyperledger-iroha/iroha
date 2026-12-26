@@ -74,19 +74,9 @@ def extract_status_snapshot(payload: dict) -> dict:
         "txs_approved": int(payload.get("txs_approved", 0) or 0),
         "txs_rejected": int(payload.get("txs_rejected", 0) or 0),
         "queue_size": int(payload.get("queue_size", 0) or 0),
-        "queue_retained_bytes": int(
-            payload.get("queue_retained_bytes", sumeragi.get("tx_queue_retained_bytes", 0)) or 0
-        ),
-        "queue_max_retained_bytes": int(
-            payload.get(
-                "queue_max_retained_bytes",
-                sumeragi.get("tx_queue_max_retained_bytes", 0),
-            )
-            or 0
-        ),
-        "queue_saturated": bool(
-            payload.get("queue_saturated", sumeragi.get("tx_queue_saturated", False))
-        ),
+        "queue_retained_bytes": int(sumeragi.get("tx_queue_retained_bytes") or 0),
+        "queue_max_retained_bytes": int(sumeragi.get("tx_queue_max_retained_bytes") or 0),
+        "queue_saturated": bool(sumeragi.get("tx_queue_saturated", False)),
     }
 
 

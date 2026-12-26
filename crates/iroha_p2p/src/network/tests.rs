@@ -1,5 +1,7 @@
 //! Network actor admission, retry, transport, and custody regressions.
 
+#[path = "../../../iroha_test_network/src/network_requirement.rs"]
+mod network_requirement;
 use super::handle_update_tests::handle_with_network_receivers;
 use super::*;
 use iroha_crypto::{KeyPair, encryption::ChaCha20Poly1305};
@@ -1556,6 +1558,44 @@ fn fresh_route_hash(route: &NetworkReplyRoute) -> Hash {
 }
 
 #[test]
+fn direct_reply_identity_can_first_be_read_after_retirement() {
+    let source = random_peer_id();
+    let mut fixture = NetworkReplyRouteTestFixture::new(source.clone());
+    let direct = fixture.mint(source);
+    let before = direct.clone();
+    assert!(direct.is_active() && direct.is_reply_writable());
+    assert!(direct.process_local_identity.get().is_none());
+    let expected = fresh_route_hash(&before);
+    assert_eq!(before.clone().process_local_identity.get(), Some(&expected));
+    assert!(fixture.retire(&direct));
+    assert!(!direct.is_active() && !direct.is_reply_writable());
+    assert!(direct.process_local_identity.get().is_none());
+    // A consumer may request the projection under another Norito layout.
+    let _flags = ncore::DecodeFlagsGuard::enter(0);
+    assert_eq!(direct.process_local_identity_hash(), expected);
+    assert_eq!(direct.process_local_identity.get(), Some(&expected));
+}
+
+#[test]
+fn lazy_direct_reply_identity_never_authenticates_a_substituted_binding() {
+    let source = random_peer_id();
+    let mut fixture = NetworkReplyRouteTestFixture::new(source.clone());
+    let direct = fixture.mint(source.clone());
+    let forged = fixture
+        .forge_equal_ordinal_different_tenure(&direct, source.clone(), source)
+        .unwrap();
+    assert!(!forged.is_active());
+    assert!(forged.process_local_identity.get().is_none());
+    assert_ne!(fresh_route_hash(&forged), fresh_route_hash(&direct));
+    assert!(!forged.is_reply_writable());
+    assert_eq!(
+        forged.source_update_from_snapshot(&direct),
+        Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
+    );
+    assert!(direct.is_active());
+}
+
+#[test]
 fn reply_route_reuses_only_the_authenticated_source_across_deliveries() {
     let owner = Arc::new(());
     let source = random_peer_id();
@@ -1566,6 +1606,9 @@ fn reply_route_reuses_only_the_authenticated_source_across_deliveries() {
     let encoded = tenure.source_identity.get().unwrap().0.as_ptr();
     let later = NetworkReplyRoute::new(source.clone(), Arc::clone(&tenure), 1);
     let relayed = NetworkReplyRoute::new(target, Arc::clone(&tenure), 2);
+    assert!(direct.process_local_identity.get().is_none());
+    assert!(later.process_local_identity.get().is_none());
+    assert!(relayed.process_local_identity.get().is_some());
     assert_eq!(encoded, tenure.source_identity.get().unwrap().0.as_ptr());
     for route in [&later, &relayed] {
         assert!(Arc::ptr_eq(
@@ -3270,7 +3313,10 @@ pub(super) fn network_fixture_with_listener<T: Pload + message::ClassifyTopic>(
 ) -> Option<(NetworkBase<T, ChaCha20Poly1305>, std::net::TcpListener)> {
     let std_listener = match std::net::TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            network_requirement::assert_network_optional(e);
+            return None;
+        }
         Err(e) => panic!("listener bind failed: {e:?}"),
     };
     let listen_addr_std = std_listener.local_addr().unwrap();
@@ -8946,6 +8992,48 @@ fn flush_deferred_frames_expires_entries_before_posting() {
         deferred_send_dropped_count() >= dropped_before.saturating_add(1),
         "expired flush should increment the deferred-drop counter"
     );
+}
+#[test]
+fn deferred_queue_is_busy_with_either_kind_of_pending_frame() {
+    let_deferred_queue_clock!(peer_id, now);
+    let mut queue = DeferredPeerFrameQueue::<DummyMsg>::new(16, usize::MAX, Duration::from_secs(1));
+    for topic in [message::Topic::Other, message::Topic::ConsensusSafety] {
+        assert!(queue.is_idle());
+        let frame = dummy_relay_frame(peer_id.clone(), &peer_id);
+        let outcome = queue.enqueue(peer_id.clone(), frame, topic, None, now);
+        assert!(outcome.enqueued);
+        assert!(!queue.is_idle());
+        assert_eq!(queue.take_peer(&peer_id, now).0.len(), 1);
+    }
+    assert!(queue.is_idle());
+}
+#[test]
+fn send_frame_to_peer_clears_stale_retry_and_safety_rank_even_without_frames() {
+    let_deferred_test_network!(network);
+    let peer_id = random_peer_id();
+    let peer_addr = socket_addr!(127.0.0.1:45690);
+    let (handle, mut receivers) = test_wire_peer_handle::<DummyMsg>(4);
+    insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 92, handle);
+    let mut send_once = |network: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>| {
+        assert!(network.send_frame_to_peer(
+            &peer_id,
+            dummy_relay_frame(network.self_id.clone(), &peer_id),
+            message::Topic::Other,
+        ));
+        assert!(network.deferred_send_queue.is_idle());
+        assert!(receivers.try_recv_other().is_ok());
+        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
+    };
+    assert!(network.deferred_send_queue.is_idle());
+    send_once(&mut network);
+    network.deferred_send_queue.schedule_retry(&peer_id);
+    assert!(!network.deferred_send_queue.is_idle());
+    send_once(&mut network);
+    network
+        .deferred_send_queue
+        .note_served(&peer_id, message::Topic::ConsensusSafety);
+    assert!(!network.deferred_send_queue.is_idle());
+    send_once(&mut network);
 }
 #[test]
 fn send_frame_to_peer_flushes_queued_frame_and_sends_current_frame() {

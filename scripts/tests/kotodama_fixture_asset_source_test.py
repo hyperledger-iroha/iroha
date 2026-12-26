@@ -256,7 +256,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_lang/src/resolved.rs',
-        'f4ae375e2fdfca2dcd70ba4f6e13e09cf57056e7d4917ffcd36fd3aeae9f9958',
+        '995896ae728a7f4fd8cfaed5a7f59b837f6a8d7ae9bc8f0ae88d219d52fd2de6',
         (
             AssetSpec('001.ko', 'a15f6256b419624f839af6961586120b08958cb3886b9f7a51671471b7a85e88', 176, False),
             AssetSpec('002.ko', 'fbdce614e48b118614c6817b2ec40eaa3719125c19ec72fe332acd0d5c0e8577', 249, False),
@@ -272,7 +272,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_lang/src/secret.rs',
-        '4e70076417755ae23f34b5be93d30acc84d124a9fe27c6dc3da66f502b2fa257',
+        'f8896e2b4dd0748d2c28a8d9e63bf3aedd2c151b4c71b40af4e9028cad8833bb',
         (
             AssetSpec('001.ko', '2cabbe93cb0612dc119067e16807af6d72934d1fef6cbf0b193f9fcaea6cc746', 328, True),
             AssetSpec('002.ko', '3bf686a7b1c809bc2fc16c988cba69c53b041e5e74b0fa8933aa1595fb70ca87', 246, True),
@@ -374,10 +374,12 @@ SOURCE_REQUIRED_FRAGMENTS = {
         b'use std::str::FromStr;',
         b'WsvHost::new_with_subject(wsv, subject);',
     ),
-    # The builtin registry and V1 source policy live in the kotodama_surface leaf.
+    # The compiler reserves proof syntax in addition to the shared V1 names.
     'crates/kotodama_lang/src/resolved.rs': (
         b'use kotodama_surface::builtins::Builtin;',
-        b'kotodama_surface::source_policy::is_reserved_source_declaration(',
+        b'crate::policy::is_reserved_source_declaration(name, false)',
+        b'crate::policy::is_reserved_source_type_declaration(&fact.name)',
+        b'crate::policy::is_reserved_source_declaration(&fact.name, fact.kind.is_function())',
         b'included: Vec<ResolvedProgram>',
         b'original: Option<Box<ResolvedProgram>>',
         b'std::iter::once(self.original.as_deref().unwrap_or(self)).chain(self.included.iter())',
@@ -390,6 +392,9 @@ SOURCE_REQUIRED_FRAGMENTS = {
     'crates/kotodama_lang/src/secret.rs': (
         b'Type::Tuple(items) => items.contains_secret(),',
         b'use kotodama_surface::builtins::{Builtin, BuiltinAccess};',
+        # Semantic analysis rejects secret captures before runtime secret checks.
+        b'TypedStatement::Ghost { .. } => Ok(()),',
+        b'TypedStatement::Ghost { .. } => false,',
     ),
     'crates/kotodama_lang/src/compiler/tests/staged_mint_access_hints.rs': (
         b'string_literal_temps.contains(&(func_idx, *value)),',

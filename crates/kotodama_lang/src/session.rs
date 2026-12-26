@@ -213,6 +213,17 @@ pub struct TestSourceUnit {
     /// Complete bounded Kotodama source text.
     pub source: String,
 }
+
+/// A fixture that retains old storage needs the replacement proof even when
+/// the fixture lives outside the target's own source file.
+pub(crate) fn has_upgrade_fixture(program: &Program) -> bool {
+    program
+        .fixtures
+        .iter()
+        .flat_map(|fixture| &fixture.actions)
+        .any(|action| action.name == "upgrade_from")
+}
+
 /// Per-project lint levels.
 ///
 /// Every lint defaults to [`crate::lint::LintLevel::Warn`]. A level set for a
@@ -326,6 +337,7 @@ impl LintConfig {
 #[derive(Clone, Debug)]
 pub struct CompilerSession {
     options: CompilerOptions,
+    verification: VerificationOptions,
 }
 struct IterativeResolvedGuard {
     program: Option<crate::resolved::ResolvedProgram>,
@@ -412,8 +424,22 @@ pub(crate) struct ResolvedCompilationUnit {
 impl CompilerSession {
     /// Create a session with deterministic compiler options.
     pub fn new(options: CompilerOptions) -> Self {
-        Self { options }
+        Self {
+            options,
+            verification: VerificationOptions::default(),
+        }
     }
+    /// Bind production builds, including linked projects, to the specified proof inputs.
+    #[must_use]
+    pub fn with_verification(mut self, options: VerificationOptions) -> Self {
+        self.verification = options;
+        self
+    }
+
+    pub(crate) fn verification(&self) -> &VerificationOptions {
+        &self.verification
+    }
+
     /// Exact ABI V1 host profile selected for this session's deployable output.
     #[must_use]
     pub const fn host_policy(&self) -> crate::SyscallPolicy {
@@ -881,6 +907,7 @@ impl CompilerSession {
             parsed.push(program);
         }
         require_deployable_contract(&parsed[0].program, Some(&target.source_name))?;
+        let upgrade = parsed.iter().any(|file| has_upgrade_fixture(&file.program));
         for (index, program) in parsed.iter().enumerate().skip(1) {
             validate_test_module_source(
                 &program.program,
@@ -1016,12 +1043,19 @@ impl CompilerSession {
         let runtime = if has_runtime_entrypoint {
             let mut runtime_options = self.options.clone();
             runtime_options.mode = CompilerMode::Production;
-            // Tests may run while a specification is still being proved; the projection they run
-            // against is never published.
-            Some(
-                CompilerSession::new(runtime_options)
-                    .build_unproved_program(runtime_typed, Some(&target.source_name))?,
-            )
+            let runtime = CompilerSession::new(runtime_options);
+            // A local test can explore a work in progress. An upgrade fixture
+            // must first prove the invariants on the actual runtime projection.
+            Some(if upgrade {
+                runtime
+                    .with_verification(VerificationOptions {
+                        upgrade: true,
+                        ..VerificationOptions::default()
+                    })
+                    .build_typed_program(runtime_typed, Some(&target.source_name))?
+            } else {
+                runtime.build_unproved_program(runtime_typed, Some(&target.source_name))?
+            })
         } else {
             None
         };
@@ -1054,13 +1088,28 @@ impl CompilerSession {
         source_name: Option<&str>,
     ) -> Result<CompileOutput, DiagnosticBundle> {
         run_with_compiler_stack(move || {
-            if crate::verify::is_specified(&program) {
-                let report = crate::verify::verify(&program, &VerificationOptions::default());
-                if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
-                    return Err(diagnostics);
-                }
+            let proof = &self.verification;
+            if !crate::verify::is_specified(&program)
+                && proof.callees.is_empty()
+                && !proof.bytecode
+                && !proof.require_coverage
+            {
+                return self.build_typed_program_inner(program, source_name);
             }
-            self.build_typed_program_inner(program, source_name)
+            let mut report = crate::verify::verify(&program, proof);
+            if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
+                return Err(diagnostics);
+            }
+            if !proof.bytecode {
+                return self.build_typed_program_inner(program, source_name);
+            }
+            // Compare the very bytes that will be returned to the publisher.
+            let output = self.build_typed_program_inner(program.clone(), source_name)?;
+            crate::verify::validate_bytecode(&program, &output.artifact, proof, &mut report);
+            if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
+                return Err(diagnostics);
+            }
+            Ok(output)
         })
         .map_err(|_| compiler_worker_unavailable_diagnostic(source_name))?
     }
@@ -1130,6 +1179,7 @@ impl CompilerSession {
     pub(crate) fn callee_specification(
         &self,
         program: TypedProgram,
+        source_hash: iroha_crypto::Hash,
         source_name: Option<&str>,
         options: &VerificationOptions,
     ) -> Result<crate::verify::CalleeSpecification, DiagnosticBundle> {
@@ -1140,9 +1190,16 @@ impl CompilerSession {
         options
             .callees
             .retain(|callee| called.contains(&callee.code_hash));
-        let report = self.verify_typed_program(program.clone(), source_name, &options)?;
+        let mut report = crate::verify::verify(&program, &options);
         let output = self.build_typed_program_inner(program.clone(), source_name)?;
+        if options.bytecode {
+            crate::verify::validate_bytecode(&program, &output.artifact, &options, &mut report);
+        }
         Ok(crate::verify::CalleeSpecification {
+            source_hash,
+            image_hash: iroha_crypto::Hash::new(&output.artifact),
+            policy: self.policy_fingerprint(),
+            full_coverage: options.require_coverage,
             name: report.subject.clone(),
             code_hash: output.report.artifact_hash,
             program: std::sync::Arc::new(program),

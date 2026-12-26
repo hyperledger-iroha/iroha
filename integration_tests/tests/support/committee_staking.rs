@@ -22,14 +22,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
+const CAPACITY_REFUSAL: &str = "delegation exceeds validator's signed capacity";
+
 const COMMITTEE_HOLD: &str =
     "unbond withdrawal requires authenticated release of current and frozen committee obligations";
 
 /// Both the validator and the distinct nominator sign these exact terms.
 pub(super) fn nomination_terms() -> Result<Metadata> {
-    use iroha::data_model::nexus::DelegationTerms;
+    use iroha::data_model::nexus::DelegationContract;
     let mut terms = Metadata::default();
-    terms.insert(DelegationTerms::COMMISSION.parse()?, 100_u32);
+    terms.insert(DelegationContract::LIMIT.parse()?, 1_000_000_000_u64);
+    terms.insert(DelegationContract::COMMISSION.parse()?, 100_u32);
     Ok(terms)
 }
 
@@ -266,7 +270,8 @@ pub struct WithdrawalLifecycle {
     escrow: AssetId,
     destination: AssetId,
     reward_treasury: AssetId,
-    // The same returning operator accepts both the nomination and treasury previews.
+    // This returning operator opted into delegation and retains independent
+    // capacity while the actual nominee's one-XOR limit is full.
     reserve_validator: AccountId,
     pending: PublicLaneUnbonding,
     // Whole principal the owner bonded; the signed slash fraction applies to this exposure.
@@ -567,8 +572,8 @@ impl WithdrawalLifecycle {
         let validator = nominee.account.clone();
         let staker = self.owner.account.clone();
         ensure!(
-            validator != staker && validator == self.reserve_validator,
-            "nomination and treasury previews must target the same returning operator"
+            validator != staker && validator != self.reserve_validator,
+            "nomination requires a distinct staker and independent treasury capacity"
         );
         let bond = PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
             validator: validator.clone(),
@@ -602,13 +607,12 @@ impl WithdrawalLifecycle {
             true,
         )
         .await?;
-        // The pending self withdrawal still exposes both exact custody balances.
+        // The deposit filled the nominee's entire signed limit. The owner's
+        // pending self withdrawal still exposes both exact custody balances.
         let bonded = self.observe(self.unbond_intent()).await?;
         self.withdrawal(&bonded)?;
-        let top_up = self
-            .prepare_until(&before.prepared.request, Instant::now() + WAIT)
+        self.assert_bond_refused_until(&bond, CAPACITY_REFUSAL, Instant::now() + WAIT)
             .await?;
-        NominationExit::refreshed_plan(&top_up, &before.prepared.request, plan)?;
         let fee = actual_fee(
             &before,
             &bonded,
@@ -693,10 +697,8 @@ impl WithdrawalLifecycle {
                 && observed.asset(&self.escrow)?.stake_reserved == self.retained_stake,
             "delegated exit missed the original tenure or released principal early"
         );
-        let top_up = self
-            .prepare_until(&before.prepared.request, Instant::now() + WAIT)
+        self.assert_bond_refused_until(&bond, CAPACITY_REFUSAL, Instant::now() + WAIT)
             .await?;
-        NominationExit::refreshed_plan(&top_up, &before.prepared.request, plan)?;
         Ok(NominationExit {
             bond: before.prepared.request.clone(),
             bond_plan: plan.clone(),
@@ -705,7 +707,7 @@ impl WithdrawalLifecycle {
         })
     }
 
-    /// A fresh deposit must still bind the exact operator originally nominated.
+    /// Reopened capacity must belong to the exact operator originally nominated.
     #[cfg(unix)]
     async fn observe_nomination(&self, nomination: &NominationExit) -> Result<Observation> {
         let observation = self.observe(nomination.bond.operation.clone()).await?;
@@ -755,6 +757,7 @@ impl WithdrawalLifecycle {
         )?;
         let fresh = nomination.refresh(&held.prepared)?;
         let paid = submit_signed(&self.owner.client, fresh.clone().into(), true).await?;
+        // The full one-XOR capacity must be available at the payment tip.
         let after = self.observe_nomination(nomination).await?;
         let fee = actual_fee(&held, &after, &paid, true, None, self.escrow.definition())?;
         assert_effects(
@@ -949,10 +952,9 @@ impl WithdrawalLifecycle {
                     .any(|seat| seat.validator == self.owner.peer)),
             "restart lost the pending principal or released a still-voting validator"
         );
-        // Both withdrawals and another deposit must refer to one certified tip.
-        let top_up = self.prepare_until(&nomination.bond, deadline).await?;
-        validate_joined_custody(&observation.prepared, &top_up)?;
-        NominationExit::refreshed_plan(&top_up, &nomination.bond, &nomination.bond_plan)?;
+        // Bracket the capacity refusal with both withdrawal views at one certified tip.
+        self.assert_bond_refused_until(&nomination.bond.operation, CAPACITY_REFUSAL, deadline)
+            .await?;
         let restored = self.prepare_until(&nomination.request(), deadline).await?;
         validate_joined_custody(&observation.prepared, &restored)?;
         nomination.refresh(&restored)?;
@@ -1178,7 +1180,12 @@ impl WithdrawalLifecycle {
                     && voters.contains(&peer.id())),
             "nominee is not a returning voter with a running process"
         );
-        self.observe_nomination(&nomination).await?;
+        self.assert_bond_refused_until(
+            &nomination.bond.operation,
+            CAPACITY_REFUSAL,
+            Instant::now() + WAIT,
+        )
+        .await?;
         let (before, paid_nomination) = self.withdraw_nomination(&nomination, before).await?;
         // Every hold is now over. Keep the new amount, expiry and accounts
         // correct so that only the superseded lot commitment can reject.
@@ -2151,12 +2158,15 @@ mod tests {
     }
 
     #[test]
-    fn nomination_requires_signed_commission_and_exact_separate_burn() -> Result<()> {
-        use iroha::data_model::nexus::DelegationTerms;
-        let terms = DelegationTerms::read(&nomination_terms()?)
+    fn nomination_requires_signed_capacity_and_exact_separate_burn() -> Result<()> {
+        use iroha::data_model::nexus::DelegationContract;
+        let terms = DelegationContract::read(&nomination_terms()?)
             .map_err(|error| eyre!(error))?
             .unwrap();
         assert_eq!(terms.commission_bps, 100);
+        assert_eq!(terms.limit_xor_minor, Some(1_000_000_000));
+        assert!(terms.covers(&1_u64.into()));
+        assert!(!terms.covers(&"1.000000001".parse()?));
         let before = observation(1_000, 100, 800, 25, 1_100);
         let check = |after: Observation| {
             assert_nomination_deposit(

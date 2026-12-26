@@ -494,6 +494,30 @@ fn warm_original_retention_survives_later_payload_time_and_exact_wire_reopen() {
 }
 
 #[test]
+fn pin_operation_requires_an_explicit_archive_order_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, _) = original();
+    let store = Store::initialize(&root.path().join("pin"), session).unwrap();
+    let mut operation = fixture_operation(&store);
+    for included in [false, true] {
+        operation.includes_archive_order = included;
+        let bytes = norito::json::to_vec(&operation).unwrap();
+        let restored: Operation = norito::json::from_slice(&bytes).unwrap();
+        assert_eq!(restored, operation);
+        let mut record: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            record
+                .as_object_mut()
+                .unwrap()
+                .remove("includes_archive_order"),
+            Some(norito::json::Value::Bool(included))
+        );
+        let missing = norito::json::to_vec(&record).unwrap();
+        assert!(norito::json::from_slice::<Operation>(&missing).is_err());
+    }
+}
+
+#[test]
 fn fresh_storage_reserves_one_archive_order_after_the_last_authorized_check() {
     let root = tempfile::tempdir().unwrap();
     let (session, _) = original();
@@ -506,22 +530,15 @@ fn fresh_storage_reserves_one_archive_order_after_the_last_authorized_check() {
         .max_total_fees
         .values_mut()
         .for_each(|amount| *amount = Quantity::from(8u64));
-    let old = norito::json::to_vec(&operation).unwrap();
-    assert!(
-        !std::str::from_utf8(&old)
-            .unwrap()
-            .contains("includes_archive_order")
-    );
-    let legacy: Operation = norito::json::from_slice(&old).unwrap();
-    assert_eq!(norito::json::to_vec(&legacy).unwrap(), old);
+    let pin_only_commitment = operation_commitment(&operation).unwrap();
     let mut fees = ReservedFeesV1::default();
     for check in [true, true, true, true, false, false, false] {
-        fees = legacy.reserve_payload(&fees, &fee, check).unwrap();
+        fees = operation.reserve_payload(&fees, &fee, check).unwrap();
     }
-    assert!(legacy.reserve_payload(&fees, &fee, false).is_err());
+    assert!(operation.reserve_payload(&fees, &fee, false).is_err());
     operation.includes_archive_order = true;
     assert_ne!(
-        operation_commitment(&legacy).unwrap(),
+        pin_only_commitment,
         operation_commitment(&operation).unwrap()
     );
     let after = operation.reserve_payload(&fees, &fee, false).unwrap();

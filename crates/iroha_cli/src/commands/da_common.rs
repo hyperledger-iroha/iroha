@@ -1,5 +1,5 @@
 //! Shared data-availability ingest helpers reused by the Taikai tooling and the
-//! standalone `iroha da` commands.
+//! standalone `iroha app da` commands.
 use eyre::{Result, WrapErr, eyre};
 use iroha::{
     client::{
@@ -504,39 +504,41 @@ pub(super) fn metadata_map_to_extra(map: &Map) -> Result<ExtraMetadata> {
     }
     Ok(ExtraMetadata { items })
 }
-/// Parse a blob-class label (supports aliases such as `taikai`).
+/// Parse a named blob class or a single `custom:<id>` label.
 pub(super) fn parse_blob_class(label: &str) -> Result<BlobClass> {
     match label.to_ascii_lowercase().as_str() {
-        "taikai_segment" | "taikai" => Ok(BlobClass::TaikaiSegment),
-        "nexus_lane_sidecar" | "sidecar" => Ok(BlobClass::NexusLaneSidecar),
-        "governance_artifact" | "governance" => Ok(BlobClass::GovernanceArtifact),
-        other if other.starts_with("custom:") => {
-            let suffix = other.trim_start_matches("custom:");
+        "taikai_segment" => Ok(BlobClass::TaikaiSegment),
+        "nexus_lane_sidecar" => Ok(BlobClass::NexusLaneSidecar),
+        "governance_artifact" => Ok(BlobClass::GovernanceArtifact),
+        other => {
+            let suffix = other
+                .strip_prefix("custom:")
+                .ok_or_else(|| eyre!("unsupported blob class `{other}`"))?;
             let value = suffix
                 .parse::<u16>()
                 .map_err(|err| eyre!("invalid custom blob class `{label}`: {err}"))?;
             Ok(BlobClass::Custom(value))
         }
-        other => Err(eyre!("unsupported blob class `{other}`")),
     }
 }
 /// Parse an erasure FEC scheme identifier.
 pub(super) fn parse_fec_scheme(label: &str) -> Result<FecScheme> {
     match label.to_ascii_lowercase().as_str() {
-        "rs12_10" | "rs12-10" => Ok(FecScheme::Rs12_10),
-        "rswin14_10" | "rswin14-10" => Ok(FecScheme::RsWin14_10),
-        "rs18_14" | "rs18-14" => Ok(FecScheme::Rs18_14),
-        other if other.starts_with("custom:") => {
-            let suffix = other.trim_start_matches("custom:");
+        "rs12_10" => Ok(FecScheme::Rs12_10),
+        "rswin14_10" => Ok(FecScheme::RsWin14_10),
+        "rs18_14" => Ok(FecScheme::Rs18_14),
+        other => {
+            let suffix = other
+                .strip_prefix("custom:")
+                .ok_or_else(|| eyre!("unsupported FEC scheme `{other}`"))?;
             let value = suffix
                 .parse::<u16>()
                 .map_err(|err| eyre!("invalid custom FEC scheme `{label}`: {err}"))?;
             Ok(FecScheme::Custom(value))
         }
-        other => Err(eyre!("unsupported FEC scheme `{other}`")),
     }
 }
-/// Parse a storage-class alias into the Norito enum.
+/// Parse a case-insensitive storage-class name.
 pub(super) fn parse_storage_class(label: &str) -> Result<StorageClass> {
     match label.to_ascii_lowercase().as_str() {
         "hot" => Ok(StorageClass::Hot),
@@ -763,16 +765,44 @@ mod tests {
         assert!(read_da_input(&input, 2).is_err());
     }
     #[test]
-    fn parse_blob_class_supports_aliases() {
-        assert!(matches!(
-            parse_blob_class("taikai_segment").expect("alias"),
-            BlobClass::TaikaiSegment
-        ));
-        assert!(matches!(
-            parse_blob_class("custom:42").expect("custom"),
-            BlobClass::Custom(42)
-        ));
-        assert!(parse_blob_class("unknown").is_err());
+    fn blob_class_requires_a_named_class_or_one_custom_id() {
+        for (name, expected) in [
+            ("taikai_segment", BlobClass::TaikaiSegment),
+            ("nexus_lane_sidecar", BlobClass::NexusLaneSidecar),
+            ("governance_artifact", BlobClass::GovernanceArtifact),
+            ("custom:42", BlobClass::Custom(42)),
+        ] {
+            assert_eq!(parse_blob_class(name).unwrap(), expected);
+        }
+        for invalid in [
+            "taikai",
+            "sidecar",
+            "governance",
+            "custom:custom:42",
+            "unknown",
+        ] {
+            assert!(parse_blob_class(invalid).is_err(), "{invalid}");
+        }
+    }
+    #[test]
+    fn fec_scheme_requires_a_named_scheme_or_one_custom_id() {
+        for (name, expected) in [
+            ("rs12_10", FecScheme::Rs12_10),
+            ("rswin14_10", FecScheme::RsWin14_10),
+            ("rs18_14", FecScheme::Rs18_14),
+            ("custom:42", FecScheme::Custom(42)),
+        ] {
+            assert_eq!(parse_fec_scheme(name).unwrap(), expected);
+        }
+        for invalid in [
+            "rs12-10",
+            "rswin14-10",
+            "rs18-14",
+            "custom:custom:42",
+            "custom:65536",
+        ] {
+            assert!(parse_fec_scheme(invalid).is_err(), "{invalid}");
+        }
     }
     #[test]
     fn metadata_map_conversion_preserves_entries() {
@@ -796,7 +826,7 @@ mod tests {
         );
     }
     #[test]
-    fn storage_class_aliases_supported() {
+    fn storage_class_is_case_insensitive() {
         assert!(matches!(
             parse_storage_class("HOT").expect("hot"),
             StorageClass::Hot

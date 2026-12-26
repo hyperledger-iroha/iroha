@@ -27,7 +27,7 @@ use crate::{
 /// A governed transition could not preserve the installed evidence.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MigrationError {
-    /// The stored key differs from the identity in the value.
+    /// The stored key is noncanonical or differs from the identity in the value.
     #[error("SoraCloud storage key does not match the installed value")]
     WrongKey,
     /// A suspended service must stay suspended until its obligations are resolved.
@@ -510,6 +510,35 @@ impl SoraServiceLeaseStateV1 {
 }
 
 impl SoraInrouReplicaRuntimeStateV1 {
+    /// Check the key even when a deletion or migration cursor has no value.
+    /// Callers fund the service name's canonical validation scratch.
+    ///
+    /// # Errors
+    /// Rejects an invalid service name, version token or slot spelling. Slots
+    /// are positive `u16` values stored as exact decimal strings.
+    pub fn validate_storage_key(key: &(String, String, String)) -> Result<(), MigrationError> {
+        Name::validate_canonical(&key.0).map_err(|_| MigrationError::WrongKey)?;
+        Self::checked_slot(key)?;
+        Ok(())
+    }
+
+    fn checked_slot(key: &(String, String, String)) -> Result<u16, MigrationError> {
+        current::validate_exact_token(
+            "sora inrou replica runtime state",
+            "service_version",
+            &key.1,
+        )
+        .map_err(|_| MigrationError::WrongKey)?;
+        let slot = key
+            .2
+            .parse::<NonZeroU16>()
+            .map_err(|_| MigrationError::WrongKey)?;
+        if slot.to_string() != key.2 {
+            return Err(MigrationError::WrongKey);
+        }
+        Ok(slot.get())
+    }
+
     /// Check an installed replica key before the governed transition.
     ///
     /// # Errors
@@ -520,9 +549,10 @@ impl SoraInrouReplicaRuntimeStateV1 {
         self,
         key: &(String, String, String),
     ) -> Result<current::SoraInrouReplicaRuntimeStateV1, MigrationError> {
+        // The decoded Name has already paid for canonical validation.
         if key.0 != self.service_name.as_ref()
             || key.1 != self.service_version
-            || key.2 != self.replica_slot.to_string()
+            || Self::checked_slot(key)? != self.replica_slot
         {
             return Err(MigrationError::WrongKey);
         }

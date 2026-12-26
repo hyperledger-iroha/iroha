@@ -2046,7 +2046,7 @@ impl<'a> HirLowerer<'a> {
     ) -> BindingId {
         let id =
             BindingId(u32::try_from(self.arena.bindings.len()).expect("binding budget fits u32"));
-        let reserved = kotodama_surface::source_policy::is_reserved_source_declaration(name, false);
+        let reserved = crate::policy::is_reserved_source_declaration(name, false);
         let previous = visible.get(name).copied();
         let global = self.globals.all.contains_key(name);
         if name == "_" {
@@ -2612,12 +2612,9 @@ fn resolve_with_imports_and_externals_inner(
         }
         let id = symbol_id(symbols.len());
         let reserved = if fact.kind.is_type_declaration() {
-            kotodama_surface::source_policy::is_reserved_source_type_declaration(&fact.name)
+            crate::policy::is_reserved_source_type_declaration(&fact.name)
         } else {
-            kotodama_surface::source_policy::is_reserved_source_declaration(
-                &fact.name,
-                fact.kind.is_function(),
-            )
+            crate::policy::is_reserved_source_declaration(&fact.name, fact.kind.is_function())
         };
         if reserved {
             diagnostics.push(Diagnostic::error(

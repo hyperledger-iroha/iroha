@@ -1971,7 +1971,7 @@ impl SoraAgentApartmentAuditEventV1 {
         Ok(())
     }
 }
-fn validate_exact_token(
+pub(crate) fn validate_exact_token(
     manifest: &'static str,
     field: &'static str,
     value: &str,

@@ -25,6 +25,14 @@ pub(super) struct ParsedTestUnit {
     external: ExternalResolutionEnvironment,
 }
 impl ParsedTestUnit {
+    /// Include fixture actions from all the test module's declaration fragments.
+    pub(super) fn has_upgrade_fixture(&self) -> bool {
+        self.unit
+            .files
+            .iter()
+            .any(|file| crate::session::has_upgrade_fixture(&file.parsed.program))
+    }
+
     pub(super) fn source_files(&self) -> impl Iterator<Item = &SourceFile> {
         self.unit.files.iter().map(|file| &file.file)
     }

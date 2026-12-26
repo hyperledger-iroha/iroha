@@ -121,7 +121,6 @@ public final class IrohaKeyManagerTelemetryTests {
     final IrohaKeyManager manager = IrohaKeyManager.fromProviders(List.of(provider));
     final AttestationVerifier verifier = AttestationVerifierTests.fixtureVerifier();
 
-    assertVerificationFails(() -> manager.verifyAttestation("retail-wallet", verifier));
     assertVerificationFails(
         () -> manager.verifyAttestation("retail-wallet", verifier, null));
     assertVerificationFails(

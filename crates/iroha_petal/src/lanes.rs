@@ -14,10 +14,7 @@
 //! [`crate::kana`]). Bit order is most-significant-bit first.
 
 use crate::kana::{KANA_TILE_COUNT, KanaSymbol, pilot_symbols, set_kana_symbols};
-use crate::layout::{
-    D_BITS, FIELD_CELLS, KANA_BANDS, SECTORS, SlotRole, TOTAL_SLOTS, data_slots, sector_cells,
-    slot_roles,
-};
+use crate::layout::{D_BITS, FIELD_CELLS, KANA_BANDS, RINGS, SECTORS, TOTAL_SLOTS, sector_cells};
 use crate::prng::Xorshift32;
 use crate::rs::{ReedSolomon, RsError};
 use crate::turns::{
@@ -202,6 +199,24 @@ pub struct FrameCells {
     pub kana: [KanaSymbol; KANA_TILE_COUNT],
 }
 
+// Both kinds of lane store their most significant bit first. Slots after the
+// end of the word are spares and never contribute to the packed bytes.
+fn place_word(cells: &mut [bool], slots: &[usize], word: &[u8]) {
+    for (bit, &slot) in slots[..word.len() * 8].iter().enumerate() {
+        cells[slot] = word[bit / 8] & (1 << (7 - bit % 8)) != 0;
+    }
+}
+
+fn pack_word<const N: usize>(cells: &[bool], slots: &[usize]) -> [u8; N] {
+    let mut word = [0; N];
+    for (bit, &slot) in slots[..N * 8].iter().enumerate() {
+        if cells[slot] {
+            word[bit / 8] |= 1 << (7 - bit % 8);
+        }
+    }
+    word
+}
+
 impl FrameCells {
     /// Builds the cells from the transmitted codewords of lane `D` and the four field lanes, with
     /// every petal unturned (see [`Self::set_turns`]) and only the pilots set among the katakana
@@ -213,21 +228,14 @@ impl FrameCells {
     pub fn from_words(d: &[u8], fields: [&[u8]; SECTORS]) -> Self {
         assert_eq!(d.len(), D_WORD);
         let mut dots = [false; TOTAL_SLOTS];
-        for (slot, role) in slot_roles().into_iter().enumerate() {
-            dots[slot] = match role {
-                SlotRole::Gate => true,
-                SlotRole::Data(bit) => {
-                    d[usize::from(bit) / 8] >> (7 - usize::from(bit) % 8) & 1 == 1
-                }
-                SlotRole::Guard | SlotRole::Spare => false,
-            };
+        for &slot in RINGS.gates.iter().flatten() {
+            dots[slot] = true;
         }
+        place_word(&mut dots, &RINGS.data, d);
         let mut petals = [false; FIELD_CELLS];
         for (sector, word) in fields.into_iter().enumerate() {
             assert_eq!(word.len(), FIELD_WORD);
-            for (bit, &cell) in sector_cells(sector).iter().take(FIELD_WORD * 8).enumerate() {
-                petals[cell] = word[bit / 8] >> (7 - bit % 8) & 1 == 1;
-            }
+            place_word(&mut petals, sector_cells(sector), word);
         }
         Self {
             dots,
@@ -290,31 +298,20 @@ impl FrameCells {
     /// Packs the data dots into a lane `D` codeword.
     #[must_use]
     pub fn d_word(&self) -> [u8; D_WORD] {
-        let mut word = [0u8; D_WORD];
-        for (bit, slot) in data_slots().into_iter().enumerate() {
-            if self.dots[slot] {
-                word[bit / 8] |= 1 << (7 - bit % 8);
-            }
-        }
-        word
+        pack_word(&self.dots, &RINGS.data)
     }
 
     /// Packs the petals of sector `sector` into its field codeword.
     #[must_use]
     pub fn field_word(&self, sector: usize) -> [u8; FIELD_WORD] {
-        let mut word = [0u8; FIELD_WORD];
-        for (bit, &cell) in sector_cells(sector).iter().take(FIELD_WORD * 8).enumerate() {
-            if self.petals[cell] {
-                word[bit / 8] |= 1 << (7 - bit % 8);
-            }
-        }
-        word
+        pack_word(&self.petals, sector_cells(sector))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{SlotRole, slot_roles};
 
     fn field_data(seed: u8) -> Vec<u8> {
         (0..FIELD_DATA as u8)

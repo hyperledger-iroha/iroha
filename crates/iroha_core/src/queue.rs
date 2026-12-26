@@ -837,6 +837,9 @@ enum FeeReservationAssetSource {
     SponsorProgram {
         program_id: FeeSponsorProgramId,
         asset_definition_id: AssetDefinitionId,
+        // A queue belongs to a single root. Bind private holds to the exact
+        // monetary bucket too, independently of the transaction's route label.
+        scope: iroha_data_model::asset::AssetBalanceScope,
     },
 }
 /// In-memory hold on fee-payer capacity for one admitted transaction.
@@ -921,6 +924,8 @@ mod fee_hold_storage_tests;
 #[cfg(test)]
 #[path = "queue/fee_total_tests.rs"]
 mod fee_total_tests;
+#[cfg(test)]
+pub(crate) use fee_total_tests::check_private_sponsor_reservation;
 
 /// Per-resource sum of live positive charges. An unusually wide sum keeps the original
 /// hash-ordered checked fold, including any intermediate decimal range error.
@@ -1047,6 +1052,18 @@ impl FeeAdmissionReservationStore {
                 .cloned()
                 .unwrap_or_else(Quantity::zero);
             if required > available {
+                if matches!(
+                    source,
+                    FeeReservationAssetSource::SponsorProgram {
+                        scope: iroha_data_model::asset::AssetBalanceScope::Dataspace(_),
+                        ..
+                    }
+                ) {
+                    return Err(Error::NexusFeeAdmissionRejected {
+                        code: FeeRejectionCode::VaultInsufficient,
+                        reason: "private sponsor capacity is reserved".to_owned(),
+                    });
+                }
                 let (code, detail) = match source {
                     FeeReservationAssetSource::Authority(asset_id) => (
                         FeeRejectionCode::AuthorityPayerInsufficient,
@@ -1058,6 +1075,7 @@ impl FeeAdmissionReservationStore {
                     FeeReservationAssetSource::SponsorProgram {
                         program_id,
                         asset_definition_id,
+                        ..
                     } => (
                         FeeRejectionCode::VaultInsufficient,
                         format!(
@@ -1104,6 +1122,20 @@ impl FeeAdmissionReservationStore {
                         FeeRejectionCode::BeneficiaryEpochBudgetExhausted
                     }
                 };
+                if reservation.asset_charges.keys().any(|source| {
+                    matches!(
+                        source,
+                        FeeReservationAssetSource::SponsorProgram {
+                            scope: iroha_data_model::asset::AssetBalanceScope::Dataspace(_),
+                            ..
+                        }
+                    )
+                }) {
+                    return Err(Error::NexusFeeAdmissionRejected {
+                        code,
+                        reason: "private sponsor budget is reserved".to_owned(),
+                    });
+                }
                 return Err(Error::NexusFeeAdmissionRejected {
                     code,
                     reason: format!(
@@ -3978,6 +4010,36 @@ impl Queue {
                 ),
             })?;
         let sponsor_charges = sponsored_charge_totals(&charges)?;
+        let scope = if crate::executor::private_sponsorship_enabled(world) {
+            let Some(iroha_data_model::block::consensus::SumeragiRootScope::Dataspace {
+                dataspace_id,
+                ..
+            }) = crate::sumeragi::lanes::routing::read_routing_root_scope(world)
+                .map_err(Error::Deferred)?
+            else {
+                return Err(Error::NexusFeeAdmissionConfigInvalid {
+                    code: FeeRejectionCode::InvalidProgramConfiguration,
+                    reason: "private sponsor reservation requires a signed child root".into(),
+                });
+            };
+            if !relay_leases.is_empty()
+                || charges.len() != 1
+                || charges[0].kind != iroha_data_model::transaction::FeeChargeKind::Nexus
+                || !world
+                    .parameters()
+                    .root_fees()
+                    .is_some_and(|policy| policy.fee_asset_id == charges[0].asset_definition_id)
+            {
+                return Err(Error::NexusFeeAdmissionConfigInvalid {
+                    code: FeeRejectionCode::InvalidProgramConfiguration,
+                    reason: "private sponsor reservation requires one local burn without a lease"
+                        .into(),
+                });
+            }
+            iroha_data_model::asset::AssetBalanceScope::Dataspace(dataspace_id)
+        } else {
+            iroha_data_model::asset::AssetBalanceScope::Global
+        };
         let mut asset_charges = BTreeMap::new();
         let mut asset_remaining = BTreeMap::new();
         let mut window_charges = BTreeMap::new();
@@ -3998,6 +4060,7 @@ impl Queue {
             let source = FeeReservationAssetSource::SponsorProgram {
                 program_id: program_id.clone(),
                 asset_definition_id: asset_definition_id.clone(),
+                scope,
             };
             asset_charges.insert(source.clone(), amount.clone());
             asset_remaining.insert(source, available_vault);
@@ -4849,6 +4912,11 @@ impl Queue {
         if let Some(reached) = self.pending_hash_state_view_handoff.lock().take() {
             let _ = reached.try_send(());
         }
+        if let Some(generation) = state.try_uncommitted_entrypoint_generation(&hash)
+            && let Some(pending) = self.external_pending_at_generation(hash, state, generation)
+        {
+            return pending;
+        }
         let view = state.view();
         let _guard = self.push_remove_lock.lock();
         self.txs.get(&hash).is_some_and(|tx| {
@@ -4856,6 +4924,29 @@ impl Queue {
                 && !self.is_expired(tx.as_accepted())
                 && !self.anonymous_ballot_decided(&hash, &view)
         })
+    }
+    /// Rejoin a replay-index miss to the original resident under the mutation
+    /// fence. Ordinary external carriers have just one replay identity. Sealed
+    /// reveals and anonymous ballots still need the complete State checks.
+    fn external_pending_at_generation(
+        &self,
+        hash: EntrypointHash,
+        state: &State,
+        generation: u64,
+    ) -> Option<bool> {
+        let _guard = self.push_remove_lock.lock();
+        let Some(tx) = self.txs.get(&hash) else {
+            return Some(false);
+        };
+        if !matches!(tx.entrypoint(), TransactionEntrypoint::External(_))
+            || tx.hash_as_entrypoint() != hash
+            || self.pending_ballots.lock().identity(&hash).is_some()
+        {
+            return None;
+        }
+        let pending = !self.is_expired(tx.as_accepted());
+        crate::state::is_stable_state_view_generation(generation, state.state_view_generation())
+            .then_some(pending)
     }
     /// Whether the byte-identical input still has healthy local pending custody.
     ///

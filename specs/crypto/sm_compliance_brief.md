@@ -49,8 +49,8 @@ GM/T algorithm family moves from verify-only preview to broader enablement.
 - [ ] Confirm legal counsel reviewed the target deployment regions.
 - [ ] Capture deterministic build instructions, dependency manifests, and SBOM
       exports for inclusion with filings.
-- [ ] Align `crypto.allowed_signing`, `crypto.default_hash`, and admission
-      policy manifests with the rollout ticket.
+- [ ] Compare the committed `crypto_admission_policy_v1` and the local
+      generation defaults with the rollout ticket.
 - [ ] Produce operator communications describing SM feature scope,
       enablement prerequisites, and fallback plans for disablement.
 - [ ] Export telemetry dashboards covering SM verification/signature counters,
@@ -93,7 +93,9 @@ GM/T algorithm family moves from verify-only preview to broader enablement.
 ## Operator Checklist
 - [ ] Confirm the canonical `iroha3` release identity + SM feature flag.
 - [ ] Review `sm_program.md` and this brief; ensure legal filings are recorded.
-- [ ] Enable SM features by compiling with `sm`, updating `crypto.allowed_signing` to include `sm2`, and switching `crypto.default_hash` to `sm3-256` only after determinism safeguards are in place and audit status is green.
+- [ ] Verify that each node implements SM2 verification before the signing
+      pilot. Check that the network permits SM2 in the committed signing
+      policy and that the audit and determinism checks have passed.
 - [ ] Update telemetry dashboards/alerts to include SM counters (verification failures,
       signing requests, perf metrics).
 - [ ] Keep manifests, hash/signature proofs, and filing confirmations attached to

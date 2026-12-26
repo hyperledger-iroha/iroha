@@ -26,7 +26,7 @@ use iroha_data_model::{
     },
     governance::types::BeaconSessionId,
     nexus::{
-        DelegationTerms, PublicLaneStakeShare, PublicLaneValidatorRecord,
+        DelegationContract, PublicLaneStakeShare, PublicLaneValidatorRecord,
         PublicLaneValidatorStatus, ValidatorCommitteeTransitionV1,
     },
     parameter::system::ConsensusMode,
@@ -257,7 +257,7 @@ impl NposRows {
             {
                 return Err("unrecognized Taira stake registration");
             }
-            DelegationTerms::read(&v.metadata).map_err(|_| "invalid delegation terms")?;
+            DelegationContract::read(&v.metadata).map_err(|_| "invalid delegation terms")?;
             if key.0 == LaneId::SINGLE {
                 global.insert(&v.peer_id);
             }

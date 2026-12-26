@@ -1809,9 +1809,14 @@ fn roots_foreign_network() -> iroha_data_model::NetworkId {
 
 #[test]
 fn native_amx_funds_reviewed_retail_payment_and_certified_abort_refunds_entire_debit() {
-    use crate::{retail_fee as fees, retail_fee_tests::START, validation_fee::tests as pricing};
+    use crate::{
+        retail_fee as fees,
+        retail_fee_tests::START,
+        smartcontracts::code,
+        validation_fee::{self, tests as pricing},
+    };
     use iroha_data_model::{
-        IntoKeyValue, Registrable,
+        Identifiable, Registrable,
         block::BlockHeader,
         isi::SetAssetHoldingLimit,
         parameter::{Parameter, system::SumeragiNposParameters},
@@ -1820,14 +1825,52 @@ fn native_amx_funds_reviewed_retail_payment_and_certified_abort_refunds_entire_d
     };
     use iroha_primitives::numeric::NumericSpec;
 
-    let mut roots = Roots::new();
+    // Only the retail bank uses the exact two-decimal monetary definition.
+    let mut roots = Roots::new_with_start(|mut config| {
+        if matches!(
+            config.root_scope,
+            SumeragiRootScope::Dataspace {
+                dataspace_id: FIRST,
+                ..
+            }
+        ) {
+            let domain = DomainId::try_new("amx", "private-amx").unwrap();
+            let registration = config
+                .genesis_instructions
+                .iter_mut()
+                .find(|instruction| {
+                    crate::executor::extract_register_asset_definition(instruction)
+                        .is_some_and(|registration| registration.object().id() == &principal())
+                })
+                .expect("original bank principal registration");
+            *registration = Register::asset_definition(AssetDefinition::new(
+                principal(),
+                "AMX principal",
+                NumericSpec::fractional(2),
+                AssetBalancePolicy::DataspaceRestricted,
+                Some(domain),
+            ))
+            .into();
+        }
+        CertifiedTestChain::start(config).unwrap()
+    });
     let owner = account(&payer());
     let merchant = account(&receiver());
     let network = roots.participants[0].network_id();
     let now = START + 1_000;
     let contract = ContractAddress::derive(&network, &owner, 73, FIRST).unwrap();
-    let mut binding = pricing::treasury_payout_binding(contract, b"retail-approval-fixture");
+    // Reuse the canonical payout wrapper and pool artifact. Its original
+    // Universal deployment grants no authority on this independent bank.
+    let mut program = None;
+    pricing::with_validation_fee_payout_block_at_time(2, START, |_, _, bytes, _| {
+        program = Some(bytes.to_vec());
+    });
+    let program = program.unwrap();
+    let mut binding = pricing::treasury_payout_binding(contract, &program);
     binding.ds_asset_id = principal();
+    binding.pool_contract_address = ContractAddress::derive(&network, &owner, 74, FIRST).unwrap();
+    binding.pool_vault_account_id = binding.pool_contract_address.subject_id();
+    binding.pool_code_hash = binding.code_hash;
     // This component has a separate bank gas asset. Give the payout policy
     // its own exact scale-nine Global XOR definition in the disposable overlay.
     let mut npos = SumeragiNposParameters::default();
@@ -1852,7 +1895,10 @@ fn native_amx_funds_reviewed_retail_payment_and_certified_abort_refunds_entire_d
         exemption_classes: vec![VALIDATION_FEE_TREASURY_PAYOUT_EXEMPTION_CLASS.into()],
         reward_custody: binding.custody(),
     };
-    let registry = pricing::policy_registry(std::slice::from_ref(&policy), &[binding]);
+    let registry = pricing::policy_registry(
+        std::slice::from_ref(&policy),
+        std::slice::from_ref(&binding),
+    );
     registry.validate().unwrap();
     let mut wallet = RetailFeeAccountStateV1::enroll(owner.clone(), START, 100_000).unwrap();
     wallet.payments_used = 50;
@@ -1904,8 +1950,8 @@ fn native_amx_funds_reviewed_retail_payment_and_certified_abort_refunds_entire_d
     let settle = decision.into_settle(FIRST).complete(&budget).unwrap();
 
     // Exercise the actual participant handlers on the authenticated bank and
-    // its original allocation pool. Only the customer policy and enrollment
-    // fixture are local to this component, after the test enactments at H20.
+    // its original allocation pool. The contract deployments, policy and
+    // enrollment are component-local, after the test enactments at H20.
     let chain = &roots.participants[0];
     let mut block = chain.state().block(BlockHeader::new(
         std::num::NonZeroU64::new(21).unwrap(),
@@ -1932,11 +1978,34 @@ fn native_amx_funds_reviewed_retail_payment_and_certified_abort_refunds_entire_d
     stx.world
         .set_parameter_for_testing(Parameter::Custom(npos.into_custom_parameter()))
         .unwrap();
-    let (id, value) = Account::new(policy.treasury_account_id.clone())
-        .build(&owner)
-        .into_key_value();
-    stx.world.accounts.insert(id, value);
+    let signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
+    let manifest = ivm::verify_contract_artifact_with_declared_profile(&program)
+        .unwrap()
+        .manifest
+        .try_signed(signing.context(), signing.max_frame_bytes(), &payer())
+        .unwrap();
+    let hash = code::register_code_bytes(&owner, FIRST, program, &mut stx).unwrap();
+    code::register_manifest(&owner, FIRST, manifest, &mut stx).unwrap();
+    assert_eq!(<[u8; 32]>::from(hash), binding.code_hash);
+    for address in [&binding.contract_address, &binding.pool_contract_address] {
+        stx.world
+            .bind_inactive_contract_subject_for_testing(address.clone(), owner.clone());
+        code::activate_instance(&owner, address.clone(), 1, hash, &mut stx).unwrap();
+        let instance = code::fetch_bound_contract_record(&stx, address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(instance.contract_subject, address.subject_id());
+        assert_eq!(instance.code_hash, hash);
+    }
     pricing::install_policy_registry_fixture(&registry, &mut stx);
+    assert_eq!(
+        validation_fee::active_policy(&stx).unwrap().as_ref(),
+        Some(&policy)
+    );
+    assert_eq!(
+        validation_fee::active_payout_binding_at_height(&stx, stx.block_height()).unwrap(),
+        Some(binding)
+    );
     fees::write_account(&mut stx.world, &wallet).unwrap();
     assert_eq!(
         fees::quote(&stx.world, stx.block_height(), now, &request).unwrap(),

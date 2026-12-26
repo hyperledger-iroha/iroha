@@ -591,6 +591,7 @@ fn a_second_founding_recipe_is_found_whichever_it_is() {
         catalog::sccp_genesis_parameter_v1().unwrap(),
         catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
         catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
+        catalog::npos_election_genesis_parameter_v1().unwrap(),
     ];
     for selected in &recipes {
         assert_eq!(

@@ -228,7 +228,7 @@ fn view_policy_help(view: &str, effect: &str) -> String {
     )
 }
 
-/// Collect every view-purity and kotoage-authorization violation, in item order.
+/// Collect every effect-bound, view-purity and authorization violation in item order.
 pub(super) fn permission_failures(
     context: &SemanticContext,
     items: &[TypedItem],
@@ -241,6 +241,33 @@ pub(super) fn permission_failures(
     }) {
         if failures.len() >= MAX_VIEW_POLICY_FAILURES {
             break;
+        }
+        if let Some(bound) = func.modifiers.effects {
+            let actual = effects[&func.name];
+            let missing: Vec<_> = [
+                (actual.mutates_durable_state && !bound.state, "state"),
+                (actual.writes_ledger && !bound.ledger, "ledger"),
+                (actual.emits_event && !bound.event, "event"),
+                (actual.calls_contract && !bound.call, "call"),
+                (actual.other_host && !bound.host, "host"),
+            ]
+            .into_iter()
+            .filter_map(|(missing, name)| missing.then_some(name))
+            .collect();
+            if !missing.is_empty() {
+                failures.push(SemanticFailure {
+                    error: SemanticError {
+                        code: "K2004",
+                        message: format!("function `{}` exceeds its `#[effects(...)]` declaration through direct or transitive effects: {}", func.name, missing.join(", ")),
+                    },
+                    location: Some(func.location),
+                    diagnostic: func.name_source
+                        .or_else(|| context.declaration_diagnostic(&func.name).map(|d| d.primary))
+                        .map(|source| SemanticDiagnostic::at(source, None).with_help(
+                            "Remove the operation or declare all effects of this function and the helpers it calls."
+                        )),
+                });
+            }
         }
         if func.modifiers.kind == FunctionKind::View
             && let Some(chain) = view_violation_chain(&func.name, &summaries, &effects)

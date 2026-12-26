@@ -1064,17 +1064,19 @@ pub fn propose<V: StateReadOnly>(
             }
             used = next;
             time_floor_ms = time_floor_ms.max(time_floor(fresh));
-            end = Some((lane_height, block));
+            // Only the certified tip enters the proposal. Release this decoded batch
+            // before the next frame's independent authentication and decode.
+            end = Some((lane_height, block.block_hash.0, block.result.0));
         }
-        if let Some((to, block)) = end {
+        if let Some((to, tip_hash, tip_result)) = end {
             remaining -= to - record.merged.height;
             merges.push(SumeragiLaneMerge {
                 lane: record.lane,
                 incarnation: record.incarnation,
                 from,
                 to,
-                tip_hash: block.block_hash.0,
-                tip_result: block.result.0,
+                tip_hash,
+                tip_result,
             });
         }
     }

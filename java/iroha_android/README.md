@@ -309,7 +309,11 @@ mutation routes fail before network I/O when it is absent. The draft parser
 binds the exact canonical genesis-derived `NetworkId` and rejects
 non-canonical Norito, another network or authority, extra/substituted
 instructions, any mismatch in the complete verifying-key record, and signing
-messages that do not match the payload prehash:
+messages that do not match the payload prehash.
+
+Use `vkBytes` and `publicInputsSchemaHashHex` from the compiled
+confidential-transfer relation. Registration and withdrawal are separate
+examples. Request withdrawal only for an existing registration.
 
 ```java
 NetworkId networkId = NetworkId.parse("<canonical_network_id_hash_literal>");
@@ -319,7 +323,6 @@ ClientConfig config =
         // Configure the Torii endpoint and other client policy here.
         .build();
 HttpClientTransport transport = HttpClientTransport.withExecutor(executor, config);
-byte[] vkBytes = new byte[] {1, 2, 3};
 
 VerifyingKeyTransactionDraft registerDraft =
     transport
@@ -329,9 +332,10 @@ VerifyingKeyTransactionDraft registerDraft =
             .backend("pipa-r/pasta")
             .name("vk_main")
             .version(1L)
-            .circuitId("pipa-r/pasta::transfer_v1")
-            .publicInputsSchemaHashHex("a".repeat(64))
-            .gasScheduleId("halo2_default")
+            .circuitId("pipa-r/pasta/confidential-transfer-v1")
+            .publicInputsSchemaHashHex(publicInputsSchemaHashHex)
+            .gasScheduleId("native_pipa_r_default")
+            .curve("vesta")
             .verifyingKeyBytes(vkBytes)
             .status("Active")
             .build())
@@ -345,8 +349,11 @@ VerifyingKeyTransactionDraft updateDraft =
             .backend("pipa-r/pasta")
             .name("vk_main")
             .version(2L)
-            .circuitId("pipa-r/pasta::transfer_v1")
-            .publicInputsSchemaHashHex("a".repeat(64))
+            .circuitId("pipa-r/pasta/confidential-transfer-v1")
+            .publicInputsSchemaHashHex(publicInputsSchemaHashHex)
+            .gasScheduleId("native_pipa_r_default")
+            .curve("vesta")
+            .verifyingKeyBytes(vkBytes)
             .status("Withdrawn")
             .build())
     .join();
@@ -1208,11 +1215,8 @@ provider capability or a request flag as proof of the selected key's security
 level.
 
 Call `IrohaKeyManager.providerMetadata()` to inspect the registered providers
-(name, hardware capability, attestation support) before deciding which
-alias/security preference to use, and use the new
-`IrohaKeyManager.verifyAttestation(...)` helper to validate the attestation
-chain exported by hardware providers without wiring keystore internals through
-application code.
+(name, hardware capability, attestation support) before choosing an alias and
+security preference.
 
 `IrohaKeyManager.hasStrongBoxProvider()` is a convenience check that reports
 whether a StrongBox-backed provider is registered, enabling applications to
@@ -1227,22 +1231,24 @@ for (KeyProviderMetadata meta : manager.providerMetadata()) {
 }
 ```
 
-Use `IrohaKeyManager.verifyAttestation(...)` (or the underlying
-`KeystoreKeyProvider.verifyAttestation(...)`) alongside `AttestationVerifier`
-when you need to validate the StrongBox/TEE attestation chain exported by the
-Android backend. The verifier checks the certificate path, decoded challenge,
-security level, explicit evaluation time, and a fresh governed offline
-revocation snapshot while surfacing parsed metadata. It also rejects an alias
-that resolves to different public keys across configured providers. A non-empty expected
-challenge is mandatory; the retained challenge-less overloads fail closed. For
-lab automation, pass the canonical `android-sdk-revocation-snapshot-v1.txt`,
+Pass a separately trusted, non-empty challenge to
+`IrohaKeyManager.verifyAttestation(alias, verifier, expectedChallenge)`.
+The manager rechecks the provider's evidence and rejects an alias that resolves
+to different public keys across configured providers. For a single provider,
+`KeystoreKeyProvider.verifyAttestation(alias, verifier, expectedChallenge)`
+checks the binding to that provider's key. Both use
+`AttestationVerifier.verify(attestation, expectedChallenge)` to validate the
+certificate path, challenge and security policy at an explicit evaluation time
+with a fresh governed offline revocation snapshot.
+
+For lab automation, pass the canonical `android-sdk-revocation-snapshot-v1.txt`,
 its SHA-256 commitment obtained from the separately authenticated governance
 record, and the evaluation time to `scripts/android_keystore_attestation.sh`
 together with separately trusted roots, alias, challenge, and expected leaf-SPKI
 digest. Never obtain those expectations from the untrusted evidence bundle. The snapshot commitment binds the
 payload digest, freshness metadata, and both deny lists as one object. The
-script compiles the same verifier and produces a JSON summary that should be
-archived with each attestation bundle.
+script runs the [Kotlin attestation tool](../../kotlin/tools/) and produces a
+JSON summary to archive with each attestation bundle.
 
 Android Keystore binds an attestation challenge only when it creates a key. To
 obtain evidence for a new challenge, set

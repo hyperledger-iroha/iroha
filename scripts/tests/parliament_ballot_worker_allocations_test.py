@@ -27,6 +27,15 @@ def test_each_stage_is_a_prefix_or_a_shortened_run():
         complete = allocations.requests(*shape)
         assert len(complete) == whole
         assert allocations.requests(*shape, "proof") == complete[:-2]
+        network = allocations.requests(*shape, "context_network")
+        digest = allocations.requests(*shape, "list_digest")
+        assert network == complete[:len(network)] and network[-1] == ("bond.limit", 16, 8)
+        assert digest == complete[:len(digest)] and digest[-1] == ("list.concat", 128 * shape[0], 1)
+        assert complete[len(digest)][0] == "policy"
+        for stage in ("envelope_network", "envelope_scope", "envelope_profile"):
+            prefix = allocations.requests(*shape, stage)
+            assert prefix == complete[:len(prefix)] and prefix[-1] == ("proof", wire.PROOF, 1)
+            assert complete[len(prefix)][0] == "authorization.proof"
         stamp = allocations.requests(*shape, "stamp")
         assert stamp == complete[:len(stamp)] and len(stamp) == whole - 75
         assert [name for name, _, _ in complete[:2]] == ["envelope", "context"]

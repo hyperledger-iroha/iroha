@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
+import parliament_ballot_measurement as measurement
 import parliament_ballot_worker_release as audit
+from parliament_ballot_measurement import historical_inputs, measured_digest, measured_tool_digest
 
 
 @pytest.mark.parametrize("change", ["none", "name", "duplicate", "index", "zero", "width", "alignment"])
@@ -143,6 +145,9 @@ def test_report_checks_pinned_inputs_distinct_images_and_fresh_output(monkeypatc
     out = tmp_path / "new.json"
     args = ["--root", str(tmp_path), "--output", str(out)]
     assert audit.main(args) == 1 and not out.exists()
+    with pytest.raises(ValueError, match="canonical workspace source changed"):
+        audit.report(tmp_path)
+    historical_inputs(monkeypatch, tmp_path, audit, runtime=audit)
     monkeypatch.setattr(audit, "inspect_worker", lambda *_: {"binary_sha256": "duplicate"})
     with pytest.raises(ValueError, match="duplicate"):
         audit.report(tmp_path)
@@ -163,6 +168,23 @@ def test_report_checks_pinned_inputs_distinct_images_and_fresh_output(monkeypatc
         audit.report(tmp_path)
 
 
+@pytest.mark.parametrize("member", ["workspace", "tool", "runtime.sha256", "cold.json"])
+def test_measured_input_refuses_live_or_frozen_drift(monkeypatch, member):
+    source, = audit.SOURCES
+    tool = "scripts/check_parliament_ballot_canonical_resources.py"
+    target = {"workspace": audit.ROOT / source, "tool": audit.ROOT / tool}.get(member, measurement.FOLDER / member)
+    original = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda path: original(path) + (b" " if path == target else b""))
+    with pytest.raises(AssertionError):
+        measured_digest(tool if member == "tool" else source)
+
+
+def test_unverified_archive_bytes_cannot_stand_in_for_measured_inputs(monkeypatch, tmp_path):
+    monkeypatch.setattr(measurement.subprocess, "check_output", lambda *args, **kwargs: b"altered")
+    with pytest.raises(AssertionError):
+        historical_inputs(monkeypatch, tmp_path, audit, runtime=audit)
+
+
 def test_retained_free_sites_belong_to_the_rebuilt_timed_images():
     """Both added cleanup sites must use the guard and both System drops must remain explicit."""
     raw = audit.PRIOR.with_name("worker-release.json").read_bytes()
@@ -174,10 +196,10 @@ def test_retained_free_sites_belong_to_the_rebuilt_timed_images():
         assert report[key] is False
     assert set(report["tool_sha256"]) == set(audit.TOOLS)
     for tool, sha in report["tool_sha256"].items():
-        assert audit.digest(Path(audit.__file__).with_name(tool).read_bytes()) == sha
+        assert measured_tool_digest(tool) == sha
     assert report["source_sha256"] == audit.SOURCES
     for source, sha in report["source_sha256"].items():
-        assert audit.digest((audit.ROOT / source).read_bytes()) == sha
+        assert measured_digest(source) == sha
     timing = json.loads(audit.PRIOR.with_name("timing.json").read_bytes())
     assert report["routing_sha256"] == audit.digest(audit.PRIOR.read_bytes()) == timing["workers_sha256"]["routing"]
     prior = json.loads(audit.PRIOR.read_bytes())

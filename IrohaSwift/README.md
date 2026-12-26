@@ -2951,7 +2951,14 @@ JSON and a trusted compact Norito frame from the wallet (for enrollment,
 `registration.nrt`). The SDK checks the exact wire ID and bytes before returning
 the draft. Runtime upgrades use their own signed creator. Keep voter secrets local
 and submit a wallet-produced ballot only through `AnonymousBallotClientV1`.
-The choice and tally are public. The network origin may be visible.
+It uses an ephemeral session without account credentials, cookies or
+redirects. All three ballot routes request identity encoding and require
+HTTPS by default. Use `allowLocalHTTP: true` only for development with
+exact `localhost`, loopback or an RFC 1918 IPv4 literal. Only a complete
+UTF-8 JSON refusal served as `application/json` within 65,536 bytes can
+supply a stable code. A handled submission has an empty 202 response.
+Confirm inclusion in the whole public board. The choice and tally are
+public. The network origin may be visible.
 
 `ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals and ballots and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
 

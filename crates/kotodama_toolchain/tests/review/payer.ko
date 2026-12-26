@@ -1,0 +1,17 @@
+seiyaku Payer {
+    error enum PayError { Same = 1 }
+    kotoage fn pay(AccountId source, AccountId destination, AssetDefinitionId asset, quantity amount) authorize(anyone)
+        requires(source != destination, PayError::Same)
+        ensures(ledger::asset::balance(account: destination, asset_definition: asset) == old(ledger::asset::balance(account: destination, asset_definition: asset)) + amount)
+    {
+        ledger::asset::transfer(source: source, destination: destination, asset_definition: asset, amount: amount);
+    }
+    kotoage fn try_pay(AccountId source, AccountId destination, AssetDefinitionId asset, quantity amount, bool refuse) authorize(anyone) -> Result<int, PayError>
+        requires(source != destination, PayError::Same)
+        ensures(implies(result.is_ok(), ledger::asset::balance(account: destination, asset_definition: asset) == old(ledger::asset::balance(account: destination, asset_definition: asset)) + amount))
+    {
+        ledger::asset::transfer(source: source, destination: destination, asset_definition: asset, amount: amount);
+        if refuse { return Result::err(PayError::Same); }
+        Result::ok(1)
+    }
+}

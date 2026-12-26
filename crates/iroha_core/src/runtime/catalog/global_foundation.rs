@@ -71,13 +71,29 @@ const SCCP_CITIZEN_REFERENDA: Recipe = Recipe {
     ],
 };
 
+/// Use nomination-weighted elections from the first draw on a newly founded root.
+const NPOS_ELECTION: Recipe = Recipe {
+    name: "runtime_npos_election_foundation_v1",
+    modules: &[additions::NPOS_ELECTION.module],
+    owners: &[additions::NPOS_ELECTION.rebinds[0]],
+};
+
+/// Permit commission-only delegation terms on new validator registrations from genesis.
+const STAKING_COMMISSION: Recipe = Recipe {
+    name: "runtime_commission_only_foundation_v1",
+    modules: &[additions::STAKING_COMMISSION.module],
+    owners: &[additions::STAKING_COMMISSION.rebinds[0]],
+};
+
 /// Every foundation of this release.
-const RECIPES: [Recipe; 5] = [
+const RECIPES: [Recipe; 7] = [
     PRIVATE_SWAP,
     SCCP,
     SORAFS_RELIABILITY,
     CITIZEN_REFERENDA,
     SCCP_CITIZEN_REFERENDA,
+    NPOS_ELECTION,
+    STAKING_COMMISSION,
 ];
 
 /// Whether `id` has the form reserved for foundation recipes, global or child, also when this
@@ -196,6 +212,16 @@ impl ReleaseCatalog {
         self.compiled_recipe(&SCCP)
     }
 
+    /// Whether the selection installed before genesis execution provisions the SCCP
+    /// route inventory, with or without citizen referenda.
+    pub(crate) fn is_sccp_foundation(
+        &self,
+        selection: &RootSelectionV1,
+    ) -> Result<bool, CatalogError> {
+        Ok(selection == &self.sccp_foundation()?.selection
+            || selection == &self.compiled_recipe(&SCCP_CITIZEN_REFERENDA)?.selection)
+    }
+
     fn compiled_recipe(&self, recipe: &Recipe) -> Result<&GlobalFoundation, CatalogError> {
         self.global_foundation(&recipe.name.parse().expect("static foundation name"))
     }
@@ -263,41 +289,70 @@ pub fn sccp_citizen_referenda_genesis_parameter_v1() -> Result<CustomParameter, 
     genesis_parameter(&SCCP_CITIZEN_REFERENDA)
 }
 
+/// Sign this parameter into an original global genesis to select nomination-weighted
+/// Phragmén elections. A running network requires a governed runtime change set.
+///
+/// # Errors
+/// Returns an error if the release cannot compile the closed foundation.
+pub fn npos_election_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&NPOS_ELECTION)
+}
+
+/// Sign this parameter into an original global genesis to allow new validators
+/// to accept nominations by specifying a commission alone. This leaves the
+/// election rule unchanged. A running network requires a governed change set.
+///
+/// # Errors
+/// Returns an error if the release cannot compile the closed foundation.
+pub fn commission_only_genesis_parameter() -> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&STAKING_COMMISSION)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The recipes as their networks signed them.
+    /// The seven genesis commitments derived from the pinned foundation catalog.
     ///
-    /// Every start of a founded network recompiles the selection and compares it with these
-    /// bytes, so a literal here never changes. A new composition is a new recipe.
+    /// A founded network checks the recomputed selection against its signed parameter
+    /// on every start. Each new composition needs its own recipe.
     #[test]
     fn a_published_recipe_keeps_its_signed_bytes() {
-        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 5] = [
+        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 7] = [
             (
                 private_swap_genesis_parameter_v1,
                 "runtime_private_swap_foundation_v1",
-                "a5e8715224806375f9b81caacb045e71016066cff1ed80b9479589da8d408f4b",
+                "39f226352d2ee44de2214508a277e2268a60479153abb0d778edce29c060f0c5",
             ),
             (
                 sccp_genesis_parameter_v1,
                 "runtime_sccp_foundation_v1",
-                "44d110fde893cbf0d057d42603f0cdfa4d51b90d9dc85a0932d3a365ee20a3e9",
+                "1378fc6cab17d65f34cc431e6bf585820c0058881fcebc69e48002a923666539",
             ),
             (
                 sorafs_reliability_genesis_parameter_v1,
                 "runtime_sorafs_reliability_foundation_v1",
-                "7e29fbe33ef9cbbe4d23302806669869d2f400872f8a69230a9becce4372c3dd",
+                "26072aedd87c0faf08dedaad228f1d5195069767a3ed85c922a04de8eac943cd",
             ),
             (
                 citizen_referenda_genesis_parameter_v1,
                 "runtime_citizen_referenda_foundation_v1",
-                "12afe7d42f660d382a9aa62cf9dff9d356ae1afc18fb45daa8b4b3bba2590723",
+                "44a815137b1dad8f0f16d4b6464761abd4c9ad17ca50a89c45e7dd4919d659b7",
             ),
             (
                 sccp_citizen_referenda_genesis_parameter_v1,
                 "runtime_sccp_citizen_referenda_foundation_v1",
-                "PIN-THE-FIRST-COMPILED-VALUE",
+                "a4039daa02247fa81f99f2ea83c0433a88667ef07626aebee4433ad7cee8e1f7",
+            ),
+            (
+                npos_election_genesis_parameter_v1,
+                "runtime_npos_election_foundation_v1",
+                "58d0567649d90c9d7c5343cc3f257b739705ac9d1d12babde0cae85241e6170f",
+            ),
+            (
+                commission_only_genesis_parameter,
+                "runtime_commission_only_foundation_v1",
+                "4927902b1e7f997ae9328677c333a4c6531235e8d25e2e96729c14a87968a323",
             ),
         ];
         assert_eq!(recipes.len(), RECIPES.len());
@@ -311,6 +366,53 @@ mod tests {
         let pinned =
             recipes.map(|(_, name, selection)| (name.to_owned(), format!("\"{selection}\"")));
         assert_eq!(signed, pinned);
+    }
+
+    #[test]
+    fn election_foundation_owns_only_the_rebound_candidate_registration() {
+        let catalog = release_catalog().unwrap();
+        let election = catalog.compiled_recipe(&NPOS_ELECTION).unwrap();
+        let candidate = election
+            .selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == "iroha.staking.register_public_lane_candidate")
+            .expect("candidate registration");
+        assert_eq!(
+            election.implementations,
+            BTreeSet::from([candidate.implementation])
+        );
+        assert!(
+            !catalog
+                .baseline_definitions
+                .contains(&candidate.implementation)
+        );
+        assert!(!catalog.is_sccp_foundation(&election.selection).unwrap());
+    }
+
+    #[test]
+    fn sccp_foundation_requires_exact_selections_and_every_consulted_recipe() {
+        let catalog = release_catalog().unwrap();
+        let sccp = catalog.sccp_foundation().unwrap();
+        let combined = catalog.compiled_recipe(&SCCP_CITIZEN_REFERENDA).unwrap();
+        assert!(catalog.is_sccp_foundation(&sccp.selection).unwrap());
+        assert!(catalog.is_sccp_foundation(&combined.selection).unwrap());
+        let mut changed = sccp.selection.clone();
+        changed.bindings.pop().unwrap();
+        assert!(!catalog.is_sccp_foundation(&changed).unwrap());
+
+        // The short circuit can skip the combined recipe only on an exact first match.
+        let mut partial = (*catalog).clone();
+        partial
+            .global_foundations
+            .retain(|entry| entry.parameter.id() != combined.parameter.id());
+        assert!(partial.is_sccp_foundation(&sccp.selection).unwrap());
+        assert!(partial.is_sccp_foundation(&catalog.baseline).is_err());
+        partial.global_foundations.push(combined.clone());
+        partial
+            .global_foundations
+            .retain(|entry| entry.parameter.id() != sccp.parameter.id());
+        assert!(partial.is_sccp_foundation(&combined.selection).is_err());
     }
 
     /// The combined recipe is what an SCCP network becomes when it adopts citizen referenda, so

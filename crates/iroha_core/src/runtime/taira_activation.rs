@@ -171,7 +171,7 @@ impl<'a> Schedule<'a> {
                 .map(AdmittedSchedule::ParliamentCandidate)
             }
             Self::ParliamentBootstrap(schedule) => {
-                if !is_taira(chain, network) {
+                if !super::taira_parliament_bootstrap::is_deployment(chain, network) {
                     return Err(rejected(
                         "Parliament bootstrap authority requires the exact Taira deployment",
                     )

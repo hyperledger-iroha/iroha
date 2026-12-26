@@ -159,9 +159,11 @@ async function main() {
     await waitForHealth(server, port);
 
     await assertMalformedRequestsAreAnswered(port, "/health");
-    const oversized = await jsonRequest(port, "POST", "/search", { text: "x".repeat(3 * 1024 * 1024) });
-    assert(oversized.status === 400, `an oversized body got ${oversized.status}`);
-    assert(oversized.body.error === "request body exceeds 1 MiB", oversized.body.error);
+    for (const text of ["x".repeat(3 * 1024 * 1024), "é".repeat(512 * 1024)]) {
+      const oversized = await jsonRequest(port, "POST", "/search", { text });
+      assert(oversized.status === 400, `an oversized body got ${oversized.status}`);
+      assert(oversized.body.error === "request body exceeds 1 MiB", oversized.body.error);
+    }
 
     const search = await jsonRequest(port, "POST", "/search", { origin: "SYD" });
     assert(search.status === 202, `search failed: ${JSON.stringify(search)}`);

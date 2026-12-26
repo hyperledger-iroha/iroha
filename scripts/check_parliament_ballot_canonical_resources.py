@@ -72,6 +72,21 @@ class Case:
     code: int
     outcome: str
     stage: str | None
+    staging_input: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.code != 3:
+            if self.staging_input is not None:
+                raise ValueError("unexpected staging input")
+            return
+        if self.staging_input not in ("envelope", "context") or self.outcome != "input_error":
+            raise ValueError("missing staging input")
+        cap = ENVELOPE_MAX if self.staging_input == "envelope" else CONTEXT_MAX
+        data = getattr(self, self.staging_input)
+        if self.stage == "staging_size" and data is not None and len(data) > cap:
+            return
+        if self.stage not in ("staging_open", "staging_not_regular") or data != b"":
+            raise ValueError("inconsistent staging input")
 
     @property
     def lengths(self) -> tuple[int, int]:
@@ -92,8 +107,8 @@ def cases(envelope: bytes, context: bytes, variant: str, alternate_network: str)
         Case('empty_arena', envelope, context, ('--heap-limit', '0'), 73, 'resource_exhausted', None),
         Case('envelope_borrow_over_cap', None, context, (), 2, 'admission_rejected', 'envelope_size'),
         Case('context_borrow_over_cap', envelope, None, (), 2, 'admission_rejected', 'context_size'),
-        Case('envelope_file_over_cap', bytes(ENVELOPE_MAX + 1), context, (), 3, 'input_error', 'staging_size'),
-        Case('context_file_over_cap', envelope, bytes(CONTEXT_MAX + 1), (), 3, 'input_error', 'staging_size'),
+        Case('envelope_file_over_cap', bytes(ENVELOPE_MAX + 1), context, (), 3, 'input_error', 'staging_size', 'envelope'),
+        Case('context_file_over_cap', envelope, bytes(CONTEXT_MAX + 1), (), 3, 'input_error', 'staging_size', 'context'),
         Case('empty_envelope', b'', context, (), 1, 'rejected', 'envelope_decode'),
         Case('truncated_envelope', envelope[:-1], context, (), 1, 'rejected', 'envelope_decode'),
         Case('trailing_envelope', envelope + b'\0', context, (), 1, 'rejected', 'envelope_decode'),
@@ -180,7 +195,10 @@ def validate(case: Case, result) -> dict:
             or evidence.get('fatal_report_synthesized') is not False):
         raise ValueError('validity scope or rejection stage differs')
     if case.code == 3:
-        if report.get('arena_enforced') is not False or report.get('arena_allocations') != 0:
+        if report.get('input_kind') != case.staging_input:
+            raise ValueError('retrieval failure on another input')
+        if (report.get('arena_enforced') is not False or type(report.get('arena_allocations')) is not int
+                or report['arena_allocations'] != 0):
             raise ValueError('retrieval failure entered the worker arena')
         return report
     if report.get('arena_enforced') is not True or report.get('acceleration_identity_external') is not True:
@@ -303,7 +321,10 @@ def run_case(worker: Path, root: Path, case: Case, manifest: dict, timeout: floa
             positional.append('--borrowed-oversize')
         else:
             path = root / (name + '.norito')
-            path.write_bytes(content)
+            if name == case.staging_input and case.stage == 'staging_not_regular':
+                path.mkdir()
+            elif name != case.staging_input or case.stage != 'staging_open':
+                path.write_bytes(content)
             positional.append(str(path))
     options = {'--network': manifest['network_id'], '--body': manifest['body_instance_id']}
     options.update(zip(case.options[::2], case.options[1::2]))

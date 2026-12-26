@@ -2,12 +2,12 @@
 
 from collections import defaultdict
 from hashlib import sha256
-from pathlib import Path
 import struct
 
 import pytest
 
 import parliament_ballot_worker_replay as replay
+from parliament_ballot_measurement import historical_inputs, measured_tool_digest
 
 
 @pytest.fixture
@@ -135,6 +135,9 @@ def test_runtime_refuses_different_worker(tmp_path, monkeypatch):
 
 
 def test_report_rejects_mixed_or_changed_evidence(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="source changed"):
+        replay.report(tmp_path)
+    historical_inputs(monkeypatch, tmp_path, replay, runtime=replay.registration)
     monkeypatch.setattr(replay, "CHECKS", {"routing": (replay.routing, "changed")})
     monkeypatch.setattr(replay.routing, "report", lambda root: {})
     with pytest.raises(ValueError, match="routing"):
@@ -164,7 +167,7 @@ def test_measured_workers_and_compiled_path_evidence_are_bound(timing):
     assert receipt["head"] == timing["head"] and receipt["inputs_unchanged"]
     assert receipt["component_sha256"] == {k: v[1] for k, v in replay.CHECKS.items()}
     for name, expected in receipt["tool_sha256"].items():
-        assert sha256(Path(replay.__file__).with_name(name).read_bytes()).hexdigest() == expected
+        assert measured_tool_digest(name) == expected
     for flag in ("production_qualified", "profile_qualified", "complete_native_cost_certificate",
                  "complete_workspace_certificate", "worker_executed", "independent_review"):
         assert receipt[flag] is False

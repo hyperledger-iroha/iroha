@@ -4948,12 +4948,19 @@ const registerTx = buildRegisterZkAssetTransaction({
   feePayment,
   registration: {
     assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-    unshieldVerifyingKey: { backend: "halo2/ipa", name: "vk_unshield" },
+    unshieldVerifyingKey: { backend: "pipa-r/pasta", name: "vk_unshield" },
   },
   privateKey,
 });
 
 ```
+
+Asset registration accepts an optional `unshieldVerifyingKey`. Election
+creation requires both `ballotVerifyingKey` and `tallyVerifyingKey`. Each of
+these inputs accepts `"backend:name"` or exactly `{ backend, name }`. Use the
+builder field names declared in `index.d.ts` when constructing inputs.
+Scheduling a policy transition requires an explicit `newMode` of
+`TransparentOnly`, `ShieldedOnly` or `Convertible`.
 
 `ProofAttachmentInput` requires the exact `{ backend, name }`
 `verifyingKeyRef` shape; string shorthands, aliases, and embedded key bytes are
@@ -4965,11 +4972,10 @@ transitions are charged exactly. Optional
 be non-zero, and `envelopeHash` must equal the typed BLAKE2b-256 hash of the
 proof bytes. Lane Merkle inputs require a complete 1–255-level path; raw
 32-byte siblings are converted to canonical prehashed `HashOf` bytes before
-Norito encoding. Election
-builders (`buildCreateElectionTransaction`, `buildSubmitBallotTransaction`, and
-`buildFinalizeElectionTransaction`) enforce the 2..=64 V1 election option
-bound. Ballot ciphertexts and Halo2 proofs use canonical helper paths across
-SDKs. See `index.d.ts` for the full set of confidential input shapes.
+Norito encoding. Election creation and finalization enforce the V1 range of
+2–64 options. These builders validate input shape only. See [governance vote
+circuits](../../specs/zk_envelopes.md#governance-vote-circuits) for the
+registry limits on ballot and tally proofs.
 
 ### Direct X509 preparation and signing
 
@@ -5033,8 +5039,10 @@ that do not inspect release fixtures do not retain the complete Exact12 codec.
 Binding-only IVM verifier labels are retired and rejected. Production proof-backed IVM invocation remains closed until the complete native execution relation and finalized State authority are implemented and qualified.
 
 Verifying-key registry helpers mirror the Torii app API (`/v1/zk/vk/*`). Read
-methods validate the canonical response before returning it; there is no parallel
-raw/typed API or compatibility casing layer:
+methods validate the canonical response before returning it. Supply the
+deployment's I105 `networkPrefix` and the compiled confidential-transfer
+relation's `vkBytes` and `publicInputsSchemaHashHex` for the draft below.
+Use a fresh name for registration.
 
 ```js
 import { LocalSigningContext, NetworkId, ToriiClient } from "@iroha/iroha-js";
@@ -5045,24 +5053,25 @@ const torii = new ToriiClient("http://localhost:8080", {
   // Immutable local-signing context. Read-only clients may omit this.
   localSigningContext: new LocalSigningContext(networkId, networkPrefix),
 });
-const list = await torii.listVerifyingKeys({ backend: "halo2/ipa", status: "Active" });
+const list = await torii.listVerifyingKeys({ backend: "pipa-r/pasta", status: "Active" });
 console.log(list[0]?.record?.commitment_hex);
-for await (const item of torii.iterateVerifyingKeys({ backend: "halo2/ipa", pageSize: 1 })) {
+for await (const item of torii.iterateVerifyingKeys({ backend: "pipa-r/pasta", pageSize: 1 })) {
   console.log(item.id.name);
 }
 
-const detail = await torii.getVerifyingKey("halo2/ipa", "vk_main");
-console.log(detail.record.status); // "Active"
+const detail = await torii.getVerifyingKey("pipa-r/pasta", "vk_main");
+console.log(detail.record.status);
 
 const draft = await torii.registerVerifyingKey({
   authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
-  backend: "halo2/ipa",
-  name: "vk_main",
+  backend: "pipa-r/pasta",
+  name: "vk_transfer_new",
   version: 1,
-  circuit_id: "halo2/ipa::transfer_v1",
-  public_inputs_schema_hash_hex: "ab".repeat(32),
-  gas_schedule_id: "halo2_default",
-  vk_bytes: Buffer.from("vk-bytes"),
+  circuit_id: "pipa-r/pasta/confidential-transfer-v1",
+  public_inputs_schema_hash_hex: publicInputsSchemaHashHex,
+  gas_schedule_id: "native_pipa_r_default",
+  curve: "vesta",
+  vk_bytes: vkBytes,
 });
 console.log(draft.submitted); // false
 // Give transaction_payload_b64 and signing_message_b64 to the account's local
@@ -5685,8 +5694,7 @@ node --test javascript/iroha_js/test/integrationTorii.test.js
 
 Use the bundled integration harness to spin up the four-validator Docker
 Compose topology, wait for `/status`, and run the mutation-enabled smoke suite.
-The `docker-compose.single.yml` filename is retained for compatibility; it no
-longer denotes a one-validator network.
+The default fixture is `defaults/docker-compose.single.yml`.
 
 ```bash
 export IROHA_GENESIS_SIGNED_FILE="$PWD/target/js-integration-genesis/genesis.signed.nrt"
@@ -6140,21 +6148,8 @@ const ballot = await torii.draftGovernancePlainBallot({
 }, { canonicalAuth: governanceCanonicalAuth, signal: writeController.signal });
 console.log("ballot draft instructions", ballot.tx_instructions.length);
 
-const zkOwner = "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U"; // canonical I105 account id for ZK public inputs
-await torii.draftGovernanceZkBallotV1({
-  authority,
-  networkId,
-  electionId: "ref-zk",
-  backend: "halo2/ipa",
-  envelope: Buffer.from(ballotEnvelopeBytes),
-  owner: zkOwner,
-  amount: "5000",
-  durationBlocks: 7_200,
-  direction: "Aye",
-}, { canonicalAuth: governanceCanonicalAuth, signal: writeController.signal });
-
-// draftGovernanceZkBallotProofV1 accepts the BallotProof DTO described in
-// specs/governance_api.md.
+// The V1 native registry has no admitted governance ballot and tally
+// circuit pair. A draft alone cannot establish that an election can execute.
 
 // Governance mutation payloads are closed, secret-free DTOs. Deploy proposals
 // accept the exact public manifest provenance object above; the retired opaque
@@ -6773,16 +6768,23 @@ A reviewed preparation becomes a signable instruction through
 const instruction = buildBondPublicLaneStakeInstruction(prepared, {
   networkId, networkPrefix, xorAssetDefinitionId, laneId: 0,
   validator, staker, amount: "250",
-  delegation: { commissionBps: 525 },
+  delegation: { commissionBps: 525, limitXorMinor: 1_000_000_000_000n },
 });
 ```
 
-Each term is compared with the prepared request, and any difference throws.
-Direct registration needs a preparation requested with `candidate: false`.
-Omit `delegation` at registration for self-stake only. Set `commissionBps` to
-an integer from 0 to 10,000 basis points (0% to 100% inclusive) to accept
-nominations. Zero means no commission.
-A nomination restates that exact commission. A self-bond omits it.
+The builder checks the request against the preparation. Direct registration
+requires `candidate: false`. Omit `delegation` for self-stake only.
+
+For baseline registration, supply a positive `limitXorMinor` in billionths of
+XOR (up to 2^64 − 1) and `commissionBps` from 0 to 9,999. For a new registration
+under `iroha.staking.commission.v1`, omit the limit and supply a commission
+from 0 to 10,000. Zero opens nominations without charging commission.
+
+A nomination or top-up must repeat the validator’s full registered terms,
+including any limit, even after a policy change. The example signs a 1,000 XOR
+limit and 5.25% commission. The builder checks the nomination amount against
+that limit. Core also counts active and pending nominations. Omit `delegation`
+for a self-bond.
 Review the withdrawal and reward amounts in the preparation before signing.
 
 Staking instructions carry `u64` values as exact JSON integer tokens. Integers

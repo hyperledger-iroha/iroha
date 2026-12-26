@@ -1,0 +1,12 @@
+module NewRuleTests {
+    koto_test { target: "./new_rule.ko" }
+    fixture upgrade {
+        state_set("enabled", false);
+        upgrade_from("prior.to");
+    }
+    #[test(fixture = "upgrade")]
+    fn retained_value_survives_upgrade() {
+        let current = test::invoke_kotoage(kotoage: "active", arguments: {});
+        test::assert_eq(actual: current, expected: false);
+    }
+}

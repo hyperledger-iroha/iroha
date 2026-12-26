@@ -624,6 +624,9 @@ mod addition_tests {
         for composition in catalog.kaigi_session_compositions.values() {
             expected.extend(composition.definitions());
         }
+        for composition in catalog.single_rebinds.values() {
+            expected.extend(composition.definitions());
+        }
         for composition in catalog.citizen_referendum_compositions.values() {
             expected.extend(composition.definitions());
         }
@@ -733,23 +736,27 @@ mod addition_tests {
     }
 
     #[test]
-    fn retained_service_report_cannot_gain_a_binding_from_transport_registration() {
+    fn service_report_is_strict_and_bound_to_the_foundation_bundle() {
+        const REPORT: &str = "soracloud::SetSoracloudRuntimeState";
         let catalog = release_catalog().expect("release catalog");
         let registry = iroha_data_model::isi::registry::default();
-        assert!(registry.contains(RETAINED_SERVICE_REPORT));
-        assert!(!registry.is_tolerant(RETAINED_SERVICE_REPORT));
-        assert!(
-            !catalog
-                .baseline
-                .bindings
-                .iter()
-                .any(|entry| entry.wire_id == RETAINED_SERVICE_REPORT)
+        assert!(registry.contains(REPORT));
+        assert!(!registry.is_tolerant(REPORT));
+        let report = catalog
+            .baseline
+            .bindings
+            .iter()
+            .find(|entry| entry.wire_id == REPORT)
+            .expect("the signed foundation binds service reports");
+        assert_eq!(
+            catalog.native_module(&report.implementation),
+            Some(BASELINE_MODULE)
         );
         assert!(
             !catalog
                 .additions
                 .iter()
-                .any(|module| module.interfaces.contains_key(RETAINED_SERVICE_REPORT))
+                .any(|module| module.interfaces.contains_key(REPORT))
         );
     }
 
@@ -769,8 +776,7 @@ mod addition_tests {
             assert_eq!(
                 registry.is_tolerant(instruction.wire_id),
                 added.contains(instruction.wire_id)
-                    || (!is_baseline_instruction(instruction.wire_id)
-                        && instruction.wire_id != RETAINED_SERVICE_REPORT),
+                    || !is_baseline_instruction(instruction.wire_id),
                 "{} must be registered tolerantly exactly when an addition adds it",
                 instruction.wire_id
             );

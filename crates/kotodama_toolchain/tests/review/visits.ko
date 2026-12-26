@@ -1,0 +1,10 @@
+seiyaku Visits {
+    view fn count() authorize(anyone) -> int {
+        var visits = 0;
+        for i in range(3) {
+            visits += 1;
+            if visits == 2 { i = 0; }
+        }
+        visits
+    }
+}

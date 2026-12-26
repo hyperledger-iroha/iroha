@@ -65,7 +65,7 @@ def registrationDelta (s : State) (l : Ledger) (auth : Authz) (a : AccountId)
   | some p => check (p.publicKey == x.peer && p.id.1 == roleFor x.key.1 && p.expiry.isNone && p.live h)
   | none => peerRegistered s x.key.1 x.peer h
   check (x.amount > 0)
-  let _ ← delegationTerms s x.metadata
+  registrationTerms s x.metadata
   let m ← s.monetary.read
   networkAsset s l m.asset
   rewardIdentity s l x.stakeAccount
@@ -175,7 +175,11 @@ isi "iroha.instruction.v1::staking::RegisterPublicLaneValidator" where
     "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub fn ensure_current_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_registration_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admission_policy(",
-    "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
+    "crates/iroha_data_model/src/nexus/staking/delegation.rs::impl DelegationContract {",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const STAKING_COMMISSION: Addition",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn commission_only_registration(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn selected(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn checked_binding<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_peer_binding_authority(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn scheduled_validator_eligibility_height(",
     "crates/iroha_core/src/validation_fee_rewards/exposure.rs::pub fn ensure_validator_capacity(",

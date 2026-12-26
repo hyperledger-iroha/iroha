@@ -185,23 +185,6 @@ function fail(code, message, path) {
   throw createValidationError(code, message, path);
 }
 
-
-
-function readSingleAlias(source, aliases, name, description) {
-  const present = aliases.filter((key) => Object.prototype.hasOwnProperty.call(source, key));
-  if (present.length > 1) {
-    fail(
-      V_CODE_INVALID_OBJECT,
-      `${name} must not include multiple ${description} aliases: ${present.join(", ")}`,
-      name,
-    );
-  }
-  if (present.length === 0) {
-    return { key: null, value: undefined };
-  }
-  return { key: present[0], value: source[present[0]] };
-}
-
 function asQuantity(value, name) {
   try {
     if (value instanceof KotodamaQuantity) {
@@ -1242,9 +1225,6 @@ function asGovernanceU64JsonValue(value, name) {
 }
 
 function normalizeVerifyingKeyId(value, name) {
-  if (value === undefined || value === null) {
-    return null;
-  }
   if (typeof value === "string") {
     const raw = value;
     if (raw.trim().length === 0) {
@@ -1278,46 +1258,19 @@ function normalizeVerifyingKeyId(value, name) {
     };
   }
   const object = assertPlainObject(value, name);
-  const allowedFields = new Set(["backend", "backendId", "name", "id", "key"]);
-  for (const field of Object.keys(object)) {
-    if (!allowedFields.has(field)) {
-      fail(
-        V_CODE_INVALID_OBJECT,
-        `${name}.${field} is not supported`,
-        `${name}.${field}`,
-      );
-    }
-  }
-  const backendAlias = readSingleAlias(
-    object,
-    ["backend", "backendId"],
-    `${name}.backend`,
-    "backend",
-  );
-  const nameAlias = readSingleAlias(
-    object,
-    ["name", "id", "key"],
-    `${name}.name`,
-    "name",
-  );
-  const backend = assertExactNonBlankString(backendAlias.value, `${name}.backend`);
-  const keyName = assertExactNonBlankString(nameAlias.value, `${name}.name`);
-  return { backend, name: keyName };
+  assertExactFields(object, ["backend", "name"], name);
+  return {
+    backend: assertExactNonBlankString(object.backend, `${name}.backend`),
+    name: assertExactNonBlankString(object.name, `${name}.name`),
+  };
 }
 
 function normalizeConfidentialPolicyMode(value, name) {
-  const raw = value ?? "Convertible";
-  const normalized = String(raw)
-    .trim()
-    .toLowerCase()
-    .replace(/[-_]/g, "");
-  switch (normalized) {
-    case "transparentonly":
-      return "TransparentOnly";
-    case "shieldedonly":
-      return "ShieldedOnly";
-    case "convertible":
-      return "Convertible";
+  switch (value) {
+    case "TransparentOnly":
+    case "ShieldedOnly":
+    case "Convertible":
+      return value;
     default:
       fail(
         V_CODE_INVALID_STRING,
@@ -5364,29 +5317,14 @@ export function buildRegisterZkAssetInstruction(options) {
   const source = assertPlainObject(options, "registerZkAsset");
   assertAllowedFields(
     source,
-    new Set([
-      TEXT_ASSET_DEFINITION_ID,
-      "asset_definition_id",
-      "asset",
-      "definitionId",
-      "unshieldVerifyingKey",
-      "vkUnshield",
-      "vk_unshield",
-    ]),
+    new Set([TEXT_ASSET_DEFINITION_ID, "unshieldVerifyingKey"]),
     "registerZkAsset",
   );
-  const asset =
-    source.assetDefinitionId ??
-    source.asset_definition_id ??
-    source.asset ??
-    source.definitionId;
-  const vkUnshield = normalizeVerifyingKeyId(
-    source.unshieldVerifyingKey ?? source.vkUnshield ?? source.vk_unshield,
-    "registerZkAsset.vkUnshield",
-  );
   const payload = {
-    asset: assertString(asset, "registerZkAsset.asset"),
-    vk_unshield: vkUnshield,
+    asset: assertString(source.assetDefinitionId, "registerZkAsset.assetDefinitionId"),
+    vk_unshield: source.unshieldVerifyingKey == null
+      ? null
+      : normalizeVerifyingKeyId(source.unshieldVerifyingKey, "registerZkAsset.unshieldVerifyingKey"),
   };
   return {
     zk: {
@@ -5402,25 +5340,24 @@ export function buildRegisterZkAssetInstruction(options) {
  */
 export function buildScheduleConfidentialPolicyTransitionInstruction(options) {
   const source = assertPlainObject(options, "scheduleConfidentialPolicyTransition");
-  const asset =
-    source.assetDefinitionId ??
-    source.asset_definition_id ??
-    source.asset ??
-    source.definitionId;
-  const conversionWindow =
-    source.conversionWindow ?? source.conversion_window ?? source.window;
+  assertAllowedFields(
+    source,
+    new Set([TEXT_ASSET_DEFINITION_ID, "newMode", "effectiveHeight", "transitionId", "conversionWindow"]),
+    "scheduleConfidentialPolicyTransition",
+  );
+  const { conversionWindow } = source;
   const payload = {
-    asset: assertString(asset, (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "asset")),
+    asset: assertString(source.assetDefinitionId, (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "assetDefinitionId")),
     new_mode: normalizeConfidentialPolicyMode(
-      source.newMode ?? source.mode ?? source.new_mode,
+      source.newMode,
       (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "newMode"),
     ),
     effective_height: asNonNegativeInteger(
-      source.effectiveHeight ?? source.effective_height,
+      source.effectiveHeight,
       (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "effectiveHeight"),
     ),
     transition_id: normalizeHash(
-      source.transitionId ?? source.transition_id,
+      source.transitionId,
       (TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION + "transitionId"),
     ),
     conversion_window:
@@ -5445,17 +5382,13 @@ export function buildScheduleConfidentialPolicyTransitionInstruction(options) {
  */
 export function buildCancelConfidentialPolicyTransitionInstruction(options) {
   const source = assertPlainObject(options, "cancelConfidentialPolicyTransition");
-  const asset =
-    source.assetDefinitionId ??
-    source.asset_definition_id ??
-    source.asset ??
-    source.definitionId;
+  assertExactFields(source, [TEXT_ASSET_DEFINITION_ID, "transitionId"], "cancelConfidentialPolicyTransition");
   return {
     zk: {
       CancelConfidentialPolicyTransition: {
-        asset: assertString(asset, "cancelConfidentialPolicyTransition.asset"),
+        asset: assertString(source.assetDefinitionId, "cancelConfidentialPolicyTransition.assetDefinitionId"),
         transition_id: normalizeHash(
-          source.transitionId ?? source.transition_id,
+          source.transitionId,
           "cancelConfidentialPolicyTransition.transitionId",
         ),
       },
@@ -5470,8 +5403,16 @@ export function buildCancelConfidentialPolicyTransitionInstruction(options) {
  */
 export function buildCreateElectionInstruction(options) {
   const source = assertPlainObject(options, "createElection");
+  assertAllowedFields(
+    source,
+    new Set([
+      "electionId", "options", "eligibleRoot", "startTs", "endTs",
+      "ballotVerifyingKey", "tallyVerifyingKey", "domainTag",
+    ]),
+    "createElection",
+  );
   const electionId = normalizeGovernanceSelectorV1(
-    source.electionId ?? source.election_id,
+    source.electionId,
     (TEXT_CREATE_ELECTION + "electionId"),
   );
   const optionCount = asPositiveInteger(source.options, (TEXT_CREATE_ELECTION + "options"));
@@ -5481,12 +5422,12 @@ export function buildCreateElectionInstruction(options) {
   const payload = {
     election_id: electionId,
     options: optionCount,
-    eligible_root: normalizeFixedBytes(source.eligibleRoot ?? source.eligible_root, (TEXT_CREATE_ELECTION + "eligibleRoot"), 32),
-    start_ts: asNonNegativeInteger(source.startTs ?? source.start_ts ?? source.startTimestampMs, (TEXT_CREATE_ELECTION + "startTs")),
-    end_ts: asNonNegativeInteger(source.endTs ?? source.end_ts ?? source.endTimestampMs, (TEXT_CREATE_ELECTION + "endTs")),
-    vk_ballot: normalizeVerifyingKeyId(source.vkBallot ?? source.ballotVerifyingKey, (TEXT_CREATE_ELECTION + "vkBallot")),
-    vk_tally: normalizeVerifyingKeyId(source.vkTally ?? source.tallyVerifyingKey, (TEXT_CREATE_ELECTION + "vkTally")),
-    domain_tag: assertString(source.domainTag ?? source.domain_tag ?? "zk", (TEXT_CREATE_ELECTION + "domainTag")),
+    eligible_root: normalizeFixedBytes(source.eligibleRoot, (TEXT_CREATE_ELECTION + "eligibleRoot"), 32),
+    start_ts: asNonNegativeInteger(source.startTs, (TEXT_CREATE_ELECTION + "startTs")),
+    end_ts: asNonNegativeInteger(source.endTs, (TEXT_CREATE_ELECTION + "endTs")),
+    vk_ballot: normalizeVerifyingKeyId(source.ballotVerifyingKey, (TEXT_CREATE_ELECTION + "ballotVerifyingKey")),
+    vk_tally: normalizeVerifyingKeyId(source.tallyVerifyingKey, (TEXT_CREATE_ELECTION + "tallyVerifyingKey")),
+    domain_tag: assertString(source.domainTag ?? "zk", (TEXT_CREATE_ELECTION + "domainTag")),
   };
   return {
     zk: {
@@ -5502,19 +5443,11 @@ export function buildCreateElectionInstruction(options) {
  */
 export function buildSubmitBallotInstruction(options) {
   const source = assertPlainObject(options, "submitBallot");
+  assertExactFields(source, ["electionId", "ciphertext", "ballotProof", "nullifier"], "submitBallot");
   const payload = {
-    election_id: normalizeGovernanceSelectorV1(
-      source.electionId ?? source.election_id,
-      "submitBallot.electionId",
-    ),
-    ciphertext: normalizeByteArray(
-      source.ciphertext ?? source.ciphertextBytes ?? source.ciphertext_b64 ?? source.ciphertextB64,
-      "submitBallot.ciphertext",
-    ),
-    ballot_proof: normalizeProofAttachment(
-      source.ballotProof ?? source.proof ?? source.ballot_proof,
-      "submitBallot.ballotProof",
-    ),
+    election_id: normalizeGovernanceSelectorV1(source.electionId, "submitBallot.electionId"),
+    ciphertext: normalizeByteArray(source.ciphertext, "submitBallot.ciphertext"),
+    ballot_proof: normalizeProofAttachment(source.ballotProof, "submitBallot.ballotProof"),
     nullifier: normalizeFixedBytes(source.nullifier, "submitBallot.nullifier", 32),
   };
   return {
@@ -5532,6 +5465,7 @@ export function buildSubmitBallotInstruction(options) {
  */
 export function buildFinalizeElectionInstruction(options) {
   const source = assertPlainObject(options, "finalizeElection");
+  assertExactFields(source, ["electionId", "tally", "tallyProof"], "finalizeElection");
   const tallyInput = Array.isArray(source.tally) ? source.tally : [];
   if (tallyInput.length < MIN_ELECTION_OPTIONS_V1 || tallyInput.length > MAX_ELECTION_OPTIONS_V1) {
     fail(
@@ -5547,12 +5481,9 @@ export function buildFinalizeElectionInstruction(options) {
     fail(V_CODE_VALUE_OUT_OF_RANGE, "finalizeElection.tally total must fit in unsigned 128 bits", "finalizeElection.tally");
   }
   const payload = {
-    election_id: normalizeGovernanceSelectorV1(
-      source.electionId ?? source.election_id,
-      "finalizeElection.electionId",
-    ),
+    election_id: normalizeGovernanceSelectorV1(source.electionId, "finalizeElection.electionId"),
     tally,
-    tally_proof: normalizeProofAttachment(source.tallyProof ?? source.proof ?? source.tally_proof, "finalizeElection.tallyProof"),
+    tally_proof: normalizeProofAttachment(source.tallyProof, "finalizeElection.tallyProof"),
   };
   return {
     zk: {

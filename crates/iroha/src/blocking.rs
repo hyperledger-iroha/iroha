@@ -373,6 +373,23 @@ impl Client {
             .block_on(self.account.post_sorafs_pin_register(params))?
     }
 
+    /// Select the observed active revision of an explicit program for a new draft.
+    ///
+    /// The caller still quotes and signs the exact transaction separately.
+    ///
+    /// # Errors
+    /// Returns lookup, signing capability, inactive program or [`BlockingCallError`] failures.
+    pub fn active_fee_sponsor_intent(
+        &self,
+        program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
+        gas_limit: Option<std::num::NonZeroU64>,
+    ) -> Result<FeePaymentIntent> {
+        self.runtime.block_on(
+            self.account
+                .active_fee_sponsor_intent(program_id, gas_limit),
+        )?
+    }
+
     /// Quote the exact fee intent for one unsigned transaction payload.
     ///
     /// # Errors

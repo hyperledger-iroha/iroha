@@ -11,7 +11,8 @@ everything else in the language.
 ## 1. The rule
 
 **A specification that is not proved never reaches an artifact.** A source unit that contains a
-contract clause, an `invariant`, a `prove` statement or a `#[verified]` function is *specified*.
+contract clause, an `invariant`, `transition` or `progress` declaration, a `prove` statement
+or a `#[verified]` function is *specified*.
 `koto build` discharges every obligation of a specified unit and fails when one is refuted, unknown
 or unsupported. There is no flag that builds a specified unit without proving it.
 
@@ -33,13 +34,15 @@ attribute       = "#[" "verified" "]" ;
 clause          = "requires" "(" spec ("," expression)? ","? ")"
                 | "ensures" "(" spec ","? ")" ;
 for-statement   = "for" for-header ("invariant" "(" spec ","? ")")* block ;
-invariant-item  = "invariant" identifier "(" spec ","? ")" ";" ;
+invariant-item  = ("invariant" | "transition") identifier "(" spec ","? ")" ";" ;
+progress-item   = "progress" identifier "(" spec "," identifier ","? ")" ";" ;
+ghost-statement = "ghost" "let" identifier "=" spec ";" ;
 prove-statement = "prove" "(" spec ","? ")" ";" ;
 spec            = expression | quantified ;
 quantified      = ("forall" | "exists") "(" type identifier ("," type identifier)* ":" spec ")" ;
 ```
 
-`requires`, `ensures`, `invariant`, `prove`, `forall`, `exists`, `old`, `result`, `sum` and
+`requires`, `ensures`, `invariant`, `transition`, `progress`, `forall`, `exists`, `old`, `result`, `sum` and
 `implies` are contextual: they have their specification meaning only in the positions above and
 inside a `spec`, and remain ordinary identifiers elsewhere. A clause follows the return type (or the
 parameters and authorization when there is none) and precedes the block.
@@ -70,7 +73,14 @@ seiyaku Savings {
     kotoage fn move_between(AccountId source, AccountId destination, quantity amount) authorize(Operator)
         requires(amount > 0, SavingsError::NotPositive)
         requires(balances.get(source).unwrap_or(0) >= amount, SavingsError::Insufficient)
-        ensures(total == old(total))
+        ensures(unchanged(total))
+        ensures(implies(source != destination,
+            balances.get(source).unwrap_or(0) == old(balances.get(source).unwrap_or(0)) - amount))
+        ensures(implies(source != destination,
+            balances.get(destination).unwrap_or(0) == old(balances.get(destination).unwrap_or(0)) + amount))
+        ensures(implies(source == destination,
+            balances.get(source) == old(balances.get(source))))
+        ensures(unchanged_except(balances, source, destination))
     {
         balances[source] = balances.get(source).unwrap_or(0) - amount;
         balances[destination] = balances.get(destination).unwrap_or(0) + amount;
@@ -86,7 +96,13 @@ order, before the body. The proof may assume the condition only because the arti
 caller can never violate it silently. On a private function the error argument is forbidden, no code
 is emitted, the body assumes the condition and every call site must prove it.
 
-A public `requires` condition must be executable: it may not use specification-only operations.
+A public `requires` evaluates both its condition and its nominal error, in that order,
+even when the condition holds. Each expression must be pure and executable.
+Neither can return early, propagate an error with `?` or use specification-only
+operations. Through linked helpers the purity check also rejects durable writes,
+ledger instructions, events, list mutations, explicit rejections and calls to other
+seiyaku. These restrictions keep entry checks from changing the state seen by
+`old`. The generated `require` still rejects a false condition with the named error.
 
 ### 2.2 `ensures`
 
@@ -96,14 +112,48 @@ public `requires` checks and before the body; parameters, locals and bound varia
 their value. A public function that returns the outer type `Result<T, E>` rolls its effects back on
 `Result::err`; at such a return the specification sees the entry state and an unchanged ledger.
 
+A frame condition specifies what may change. `unchanged(total)` compares the scalar to
+its entry value. `unchanged(balances)` compares the entire map pointwise.
+`unchanged_except(balances, a)` exempts key `a`, and an optional second key can be
+exempted too. Each comparison includes whether the key is present. An absent entry and
+an entry containing zero differ. The compiler expands map frames to a universal equality
+of `get` results in the current and entry states. State names are required, and every
+exception has the map's key type. All three forms also work in loop invariants and `prove`.
+
 ### 2.3 `invariant`
 
-A seiyaku `invariant` is established by `hajimari` from empty durable state (or by empty state when
-the seiyaku declares no `hajimari`), established by `kaizen` from arbitrary typed durable state, and
-preserved by every `kotoage`. Public functions may assume it at entry. It may mention durable state
-and constants only. Because a contract address cannot be re-entered while it is executing, the
-invariant need not hold at nested calls.
+A seiyaku `invariant` must hold on activation. Fresh deployment starts with empty durable state
+and runs `hajimari` when present. Replacement retains typed state and runs `kaizen` when present.
+Neither hook assumes the new invariant. Each must establish it on successful return. An outer
+`Err` leaves the hook pending, restores entry state and still requires its `ensures`. A hook
+proved to have only rollback paths cannot establish the invariant. Once active, `kotoage` and
+`view` may assume the invariant and every `kotoage` must preserve it. It may mention durable
+state and constants only. Because a contract address cannot be re-entered while it is executing,
+the invariant need not hold at nested calls.
 
+Without `kaizen`, a fresh deployment proof covers only fresh deployment. In upgrade mode the
+verifier adds an `upgrade` unit that checks every invariant on arbitrary typed retained state.
+For example, a fresh initializer setting a flag to true cannot justify assuming that a retained
+flag is true. This check assumes no previous source predicate. It treats even newly added maps
+as arbitrary, so a valid migration can need an explicit hook or a stronger proof.
+
+A seiyaku `transition` relates durable state before and after each ordinary `kotoage`.
+For example, `transition irreversible(implies(old(closed), closed));` prevents any
+subsequent transaction from reopening a closed instance of this program. The compiler
+checks every ordinary entry including unannotated entries, and checks the restored state
+on outer errors. It never assumes the transition on entry. A transition requires at
+least one `kotoage`. These safety properties compose over finite sequences of ordinary
+transactions within one code selection. Initializers and migrations are separate.
+The rule makes no promise of eventual inclusion, eventual settlement or progress.
+
+For conditional liveness, `progress name(rank, driver);` proves a nonnegative,
+nonincreasing integer measure. It checks that a designated parameterless
+`#[verified] kotoage` returns successfully and decreases that measure in every
+positive-rank state. The [progress rule](kotodama_liveness.md) specifies the
+source checks, trace theorem and fairness assumptions needed for completion.
+
+A counted loop binds an immutable index. Only the compiler advances the index,
+once per completed iteration, including after `continue`.
 A loop `invariant` must hold when the loop starts and after every iteration. Without one, the
 verifier unrolls the loop completely when its bound is at most 64 iterations. A traversal of a
 `List` is always unrolled to the list's static capacity and takes no invariant. A loop with an
@@ -115,7 +165,17 @@ a loop, or changing a list of lists there, is `unsupported`.
 ### 2.4 `prove`
 
 `prove(e);` must hold whenever execution reaches it, so its proof uses path facts only (section 3).
-It emits no code and is available as a path fact afterwards.
+It emits no code and is available as a path fact afterwards. The name `prove` is
+reserved for proof statements. A declaration cannot change their meaning, even
+when it appears later in the file or in an included fragment.
+
+A `ghost let` binds an immutable proof value at the statement where it appears.
+For example, `ghost let before = total;` followed by an update can support
+`prove(total == before + amount);`. The initializer follows the purity and arithmetic
+rules of proof expressions. The value is available to later proof statements and
+loop invariants in scope, including other ghost bindings. Executable uses and writes
+are rejected. A ghost binding cannot hold a map handle or secret. It has no runtime
+storage, emits no instructions and does not persist across invocations.
 
 ### 2.5 `#[verified]`
 
@@ -142,7 +202,7 @@ adds:
 | `implies(a, b)` | `b` whenever `a`; `b` is only meaningful under `a` |
 | `forall(T x: p)`, `exists(T x: p)` | quantification over every value of `T` |
 | `sum(m)` | the sum of the values of a `StateMap<K, int>`, `StateMap<K, decimal>` or `StateMap<K, quantity>` |
-| `ledger::asset::balance(account:, asset_definition:, dataspace:)` | the balance after the effects queued so far (entry ledger under `old`) |
+| `ledger::asset::balance(account:, asset_definition:, dataspace:)` | projected principal after queued effects (entry projection under `old`). The optional `dataspace:` selects the partition for a restricted definition |
 | `ledger::asset::total_supply(asset_definition:)` | the definition total after the effects queued so far |
 | `ledger::nft::owner(nft:)` | the NFT owner after the effects queued so far |
 
@@ -162,6 +222,33 @@ a limit gives no proof. Acceptance still requires a checked certificate.
 
 Specification arithmetic is mathematical: integers and exact decimals without a domain bound, and
 division is not available. It never faults.
+
+### 2.7 Proof lemmas
+
+```kotodama
+seiyaku Order {
+    #[lemma] fn ordered(int x, int y) -> bool { x <= y || y < x }
+
+    view fn echo(int x) authorize(anyone) -> int
+        ensures(ordered(result, x))
+    {
+        prove(ordered(x, 0));
+        x
+    }
+}
+```
+
+A private `#[lemma]` predicate has implicit `#[verified]` and `ensures(result)`
+obligations. The verifier checks its body on arbitrary typed arguments without
+assuming preconditions, caller facts or contract invariants. A false or
+potentially faulting lemma prevents a build even if unused. Each application
+unfolds the predicate with its actual arguments under the surrounding
+specification's arithmetic. The verifier adds no axiom or assumed fact.
+
+The [grammar](kotodama_grammar.md#proof-lemmas) limits the body to a scalar
+predicate without calls or statements. The declaration and applications emit
+no runtime code. Executable expressions and both arguments of public
+`requires` cannot call a lemma.
 
 ## 3. Execution model
 
@@ -208,8 +295,23 @@ retry by instantiating universal premises at the goal's witnesses before splitti
 branches. This requires matching binder counts and sorts. The kernel still checks
 a certificate for the original obligation, including the witness and instance steps.
 
-`balance` is the global-scope balance. A transfer, mint or burn of a definition that keeps one
-partition per data space does not change it.
+In a specification, omitting `dataspace:` reads the global balance. A movement of a
+restricted definition leaves that balance unchanged. With `dataspace:`, a global
+definition still selects its global balance and a restricted definition selects
+the partition keyed by account, definition and data space. These rules apply to
+`old` as well. An executable `balance` takes only the account and definition.
+It queries the invocation snapshot and may fail, for example when the account
+or definition is missing. Even a newly queued registration cannot satisfy that
+snapshot query.
+
+A scoped transfer names the **source** partition for a restricted definition.
+The instruction names the recipient by account. On a universal route, account
+bindings may select a different destination partition. The verifier allows any
+destination partition for the credit and any ambient partition for a restricted
+mint or burn. For distinct accounts, a named transfer debits the selected source
+by exactly the principal. The same partition at the destination might be unchanged.
+These statements concern the projection only. They do not establish sufficient
+funds, authorization, payment of fees or final settlement.
 
 A call to another seiyaku leaves this contract's durable state unchanged (it cannot be re-entered)
 and makes the effect ledger arbitrary from that point, because the callee may queue anything its own
@@ -228,8 +330,9 @@ variables, literals and pure operations on them. They are commit facts of the ca
   outer `Err` the callee's specification already sees the ledger its rollback restores
   (section 2). Executable balance reads use the separate invocation snapshot.
 
-The callee's public `requires` are not used, because evaluating a check's error argument can return
-before the check, and neither are clauses about its durable state.
+The caller does not assume the callee's public `requires` or clauses about its
+private durable state. The verifier conservatively skips clauses containing
+`old` when entry checks exceed the operations it recognizes as effect-free.
 
 For a chain of contracts, pass repeated `--callee` sources in dependency order, leaves
 first. Each can use only the earlier proved contracts it calls by artifact hash. A source
@@ -250,8 +353,15 @@ and the same ledger entry rule throughout the chain. An independently verified r
 requires re-verifying its dependents, even when the code hash matches. Different source
 contracts can yield identical bytecode.
 
-A quantifier over an opaque type ranges over the codes of that type's values, and one over a numeric
-type over that type's domain.
+A quantifier over an opaque type ranges over the codes of that type's values. A numeric
+quantifier ranges over exactly the values of the declared type. This applies to both
+`forall` and `exists`, including every active leaf of a product, sum or bounded list.
+For `decimal` and `quantity`, let `u` be the integer count of units of `10^-28`.
+At least one `k` from 0 through 28 must satisfy both `u % 10^k == 0` and
+`-2^511 * 10^k <= u <= (2^511 - 1) * 10^k`. The corresponding mantissa is
+`u / 10^k` at scale `28 - k`. A quantity also requires `u >= 0`.
+This restricts typed witnesses while leaving specification arithmetic unbounded.
+For example, `10^153 + 0.1` has a mathematical value but no decimal witness.
 
 If a function has an unknown obligation and assumes a top-level `forall` with local read facts,
 the verifier retries with a projection for summary chains. The retry can supply proofs for
@@ -300,8 +410,9 @@ continuation and the limit, so equal positions give the same keys; each item's v
 value at its key when the scan runs. A scan faults unless its continuation is one that this map's scans accept;
 the map's own continuations are accepted.
 
-Values are modelled as follows. `int` is an integer in `-2^511 ..= 2^511 - 1`; `decimal` and
-`quantity` are rationals that are whole multiples of `10^-28` with `quantity ≥ 0`. Checked arithmetic
+An `int` is an integer in `-2^511 ..= 2^511 - 1`. A `decimal` or `quantity` has a
+[signed 512-bit mantissa and scale 0 through 28](kotodama_numeric_v1.md#decimal).
+A `quantity` must also be nonnegative. Checked arithmetic
 is exact; its result is in the domain on every path that continues. `AccountId`, `Name`, `string`,
 `bytes`, `Json` and the other scalar types are opaque values with equality, where distinct canonical
 literals are distinct. Cryptography, encodings and other host reads are uninterpreted functions of
@@ -322,6 +433,9 @@ its source range. It is never skipped.
 | --- | --- |
 | `ensures` | the clause holds at each normal return |
 | `invariant` | the seiyaku invariant is established or preserved |
+| `transition` | the declared relation holds across each ordinary invocation |
+| `progress` | the rank never increases and a successful driver reduces it when positive |
+| `driver-return` | from any positive rank, the unfolded driver returns successfully and satisfies modeled commit prerequisites |
 | `precondition` | a private callee's `requires` holds at the call |
 | `loop-entry`, `loop-step` | a loop invariant holds initially and is preserved |
 | `prove` | the stated fact holds |
@@ -429,15 +543,22 @@ use the ordinary concrete export.
 
 | Command | Behaviour |
 | --- | --- |
-| `koto verify <source>` | prove every obligation, print the table, exit nonzero unless all are proved |
+| `koto verify <source>` | require at least one source obligation, print the table and exit nonzero unless all obligations are proved |
 | `koto verify --report <file.json>` | also write the `iroha.proof_report.v1` report |
 | `koto verify --emit-lean <dir>` | write every proved obligation in the root report with its certificate as Lean theorems |
 | `koto verify --lean <project>` | check every certificate in the root report with the pinned Lean of the `formal/lean` project and record it as a checker |
 | `koto verify --bytecode` | also compile the unit with the ordinary pipeline and compare every public function with its bytecode (section 9); exit nonzero unless all are proved |
 | `koto verify --bytecode --include-artifacts` | include the entire compared image and captured binary dependencies in the JSON report |
+| `koto verify --upgrade-from <previous.to> <source>` | admit the predecessor, prove the replacement for retained state and check its exact compared image for layout compatibility. Implies `--bytecode` |
+| `koto build --upgrade-from <previous.to> <source>` | check a single replacement before publication, including its retained-state obligations and bytecode comparison for specified code |
+| `koto verify --max-ivm-gas <N> <source>` | check a prepared-call execution gas bound for every public entry in the compared image (section 7.1). Implies `--bytecode` |
+| `koto build --max-ivm-gas <N> <source>…` | require the same bound for every root before publishing any output. Implies `--bytecode` |
+| `koto verify --max-ivm-return-gas <N> <source>` | bound prepared calls reaching normal return, including a returned error. Excludes traps and peak reservations (section 7.1) |
+| `koto build --max-ivm-return-gas <N> <source>…` | require the normal-return bound for every root before publication. Implies `--bytecode` |
 | `koto verify --queued-ledger` | prove public method contracts at source level after an arbitrary queued prefix, including all supplied callees |
 | `koto verify --callee <source>` | verify the source of an imported seiyaku first and use its clauses at the calls to the artifact it compiles to (section 3); repeatable; with `--bytecode` the callee's bytecode is compared too |
-| `koto build` | proves a specified unit first; see section 1. It does not compare bytecode |
+| `koto build` | prove a specified unit before publication. Accepts the same `--callee`, `--queued-ledger`, `--host-profile`, `--zk`, `--zk-trace-cycles` and `--bytecode` inputs as verification |
+| `koto verify --require-coverage` or `koto build --require-coverage` | require each public entry in the root and supplied dependencies to carry a postcondition, check implicit faults and have a successful return model. Also compare bytecode |
 | `koto check` | type-checks specifications without proving them |
 
 The search has deterministic limits (case splits, lemma instances, terms), never wall-clock limits,
@@ -450,25 +571,27 @@ Diagnostics carry stable codes: `E_VERIFY_REFUTED` (with the counterexample),
 
 ## 7. Report format
 
-`iroha.proof_report.v1` is the one format for contract verification and for the instruction catalog;
-Mochi renders both.
+Mochi reads `iroha.proof_report.v1` for contract verification and the instruction catalog.
+The following excerpt shows one obligation from the [Savings report](../mochi/fixtures/proofs/savings.proof.json).
+Its totals cover the entire file. The example contract tracks internal balances only.
+Its invariant makes no claim about an external reserve.
 
 ```json
 {
   "schema": "iroha.proof_report.v1",
   "subject": { "kind": "seiyaku", "name": "Savings", "source": "savings.ko", "source_hash": "…" },
+  "specified": true,
+  "proved": true,
   "checkers": [ { "name": "kotodama-kernel", "version": "1", "status": "checked" },
-                { "name": "ivm-bytecode", "version": "1", "status": "partial",
-                  "functions": { "validated": 2, "total": 3 } },
-                { "name": "lean", "version": "4.30.0", "status": "checked" } ],
-  "totals": { "proved": 12, "refuted": 0, "unknown": 0, "unsupported": 0 },
+                { "name": "ivm-bytecode", "version": "1", "status": "not_run" } ],
+  "totals": { "proved": 14, "refuted": 0, "unknown": 0, "unsupported": 0 },
   "units": [
     { "name": "deposit", "kind": "kotoage",
       "obligations": [
-        { "id": "Savings::deposit/ensures/0", "kind": "ensures", "status": "proved",
+        { "id": "Savings::deposit/ensures/1", "kind": "ensures", "status": "proved",
           "title": "total == old(total) + amount",
-          "location": { "file": "savings.ko", "line": 18, "column": 17 },
-          "certificate": { "digest": "…", "nodes": 9 },
+          "location": { "file": "savings.ko", "line": 20, "column": 17 },
+          "certificate": { "digest": "…", "nodes": 1 },
           "counterexample": null } ] } ],
   "assumptions": [ "…" ]
 }
@@ -477,6 +600,44 @@ Mochi renders both.
 `subject.kind` is `seiyaku` or `isi_catalog`. In the catalog a unit is one instruction (or variant),
 `kind` is its family, an obligation is one theorem, `title` is its statement and `certificate` is
 replaced by `axioms`. `status` is one of `proved`, `refuted`, `unknown`, `unsupported`.
+
+For a seiyaku, `specified` records whether the source declares a specification. A
+positive `proved` verdict requires at least one source obligation. Mochi requires both
+flags, a checked source kernel and no open obligations or failed checkers to seal a
+contract. A failed gas bound can invalidate the verdict even when every logical
+obligation is proved. The kernel checker
+reports `not_run` when no source certificate was checked. `entries` lists every public
+entry and gives its guard, postcondition, invariant, transition and separate source
+and bytecode obligation counts. `implicit_faults` records whether `#[verified]` applies.
+
+The `success` field reports a bounded check of return feasibility before settlement.
+`model` means the checker found values satisfying a successful source return path.
+An abstract value need not be realizable in a deployed instance. `rollback_only`
+means only an outer error can return. `unreachable` means the kernel checked a
+contradiction for all return paths, including outer errors. This fails verification
+and production compilation. `unknown` and `not_checked` denote inconclusive and
+omitted analysis. Strict coverage requires proved sources for every called artifact,
+`model` for every entry and excludes Boolean literals
+and reflexive equalities from the qualifying postcondition count. A stronger
+business rule still needs review and mutation tests.
+
+The CLI retains `subject.source_hash` for the root text. `graph_hash` covers the
+linked inputs, including reachable source and binary dependencies. The report also
+records the executable fingerprint, compiler policy, host profile, ledger entry rule
+and ordered callee identities, including their own graph and image hashes. With
+bytecode comparison, `image_hash` covers the entire compared image. Publication
+with explicit proof inputs replays verification even on a build cache hit and
+compares the exact output buffer when requested. A failed proof does not export
+images through `--include-artifacts`. These are local release records. Node admission
+authenticates its selected code and policy independently.
+
+For a seiyaku, `subject.invariant_scope` records which establishment check was requested.
+`none` means no seiyaku invariant, `fresh_only` covers initial deployment, `retained_state`
+adds the no-hook replacement check and `kaizen` checks the declared migration. Inspect
+`proved` separately for the outcome. With `--upgrade-from`, `subject.upgrade_from_code_hash`
+identifies the admitted predecessor and `subject.upgrade_added_scalars` lists the added scalar
+fields after successful proof and layout checks. A `kaizen` scope alone does not identify a
+predecessor.
 
 `lean` is listed when `--lean` ran, with the version the project pins. `ivm-bytecode` is the Level 3 checker. Its status is `not_run` without `--bytecode`, `checked` when
 the bytecode of every public function was proved to implement its source and `partial` otherwise;
@@ -493,6 +654,69 @@ there are no binary inputs. The verifier does not reopen those files to construc
 Consumers must check the comparison status separately and verify each imported contract's
 own report to cover its implementation and further dependencies.
 
+### 7.1 Prepared-call execution gas
+
+Both `koto verify` and `koto build` accept one of two mutually exclusive gas limits.
+Either implies `--bytecode`. The checker operates on the exact admitted root image and
+checks every public entry under the non-ZK C10 ABI V1 or C10 runtime lifecycle profile.
+
+| Option | Report checker and scope | Guarantee for a prepared root call |
+| --- | --- | --- |
+| `--max-ivm-gas N` | `ivm-gas`, `prepared_root_execution` | At most N gas for all outcomes, including traps. |
+| `--max-ivm-return-gas N` | `ivm-return-gas`, `prepared_root_return` | At most N gas consumed after refunds if the root returns normally, including a returned `Err`. Traps and peak reservations are excluded. |
+
+The checker records `scope`, `outcomes`, `limit`, the active `ivm::gas::schedule_hash()`,
+`native_transfer_gas` and `state_value_codec_base`. The last two identify prices shared
+with production code outside the schedule hash. Each entry has either an `upper_bound`
+with status `checked` or `over_budget`, or status `unsupported` with a reason. The checker
+can overestimate costs and include infeasible paths. Failure sets `proved` to false,
+withholds requested artifact bytes and exits nonzero. Builds reject an unestablished
+bound with `E_GAS_BOUND` before publication.
+
+The checker in `kotodama_toolchain/src/bin/koto/gas.rs` charges each word using
+`ivm::gas::cost_of` and adds the largest successor cost. Both branch arms must have
+bounds. A direct call to a declared callable adds its frame, table validation and
+body cost on every invocation, followed by the continuation. This relies on strict
+return integrity. Acyclic backward jumps are allowed. Cycles are rejected except for
+a checked single-entry counted loop with literal zero initialization, an integer
+less-than test against a nonnegative literal N, a unique checked increment by one,
+a straight-line body and a single backedge. The checker rules out alternate entries,
+other index writes, stores, nonnumeric syscalls and nested control flow in that body.
+It counts N full iterations and the final test. Recursion, other indirect transfers,
+invalid edges, missing prices and overflow prevent a bound.
+
+The root also pays for its frame, result-table reservation and validation of both
+tables. Products sum their components, sums take the largest active arm, and lists
+repeat the complete element cost at capacity. Pointer validation can debit the
+envelope length before rejecting a malformed value. The checker therefore allows
+a whole owned memory region even for an integer. Bounds can substantially exceed
+ordinary execution costs.
+
+V1 numeric operations use the staged frame, validation, arithmetic, normalization
+and output charges in `ivm::numeric_gas`. The bounds use maximum intermediate limb
+widths and enumerate dividend and divisor widths because division work need not
+increase with divisor length. Exact decimal division allows two Euclidean steps
+per bit, one factor removal per bit, and the final probes and divisions. Other
+covered charges include constant allocations, pointer transport and comparison,
+input publication, debug and abort operations, time and height, state path
+construction, presence, length, deletion and writes, scoped transfer queuing and
+transfer batch begin/end. The checker uses the production host's bounded quotes.
+
+A state read or typed state codec can reserve all remaining gas and keep it on
+error. Only the normal-return checker accepts these operations. It charges
+`STATE_GET` at the V1 path and value caps. For `STATE_VALUE_ENCODE` and
+`STATE_VALUE_DECODE` it requires an unskippable literal schema. It accounts for
+the schema, table, record, embedded pointer envelopes and separate sum and list
+allocations, including repeated aliases at list capacity. State scans, counts,
+calls to other contracts and other unpriced syscalls remain unsupported.
+
+Both guarantees start after argument acquisition, decoding and preparation.
+Admission, result serialization, transaction fees and settlement of queued effects
+are outside the bound. Neither checker establishes successful completion, sufficient
+memory or liveness. A normal-return bound alone cannot determine a sufficient gas
+limit for execution. These checks are independent of kernel and Lean certificates
+and assume the matching IVM and production host metering rules.
+
 ## 8. Ledger operations
 
 The principal effects the verifier gives to `ledger::…` operations are those of the corresponding
@@ -500,12 +724,25 @@ instruction models in `formal/lean/Iroha/Isi`: a transfer moves exactly its amou
 balances of one definition and leaves every other balance and every total unchanged; a mint adds its
 amount to one balance and to the total; a burn removes it from both; an NFT transfer changes one
 owner. Asset definition registration leaves balances, totals and NFT ownership unchanged.
-The IVM registration syscall creates a global definition. This fact is available only on
-commit and only for the named definition. Registration does not establish a zero entry
-balance in the projection. See `LifecycleDefinition.ordinary_conserves` and
+The IVM registration syscall requests a global definition. Only a committed
+registration establishes the projected policy, and only for the named definition.
+Registration does not establish a zero entry balance in the projection.
+See `LifecycleDefinition.ordinary_conserves` and
 `LifecycleDefinition.direct_conserves` for the Lean balance and supply results.
 Metadata, role, permission, transfer-control and trigger-enablement operations move no value.
 Every other operation makes the effect ledger arbitrary.
+
+Before enqueueing a transfer, CoreHost looks up the definition in the most recent
+queued registration or unregistration for that identifier, falling back to the
+query snapshot. An absent definition traps, as does a restricted definition
+without an explicit `dataspace:`. The source verifier tracks this synchronous
+lookup separately from settlement. A preceding registration with a valid literal
+display name can discharge the `#[verified]` scope obligation for that identifier.
+An arbitrary definition remains unresolved even when a data space is supplied.
+An unregistration removes the evidence, and effects with unknown definition
+changes invalidate it. A returned outer error rolls back queued changes, but
+the scope check must still succeed on the path to the error. This model assumes
+an ordinary on-chain invocation with its query snapshot attached.
 
 The conformance vectors of `formal/lean/vectors` (`formal/lean/README.md`) also replay these models
 against their Rust handlers:
@@ -519,12 +756,45 @@ class or leaves exactly the model's balances, totals, accounts, owners, metadata
 permissions and memberships, and changes no other balance or total. Vectors test those inputs; they
 do not prove that a handler refines its model.
 
+### 8.1 Explicit fee and settlement scenarios
+
+An `ensures` clause may calculate a global balance or supply for one explicit burn,
+following the charge ordering in the [Nexus fee model](nexus_fee_model.md#reservations-and-settlement).
+
+- `settlement::balance(account: a, payer: p, asset_definition: d, fee_asset: f, applied: ok, charge: q)`
+  starts with the projected balance if `ok` holds and the entry balance otherwise.
+  It subtracts `q` exactly when `a == p && d == f`.
+- `settlement::total_supply(asset_definition: d, fee_asset: f, applied: ok, charge: q)`
+  chooses the corresponding supply and subtracts `q` exactly when `d == f`.
+
+The payer can be the authority or the actual sponsor vault. The charge is the
+actual quantity burned. A charged rejection uses `applied: false` with the actual
+charge. A refusal without a charge uses the same branch with zero. A returned outer
+error already restores the entry ledger. The projection is relative to this invocation
+and excludes intervening work. The prover omits success-only settlement premises
+when checking these clauses, including any assumption that the payer had funds.
+
+The inputs are explicit, so a contract can quantify over charges or state bounds on
+them. The expressions cannot predict the outcome, authenticate the actual receipt or
+derive the fee schedule. Partition-specific fee routing, additional admission transfers
+and triggers require separate accounting. Arithmetic in these scenarios is mathematical
+and may expose a deficit. No scenario authorizes an overdraft.
+
+For an actual direct payment, the [Core settlement audit](kotodama_settlement.md)
+checks the signed input, deployed image, sealed result, physical balances,
+supply and fee funding against independently specified expectations. Its inputs
+must come from authenticated execution or replay. A successful audit of a
+charged rejection confirms rollback and the fee, not transfer of the principal.
+
 ## 9. Trust boundary
 
-A contract's invariants hold for an instance that was first deployed with this code, or that was
-upgraded by a `kaizen` proved to establish them. Code can be replaced without a `kaizen` when the
-new code declares none; the report lists that as an assumption of every seiyaku with invariants and
-no `kaizen`.
+An invariant proof applies after successful activation in its checked scope. For replacement,
+match the predecessor code hash, the compared replacement image and the actual instance's
+lifecycle. The upgrade check rejects identical code because it cannot stage a migration. The
+layout check requires a hook for added scalar fields. Activation still enforces their presence.
+The offline checks do not authenticate the instance's history. Node admission checks the deployed
+artifacts and lifecycle rules independently and does not require this proof report. A fresh-only
+proof cannot establish an invariant for an instance that retained prior state.
 
 A proved report means: the kernel accepted a certificate for every obligation generated from this
 source. It relies on the obligation generator (`kotodama_lang::verify`), on the kernel, on the
@@ -1055,3 +1325,35 @@ same functions, so they share their meaning: a misunderstanding of what an opera
 matter of sections 3 and 8, not of the comparison. Outside it are executions that run out of gas,
 memory, stack or state size, entries at which a durable scalar does not exist (other than
 `hajimari`), what the network does after the invocation, and access hints, which only schedule.
+
+## 10. Production host and four-validator qualification
+
+Run the [qualification script](../scripts/qualify_kotodama.py) with Python 3.11
+or newer, the repository Rust toolchain and pinned Lean. Use a fresh evidence
+directory, with space for both builds. For example, from the repository root run
+
+```sh
+python3 scripts/qualify_kotodama.py ../kotodama-evidence \
+  --bin-target ../kotodama-daemons --test-target ../kotodama-tests
+```
+
+The script builds the daemon with ordinary features. A separate test build
+enables Core fixtures. It checks Lean certificates for the [driver](../integration_tests/tests/threshold_escrow/drain.ko)
+and its [conditional liveness theorem](kotodama_liveness.md), compares the
+deployed image with the proof, and requires a prepared normal-return bound
+within the signed 10,000,000 gas budget. The independently checked receipt
+reports whole-transaction gas. Do not compare that number directly to the
+prepared-call bound.
+
+The host cases exercise signed calls, charged rollback, exhaustion and
+sponsorship. The network cases require real validator processes. The paid
+scenario uses four permissioned validators, a base fee of one plus 0.00005
+per unit of gas and a genesis block gas budget matching the signed limit. It checks progress and terminal
+rollback, escrow principal, receipts, supply and certified output agreement.
+Replay from genesis checks the exact deposit against the World views on both
+sides of its block. Other scenarios exercise restarts and leader replacement.
+
+Read `qualification.json` together with the proof and transcripts. A passing
+run identifies the tested inputs and binaries on that machine. It does not
+certify release packaging, other host profiles or hardware, or service under
+arbitrary network faults. Treat raw test logs as local diagnostic data.

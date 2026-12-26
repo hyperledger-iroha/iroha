@@ -21,8 +21,12 @@ impl SignedBlock {
         let Some(payload_len) = frame.len().checked_sub(norito::core::Header::SIZE) else {
             return false;
         };
-        if self.lane_merge().is_some()
-            || norito::core::decode_limits_active()
+        // A certified range is part of the original proposal. Only appended
+        // execution inputs require dropping rows and recomputing header roots.
+        // Inspect the raw count, even when it exceeds the available rows.
+        if self.lane_merge().is_some_and(|section| {
+            section.merged_count != 0 || !norito::core::unmetered_encode_root()
+        }) || norito::core::decode_limits_active()
             || norito::core::encode_work_accounting_active()
             || enforce_payload_len_limit(payload_len).is_err()
         {

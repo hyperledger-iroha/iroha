@@ -267,7 +267,7 @@ impl<'a> RecursiveLowerer<'a> {
     ) -> BindingId {
         let id =
             BindingId(u32::try_from(self.arena.bindings.len()).expect("binding budget fits u32"));
-        let reserved = kotodama_surface::source_policy::is_reserved_source_declaration(name, false);
+        let reserved = crate::policy::is_reserved_source_declaration(name, false);
         let previous = visible.get(name).copied();
         let global = self.globals.all.contains_key(name);
         if name == "_" {
@@ -577,6 +577,21 @@ impl<'a> RecursiveLowerer<'a> {
         }
         let id = self.alloc_node(ResolvedNodeKind::Statement, scope, source_node, source);
         match &mut statement {
+            Statement::Ghost { pat, value } => {
+                let current = std::mem::replace(value, Expr::IntLiteral(BigInt::zero()));
+                *value = self.wrap_expr(current, scope, visible);
+                self.node_mut(id).bindings = self.declare_pattern(
+                    pat,
+                    scope,
+                    visible,
+                    BindingProperties {
+                        kind: ResolvedBindingKind::Local,
+                        mutable: false,
+                    },
+                    source_node,
+                    source,
+                );
+            }
             Statement::Let {
                 mutable,
                 pat,

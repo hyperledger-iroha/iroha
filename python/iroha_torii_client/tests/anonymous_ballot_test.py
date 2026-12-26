@@ -1,11 +1,49 @@
+from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from iroha_torii_client import AnonymousBallotClientV1, AnonymousBallotRefusal
+
+
+def test_local_http_requires_explicit_boolean_opt_in():
+    for allow in ("false", 1, {}):
+        with pytest.raises(ValueError):
+            AnonymousBallotClientV1("http://127.0.0.1", allow_local_http=allow)
+    with pytest.raises(ValueError):
+        AnonymousBallotClientV1("http://torii.example", allow_local_http=True)
+
+
+@pytest.mark.parametrize(("media", "length", "message", "expected"), [
+    ("application/json; charset=utf-8", None, b"ok", "throttled"),
+    ("text/plain", None, b"ok", None),
+    ("application/json", "65536", b"short", None),
+    ("application/json", "invalid", b"ok", None),
+    ("application/json", "35", b"ok", "throttled"),
+    ("application/json", "35\r\nContent-Length: 35", b"ok", None),
+    ("application/json", None, b"\xff", None),
+])
+def test_only_complete_json_refusals_supply_a_code(media, length, message, expected):
+    headers = f"HTTP/1.1 429 Throttled\r\nRetry-After: 7\r\nContent-Type: {media}\r\n"
+    if length is not None:
+        headers += f"Content-Length: {length}\r\n"
+    wire = headers.encode("ascii") + b'\r\n{"code":"throttled","message":"' + message + b'"}'
+    socket = Mock()
+    socket.makefile.return_value = BytesIO(wire)
+    response = HTTPResponse(socket)
+    response.begin()
+    with patch("iroha_torii_client.anonymous_ballot.http.client.HTTPSConnection") as connect:
+        connect.return_value.getresponse.return_value = response
+        client = AnonymousBallotClientV1("https://torii.example")
+        with pytest.raises(AnonymousBallotRefusal) as error:
+            client.submit_anonymous_ballot(b"x")
+        assert (error.value.status, error.value.code, error.value.retry_after_seconds) == (429, expected, 7)
+        connect.return_value.request.assert_called_once()
+        connect.return_value.close.assert_called_once()
 
 
 def test_whole_public_records_and_credential_free_submission():
@@ -38,9 +76,12 @@ def test_whole_public_records_and_credential_free_submission():
                 data = b""
             if mode in ("oversized", "compressed"):
                 status = 503
-                data = bytes(65537) if mode == "oversized" else b"compressed proxy message"
+                data = b'{"code":"ignored"}'
+                if mode == "oversized":
+                    data = data.ljust(65537)
             self.send_response(status)
-            self.send_header("Content-Type", "application/json" if mode in ("wrong", "refusal") else "application/x-norito")
+            json_body = mode in ("wrong", "refusal", "oversized", "compressed")
+            self.send_header("Content-Type", "application/json" if json_body else "application/x-norito")
             if mode == "compressed":
                 self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", "1048577" if mode == "large" else str(len(data)))

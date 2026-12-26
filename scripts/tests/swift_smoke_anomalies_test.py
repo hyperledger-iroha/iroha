@@ -2,20 +2,13 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 import json
 import tempfile
 from pathlib import Path
 from typing import Any
 from unittest import TestCase
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "swift_smoke_anomalies.py"
-SPEC = importlib.util.spec_from_file_location("swift_smoke_anomalies", MODULE_PATH)
-ANOMALIES = importlib.util.module_from_spec(SPEC)
-assert SPEC.loader is not None
-sys.modules["swift_smoke_anomalies"] = ANOMALIES
-SPEC.loader.exec_module(ANOMALIES)  # type: ignore[attr-defined]
+from scripts import swift_smoke_anomalies as anomalies
 
 
 class SwiftSmokeAnomaliesTests(TestCase):
@@ -59,15 +52,34 @@ class SwiftSmokeAnomaliesTests(TestCase):
             (logs_root / "strongbox").mkdir(parents=True)
             (logs_root / "strongbox" / "build.log").write_text("fail", encoding="utf-8")
 
-            payload = ANOMALIES.summarize_anomalies(result_path, logs_root)
+            payload = anomalies.summarize_anomalies(result_path, logs_root)
             self.assertEqual(payload["open_incidents"], ["xcframework_smoke_fallback"])
-            anomalies = payload["lanes"]
-            self.assertEqual(len(anomalies), 1)
-            entry = anomalies[0]
+            self.assertEqual(len(payload["lanes"]), 1)
+            entry = payload["lanes"][0]
             self.assertEqual(entry["lane"], "ci/xcframework-smoke:strongbox")
             self.assertEqual(entry["status"], "fail")
             self.assertIn("build.log", entry["logs"][0])
             self.assertEqual(entry["message"], "device offline")
+
+    def test_summary_keeps_only_report_fields_and_orders_relative_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            result = self._write_result(root, [
+                {"name": "ok", "success_rate_14_runs": "1.0"},
+                {"name": "slow", "notes": "", "duration": 90},
+                {"name": "ci:sim:phone", "status": "retry", "success_rate_14_runs": 1},
+            ])
+            (root / "phone").mkdir()
+            for name in ("test.log", "build.log", "extra.log"):
+                (root / "phone" / name).touch()
+
+            lanes = anomalies.summarize_anomalies(result, root)["lanes"]
+            logs = [str(Path("phone") / name) for name in ("build.log", "test.log")]
+            self.assertEqual(lanes, [
+                {"lane": "slow", "status": "fail"},
+                {"lane": "ci:sim:phone", "status": "retry", "logs": logs},
+            ])
+            self.assertNotIn("logs", anomalies.summarize_anomalies(result)["lanes"][1])
 
     def test_main_writes_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -86,7 +98,7 @@ class SwiftSmokeAnomaliesTests(TestCase):
                 ],
             )
             out_path = root / "out/summary.json"
-            rc = ANOMALIES.main(["--result", str(result_path), "--logs-root", str(root), "--out", str(out_path)])
+            rc = anomalies.main(["--result", str(result_path), "--logs-root", str(root), "--out", str(out_path)])
             self.assertEqual(rc, 0)
             payload = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(payload["lanes"][0]["lane"], "ci/xcframework-smoke:macos-fallback")

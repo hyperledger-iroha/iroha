@@ -2495,10 +2495,6 @@ fn make_network_builder_with_sorafs(
             .write(["network", "max_total_connections"], max_total_connections)
             .write(["sumeragi", "role"], "validator")
             .write(
-                ["sumeragi", "keys", "allowed_algorithms"],
-                TomlValue::Array(vec![TomlValue::String("bls_normal".into())]),
-            )
-            .write(
                 ["nexus", "fusion", "floor_teu"],
                 IZANAMI_NEXUS_FUSION_FLOOR_TEU,
             )
