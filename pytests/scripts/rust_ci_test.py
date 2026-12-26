@@ -98,10 +98,15 @@ def test_isolated_matrix_covers_every_workspace_member_once() -> None:
     }
 
 
-def test_isolated_tests_detect_missing_feature_hidden_by_sibling(tmp_path: Path, capsys) -> None:
+def test_isolated_tests_detect_missing_feature_hidden_by_sibling(
+    tmp_path: Path, capfd, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A grouped build passes only because the other member enables a dependency feature."""
+    # Check the compiler diagnostic itself. Preserve the output from the positive
+    # control so a platform-specific warning is visible if that build fails.
+    monkeypatch.setenv("CARGO_TERM_COLOR", "never")
     (tmp_path / "Cargo.toml").write_text(
-        '[workspace]\nresolver = "2"\nmembers = ["base", "consumer", "sibling"]\n'
+        '[workspace]\nresolver = "3"\nmembers = ["base", "consumer", "sibling"]\n'
         'default-members = ["sibling"]\n'
     )
     for name, config, source in [
@@ -109,17 +114,17 @@ def test_isolated_tests_detect_missing_feature_hidden_by_sibling(tmp_path: Path,
         ("consumer", '[dependencies]\nbase = { path = "../base" }',
          "#[test] fn uses_extra() { base::extra(); }"),
         ("sibling", '[dependencies]\nbase = { path = "../base", features = ["extra"] }',
-         '#[test] fn never_run() { panic!("compile only"); }'),
+         '#[test] fn never_run() { base::extra(); panic!("compile only"); }'),
     ]:
         crate = tmp_path / name
         (crate / "src").mkdir(parents=True)
         (crate / "Cargo.toml").write_text(
-            f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{config}\n'
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n{config}\n'
         )
-        (crate / "src/lib.rs").write_text(source)
+        (crate / "src/lib.rs").write_text(f"//! Synthetic {name} package for the Cargo feature isolation test.\n{source}\n")
     subprocess.run(
         ["cargo", "test", "--offline", "--no-run", "-p", "consumer", "-p", "sibling"],
-        cwd=tmp_path, check=True, capture_output=True,
+        cwd=tmp_path, check=True,
     )
     manifest = tmp_path / "lanes.toml"
     manifest.write_text('version = 1\n[lanes.foundation]\npackages = ["consumer", "sibling"]\n')
@@ -129,9 +134,12 @@ def test_isolated_tests_detect_missing_feature_hidden_by_sibling(tmp_path: Path,
         handle.write('[lanes.services]\npackages = ["base"]\n')
     plan = rust_ci.isolated_test_matrix(root=tmp_path, manifest_path=manifest)
     assert [row["package_count"] for row in plan["standard"]["include"]] == [2, 1]
+    capfd.readouterr()
     with pytest.raises(rust_ci.ClassificationError, match="failed: consumer$"):
         rust_ci.run_isolated_tests(("consumer", "sibling"), root=tmp_path)
-    assert capsys.readouterr().out.splitlines() == [
+    captured = capfd.readouterr()
+    assert "E0425" in captured.err and "base::extra" in captured.err, captured.err
+    assert captured.out.splitlines() == [
         "+ cargo test --locked --no-run --package consumer",
         "+ cargo test --locked --no-run --package sibling",
     ]
