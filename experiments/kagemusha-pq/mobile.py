@@ -170,6 +170,21 @@ def install_fold_study(wallet, backend, env):
     write_new(wallet / "src/paired_gate_cases.rs", source(src / "gate_tests.rs"))
 
 
+def install_packed_study(wallet, backend, env):
+    """Add two packed Send arguments and the separate return Receive verifier."""
+    src = EXPERIMENT / "mobile/packed"
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError("Expected a regular packed overlay directory")
+    apply_study_patch(backend, src / "backend.patch", env)
+    apply_study_patch(wallet, src / "wallet.patch", env)
+    dest = wallet / "src/recursive/packed"
+    dest.mkdir(mode=0o700)
+    for name in ("mod", "table", "tree", "fri", "wire", "circuit", "mask_test"):
+        write_new(dest / f"{name}.rs", source(src / f"{name}.rs"))
+    (dest / "circuit").mkdir(mode=0o700)
+    write_new(dest / "circuit/top.rs", source(src / "top.rs"))
+
+
 def install_mask_study(wallet, backend, env):
     """Add a host-only, post-verification calculation to the rotated fold."""
     src = EXPERIMENT / "mobile/mask"
@@ -214,12 +229,17 @@ def install_hiding_study(wallet, backend, env, *, joint=False):
 
 def stage(output, archive=None, *, opening_study=False, path_study=False,
           direct_study=False, tensor_study=False, hiding_study=False, joint_study=False,
-          fold_study=False, mask_study=False):
+          fold_study=False, mask_study=False, packed_study=False, cycle_study=False,
+          padded_study=False, functional_study=False, sealed_study=False):
     if sum((path_study, opening_study, direct_study, tensor_study,
-            hiding_study, joint_study, fold_study, mask_study)) > 1:
+            hiding_study, joint_study, fold_study, mask_study, packed_study, cycle_study,
+            padded_study, functional_study, sealed_study)) > 1:
         raise ValueError("Select only one isolated study")
     manifest, lock = wallet_cargo()
-    fold_study = fold_study or mask_study
+    padded_study = padded_study or functional_study or sealed_study
+    cycle_study = cycle_study or padded_study
+    packed_study = packed_study or cycle_study
+    fold_study = fold_study or mask_study or packed_study
     tensor_study = tensor_study or hiding_study or joint_study or fold_study
     if hiding_study or joint_study:
         if manifest.count(b"[workspace]\n") != 1:
@@ -310,6 +330,33 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
             (backend / "src/plonk/tensor/circuit").mkdir(mode=0o700)
         if fold_study:
             install_fold_study(wallet, backend, env)
+        if packed_study:
+            install_packed_study(wallet, backend, env)
+        if cycle_study:
+            cycle = overlay / "cycle"
+            if cycle.is_symlink() or not cycle.is_dir():
+                raise ValueError("Expected a regular cycle overlay directory")
+            apply_study_patch(wallet, cycle / "wallet.patch", env)
+        if padded_study:
+            padded = overlay / "padded"
+            if padded.is_symlink() or not padded.is_dir():
+                raise ValueError("Expected a regular padded overlay directory")
+            apply_study_patch(backend, padded / "backend.patch", env)
+            apply_study_patch(wallet, padded / "wallet.patch", env)
+            for name in ("padding.rs", "pad_circuit.rs"):
+                write_new(wallet / "src/recursive/packed" / name, source(padded / name))
+        if sealed_study:
+            sealed = overlay / "sealed"
+            if sealed.is_symlink() or not sealed.is_dir():
+                raise ValueError("Expected a regular sealed overlay directory")
+            apply_study_patch(wallet, sealed / "wallet.patch", env)
+            write_new(wallet / "src/recursive/packed/pair.rs", source(sealed / "pair.rs"))
+        if functional_study:
+            functional = overlay / "functional"
+            if functional.is_symlink() or not functional.is_dir():
+                raise ValueError("Expected a regular functional overlay directory")
+            apply_study_patch(wallet, functional / "wallet.patch", env)
+            write_new(wallet / "src/recursive/packed/terminal.rs", source(functional / "terminal.rs"))
         if mask_study:
             install_mask_study(wallet, backend, env)
         if hiding_study or joint_study:
@@ -340,6 +387,16 @@ def main(argv=None):
                        help="Bind the WHIR statement in both parents and verify one opening in each Payment")
     study.add_argument("--fold-study", action="store_true",
                        help="Check the joint evaluation in both parents using the existing FRI commitments")
+    study.add_argument("--packed-study", action="store_true",
+                       help="Prove a return Receive over two additional four-lane Send proofs")
+    study.add_argument("--cycle-study", action="store_true",
+                       help="Use the packed verifier for both parents of every monetary proof")
+    study.add_argument("--padded-study", action="store_true",
+                       help="Check a masked eight-round reduction in both cyclic parents")
+    study.add_argument("--functional-study", action="store_true",
+                       help="Measure an extra scalar residue opening on the first padded Send")
+    study.add_argument("--sealed-study", action="store_true",
+                       help="Commit privately to both parents' ten checked targets in each child")
     study.add_argument("--mask-study", action="store_true",
                        help="Audit the fixed-challenge wire mask model on verified rotated fold records")
     args = parser.parse_args(argv)
@@ -348,7 +405,9 @@ def main(argv=None):
                        path_study=args.path_study, direct_study=args.direct_study,
                        tensor_study=args.tensor_study, hiding_study=args.hiding_study,
                        joint_study=args.joint_study, fold_study=args.fold_study,
-                       mask_study=args.mask_study)
+                       mask_study=args.mask_study, packed_study=args.packed_study,
+                       cycle_study=args.cycle_study, padded_study=args.padded_study,
+                       functional_study=args.functional_study, sealed_study=args.sealed_study)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")
