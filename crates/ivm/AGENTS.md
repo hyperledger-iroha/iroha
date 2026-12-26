@@ -7,12 +7,13 @@ These guidelines apply to the `crates/ivm` directory and supplement `../AGENTS.m
 - `docs/architecture_spec.md`, `docs/opcodes.md`, and `docs/gpu_offloading.md` are the canonical references for ISA, syscall surface, and acceleration plans—keep them aligned with code changes.
 
 ## Layout hints
-- `src/` – core VM (decoder, instruction set, gas, host/syscalls, Kotodama frontend, zk helpers, Metal/CUDA bridges, etc.).
+- `src/` – core VM (decoder, instruction set, gas, host/syscalls, zk helpers, Metal/CUDA bridges, etc.).
+- `../kotodama_lang/src/` – Kotodama frontend and compiler.
 - `tests/` – behavioural, ABI, pointer-type, SIMD, zk, and syscall goldens. Long-running suites are guarded by `#[ignore]` or features.
 - `examples/` – runnable demos (`cargo run -p ivm --example <name>`).
-- `benches/` – Criterion microbenchmarks (`cargo bench -p ivm -- benches::bench_vm`).
-- `spec/` – design notes and opcode tables consumed by docs/tests.
-- `fuzz/` – `cargo fuzz` targets (e.g., `cargo fuzz run decode_header`) for instruction decoding, parser, and Norito header coverage.
+- `benches/` – Criterion microbenchmarks (`cargo bench -p ivm --bench bench_vm`).
+- `spec/syscalls.toml` – syscall signatures and gas formulas used to generate ABI tables.
+- `fuzz/` – `cargo fuzz` targets for artifact admission, Kotodama lowering, numeric values and pointer validation.
 - `cuda/` – fixed ten-family CUDA source and authenticated bundle inventory. Ordinary Cargo never invokes a CUDA compiler; the explicit offline producer owns reproducible candidate generation.
 - `target/prebuilt/` – Kotodama samples produced for integration tests; keep them deterministic because `integration_tests` copies them into `fixtures/ivm`.
 
@@ -26,14 +27,14 @@ These guidelines apply to the `crates/ivm` directory and supplement `../AGENTS.m
   - `cargo test -p ivm --features ivm_zk_tests`
   - `cargo test -p ivm --features ivm_vrf_tests`
   - `cargo test -p ivm --features "cuda metal"`
-  - `cargo bench -p ivm benches::bench_vm`
-  - `cargo fuzz run decode_header` (from `crates/ivm/fuzz`)
+  - `cargo bench -p ivm --bench bench_vm`
+  - `cargo fuzz run artifact_admission_v1` (from `crates/ivm`)
 - When adding opcodes/syscalls/pointer types:
   - Update the opcode tables in `docs/opcodes.md`, the constants and `is_valid_opcode` in `crates/ivm_abi/src/instruction.rs`, the encoders in `crates/ivm_abi/src/encoding.rs`, and the fixed price in `src/gas.rs` (`SCHEDULE_OPCODES`, `cost_of`).
   - Refresh syscall/pointer goldens in `tests/abi_syscall_list_golden.rs`, `tests/abi_hash_versions.rs`, and `tests/pointer_type_ids_golden.rs`.
-  - Thread new syscalls through the host trait and ensure unknown numbers still yield `VMError::UnknownSyscall`.
+  - Thread new syscalls through the host trait and ensure unknown numbers still yield `VMError::Trap(VmTrap::UnknownSyscall(number))`.
   - Map every new opcode, syscall, `VMError`/`VmTrapKind` variant and numeric or pointer fault in `src/proof_coverage/`, record every file that newly constructs a `VMError` variant in `VM_ERROR_PRODUCERS` with its reviewed origin, then regenerate `docs/proof_coverage_inventory.json` with `cargo run --locked -p ivm --features dev-tools --bin gen_proof_coverage_inventory -- --write` and run `cargo test -p ivm --lib proof_coverage`. Never add a syscall exclusion or mark an entry covered without a relation exercised by a test.
-- Kotodama diagnostics use `iroha_i18n`. Add new message IDs in `src/kotodama/i18n/mod.rs` and provide translations under `src/kotodama/i18n/translations/`.
+- Kotodama diagnostics use `iroha_i18n`. Add new message IDs in `../kotodama_lang/src/i18n/mod.rs` and provide translations under `../kotodama_lang/src/i18n/translations/`.
 - Any new GPU/SIMD path must document the feature flag, include a deterministic fallback, and mention the change in `docs/gpu_offloading.md`.
 - Keep README tables current (status of SIMD/Metal/CUDA, VRF gating, etc.) whenever behaviour or requirements change.
 

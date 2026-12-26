@@ -1051,7 +1051,8 @@ fn scoped_chain_discriminant_for_literal(input: &str) -> napi::Result<ChainDiscr
         AccountAddress::i105_discriminant(input).map_err(|error| account_address_err(&error))?;
     Ok(ChainDiscriminantGuard::enter(prefix))
 }
-/// Build a canonical public `AssetId` literal from definition/account parts.
+/// Build the global balance bucket literal `<definition-id>#<i105-account-id>`.
+/// The public asset ID is the Base58 definition ID alone.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned `String` inputs at the boundary
 pub fn encode_asset_id(asset_definition_id: String, account_id: String) -> napi::Result<String> {

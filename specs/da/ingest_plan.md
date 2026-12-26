@@ -637,7 +637,7 @@ qualification campaign have separate failure domains. [Four-validator rehearsal]
   no longer in the catalog remain identity-only and do not become active query/cursor rows. Block
   proof and block/transaction query consumers likewise accept a Kura body only when its hash and
   declared height match the immutable WSV slot being queried.
-  【crates/iroha_config/src/parameters/actual.rs】【crates/iroha_core/src/da/shard_cursor.rs】【crates/iroha_core/src/sumeragi/main_loop.rs】【crates/iroha_core/src/state.rs】【crates/iroha_core/src/block.rs】【specs/nexus_lanes.md:47】
+  【crates/iroha_config/src/parameters/actual.rs】【crates/iroha_core/src/da/shard_cursor.rs】【crates/iroha_core/src/state.rs】【crates/iroha_core/src/block.rs】【specs/nexus_lanes.md】
 - **Shard cursor lag telemetry** — the `da_shard_cursor_lag_blocks{lane,shard}` gauge reports how
   far a shard trails the height being validated. Missing/stale/unknown lanes set the lag to the
   required height (or delta), and successful advances reset it to zero so steady-state stays flat.

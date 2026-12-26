@@ -747,6 +747,7 @@ fn paid_decision() -> (CertifiedTestChain, [CertifiedTestChain; 2]) {
                 payload: norito::encode_canonical(&AmxTransferLegV1 {
                     source: asset(dataspace),
                     destination: account(&receiver()),
+                    retail_assessment: None,
                     amount: 100_u32.into(),
                 })
                 .unwrap(),

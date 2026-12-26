@@ -1462,6 +1462,11 @@ verified negative prefix and assume a successful checkpoint write on growth.
 They cover corrected heights, unreadable status and the upper `u64` limit.
 DAMX106–108 test the scheduling and proof sharing rules. Native restart tests
 exercise the real proof reads and signed checkpoint publication.
+DAMX109 checks the extra lookup of an unchanged ambiguous Settle within the
+original observation budget. DAMX110 checks repeated queue refusal before any
+possible admission and after an ambiguous send. The delivery proof tracks
+selected identities and native execution. Dispatch counts and HTTP response
+classification are checked by the Rust controls.
 
 The decision replay compares Rust and Lean with an independent enumeration of required heights on 7,872 histories. It checks the restore coverage verdict and the exact list of retained epochs across gaps, changes of witness, settled votes and saturating deadlines. It also runs the original Prepare capacity check and hold method against the Lean guards on 144 cases around the 4,096-row limit. `prepare_space_iff` and `hold_space_iff` characterize exactly when the incoming certificate frees a slot. A deadline at the watermark or an open Yes stays protected. DM61 restores the premature full-table refusal.
 
@@ -1528,11 +1533,11 @@ cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tes
 | --- | --- |
 | `Trace.settlement_agreement`, `Trace.closed_later` | Across different participant roots and observation times, settled legs of one transaction agree on the Global outcome. Later steps preserve that outcome in the logical history. |
 | `Resident.observed_iff`, `Resident.preserves_backing` | Publication retains all open escrows and only those closed escrows with a surviving prepared entry. Reclaiming the other closed rows preserves the required backing for every asset. |
-| `Resident.validate_iff`, `Resident.exact_bound` | The ordered scan matches every escrow with a current Yes by transaction, effect and outcome, and checks each leg against its effect. The number of resident rows equals the number of current Yes entries and cannot exceed the prepared table limit. |
+| `Resident.validate_iff`, `Resident.exact_bound` | The ordered scan matches every escrow with a current Yes by transaction, effect and outcome, and checks each leg against its effect. A retail assessment must identify the original payer and exactly one payment. The number of resident rows equals the number of current Yes entries and cannot exceed the prepared table limit. |
 | `all_timely_yes_commit`, `no_vote_aborts`, `Trace.decision_by_due_block` | Fresh authenticated Yes votes from all outstanding participants commit while height is at most the deadline and time is strictly before expiry. A fresh admitted No aborts. Once a due global block closes, a previously pending Begin has a permanent decision, with Abort if it was still pending. |
 | `DecisionContext.cached_exact`, `DecisionContext.moved_handoff_exact` | Reusing the last matching open Yes gives the same retained epochs as scanning all votes afresh. Moving the verified successor and archiving the displaced epoch gives the same participant state as the handoff model after pruning. |
 | `DecisionCoverage.validate_iff`, `RestoredDecision.restored_delayed_decision` | Given ordered, disjoint archived ranges and a valid live tracker, the restore scan accepts exactly when each unresolved Yes has begun by the tip and has coverage through the earlier of that tip and the saturating abort height. With ordered epoch numbers, a covering committee remains retrievable after arbitrary observations and consecutive handoffs. Its certified, included decision still verifies. |
-| `HandoffSettlement.certified_release`, `HandoffSettlement.retry_preserves_ledger` | After any modeled handoffs, a certified decision moves the funded amount from its original custody to the payee on Commit or back to the payer on Abort. The debit and credit are exact on the fee-adjusted balances, and total supply is unchanged from before the instruction. Once the escrow is closed, retrying settlement preserves the ledger even if the prepared row has been pruned. |
+| `HandoffSettlement.certified_release`, `HandoffSettlement.retry_preserves_ledger` | After any modeled handoffs, Commit pays the approved principal and any assessed fee from the original custody. Abort returns both to the payer. The debit and credit are exact after maintenance, including when the beneficiary is the treasury. Total supply is unchanged. Once the escrow is closed, retrying settlement preserves the ledger even if the prepared row has been pruned. |
 | `RelayExpiry.scan_sound`, `RelayExpiry.discovers_first_decision`, `RelayExpiry.bounded_serviced_scan` | The Global expiry relay recovers the first authenticated decision when captured views cover its height. A Ready result certifies absence from the Begin through its captured end. With recurring successful service of outstanding height reads the scan terminates. With service at every modeled poll it needs at most `deadline + 2 − Begin height` polls. |
 | `RelayDelivery.recover_terminal_iff`, `RelayDelivery.recovery_controls` | Given the reopened authenticated checkpoint for a selected carrier, a terminal result requires matching V1 identity words and the exact certified execution at its target. Either execution result survives a missing status locator. Incomplete progress and a target without this input still allow a corrected locator. |
 | `RelayDelivery.search_advances`, `RelayDelivery.pruned_locator_requires_walk`, `RelayDelivery.unavailable_locator_discovers_tip`, `RelayDelivery.interrupted_search_controls` | After a completed walk, a pending or failed locator still permits a search through a higher independently observed applied tip. A miss on that path cannot authorize a retry. Canonical absence requires inspecting any unexamined suffix through the applied tip before retransmitting the same bytes. Each proof read and the first matching input still require independent authentication. |
@@ -1551,7 +1556,7 @@ cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tes
 
 Names in this table are under `Amx`. The trace reuses the native ISI models for the global coordinator and independent data space roots. Assumptions include consistent initial state, transaction identity binding, authenticated inclusion and finality, original custody, and representable block heights and times. Restore relies on the enclosing authenticated State or replay of certified handoffs for the provenance of each committee. Relay recovery assumes a stable finalized Global prefix and access to the original source. Ready permits an expiry submission. Global still checks admission and any intervening decision at execution.
 
-In `Iroha.Isi.Amx`, `pays_requires_delivery` requires admission of the full payment before funding. The host supplies the policy result for the original leg and the separate custody debit check. `settle_policy_independent` shows that changing these checks preserves the result of settling a certified decision for fixed ledger, fees and transcript rules. Settlement still needs payable fees, a valid transcript, a registered receiver, adequate custody and representable balances.
+In `Iroha.Isi.Amx`, `pays_requires_delivery` requires admission of the full payment before funding. The host checks the signed assessment against the original payment and policy, projects the balance after maintenance, checks incoming capacity, and validates the custody debit. The model treats these checks as host inputs. The escrow holds principal plus any quoted fee. On Commit the host supplies the receipt and billing update for the frozen assessment, even for a zero fee. The model executes the exact ledger movements and treats those record updates as abstract state transitions. `settle_policy_independent` shows that changing these checks preserves the result of settling a certified decision for fixed ledger, fees and transcript rules. Settlement still needs payable fees, a valid transcript, a registered receiver, adequate custody and representable balances.
 
 The trace uses closed escrow history to prove agreement and solvency. Native State stores the `Resident.rows` projection. If the authenticated Global height already exceeds the deadline, a delayed settlement reclaims its row in the same publication. Restore validates the supplied rows directly and rejects even a closed orphan. The model assumes the surrounding graph validator enforces strict key ordering, account identities and asset scope.
 
@@ -1564,6 +1569,46 @@ cargo test --locked -p irohad_lib --lib -- amx_relay::ledger::retry_tests:: amx_
 cargo test --locked -p irohad_lib --lib -- amx_relay::ledger::pending_progress_tests:: amx_relay::pending_custody::tests:: --test-threads=1
 cargo test --locked -p iroha_payment --lib -- workflow::engine_tests:: workflow::journal_tests::
 ```
+
+## Citizen referenda
+
+`Iroha.Isi.Governance.CitizenReferenda` models the governed addition `iroha.governance.referenda.v1`
+([specification](../../specs/governance_pipeline.md#citizen-referenda)): the new instruction, and the `citizen` variants of the two
+rebound ballot instructions. Titles and questions are lists of Unicode scalar values. Selectors are opaque numbers with
+the two pure functions of the baseline ballots, the grammar and the typed-fingerprint shape. The model takes the
+selected addition and the network's voting policy from the state; it does not model how a root selects the addition.
+`CitizenBonds` adds the release of a bond and the change of an account's ID. A ballot of the citizen holds the bond until
+the stored status of its referendum is closed. The citizen's own referendum holds it until the executing height is past the
+window, whether or not the stored status was updated. `SignedBallot` models what happens to a signed ballot before it runs:
+the binding of the transaction to its one ballot, and the check that reserves room for the penalty of a rejected ballot.
+`LockDuration` models the shortest and the longest lock of a ballot. `Runtime.Foundation` models which founding recipe a
+root owns ([specification](../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations)); its input is the publication history,
+and how a recipe compiles is outside the model.
+
+| Theorems | What Lean establishes |
+| --- | --- |
+| `authority`, `fresh` | Only a bonded citizen creates a referendum, and only for a selector that no referendum, election or lock uses. |
+| `words` | The title has one line of 1 to 160 bytes and the question 1 to 2,000 bytes. Neither has control, separator or text-direction characters, or a space or line break at either end. |
+| `window` | The start and the length lie within the published limits, and voting starts after the creating block. |
+| `voteable` | The selector passes every selector rule of a ballot, the policy is the network's at creation, and voting needs citizenship only. |
+| `live`, `creations_keep`, `one_open` | A proposer cannot create another referendum until the last voting height of the first is over, whatever ballots or creations by others come between. |
+| `UnregisterCitizen.releasable` | A bond is released only when no Parliament attempt retains the citizen, every referendum with its ballot is closed, and its own referendum is closed. |
+| `one_bond_one_referendum` | In every reachable state, two citizen referenda that are not closed have different proposers, and each proposer has a citizenship record. This also holds across releases and rekeys. |
+| `replace_keeps_open_referendum` | A successful `ReplaceAccountController` gives the new ID exactly the open referendum of the old one. It is refused if the new ID already had one. `Finalize.referenda` and the `referenda` invariants of `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` state the same for the other ways to change an ID. |
+| `others_kept` | Creation changes no other referendum or proposer, and no lock, bond or balance. |
+| `CitizenCast.authority`, `CitizenUpdate.authority`, `citizenship_checks` | A voter signs for itself and has a citizenship record at the bond. No permission is read. |
+| `CitizenCast.baseline`, `CitizenUpdate.baseline` | Without the addition, and for every other selector, the baseline ballot runs unchanged. |
+| `CitizenCast.keeps`, `CitizenUpdate.keeps` | A ballot never changes the frozen policy, window or proposer of a created referendum. |
+| `one_list`, `bound_ballot`, `unbound_has_none` | The binding and the penalty check agree on what a ballot is. The check is free of block-stopping faults exactly when it knows every ballot that the binding knows. The witness `update_is_a_ballot` shows the fault of a list without `UpdatePlainConviction`. |
+| `reachable_never_faults`, `signed` | In every reachable state, whoever signs a ballot of any kind, the penalty check does not stop the block. This rests on `Owned`: every lock is stored under its owner, also after a rekey. |
+| `reserved` | A penalty moves at most the locked amount, once, between the two accounts that the check reserved room for. |
+| `shortest_exact`, `shortest_falls` | The reported shortest lock says the same as the duration rules of the handlers, and it never rises while the window runs. |
+| `ballot_lasts` | A ballot that satisfies the rules of its referendum in one block satisfies them in every later block of the window, the limit included, if only the height has changed. |
+| `range_exists`, `raise_allowed` | In every reachable state and at every voting height, the longest lock is the same for every voter and never below the shortest one. A voter with an unslashed lock can always raise the bond. |
+| `CitizenCast.longest`, `CitizenUpdate.longest`, `longer_adds_nothing` | A lock in a citizen referendum keeps the limit, and a longer one would have the same weight. |
+| `places_become_free` | In every reachable state, each lock of a citizen referendum expires at most `longestIn` blocks after the last voting height, whatever anybody votes and however often. |
+| `Foundation.owns_signed_only`, `Foundation.baseline_owns_none` | A root owns the recipe that its genesis signed and no other, whatever it adopts later. A root founded on the recipe that combines SCCP and referenda owns neither of the two smaller recipes. |
+| `reachable_covered` | In every reachable state, custody covers every citizenship bond, ballot lock and restitutable slash, also when citizen referenda are created and voted in. |
 
 ## Kaigi calls
 

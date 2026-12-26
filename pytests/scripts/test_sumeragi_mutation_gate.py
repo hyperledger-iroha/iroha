@@ -742,6 +742,8 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (1012, "sumeragi/lanes/global.rs"),
     (1065, "sumeragi/lanes/global.rs"),
     (1066, "sumeragi/lanes/runner.rs"),
+    (1067, "sumeragi/lanes/global.rs"),
+    (1068, "sumeragi/driver/payload_worker.rs"),
     (890, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -2461,6 +2463,7 @@ def test_nightly_core_mutations_keep_dependency_instrumentation_and_full_invento
 
 SUMERAGI_CI_JOBS = (
     ("nightly_sumeragi.yml", "simulator"),
+    ("nightly_sumeragi.yml", "native_amx_network"),
     ("nightly_sumeragi.yml", "mutation_gate"),
     ("nightly_sumeragi.yml", "core_mutation_gate"),
     ("nightly_sumeragi.yml", "daemon_mutation_gate"),

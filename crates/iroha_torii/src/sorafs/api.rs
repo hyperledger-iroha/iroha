@@ -24839,8 +24839,7 @@ pub(crate) fn request_host_selects_sorafs_site(
     {
         return true;
     }
-    let state_view = state.state.view();
-    super::site::has_authoritative_public_site_host(state_view.world(), &host)
+    super::site::has_authoritative_public_site_host(&state.state, &host)
 }
 fn decode_canonical_content_cid(cid: &str) -> Option<Vec<u8>> {
     let decoded = decode_content_cid(cid)?;
@@ -39765,6 +39764,14 @@ mod advert_tests {
         inner.sorafs_node = node;
         inner.sorafs_site_bindings = Some(site_bindings);
         let state = Arc::new(inner);
+        assert!(crate::sorafs::site::has_authoritative_public_site_host(
+            &state.state,
+            "taira.sora.org",
+        ));
+        assert!(!crate::sorafs::site::has_authoritative_public_site_host(
+            &state.state,
+            "unbound.example",
+        ));
         let mut root_headers = HeaderMap::new();
         root_headers.insert(header::HOST, HeaderValue::from_static("taira.sora.org"));
         let root_response = api_test_route!(get_site_root; State(state.clone()); root_headers);

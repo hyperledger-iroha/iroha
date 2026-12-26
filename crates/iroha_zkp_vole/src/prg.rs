@@ -21,12 +21,12 @@
 //!
 //! # Secrets
 //!
-//! A key schedule exists only inside the call that uses it: it is expanded in the
-//! frame of that call, never allocated, returned or moved by this module, and erased
-//! before the call returns. [`Prg`] keeps the seed and expands it again in every call;
-//! [`prg`], which the trees and the small VOLEs use, does so once per seed. Copies in
-//! registers, spills and the frames of the `aes` crate's own key expansion are the
-//! compiler's and are not erased.
+//! A key schedule exists only inside the call that uses it. This module never allocates
+//! or returns one, and erases the one it used before the call returns. [`Prg`] keeps the
+//! seed and expands it again in every call; [`prg`], which the trees and the small VOLEs
+//! use, does so once per seed. Only the AES-256 instruction path expands in place: the
+//! `aes` crate's ciphers expand in a temporary and return blocks by value. Those
+//! temporaries, registers and spills are the compiler's and are not erased.
 
 use core::fmt;
 
@@ -188,7 +188,7 @@ where
     C: KeyInit + BlockCipherEncrypt<BlockSize = U16> + ZeroizeOnDrop,
 {
     let key = <&Key<C>>::try_from(seed).map_err(|_| invalid_seed(seed))?;
-    // The schedule is used where the constructor writes it and erased by its drop.
+    // The drop erases the schedule held here; the constructor's temporary is not erased.
     let cipher = C::new(key);
     let [w0, w1, w2, w3, rest @ ..] = *block;
     let low = u32::from_le_bytes([w0, w1, w2, w3]);

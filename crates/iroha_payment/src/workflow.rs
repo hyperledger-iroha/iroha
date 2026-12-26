@@ -27,6 +27,10 @@
 //! Capability logic comes from a [`WorkflowDriver`]; this module contains no
 //! key-generation or threshold cryptography.
 
+use norito::core::{
+    DecodeAttemptError, DecodeAttemptErrorKind, EncodeWorkRefusal, encode_work_refusal,
+};
+
 mod bytes;
 pub use bytes::{WorkflowBytes, WorkflowBytesError};
 pub mod contract;
@@ -63,6 +67,42 @@ pub use storage::{
     FileWorkflowStorage, MemoryWorkflowStorage, WorkflowRunnerLease, WorkflowStorage,
     WorkflowStorageDurability, WorkflowStorageError, WorkflowStorageErrorKind,
 };
+
+// Canonical reads re-encode the value. A mismatch takes precedence over a
+// later writer refusal, and a sticky failure from earlier work proves nothing
+// about this attempt. Inspect the writer while the caller's scope is live.
+pub(crate) fn writer_exhausted(before: Option<EncodeWorkRefusal>, error: &norito::Error) -> bool {
+    before.is_none()
+        && encode_work_refusal().is_some_and(|cause| cause != EncodeWorkRefusal::Source)
+        && !matches!(error, norito::Error::NonCanonicalEncoding)
+}
+
+pub(crate) fn local_read_refusal(
+    before: Option<EncodeWorkRefusal>,
+    error: &DecodeAttemptError,
+) -> bool {
+    matches!(
+        error.kind(),
+        DecodeAttemptErrorKind::Allocator | DecodeAttemptErrorKind::EnclosingLimit
+    ) || writer_exhausted(before, error.error())
+}
+
+pub(crate) fn canonical<T: norito::NoritoSerialize>(
+    value: &T,
+    stage: WorkflowStage,
+) -> Result<Vec<u8>, WorkflowError> {
+    let before = encode_work_refusal();
+    norito::encode_canonical(value).map_err(|error| {
+        let code = if matches!(error, norito::Error::AllocationFailed { .. })
+            || writer_exhausted(before, &error)
+        {
+            WorkflowErrorCode::LocalResourceUnavailable
+        } else {
+            WorkflowErrorCode::InvalidInput
+        };
+        WorkflowError::new(code, stage, format!("canonical encoding failed: {error}"))
+    })
+}
 
 #[cfg(test)]
 mod engine_tests;

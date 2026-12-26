@@ -124,46 +124,25 @@ impl Run for PrepareArgs {
         context.print_data(&observation)
     }
 }
-/// Terms shared by candidate registration and nomination. Sign one exact pair.
+/// Commission shared by candidate registration and nomination.
 #[derive(clap::Args, Debug, Default)]
 pub struct DelegationArgs {
-    /// Total nomination capacity in decimal XOR, including pending withdrawals.
-    #[arg(long, requires = "operator_commission_bps", value_name = "XOR")]
-    pub delegation_limit_xor: Option<iroha_primitives::numeric::Quantity>,
-    /// Operator payment before stake sharing, in basis points from 0 to 9999.
-    #[arg(long, requires = "delegation_limit_xor", value_name = "BPS", value_parser = clap::value_parser!(u16).range(0..=9999))]
+    /// Commission in basis points (0 to 10000). Omit at registration for self-stake only.
+    #[arg(long, value_name = "BPS", value_parser = clap::value_parser!(u16).range(0..=10000))]
     pub operator_commission_bps: Option<u16>,
 }
 impl DelegationArgs {
     fn signed_metadata(self, path: Option<&Path>) -> Result<(Metadata, Option<DelegationTerms>)> {
-        use iroha_primitives::numeric::XOR_QUANTITY_SCALE;
-
         let mut metadata = match path {
             Some(path) => load_staking_json::<Metadata>(path, "--metadata")?,
             None => Metadata::default(),
         };
-        match (self.delegation_limit_xor, self.operator_commission_bps) {
-            (Some(limit), Some(rate)) => {
-                eyre::ensure!(
-                    metadata.get(DelegationTerms::LIMIT).is_none()
-                        && metadata.get(DelegationTerms::COMMISSION).is_none(),
-                    "provide delegation terms either as flags or in --metadata, not both"
-                );
-                let minor = XOR_QUANTITY_SCALE
-                    .checked_sub(limit.scale())
-                    .and_then(|shift| {
-                        limit.as_numeric().try_mantissa_u128()?.checked_mul(10_u128.pow(shift))
-                    })
-                    .and_then(|value| u64::try_from(value).ok())
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| eyre!("--delegation-limit-xor requires 0.000000001 to 18446744073.709551615 XOR with at most nine decimal places"))?;
-                metadata.insert(DelegationTerms::LIMIT.parse()?, minor);
-                metadata.insert(DelegationTerms::COMMISSION.parse()?, u32::from(rate));
-            }
-            (None, None) => {}
-            _ => eyre::bail!(
-                "--delegation-limit-xor and --operator-commission-bps must be supplied together"
-            ),
+        if let Some(rate) = self.operator_commission_bps {
+            eyre::ensure!(
+                metadata.get(DelegationTerms::COMMISSION).is_none(),
+                "provide the commission once via --operator-commission-bps or --metadata"
+            );
+            metadata.insert(DelegationTerms::COMMISSION.parse()?, u32::from(rate));
         }
         let terms = DelegationTerms::read(&metadata).map_err(|reason| eyre!("{reason}"))?;
         Ok((metadata, terms))
@@ -186,7 +165,7 @@ pub struct RegisterArgs {
     /// Exact initial self-bond quantity.
     #[arg(long, value_name = "QUANTITY")]
     pub initial_stake: iroha_primitives::numeric::Quantity,
-    /// Additional metadata JSON. Omitting both delegation terms admits self-stake only.
+    /// Additional metadata JSON. Omitting the commission admits self-stake only.
     #[arg(long, value_name = "PATH")]
     pub metadata: Option<PathBuf>,
     #[command(flatten)]
@@ -465,12 +444,9 @@ impl Run for BondArgs {
         );
         let (metadata, terms) = self.delegation.signed_metadata(self.metadata.as_deref())?;
         if staker != validator {
-            let terms = terms.ok_or_else(|| eyre!(
-                "nomination requires the validator's signed delegation terms via --delegation-limit-xor and --operator-commission-bps or --metadata"
-            ))?;
             eyre::ensure!(
-                terms.covers(&self.amount),
-                "nomination exceeds the signed delegation limit"
+                terms.is_some(),
+                "nomination requires the registered commission via --operator-commission-bps or --metadata"
             );
         } else {
             eyre::ensure!(
@@ -954,8 +930,6 @@ mod tests {
             &peer_id.to_string(),
             "--initial-stake",
             "25000.000000001",
-            "--delegation-limit-xor",
-            "9007199.254740993",
             "--operator-commission-bps",
             "525",
             "--activation-height",
@@ -981,10 +955,7 @@ mod tests {
             peer_id,
             stake_account: ALICE_ID.clone(),
             initial_stake: "25000.000000001".parse().expect("exact amount"),
-            metadata: norito::json::from_str(
-                r#"{"delegation_limit_xor_minor":9007199254740993,"operator_commission_bps":525}"#,
-            )
-            .unwrap(),
+            metadata: norito::json::from_str(r#"{"operator_commission_bps":525}"#).unwrap(),
             monetary_plan: plan,
         };
         assert_eq!(instruction.registration, expected_registration);
@@ -1131,7 +1102,7 @@ mod tests {
         assert_eq!(context.submitted, Some(vec![expected]));
     }
     #[test]
-    fn delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides() {
+    fn commission_flag_accepts_zero_and_refuses_metadata_overrides() {
         let file = plan_file(&bond_plan(BOB_ID.clone(), "1"));
         let validator = alice_literal();
         let delegate = BOB_ID.canonical_i105().unwrap();
@@ -1152,23 +1123,14 @@ mod tests {
             args.extend_from_slice(flags);
             parse_command(&args)
         };
-        let limit = "--delegation-limit-xor";
         let rate = "--operator-commission-bps";
-        assert!(parse(&[limit, "1"]).is_err());
-        assert!(parse(&[rate, "0"]).is_err());
-        assert!(parse(&[limit, "1", rate, "10000"]).is_err());
-        for invalid in ["0", "0.0000000001", "18446744073.709551616", "0.999999999"] {
-            let mut context = TestContext::new();
-            let command = parse(&[limit, invalid, rate, "0"]).unwrap();
-            assert!(command.run(&mut context).is_err());
-            assert!(context.submitted.is_none());
-        }
+        assert!(parse(&[rate, "10000"]).is_ok());
+        assert!(parse(&[rate, "10001"]).is_err());
+        assert!(parse(&["--delegation-limit-xor", "1", rate, "0"]).is_err());
         let conflicting = tempfile::NamedTempFile::new().unwrap();
         fs::write(conflicting.path(), r#"{"operator_commission_bps":75}"#).unwrap();
         let mut context = TestContext::new();
         let command = parse(&[
-            limit,
-            "1",
             rate,
             "0",
             "--metadata",
@@ -1177,7 +1139,7 @@ mod tests {
         .unwrap();
         assert!(command.run(&mut context).is_err());
         assert!(context.submitted.is_none());
-        let command = parse(&[limit, "18446744073.709551615", rate, "0"]).unwrap();
+        let command = parse(&[rate, "0"]).unwrap();
         command.run(&mut context).unwrap();
         let submitted = context.submitted.unwrap();
         let bond = submitted[0]
@@ -1186,10 +1148,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             DelegationTerms::read(&bond.metadata).unwrap(),
-            Some(DelegationTerms {
-                limit_xor_minor: u64::MAX,
-                commission_bps: 0
-            })
+            Some(DelegationTerms { commission_bps: 0 })
         );
     }
 
@@ -1213,7 +1172,7 @@ mod tests {
         .unwrap();
         let mut context = TestContext::new();
         let error = command.run(&mut context).unwrap_err();
-        assert!(error.to_string().contains("delegation terms"));
+        assert!(error.to_string().contains("registered commission"));
         assert!(context.submitted.is_none());
     }
 
@@ -1221,7 +1180,11 @@ mod tests {
     fn bond_preserves_explicit_staker_and_metadata() {
         let delegator = BOB_ID.canonical_i105().expect("canonical delegator I105");
         let metadata_file = tempfile::NamedTempFile::new().expect("metadata file");
-        fs::write(metadata_file.path(), r#"{"purpose":"delegation","delegation_limit_xor_minor":1000000000,"operator_commission_bps":500}"#).expect("write metadata");
+        fs::write(
+            metadata_file.path(),
+            r#"{"purpose":"delegation","operator_commission_bps":500}"#,
+        )
+        .expect("write metadata");
         let plan = bond_plan(BOB_ID.clone(), "0.125");
         let file = plan_file(&plan);
         let command = parse_command(&[
@@ -1247,8 +1210,10 @@ mod tests {
             staker: BOB_ID.clone(),
             monetary_plan: plan,
             amount: "0.125".parse().expect("exact amount"),
-            metadata: norito::json::from_str(r#"{"purpose":"delegation","delegation_limit_xor_minor":1000000000,"operator_commission_bps":500}"#)
-                .expect("expected metadata"),
+            metadata: norito::json::from_str(
+                r#"{"purpose":"delegation","operator_commission_bps":500}"#,
+            )
+            .expect("expected metadata"),
         }
         .into();
         command

@@ -2095,14 +2095,22 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
         selection_schema(&catalog.ironwood.as_ref().unwrap().selection).unwrap(),
         iroha_data_model::sumeragi_finality::ironwood_world_schema_v1()
     );
+    let paths = [
+        "B", "B+A", "B+G", "B+G+A", "B+G+K", "B+G+K+A", "S", "S+G", "S+G+K", "Ironwood",
+    ];
     assert_eq!(
-        selections.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-        [
-            "B", "B+A", "B+G", "B+G+A", "B+G+K", "B+G+K+A", "S", "S+G", "S+G+K", "Ironwood"
-        ]
+        selections
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>(),
+        paths
+            .into_iter()
+            .map(str::to_owned)
+            .chain(paths.map(|path| format!("{path}+R")))
+            .collect::<Vec<_>>()
     );
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 10);
+    assert_eq!(family.len(), 20);
     assert!(family.windows(2).all(|pair| pair[0] < pair[1]));
     for (_, selection) in &selections {
         selection.check_closure(&catalog.definitions).unwrap();
@@ -2228,7 +2236,7 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
 #[ignore = "native generator for portable schema literals"]
 fn print_qualified_native_world_schema_family_v1() {
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 10);
+    assert_eq!(family.len(), 20);
     println!("pub fn native_world_schema_family_v1() -> Vec<Hash> {{");
     println!("    vec![");
     for schema in family {
@@ -2242,7 +2250,8 @@ fn print_qualified_native_world_schema_family_v1() {
 #[test]
 fn native_schema_family_verifies_original_certified_cuts_for_each_supported_prefix() {
     use crate::runtime::catalog::additions::{
-        ACCOUNT_SIGNING_KEYS, ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, SORAFS_AUTHORITY,
+        ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, ENDORSED_RUNTIME_UPGRADE_PROPOSAL,
+        GAME_PARTITIONS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::sumeragi_finality::{
         FinalityValidator, SumeragiFinalityVerifier, WorldStateSchemaPolicyV1 as _,
@@ -2271,9 +2280,24 @@ fn native_schema_family_verifies_original_certified_cuts_for_each_supported_pref
         crate::runtime::ironwood::test_activation::schedule_change(chain, time_ms, change)
     };
     let selections = native_world_schema_selections_v1().unwrap();
+    let schema_of = |path: &str| {
+        let (_, selection) = selections
+            .iter()
+            .find(|(name, _)| name == path)
+            .unwrap_or_else(|| panic!("no native schema path {path}"));
+        selection_schema(selection).unwrap()
+    };
     let sccp = crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap();
+    let referenda = crate::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap();
+    let both = crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap();
     for (foundation, prefix, module, before, after) in [
-        (None, Vec::<&str>::new(), SORAFS_AUTHORITY.module, 0, 1),
+        (
+            None,
+            Vec::<&str>::new(),
+            SORAFS_AUTHORITY.module,
+            "B",
+            "B+A",
+        ),
         (
             None,
             vec![
@@ -2281,8 +2305,8 @@ fn native_schema_family_verifies_original_certified_cuts_for_each_supported_pref
                 GAME_PARTITIONS.module,
             ],
             SORAFS_AUTHORITY.module,
-            2,
-            3,
+            "B+G",
+            "B+G+A",
         ),
         (
             None,
@@ -2292,15 +2316,40 @@ fn native_schema_family_verifies_original_certified_cuts_for_each_supported_pref
                 ACCOUNT_SIGNING_KEYS.module,
             ],
             SORAFS_AUTHORITY.module,
-            4,
-            5,
+            "B+G+K",
+            "B+G+K+A",
         ),
         (
-            Some(sccp),
+            Some(sccp.clone()),
             vec![ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module],
             GAME_PARTITIONS.module,
-            6,
-            7,
+            "S",
+            "S+G",
+        ),
+        // A running network adopts citizen referenda, on either founding selection.
+        (None, vec![], CITIZEN_REFERENDA.module, "B", "B+R"),
+        (
+            None,
+            vec![SORAFS_AUTHORITY.module],
+            CITIZEN_REFERENDA.module,
+            "B+A",
+            "B+A+R",
+        ),
+        (Some(sccp), vec![], CITIZEN_REFERENDA.module, "S", "S+R"),
+        // A network founded with them adopts another addition.
+        (
+            Some(referenda),
+            vec![ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module],
+            GAME_PARTITIONS.module,
+            "B+R",
+            "B+G+R",
+        ),
+        (
+            Some(both),
+            vec![ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module],
+            GAME_PARTITIONS.module,
+            "S+R",
+            "S+G+R",
         ),
     ] {
         let (mut chain, asset) = asset_chain_founded_with(foundation);
@@ -2385,14 +2434,8 @@ fn native_schema_family_verifies_original_certified_cuts_for_each_supported_pref
             );
             retained.push((snapshot, block));
         }
-        assert_eq!(
-            retained[0].0.schema_hash,
-            selection_schema(&selections[before].1).unwrap()
-        );
-        assert_eq!(
-            retained[1].0.schema_hash,
-            selection_schema(&selections[after].1).unwrap()
-        );
+        assert_eq!(retained[0].0.schema_hash, schema_of(before));
+        assert_eq!(retained[1].0.schema_hash, schema_of(after));
         assert_ne!(retained[0].0.schema_hash, retained[1].0.schema_hash);
         for (snapshot, block) in &retained {
             snapshot.authenticate(block).unwrap();

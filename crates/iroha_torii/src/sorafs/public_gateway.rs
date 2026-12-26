@@ -257,8 +257,7 @@ fn request_host_selects_site_inner(state: &SharedAppState, headers: &HeaderMap) 
     {
         return true;
     }
-    let state_view = state.state.view();
-    super::site::has_authoritative_public_site_host(state_view.world(), &host)
+    super::site::has_authoritative_public_site_host(&state.state, &host)
 }
 
 // Keep the established full gateway implementation when the app API is

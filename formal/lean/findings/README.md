@@ -7,7 +7,12 @@ the available evidence leaves the claim open. The runtime retirement experiment 
 **Admission checked** records an executor decision before native dispatch. **Helper evidence** records
 an observation at the named Rust API. **Source review** records a code observation. Baseline handlers are frozen: an entry marked
 **Fixed** names the release addition that fixes it, and a root is exposed until its governance
-activates that addition. The [validation report](../../../artifacts/isi-findings-20261201/REPORT.md) lists all 90 findings and the results of the 19-test Cargo run in the shared checkout at `46bf38daa8`.
+activates that addition.
+
+The historical review at `46bf38daa8` covered 90 findings and a 19-test Cargo run.
+Its report (`../../../artifacts/isi-findings-20261201/REPORT.md`) and run logs are outside
+the tracked checkout. The family notes below preserve the dated observations.
+The [executor tests](../../../crates/iroha_core/tests/isi_findings.rs) show the current checks.
 
 ## [account](account.md)
 

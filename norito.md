@@ -130,8 +130,9 @@ hashes. It remains covered by the complete artifact hash and manifest signature.
 
 ## Header
 
-The Norito header is always present on wire and on disk. It frames the payload
-and supplies the schema hash and checksum needed for deterministic decoding.
+A Norito frame includes the header below, which identifies the schema and
+payload layout and carries the checksum. A bare payload omits this header.
+Its enclosing protocol must specify the layout explicitly.
 
 | Field | Size (bytes) | Notes |
 | --- | --- | --- |
@@ -272,19 +273,19 @@ The final header byte carries the layout flags. V1 defines one flag:
 | `COMPACT_LEN` | `0x02` | Per-value length prefixes are compact varints. |
 
 All other bits (`0x01`, `0x04`, `0x08`, `0x10`, `0x20`, `0x40`, `0x80`) are
-reserved; decoders reject them in headers, encoders never emit them, and
-ambient layout guards mask them.
+reserved and rejected in headers. In Rust, `WireLayout::code()` identifies
+the layout in memory. The dense context code is never a header flag byte.
 
 `COMPACT_LEN` affects per-value length prefixes only. Sequence and map entry
 counts remain fixed 8-byte little-endian `u64` headers in both minor-0 layouts. A dense
 frame (minor `1`) has no flags; see [Dense layout](#dense-layout-header-minor-1).
 
-Default v1 payloads use `COMPACT_LEN` (`flags = 0x02`) while keeping the minor
-version byte fixed at `0x00`. The header flag byte is therefore the source of
-truth for compact per-value lengths; decoders must not infer compactness from
-the version or from payload heuristics. Fixed-width per-value prefixes are a
-distinct advertised V1 mode when a caller explicitly encodes with
-`flags = 0x00`.
+The default minor-0 encoder uses compact per-value lengths. It records
+`COMPACT_LEN` (`flags = 0x02`) when a compact prefix was emitted and clears
+the flag when no such prefix was needed, as for a standalone `u64`. An
+explicit fixed-width encoding also carries `flags = 0x00`. Decoders use
+the declared minor version and flags without inspecting payload bytes to
+guess the layout.
 Nested tuple and metadata-entry serializers inherit that exact selection.
 They do not merge defaults into an active layout: changing length formats
 after an enclosing field has been written would make the frame internally
@@ -543,6 +544,12 @@ count allowance and compact-length marker of the per-element path. Their
 decoders accept canonical `[len = 1][byte]` runs in one pass with the same
 checks and charges in the original order; any other input takes the
 per-element decoder and its original rejection. The bytes are unchanged.
+
+Element sequences of derived records whose only encoded field is a `[u8; N]`,
+`N <= 126`, emit their `[len = N + 1][len = N][N raw bytes]` elements from a
+stack block in the layouts with compact lengths. Bounded work and count scopes
+keep the per-element path, which charges every element. The bytes are unchanged.
+
 The signature decoder admits the sequence once and inspects every one-byte
 prefix under the declared layout. For an exact run, one stateless field
 ceiling check covers the entire run and the last prefix records the furthest
@@ -1125,8 +1132,10 @@ same decision. Unknown fields then use the same strict iterative subtree
 grammar, so an individually valid subtree cannot exceed the global limit by
 hiding beneath a typed outer object or array.
 
-Lexical preflight keeps one fixed-stack entry per open array or object. Each
-entry records the container kind, starting offset and entry count. Document
+Lexical preflight keeps one fixed-stack entry per open array or object. The
+native `Value` parser retains the first 64 container counts in opening order
+and refills this fixed buffer at the next unrecorded subtree. It still charges
+each count immediately before reserving that container's storage. Document
 and single-value scans reject trailing commas immediately. When counting
 entries for a typed visitor, the scanner leaves that error to the visitor
 to report on the next entry request or when the visitor finishes.

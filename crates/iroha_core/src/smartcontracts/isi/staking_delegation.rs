@@ -49,51 +49,16 @@ pub(super) fn registered_terms(
         .ok_or_else(|| invalid("validator has not opted into delegation"))
 }
 
-/// Execution requires the nominator's own signature over the registered terms.
+/// The nominator signs the commission agreed at registration.
 pub(super) fn admit(
-    world: &impl WorldReadOnly,
     validator: &PublicLaneValidatorRecord,
-    amount: &Quantity,
     consent: &Metadata,
-) -> Result<(), Attempt<Error>> {
+) -> Result<(), Error> {
     let terms = registered_terms(validator)?;
     if DelegationTerms::read(consent).map_err(invalid)? != Some(terms) {
-        return Err(invalid("nomination must sign the validator's exact delegation terms").into());
-    }
-    check_capacity(world, validator, amount, terms)
-}
-
-/// Pending nominations consume capacity until the funds leave custody.
-pub(super) fn check_capacity(
-    world: &impl WorldReadOnly,
-    validator: &PublicLaneValidatorRecord,
-    amount: &Quantity,
-    terms: DelegationTerms,
-) -> Result<(), Attempt<Error>> {
-    let key = (validator.lane_id, validator.validator.clone());
-    let (_, custody) = world
-        .public_lane_stake_custody()
-        .get(&key)
-        .ok_or_else(|| invalid("delegation requires retained validator custody"))?;
-    let mut delegated = custody
-        .checked_sub(&validator.self_stake)
-        .map_err(|_| invalid("self bond exceeds validator custody"))?;
-    if let Some(own) = world.public_lane_stake_shares().get(&stake_key(
-        validator.lane_id,
-        &validator.validator,
-        &validator.validator,
-    )) {
-        for pending in own.pending_unbonds.values() {
-            delegated = delegated
-                .checked_sub(&pending.amount)
-                .map_err(|_| invalid("pending self stake exceeds validator custody"))?;
-        }
-    }
-    let after = delegated
-        .checked_add(amount)
-        .map_err(|_| invalid("nomination overflow"))?;
-    if !terms.covers(&after) {
-        return Err(invalid("delegation exceeds validator's signed capacity").into());
+        return Err(invalid(
+            "nomination must sign the validator's exact delegation terms",
+        ));
     }
     Ok(())
 }

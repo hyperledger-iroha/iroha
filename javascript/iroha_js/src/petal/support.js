@@ -27,6 +27,33 @@ export class PetalError extends Error {
   }
 }
 
+function isByte(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 255;
+}
+
+/** Validates a lane header `{tag, frame}`. */
+export function requireHeader(header) {
+  if (
+    header === null ||
+    typeof header !== "object" ||
+    !isByte(header.tag) ||
+    !Number.isInteger(header.frame) ||
+    header.frame < 0 ||
+    header.frame > 0xffff
+  ) {
+    throw new TypeError("lane header must be {tag: 0..=255, frame: 0..=65535}");
+  }
+  return header;
+}
+
+/** Wrap an integer frame index to the unsigned 16-bit counter. */
+export function frameNumber(frame) {
+  if (!Number.isInteger(frame)) {
+    throw new TypeError("frame must be an integer");
+  }
+  return ((frame % 65536) + 65536) % 65536;
+}
+
 /** Returns a byte view of `value` without copying typed-array inputs. */
 export function toBytes(value, name) {
   if (value instanceof Uint8Array) {
@@ -42,7 +69,7 @@ export function toBytes(value, name) {
     const out = new Uint8Array(value.length);
     for (let index = 0; index < value.length; index += 1) {
       const byte = value[index];
-      if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
+      if (!isByte(byte)) {
         throw new TypeError(`${name} must contain only bytes (0..=255)`);
       }
       out[index] = byte;

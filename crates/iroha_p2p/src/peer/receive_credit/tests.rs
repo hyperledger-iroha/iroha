@@ -984,11 +984,11 @@ async fn grant_release_wakes_streams_only_while_one_waits_for_capacity() {
         matches!(poll_once(&mut idle), Poll::Pending),
         "an idle pool release must not wake every peer task"
     );
-    // A registered waiter is woken by the next release.
+    // A release between the reservation attempt and the first poll must
+    // still wake the registered stream, without eagerly enabling its waker.
+    let registration = BlockedOnRelease::register(&p);
     let waiting = p.changed.notified();
     tokio::pin!(waiting);
-    let registration = BlockedOnRelease::register(&p);
-    waiting.as_mut().enable();
     drop(source.reserve(Class::Lane, 200).expect("free capacity"));
     assert!(
         matches!(poll_once(&mut waiting), Poll::Ready(())),

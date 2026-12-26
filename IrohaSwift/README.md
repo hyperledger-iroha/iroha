@@ -3203,10 +3203,11 @@ pairs, including the compact `ChainId` and `TransactionSignature` wrappers.
 
 ## Development commands
 
-- Run the package tests:
+- From the repository root on macOS, build the matching native bridge and run
+  the package tests.
 
   ```bash
-  swift test --package-path IrohaSwift --disable-automatic-resolution
+  python3.12 scripts/test_swift_local.py
   ```
 
 - Render/validate the parity + CI dashboards (uses sample feeds by default):
@@ -3252,23 +3253,19 @@ the modulus, including zero. Commitment and nullifier wrappers each contain
 one scalar field. They have no hash marker, alias tag or issuance timestamp.
 The roster root remains a separate marked Iroha hash.
 
-Account-controller policies retain the full u16 member count (1–65,535). The
-public address constructors and parsers require the ABI-34 Rust address codec
-for complete key and policy admission. Canonical I105 parsers reject surrounding
-Unicode whitespace; unavailable native validation is an
-explicit error. The
-address decoder requires the single canonical count layout, V1 policy version,
-nonzero weights, reachable threshold and members ordered by algorithm name and
-full public-key bytes. `MultisigPolicyBuilder` sorts input members into that
-order and rejects duplicates. Tests use the same canonical account encoder as
-applications.
+Kaigi uses the same [account addresses](#account-addresses) as other instructions.
+Swift parses the 50-byte commitment from I105 text and rejects surrounding
+whitespace. Building an address from a key or policy requires native key
+admission. `MultisigPolicyBuilder` checks the V1 policy, 1–65,535 members,
+positive weights and a positive, reachable threshold. It sorts members by
+algorithm name and public-key bytes and rejects duplicate keys.
 
 `KaigiPrivacyStateV1.decodeCanonicalRecordJSON` reads the full retained record,
 including original host and retained original participant accounts. It checks
 strict scalar/integer JSON, duplicate and unknown fields, effective participant
 limits, lifecycle, roster ownership and reserved leave/end history capacity.
-Arbitrary metadata keeps its own JSON values. Account comparisons retain full
-controllers, including multisig policy, independent of network display prefixes.
+Arbitrary metadata keeps its own JSON values. Account comparisons use the
+domainless ID bytes, independent of the I105 display prefix.
 The redacted Torii application view cannot supply this record. This projection
 does not authenticate a response, recompute the roster root, check canonical
 account ordering, establish rekey authority or verify an authorization proof.

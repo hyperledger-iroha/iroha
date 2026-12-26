@@ -2747,6 +2747,8 @@ fn mk_app_state_for_tests_with_native_scope(
         "default query memory pool admits one stored ordinary query"
     );
     Arc::new(AppState {
+        #[cfg(feature = "telemetry")]
+        metrics_scrapes: Default::default(),
         build_status: crate::build_identity_test_fixture::build_identity().status(),
         shutdown_signal: ShutdownSignal::new(),
         events,

@@ -39,18 +39,15 @@ qualification and four-validator delivery remain open.
 
 ## Immediate blockers
 
-The compiled runtime baseline differs from the [frozen catalog](specs/runtime_baseline_catalog.json).
-The instruction registry omits `soracloud::SetSoracloudRuntimeState` and
-19 instruction layouts differ, including Parliament attempt creation and
-the private settlement instructions `iroha.private_settlement.register_atomic_prepare.v1`
-and `iroha.private_settlement.finalize_atomic_bundle.v1`. The latter two now
-carry suite-tagged committee signatures. Their installed wire IDs remain
-frozen on any root that selected the original encodings.
-The baseline and Parliament candidate selection checks fail. Another
-27 storage positions differ beyond the reviewed
-[fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv).
-Preserve installed definitions and publish replacements through
-[governed additions](specs/runtime_upgrades.md#release-additions).
+The [governed layout candidate](specs/runtime_upgrades.md#governed-layout-replacement-candidate)
+has distinct wire contracts for 19 instructions and bounded migration programs
+for 16 keys and 13 values across 27 tables. Its release support remains blocked
+on selection-bound instruction dispatch, typed State owners, snapshots and replay.
+The frozen transport retains 410 IDs. The [foundation catalog](specs/runtime_baseline_catalog.json)
+binds 409, excluding `soracloud::SetSoracloudRuntimeState`. The live registry and
+storage guards still require qualification. Seven separate
+[fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv) confer no
+authority to migrate retained State.
 Disposable Parliament activation establishes no retained-network compatibility.
 
 SCCP uses native finality, original committee/staking custody and the 199-byte
@@ -539,10 +536,8 @@ keeps replay bytes in a distinct instruction and session table. Its governed
 cutover and retained-store recovery still need qualification on this candidate.
 The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
 records seven changed World values for staking and validator epochs.
-All seven matched on `c0b26a3652`. The release guards also found 16 key and
-nine value changes across the 460 pinned storage positions, plus 12 changed
-instruction layouts under unchanged wire IDs out of 410. Each additional
-change reaches `SccpNetworkV1`, which gained `TonTestnetKusd` in `8adbe634ed`.
+The [remaining differences](#immediate-blockers) include changes that
+reach `SccpNetworkV1`, which gained `TonTestnetKusd` in `8adbe634ed`.
 These changes require [protocol review](specs/runtime_upgrades.md#release-additions).
 The inventory provides no migration authority for retained State. The
 [account ID cutover](specs/account_id_commitment.md) does not authorize
@@ -818,8 +813,9 @@ passes.
 
 - **Consensus/staking:** complete [Sumeragi S1–S9](specs/sumeragi_goals.md), signed
   RS16 availability at whole-node/network scope, DS-local State/AMX and E+2/beacon
-  custody. All seven [staking scenarios](specs/staking_validator_completion.md)
-  pass on the pinned working tree based on `36aad3b5af` with source manifest
+  custody. The [staking runner](scripts/validator_staking_network.py) now requires
+  nine disposable scenarios on one candidate. The seven earlier scenarios
+  passed on the pinned working tree based on `36aad3b5af` with source manifest
   `17dab7b660db`. Admission rejects an underfunded gas payer. Once funded,
   the operator bonds and pays both charges. All four peers recover the bond,
   gas credit and XOR burn after restart. Replaying two stopped peers reproduces
@@ -828,8 +824,11 @@ passes.
   at maturity, pays the remainder and checks both consumed withdrawals after
   restart. All eight processes confirm the nomination is gone. Retention and
   readiness renewal also pass. Historical lots and suspended readiness require governed
-  adoption. A separate retail payment still needs an enacted policy on peers.
-  Funded claims also need a closed earning month after the notice period.
+  adoption. That evidence excludes public onboarding from four to seven voters
+  and the four-peer Parliament votes on payouts and pricing. The
+  [resumable ledger](specs/staking_validator_completion.md#resumable-ledger-qualification)
+  still needs an enacted price, actual retail charges, a closed earning month
+  and funded claims after restart.
 - **Privacy/crypto:** no retained joint X509 maximum run for the current
   profile qualifies the 300-second deadline and all resource limits.
   Current Linux address-space enforcement, complete platform/delivery checks,

@@ -1,5 +1,7 @@
 # Makoto interoperability checks
 
+Paths starting with `../iroha-makoto/` refer to the sibling checkout relative to the Iroha repository root.
+
 ## Live sync through height 9
 
 The test starts four stock `iroha3d` validators. The `taira_beacon_bootstrap` conductor invokes
@@ -8,7 +10,7 @@ at height 5 it restarts the stock validators with their original credentials. Fr
 the Makoto observer verifies the last block of epoch 0 at height 8, then the first of epoch 1 at height 9.
 This network retains its four validator keys across the boundary.
 
-Build the [native Makoto peer](../../../../iroha-makoto/bins/iroha3_peer/README.md#build) first. From the Iroha
+Build the native Makoto peer (`../iroha-makoto/bins/iroha3_peer/README.md`) first. From the Iroha
 checkout root, build the Rust binaries and both bootstrap exporters from the same working tree.
 
 ```sh
@@ -51,7 +53,7 @@ successful offline restart before it writes the capture. Add `--continuous` to s
 more independently signed full-size proposals. The same native follower must persist both
 new heights, and the capture includes all three consecutive 16 MiB proposals.
 
-For block histories, [build the Makoto follower](../../../../iroha-makoto/bins/iroha3_shadow/README.md) and run
+For block histories, build the Makoto follower (`../iroha-makoto/bins/iroha3_shadow/README.md`) and run
 `check_shadow.py` with the Rust Kura writer. Use `check_validators.py --rust-test`
 with the compiled `iroha_core` library test executable to follow a new chain
 while four in-process Rust validators commit blocks.
@@ -205,7 +207,7 @@ Instructions, fee payment, metadata and attachments remain opaque. Supporting
 other authority types, reconstructing typed instructions, executing transactions and
 certifying the dependency closure remain open.
 
-The [nonvoting peer](../../../../iroha-makoto/bins/iroha3_peer/README.md) has a separate
+The nonvoting peer (`../iroha-makoto/bins/iroha3_peer/README.md`) has a separate
 network conformance test. Run `python3 -B tests/interop/makoto/check_peer.py`
 after building the peer and socket fixture. It compares Makoto's outgoing
 requests byte for byte with Rust, verifies the captured certified tip, reopens
@@ -347,7 +349,7 @@ The offline rotation comparison also derives later checkpoints with the Makoto p
 
 ## Native confidential proof verification
 
-Run `check_confidential_proofs.py --peer <checked-native-node> --stock-dir <stock-exports> --parameters <vesta-k13.params>` against the public proof material from the Rust PIPA-R exporter. The stock directory contains the original transfer, full-unshield and change-unshield envelopes, compiled keys, public columns and raw proofs. Add `--kaigi-dir <kaigi-exports>` to check authorization and usage against the original degree-12 setup. The driver exercises the normal node command with an empty executable search path. It also alters each proof and repairs both nested Norito checksums before checking cryptographic refusal. [Makoto node command](../../../../iroha-makoto/bins/iroha3_peer/README.md#verify-a-retained-confidential-proof)
+Run `check_confidential_proofs.py --peer <checked-native-node> --stock-dir <stock-exports> --parameters <vesta-k13.params>` against the public proof material from the Rust PIPA-R exporter. The stock directory contains the original transfer, full-unshield and change-unshield envelopes, compiled keys, public columns and raw proofs. Add `--kaigi-dir <kaigi-exports>` to check authorization and usage against the original degree-12 setup. The driver exercises the normal node command with an empty executable search path. It also alters each proof and repairs both nested Norito checksums before checking cryptographic refusal. Makoto node command (`../iroha-makoto/bins/iroha3_peer/README.md`)
 
 ## Retained generic proof records
 

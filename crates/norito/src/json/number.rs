@@ -412,7 +412,7 @@ mod tests {
             ("[ 1.]", 4, JsonPreflightSyntax::InvalidNumber),
             ("[ 1e+]", 5, JsonPreflightSyntax::InvalidNumber),
         ] {
-            let error = value_profile_at_depth(input, 0, 1).unwrap_err();
+            let error = value_profile_at_depth(input, 0, 1, &mut []).unwrap_err();
             assert_eq!(
                 (error.offset(), error.syntax_kind()),
                 (offset, Some(syntax))
@@ -429,7 +429,10 @@ mod tests {
         ));
         assert_eq!(parser.position(), 0);
         // The lexical scanner accepts a complete token outside the native range.
-        assert_eq!(value_profile_at_depth("[1e309]", 0, 1).unwrap().1, 7);
+        assert_eq!(
+            value_profile_at_depth("[1e309]", 0, 1, &mut []).unwrap().1,
+            7
+        );
         assert!(Parser::new("1e309").parse_f64().is_err());
     }
 

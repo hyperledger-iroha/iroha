@@ -1,11 +1,14 @@
 # Native validator config retirement
 
 `iroha taira retire-validator-config --action prepare|install|restore --request-fd FD`
-implements the routine updater's one supported schema retirement: removing the
-`zk.halo2` TOML table. It does not add legacy parsing to the node. Every other
-TOML value survives unchanged; `extends` and `profile` are refused. The current
-environment-free node schema validates the projection. A config without the
-table is a byte-exact no-op, including its installed inode and metadata.
+removes the retired `zk.halo2` table and the unused `soracloud_runtime.egress`
+table shipped on Taira. The latter must contain exactly `default_allow = false`,
+`allowed_hosts = []`, `rate_per_minute = 600` and `max_bytes_per_minute = 104857600`.
+Other egress policies require operator review. The node continues to reject
+the retired settings. Every other TOML value survives unchanged. The updater
+refuses `extends` and `profile` and validates the result against the current
+environment-free schema. A config without either table keeps its original
+bytes, inode and metadata.
 
 The inherited root-private request has schema
 `taira.validator-config-retirement.request.v1` and exactly

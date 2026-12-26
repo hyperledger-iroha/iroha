@@ -418,6 +418,85 @@ async fn a_socket_refused_at_accept_is_counted() {
     shutdown.send();
     server.await.unwrap().unwrap();
 }
+#[test]
+fn only_interrupted_or_peer_specific_accept_errors_skip_backoff() {
+    use std::io::ErrorKind;
+    for kind in [
+        ErrorKind::Interrupted,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionRefused,
+    ] {
+        assert_eq!(super::accept_error_backoff(kind), None, "{kind:?}");
+    }
+    for kind in [
+        ErrorKind::OutOfMemory,
+        ErrorKind::PermissionDenied,
+        ErrorKind::Other,
+    ] {
+        assert_eq!(
+            super::accept_error_backoff(kind),
+            Some(Duration::from_secs(1)),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn http_read_adapter_limits_scratch_and_copies_only_filled_bytes() {
+    use hyper::rt::{Read as _, ReadBuf};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    struct Probe {
+        chunk: usize,
+        polls: usize,
+    }
+
+    impl tokio::io::AsyncRead for Probe {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            assert!(buf.initialized().is_empty());
+            self.polls += 1;
+            match self.polls {
+                1 => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                2 => {
+                    assert_eq!(buf.remaining(), self.chunk);
+                    buf.put_slice(b"ok");
+                }
+                3 => assert_eq!(buf.remaining(), self.chunk - 1),
+                _ => unreachable!(),
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let chunk =
+        usize::try_from(iroha_config::parameters::defaults::torii::HTTP_READ_CHUNK_BYTES_V1)
+            .unwrap();
+    let mut io = super::HyperTokioIo(Probe { chunk, polls: 0 });
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut output = vec![0xA5; chunk + 1];
+    let mut buf = ReadBuf::new(&mut output);
+    let mut read = |buf: &mut ReadBuf<'_>| Pin::new(&mut io).poll_read(&mut cx, buf.unfilled());
+
+    assert!(read(&mut buf).is_pending());
+    assert!(buf.filled().is_empty());
+    assert!(matches!(read(&mut buf), Poll::Ready(Ok(()))));
+    assert_eq!(buf.filled(), b"ok");
+    assert!(matches!(read(&mut buf), Poll::Ready(Ok(()))));
+    assert_eq!(buf.filled(), b"ok", "EOF must append no bytes");
+    assert!(output[2..].iter().all(|byte| *byte == 0xA5));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn stalled_socket_write_hits_progress_deadline() {
     let (writer, _unread_peer) = tokio::io::duplex(1);

@@ -8691,7 +8691,7 @@
           "scope": "prod"
         },
         {
-          "context": "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/kotodama_i18n_v1_offsets.bin\"));",
+          "context": "include!(concat!(env!(\"OUT_DIR\"), \"/kotodama_i18n_v1.rs\"));",
           "path": "crates/kotodama_lang/src/i18n/mod.rs",
           "scope": "prod"
         },

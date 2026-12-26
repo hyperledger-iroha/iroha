@@ -252,7 +252,7 @@ def test_dynamic_access_policy_is_generated_across_consumers_and_docs() -> None:
     assert '"誓約",' not in rust_policy
 
     validator_paths = (
-        *MODULE.JAVASCRIPT_IDENTIFIER_PATHS,
+        MODULE.JAVASCRIPT_IDENTIFIER_PATH,
         MODULE.PYTHON_MANIFEST_PATH,
         MODULE.KOTLIN_MANIFEST_PATH,
         MODULE.SWIFT_MANIFEST_PATH,
@@ -301,7 +301,7 @@ def test_javascript_runtime_and_declaration_policy_are_generated_from_one_mappin
 ):
     root = MODULE.REPOSITORY_ROOT
     source_body = _generated_body(
-        (root / MODULE.JAVASCRIPT_PATHS[0]).read_text(encoding="utf-8")
+        (root / MODULE.JAVASCRIPT_PATH).read_text(encoding="utf-8")
     )
     declarations = _generated_body(
         (root / MODULE.TYPESCRIPT_PATH).read_text(encoding="utf-8")
@@ -389,6 +389,29 @@ def test_check_detects_drift_write_repairs_it_and_second_check_is_clean(
 
     second = MODULE.render_outputs(tmp_path, policy)
     assert MODULE.apply_outputs(tmp_path, second, check=True) == 0
+
+
+def test_render_repairs_all_owned_regions_without_replacing_other_text(tmp_path: Path) -> None:
+    _copy_generator_inputs(tmp_path)
+    expected = {}
+    for relative, markers in (
+        (MODULE.GRAMMAR_DOC_PATH, ("keywords", "operators", "source-policy")),
+        (MODULE.TYPESCRIPT_PATH, ("numeric-policy", "dynamic-access-policy")),
+    ):
+        path = tmp_path / relative
+        original = path.read_text(encoding="utf-8")
+        expected[relative] = f"handwritten header\n{original}\nhandwritten footer\n"
+        damaged = expected[relative]
+        for marker in markers:
+            begin = f"BEGIN GENERATED: kotodama-v1-{marker}"
+            assert damaged.count(begin) == 1
+            offset = damaged.index("\n", damaged.index(begin))
+            damaged = damaged[:offset] + "\nstale body" + damaged[offset:]
+        path.write_text(damaged, encoding="utf-8")
+
+    outputs = MODULE.render_outputs(tmp_path, MODULE.load_policy(tmp_path))
+    for relative, text in expected.items():
+        assert outputs[relative] == text
 
 
 def test_missing_or_duplicate_markers_fail_closed() -> None:

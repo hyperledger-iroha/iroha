@@ -8,7 +8,7 @@
 //! states what each party proves to the others.
 //!
 //! - [`hub`] admits sessions, enforces the bounds of a channel and fans payloads out. The
-//!   `kaigi-hub` executable serves it.
+//!   `kaigi-hub` executable (feature `hub-cli`) serves it.
 //! - `client` (feature `client`) dials a relay, opens the route, authenticates the hub and keeps
 //!   the session alive across lease renewals and relay failures.
 #[cfg(feature = "client")]

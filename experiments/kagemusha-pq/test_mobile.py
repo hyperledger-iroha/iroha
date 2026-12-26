@@ -230,7 +230,7 @@ class MobileTests(unittest.TestCase):
         for option in ("opening_study", "path_study", "direct_study", "tensor_study",
                        "joint_study", "fold_study", "mask_study", "packed_study", "cycle_study",
                        "padded_study", "functional_study", "sealed_study", "affine_study", "setup_study",
-                       "rank_two_study"):
+                       "rank_two_study", "line_study"):
             with self.assertRaisesRegex(ValueError, "only one"):
                 mobile.stage(self.out, hiding_study=True, **{option: True})
         tensor = self.exp / "mobile/tensor"
@@ -259,6 +259,10 @@ class MobileTests(unittest.TestCase):
         (functional / "terminal.rs").write_text("// Transposed\n")
         sealed = self.exp / "mobile/sealed"
         sealed.mkdir()
+        line = self.exp / "mobile/line"
+        line.mkdir()
+        (line / "line.rs").write_text("// Line reducer\n")
+        (line / "tests.rs").write_text("// Line checks\n")
         rank = self.exp / "mobile/rank-two"
         rank.mkdir()
         (rank / "endpoint.rs").write_text("// Shared verifier\n")
@@ -303,7 +307,7 @@ class MobileTests(unittest.TestCase):
                            ("padded/backend", "projection"), ("padded/wallet", "mask_axis"),
                            ("functional/wallet", "scalar"), ("sealed/wallet", "commitment"),
                            ("affine/wallet", "affine"), ("setup/wallet", "setup"),
-                           ("rank-two/wallet", "joint_opening"),
+                           ("rank-two/wallet", "joint_opening"), ("line/wallet", "power_line"),
                            ("hiding/goldilocks", "field")):
             (self.exp / f"mobile/{kind}.patch").write_text(
                 f"--- /dev/null\n+++ b/src/{name}.rs\n@@ -0,0 +1 @@\n+// {name}\n"
@@ -500,6 +504,23 @@ class MobileTests(unittest.TestCase):
         self.assertTrue((folder / "setup.rs").is_file())
         self.assertFalse((folder / "endpoint/symbolic.rs").exists())
         self.assertEqual((folder / "endpoint.rs").read_text(), "// Shared verifier\n")
+        fresh = self.base / "power-line"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(fresh, rank_two_study=True, line_study=True)
+        moved = line.rename(self.base / "moved-line")
+        line.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular line"):
+            mobile.stage(fresh, line_study=True)
+        self.assertFalse(fresh.exists())
+        line.unlink()
+        moved.rename(line)
+        staged = mobile.stage(fresh, line_study=True)
+        sub = staged / "src/recursive/packed"
+        self.assertEqual((sub / "line.rs").read_text(), "// Line reducer\n")
+        self.assertEqual((sub / "line/tests.rs").read_text(), "// Line checks\n")
+        self.assertTrue((staged / "src/power_line.rs").exists())
+        self.assertTrue((staged / "src/joint_opening.rs").exists())
+        self.assertFalse((folder / "line.rs").exists())
         masked = self.base / "mask"
         moved = mask.rename(self.base / "moved-mask")
         mask.symlink_to(moved, target_is_directory=True)

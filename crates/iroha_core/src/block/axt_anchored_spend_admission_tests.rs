@@ -108,8 +108,8 @@ fn signed_spend(binding: AxtBinding) -> AxtAnchoredSpendV1 {
         )),
         quorum_certificate_digest: Hash::new(b"source QC"),
         committee_digest: Hash::new(b"source committee"),
-        pre_state_root: Hash::new(b"source prestate"),
-        post_state_root: Hash::new(b"source poststate"),
+        pre_state_root: Hash::new(b"source prestate").into(),
+        post_state_root: Hash::new(b"source poststate").into(),
         transaction_set_digest: Hash::new(b"source transaction set"),
         da_manifest_digest: Hash::new(b"source DA"),
     };

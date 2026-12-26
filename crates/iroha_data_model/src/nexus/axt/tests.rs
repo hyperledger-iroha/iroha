@@ -441,8 +441,8 @@ fn sample_finalized_spend_anchor(
         )),
         quorum_certificate_digest: Hash::new(b"axt-finalized-anchor-commit-qc"),
         committee_digest: Hash::new(b"axt-finalized-anchor-committee"),
-        pre_state_root: Hash::new(b"axt-finalized-anchor-pre-state"),
-        post_state_root: Hash::new(b"axt-finalized-anchor-post-state"),
+        pre_state_root: Hash::new(b"axt-finalized-anchor-pre-state").into(),
+        post_state_root: Hash::new(b"axt-finalized-anchor-post-state").into(),
         transaction_set_digest: Hash::new(b"axt-finalized-anchor-transaction-set"),
         da_manifest_digest: Hash::new(b"axt-finalized-anchor-da-manifest"),
     }
@@ -772,6 +772,45 @@ fn unsigned_draft_cannot_decode_as_admission_handle() {
     );
 }
 #[test]
+fn finalized_spend_anchor_preserves_every_certified_state_root_bit() {
+    let marked = sample_finalized_spend_anchor(
+        test_network_id(b"finalized-anchor-network"),
+        DataSpaceId::new(7),
+        LaneId::new(2),
+    );
+    let raw = AxtFinalizedSpendAnchorV1 {
+        pre_state_root: [0x10; 32].into(),
+        post_state_root: [0xfe; 32].into(),
+        ..marked
+    };
+    let mut low_bit = [0; 32];
+    low_bit[31] = 1;
+    let single_bit = AxtFinalizedSpendAnchorV1 {
+        pre_state_root: low_bit.into(),
+        post_state_root: low_bit.into(),
+        ..marked
+    };
+    for anchor in [marked, raw, single_bit] {
+        anchor.validate().expect("all three root pairs are present");
+        let wire = to_bytes(&anchor).unwrap();
+        let decoded: AxtFinalizedSpendAnchorV1 = norito::decode_canonical(&wire).unwrap();
+        assert_eq!(decoded, anchor);
+        assert_eq!(decoded.digest_v1(), anchor.digest_v1());
+        let json = norito::json::to_json(&anchor).unwrap();
+        assert_eq!(
+            norito::json::from_str::<AxtFinalizedSpendAnchorV1>(&json).unwrap(),
+            anchor
+        );
+    }
+    let mut changed = raw;
+    changed.pre_state_root.0[31] ^= 1;
+    assert_ne!(changed.digest_v1(), raw.digest_v1());
+    changed = raw;
+    changed.post_state_root.0[31] ^= 1;
+    assert_ne!(changed.digest_v1(), raw.digest_v1());
+}
+
+#[test]
 fn finalized_spend_anchor_and_nonce_reject_every_absence_sentinel() {
     let network = test_network_id(b"finalized-anchor-network");
     let anchor = sample_finalized_spend_anchor(network, DataSpaceId::new(7), LaneId::new(2));
@@ -824,12 +863,12 @@ fn finalized_spend_anchor_and_nonce_reject_every_absence_sentinel() {
         }),
         (AxtFinalizedSpendAnchorFieldV1::PreStateRoot, {
             let mut value = anchor;
-            value.pre_state_root = Hash::prehashed([0; Hash::LENGTH]);
+            value.pre_state_root = KeyedStateRoot::default();
             value
         }),
         (AxtFinalizedSpendAnchorFieldV1::PostStateRoot, {
             let mut value = anchor;
-            value.post_state_root = Hash::prehashed([0; Hash::LENGTH]);
+            value.post_state_root = KeyedStateRoot::default();
             value
         }),
         (AxtFinalizedSpendAnchorFieldV1::TransactionSet, {

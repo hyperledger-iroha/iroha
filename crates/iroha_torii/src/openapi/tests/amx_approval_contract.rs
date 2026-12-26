@@ -6,8 +6,17 @@ fn amx_debit_approval_openapi_matches_the_route_and_native_bounds() {
     };
 
     let route = route_catalog::contracts_and_verification_keys::AMX_DEBIT_APPROVAL_PROOF_POST;
-    let document = canonical_document();
+    let mut document = canonical_document();
+    let authored = openapi_operation(&document, route.path(), "post").clone();
+    let paths = document
+        .as_object_mut()
+        .unwrap()
+        .get_mut("paths")
+        .and_then(Value::as_object_mut)
+        .unwrap();
+    retain_catalog_openapi_operations(paths, EnabledFeatures::none());
     let operation = openapi_operation(&document, route.path(), "post");
+    assert_eq!(operation, &authored);
     assert_eq!(operation["x-iroha-tool-effect"].as_str(), Some("read"));
     assert_eq!(
         operation["x-iroha-route-auth"]["stableRouteId"].as_str(),

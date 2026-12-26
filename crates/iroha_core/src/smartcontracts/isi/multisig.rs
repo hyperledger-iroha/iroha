@@ -788,6 +788,7 @@ fn rekey_account_id(
     // record would strand member actions or release the retained bond under the replacement
     // identity. Reject before any rekey write.
     parliament_rekey::ensure_account_rekey_preserves_bindings(state_transaction, old_account)?;
+    ensure_rekey_keeps_one_open_referendum(state_transaction, old_account, new_account)?;
     super::staking::ensure_rekey_preserves_liability(state_transaction, old_account)?;
     super::domain::isi::ensure_account_rekey_preserves_monetary_policy(
         state_transaction,
@@ -1199,6 +1200,7 @@ fn rekey_account_id(
         new_account,
     )?;
     replace_account_id_in_citizens(state_transaction, old_account, new_account);
+    replace_account_id_in_citizen_referenda(state_transaction, old_account, new_account);
     replace_account_id_in_governance(state_transaction, old_account, new_account);
     replace_account_id_in_oracle(state_transaction, old_account, new_account);
     replace_account_id_in_content_bundles(state_transaction, old_account, new_account);
@@ -1666,6 +1668,55 @@ fn replace_account_id_in_citizens(
     for citizen_id in citizen_ids {
         if let Some(record) = state_transaction.world.citizens.get_mut(&citizen_id) {
             replace_account_id(&mut record.owner, old, new);
+        }
+    }
+}
+/// A proposer has one row, so an ID that still has an open referendum of its own cannot take
+/// over another account's.
+fn ensure_rekey_keeps_one_open_referendum(
+    state_transaction: &StateTransaction<'_, '_>,
+    old: &AccountId,
+    new: &AccountId,
+) -> Result<(), InstructionExecutionError> {
+    if let Some(referendum_id) = super::citizen_referendum::open_referendum_of(
+        &state_transaction.world,
+        new,
+        state_transaction._curr_block.height().get(),
+    ) {
+        return Err(InstructionExecutionError::InvariantViolation(
+            format!(
+                "cannot rekey account {old} to {new}: the replacement's referendum `{referendum_id}` has not closed"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+/// Move the authorship of citizen referenda, so that the replacement stays bound by the one
+/// that is open. Nothing is written for an account that created none.
+fn replace_account_id_in_citizen_referenda(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    old: &AccountId,
+    new: &AccountId,
+) {
+    let world = &mut state_transaction.world;
+    // Every author has a row here, for the latest referendum.
+    let Some(latest) = world.citizen_referendum_proposers.get(old).cloned() else {
+        return;
+    };
+    world.citizen_referendum_proposers.remove(old.clone());
+    world
+        .citizen_referendum_proposers
+        .insert(new.clone(), latest);
+    let created: Vec<_> = world
+        .citizen_referenda
+        .iter()
+        .filter(|(_, row)| row.proposer == *old)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in created {
+        if let Some(row) = world.citizen_referenda.get_mut(&id) {
+            row.proposer = new.clone();
         }
     }
 }

@@ -80,6 +80,10 @@ name = "torii_load_profile"
 path = "tests/torii_load_profile.rs"
 
 [[test]]
+name = "civic_lifecycle"
+path = "tests/civic_lifecycle.rs"
+
+[[test]]
 name = "account_qr_proof"
 path = "tests/account_qr_proof.rs"
 

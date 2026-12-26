@@ -92,6 +92,19 @@ theorem objects {c who n gen} {w v : World Full} (h : (exec c who n gen).run w =
   exact (Rekey.Whole.replaced_objects hx (by show Rekey.Ownership.Exact m.fam.whole.owners; rw [hk]; exact exact)
     .nft 0).2.2
 
+/-- Recovery gives the new identity the open citizen referendum of the recovered one, and is refused
+if the new identity already has one. -/
+theorem referenda {c who n gen} {w v : World Full} (h : (exec c who n gen).run w = .ok ((),v)) :
+    ∃ r : Ready, w.fam.requests n = some r.request ∧
+      w.fam.whole.refs.referenda.Follow r.owner
+        (c.rekey.members.account (c.controller r.request.candidate)) v.fam.whole.refs.referenda := by
+  obtain ⟨r,he,ids,m,hm,x,hx,rfl⟩ := (exec_ok ..).1 h
+  have hk : m.fam.whole.refs = w.fam.whole.refs := by rw [hm.next]
+  have b := Rekey.Whole.replaced_referenda hx
+  refine ⟨r,he.2.2.1,?_⟩
+  rw [← hk]
+  exact b
+
 inductive Step (c : Codec) : World Full → World Full → Prop
   | finalize (who n gen) (h : (exec c who n gen).run w = .ok ((),v)) : Step c w v
 
@@ -131,6 +144,6 @@ isi "iroha.account.recovery.finalize" where
   effects := [exec_within]
   authority := [quorum]
   conservation := [balances]
-  invariant := [finalized_request, no_replay, approvals_closed, objects]
+  invariant := [finalized_request, no_replay, approvals_closed, objects, referenda]
 
 end Iroha.Isi.Account.Recovery.Finalize

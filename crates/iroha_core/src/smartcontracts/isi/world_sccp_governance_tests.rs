@@ -1,7 +1,7 @@
 // SCCP v1 route-governance intake, its per-subject Parliament head, and the
 // fail-closed generic bridge-proof verifier gate.
-// TODO(ws33): drive certificate enactment end to end (including due-certificate
-// execution failures) in `crates/iroha_core/tests/sccp_governance.rs`.
+// TODO(ws33): exercise certificate enactment end to end, including failures
+// when executing a due certificate. The adapter tests here cover individual steps.
 
 fn sccp_route_governance_test_proposal(
     network_id: iroha_data_model::NetworkId,

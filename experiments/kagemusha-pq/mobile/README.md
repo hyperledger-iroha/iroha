@@ -52,6 +52,11 @@ The [affine study](affine/README.md) uses `--affine-study` to combine both
 PLONK identities and all ten tensor evaluations per parent. It retains
 the sealed wallet's source authentication through a new FRI composition.
 
+The [line study](line/README.md) uses `--line-study` to reduce both
+points to one 23-variable evaluation of the original coefficient table.
+Its 240-byte reduction runs privately in the prover. The recipient still
+needs FRI for authentication.
+
 The [rank-two study](rank-two/README.md) uses `--rank-two-study` to
 verify the masked two-point calculation inside both parents. Its
 authentication backend still requires a complete FRI proof.

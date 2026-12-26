@@ -164,6 +164,35 @@ separate controls. Registration uses the separate proof worker.
 
 ## Reproduction
 
+### Compiled worker evidence on Apple silicon
+
+Use an idle Mac with Xcode, the pinned Rust toolchain, Python 3.11+ and the
+locked Cargo dependencies already cached. Choose a new directory under a
+private parent outside the checkout. From the workspace root run
+
+```sh
+python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers "$WORKERS"
+```
+
+The driver builds the release workers one at a time in a private target and
+records their Cargo artifacts, local sources, compiler and flags. It mines
+the six public fixtures once, including both maximum contexts, and runs each
+mode on the same files. Each of the four strict gates has its own stdout,
+stderr and exit record. The optional stages are `build`, `counter`, `fixtures`,
+`capture` and `check` in that order. Each stage writes fresh files. Use a new
+directory after input drift or a failed build.
+
+The separate `--stage cold --samples 31` requires only `build` and `fixtures`.
+It never loads the counter. The instrumented site runs load `site_counter.c`
+as a private diagnostic library only in the local probe. Before collection,
+the driver checks all six adjacent breakpoints on the initial thread and a
+new pthread and requires refusal of a stale control page. A host that cannot
+install these breakpoints cannot supply site evidence. The observer's own
+thread and control mapping are outside the resource and timing campaigns.
+These checks provide no production approval.
+
+### Individual portable diagnostics
+
 Use a 64-bit Linux or macOS host and Python 3.11 or later. From a retained source
 checkout, build both examples into a dedicated target directory:
 

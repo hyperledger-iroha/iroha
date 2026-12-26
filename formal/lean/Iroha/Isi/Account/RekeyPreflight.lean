@@ -41,6 +41,7 @@ structure State where
   historyKeys : HistoryKeys
   bindings : Bindings
   parliament : Parliament.State
+  referenda : References.Referenda
   receipts : List Retention.Receipt
   privacy : LifecycleReserveRetention.Custody
   kaigi : Directory.Kaigi
@@ -104,6 +105,7 @@ def scan (c : Codec) (w : World State) (old new : AccountId) (home : Option Nat)
       s.typedCalls⟩
   Retention.beforeParliament first w.ledger w.authz old new (ps.map Partition.definition)
   check (Parliament.clear s.parliament old)
+  check (s.referenda.openOf new).isNone
   check (stakingClear s.staking old)
   check (s.monetary.rekeyClear old)
   check (Retention.receiptsClear s.receipts old)

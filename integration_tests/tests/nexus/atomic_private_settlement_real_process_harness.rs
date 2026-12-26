@@ -3683,9 +3683,8 @@ struct LeakageStorageStatV2 {
     nlink: u64,
     mode: u32,
     size: u64,
-    // rustix exposes signed nanoseconds on Darwin and unsigned ones on Linux.
-    mtime: (i128, i128),
-    ctime: (i128, i128),
+    mtime: (i64, i64),
+    ctime: (i64, i64),
 }
 
 #[cfg(unix)]
@@ -3704,10 +3703,35 @@ impl LeakageStorageStatV2 {
             nlink: u64::from(stat.st_nlink),
             mode: u32::from(stat.st_mode),
             size: u64::try_from(stat.st_size)?,
-            mtime: (i128::from(stat.st_mtime), i128::from(stat.st_mtime_nsec)),
-            ctime: (i128::from(stat.st_ctime), i128::from(stat.st_ctime_nsec)),
+            mtime: (
+                leakage_storage_time_v2(stat.st_mtime)?,
+                leakage_storage_time_v2(stat.st_mtime_nsec)?,
+            ),
+            ctime: (
+                leakage_storage_time_v2(stat.st_ctime)?,
+                leakage_storage_time_v2(stat.st_ctime_nsec)?,
+            ),
         })
     }
+}
+
+/// The nanosecond fields of a file's times are signed on Darwin and unsigned on Linux.
+#[cfg(unix)]
+fn leakage_storage_time_v2(value: impl TryInto<i64>) -> Result<i64> {
+    value
+        .try_into()
+        .map_err(|_| eyre!("storage time does not fit a signed 64-bit integer"))
+}
+
+#[cfg(unix)]
+#[test]
+fn leakage_storage_time_accepts_the_field_types_of_both_platforms() {
+    assert_eq!(leakage_storage_time_v2(-1_i64).expect("signed field"), -1);
+    assert_eq!(
+        leakage_storage_time_v2(999_999_999_u64).expect("unsigned field"),
+        999_999_999
+    );
+    assert!(leakage_storage_time_v2(u64::MAX).is_err());
 }
 
 /// One file found below a storage root.
@@ -18448,11 +18472,13 @@ fn leakage_poll_until_checks_the_deadline_before_polling_and_accepting() {
 fn leakage_storage_stat_preserves_both_subsecond_timestamps() {
     let file = tempfile::tempfile().unwrap();
     let mut stat = rustix::fs::fstat(&file).unwrap();
+    stat.st_mtime = 12;
     stat.st_mtime_nsec = 123_456_789;
+    stat.st_ctime = 34;
     stat.st_ctime_nsec = 987_654_321;
     let original = LeakageStorageStatV2::of(&stat).unwrap();
-    assert_eq!(original.mtime, (i128::from(stat.st_mtime), 123_456_789));
-    assert_eq!(original.ctime, (i128::from(stat.st_ctime), 987_654_321));
+    assert_eq!(original.mtime, (12, 123_456_789));
+    assert_eq!(original.ctime, (34, 987_654_321));
     stat.st_mtime_nsec += 1;
     assert_ne!(original, LeakageStorageStatV2::of(&stat).unwrap());
     stat.st_mtime_nsec -= 1;

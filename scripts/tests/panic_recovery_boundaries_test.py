@@ -2022,6 +2022,7 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
     "crates/iroha_core/src/executor/executable_source.rs",
     "crates/iroha_core/src/executor/signed_source_observation.rs",
     "crates/iroha_core/src/executor/root_scope/tests/decode_refusal.rs",
+    "crates/iroha_core/src/executor/root_scope/tests/multisig_calls.rs",
     "crates/iroha_core/src/executor_stream_token_gateway_direct_source_tests.rs",
     "crates/iroha_core/src/executor_stream_token_gateway_permission_tests.rs",
     "crates/iroha_core/src/executor_stream_token_gateway_check_permission_tests.rs",

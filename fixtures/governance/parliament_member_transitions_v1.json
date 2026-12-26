@@ -1,0 +1,184 @@
+{
+  "schema": "iroha.governance.parliament.member_transitions.v1",
+  "wire_id": "iroha.governance.parliament.transition.submit.v1",
+  "cases": [
+    {
+      "name": "accept_invitation",
+      "governance_attempt_id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "transition": {
+        "transition": "RecordInvitationResponse",
+        "payload": {
+          "election_attempt_id": "4141414141414141414141414141414141414141414141414141414141414141",
+          "body": "rules-committee",
+          "decision": {
+            "decision": "Accept",
+            "details": null
+          }
+        }
+      },
+      "instruction": {
+        "SubmitParliamentLifecycleTransitionV1": {
+          "governance_attempt_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "transition": {
+            "transition": "RecordInvitationResponse",
+            "payload": {
+              "election_attempt_id": "4141414141414141414141414141414141414141414141414141414141414141",
+              "body": "rules-committee",
+              "decision": {
+                "decision": "Accept",
+                "details": null
+              }
+            }
+          }
+        }
+      },
+      "payload_hex": "4e5254300000b2cf1e14d18c7639a3181615121997ae006000000000000000bcc8c80cbf417ae302270201000220002033333333333333333333333333333333333333333333333333333333333333333711000000322702010002200020414141414141414141414141414141414141414141414141414141414141414104000000000400000000"
+    },
+    {
+      "name": "decline_invitation",
+      "governance_attempt_id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "transition": {
+        "transition": "RecordInvitationResponse",
+        "payload": {
+          "election_attempt_id": "4141414141414141414141414141414141414141414141414141414141414141",
+          "body": "oversight-committee",
+          "decision": {
+            "decision": "Decline",
+            "details": null
+          }
+        }
+      },
+      "instruction": {
+        "SubmitParliamentLifecycleTransitionV1": {
+          "governance_attempt_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "transition": {
+            "transition": "RecordInvitationResponse",
+            "payload": {
+              "election_attempt_id": "4141414141414141414141414141414141414141414141414141414141414141",
+              "body": "oversight-committee",
+              "decision": {
+                "decision": "Decline",
+                "details": null
+              }
+            }
+          }
+        }
+      },
+      "payload_hex": "4e5254300000b2cf1e14d18c7639a3181615121997ae0060000000000000001f75f65d568e4b5102270201000220002033333333333333333333333333333333333333333333333333333333333333333711000000322702010002200020414141414141414141414141414141414141414141414141414141414141414104070000000401000000"
+    },
+    {
+      "name": "record_absence",
+      "governance_attempt_id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "transition": {
+        "transition": "RecordAttemptAbsence",
+        "payload": {
+          "body_instance_id": "4242424242424242424242424242424242424242424242424242424242424242",
+          "assignment_id": "4343434343434343434343434343434343434343434343434343434343434343"
+        }
+      },
+      "instruction": {
+        "SubmitParliamentLifecycleTransitionV1": {
+          "governance_attempt_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "transition": {
+            "transition": "RecordAttemptAbsence",
+            "payload": {
+              "body_instance_id": "4242424242424242424242424242424242424242424242424242424242424242",
+              "assignment_id": "4343434343434343434343434343434343434343434343434343434343434343"
+            }
+          }
+        }
+      },
+      "payload_hex": "4e5254300000b2cf1e14d18c7639a3181615121997ae007e00000000000000825f39d83f70bbb302270201000220002033333333333333333333333333333333333333333333333333333333333333335508000000502702010002200020424242424242424242424242424242424242424242424242424242424242424227020100022000204343434343434343434343434343434343434343434343434343434343434343"
+    },
+    {
+      "name": "endorse_finding",
+      "governance_attempt_id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "transition": {
+        "transition": "EndorsePublicFinding",
+        "payload": {
+          "body_instance_id": "4242424242424242424242424242424242424242424242424242424242424242",
+          "result_root": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32
+          ]
+        }
+      },
+      "instruction": {
+        "SubmitParliamentLifecycleTransitionV1": {
+          "governance_attempt_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "transition": {
+            "transition": "EndorsePublicFinding",
+            "payload": {
+              "body_instance_id": "4242424242424242424242424242424242424242424242424242424242424242",
+              "result_root": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32
+              ]
+            }
+          }
+        }
+      },
+      "payload_hex": "4e5254300000b2cf1e14d18c7639a3181615121997ae007700000000000000e07fa3231b05311602270201000220002033333333333333333333333333333333333333333333333333333333333333334e090000004927020100022000204242424242424242424242424242424242424242424242424242424242424242200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    }
+  ]
+}

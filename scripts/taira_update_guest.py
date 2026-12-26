@@ -3,8 +3,9 @@
 
 Python reads public units/status and metadata only. Retained file metadata binds
 private configuration; the native daemon alone consumes config/key contents.
-Native alone retires the exact obsolete zk.halo2 table; Python never reads or
-rewrites config/key contents. No ledger removal, reset, or Python signing. Retired epoch
+Native alone retires zk.halo2 and the shipped soracloud_runtime.egress defaults.
+Python never reads or rewrites config/key contents. No ledger removal, reset,
+or Python signing. Retired epoch
 worker services and state are rejected without process or journal mutation.
 Startup replay may expose a lower prefix; success still requires each retained
 checkpoint and a fresh anchored quorum. A publication at the stopped tip has
@@ -1835,6 +1836,36 @@ def capture_installation(request):
         print(json.dumps(result), flush=True)
 
 
+def bind_completed_cohort(units, recorded, checkpoints, intent):
+    """Bind this update to the running processes, preserving the completed release evidence."""
+    # A deliberate restart between updates changes the invocation which owns the
+    # shutdown journal. Pin all current invocations before inspecting any one of them.
+    initial = [{'role': role, 'systemd': systemd(f'iroha3d-{role}.service')} for role in ROLES]
+    verify_cohort_processes(initial)
+    bound = []
+    for unit, old, checkpoint, live in zip(units, recorded, checkpoints, initial, strict=True):
+        role = unit['role']
+        need(role == old['role'] == checkpoint['role'] == live['role'], 'predecessor role changed')
+        if old['systemd']['InvocationID'] == live['systemd']['InvocationID']:
+            bound.append(old)
+            continue
+        # Only the same installed, authenticated release can supply a later invocation.
+        # Recheck the original binary, native status and committed prefix before replay.
+        fresh = observe(unit, expected_commit=OLD, minimum_height=old['public']['height'])
+        compare_retained_identity(old, fresh)
+        need(old['unit_stamp'] == fresh['unit_stamp'] and old['executable'] == fresh['executable'],
+             'restarted predecessor installation changed: ' + role)
+        _, _, digest, size = artifact_identity(intent['artifacts'])[0]
+        daemon = previous_daemon(role, resolved=True)
+        need(stamp(daemon)[6] == size and native_digest(daemon) == digest,
+             'restarted predecessor daemon differs: ' + role)
+        require_retained_tip(role, checkpoint['kura_tip'])
+        checkpoint_barrier(fresh, prior=checkpoint)
+        bound.append(fresh)
+    verify_cohort_processes(bound, initial)
+    return bound
+
+
 def retained_attempt(plan):
     """Verify the completed or observed installation that a v2 update replaces."""
     need(plan['schema'] == 'taira.daemon-update.plan.v2' and 'failed_start' not in plan,
@@ -1905,7 +1936,7 @@ def retained_attempt(plan):
     for original, current in zip(intent['units'], plan['units'], strict=True):
         need(original['after'] == current['before'] and original['after_sha256'] == current['before_sha256'],
              'successor changed installed predecessor unit')
-    return before, checkpoints
+    return bind_completed_cohort(plan['units'], before, checkpoints, intent), checkpoints
 
 
 # Only the signed template shipped beside these scripts can authorize a
@@ -2060,8 +2091,7 @@ def apply(plan, capacity_source):
     capacity_before = storage_capacity(plan, capacity_source, 'apply')
     check_inrou_host(INROU_TEMPLATE, plan['commit'], plan['operation'])
     retained = retained_attempt(plan)
-    # Installed unit bytes and retained config/state metadata bind the old cohort.
-    # A crash-looping peer need not answer HTTP before the cohort is stopped.
+    # Completed release evidence and current process identities bind the old cohort.
     for name, _, digest, size in identity:
         path = DAEMON.with_name(name)
         need(native_digest(path) == digest, 'candidate digest differs: ' + name)
@@ -2094,8 +2124,7 @@ def apply(plan, capacity_source):
         snapshot = dict(retained[0][index])
         identity = retained_identity(row)
         compare_retained_identity(snapshot, identity)
-        # Health stays the last completed observation. Unit metadata and the
-        # executable describe the installed release, which may have failed.
+        # Keep the authenticated public height for the invocation bound before replay.
         snapshot['unit_stamp'] = identity['unit_stamp']
         if 'executable' in identity:
             snapshot['executable'] = identity['executable']

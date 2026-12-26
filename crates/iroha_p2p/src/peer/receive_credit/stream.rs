@@ -143,15 +143,17 @@ impl Writing {
 /// per-tenure parser cells charged by `CONTROL_BYTES`. A larger allocation is
 /// released after decoding.
 const RETAINED_RECEIVE_BYTES: usize = 16 * 1024;
+/// Amortize the outer peer select across buffered TLS fragments while
+/// keeping the writer and other classes eligible between bounded reads.
+const BODY_READ_BUDGET: usize = 4;
 
 /// Incremental reader of one record. Every completed offset is committed
 /// before another await, so a cancelled read resumes exactly.
 struct Reading {
     payload_align: usize,
-    prefix: [u8; 4],
-    prefix_read: usize,
-    header: [u8; record::HEADER_CAP],
-    header_len: usize,
+    layout: ncore::FixedFrameLayout<Header>,
+    /// The four-byte advertised length and exactly one canonical header.
+    prefixed_header: [u8; 4 + record::HEADER_CAP],
     header_read: usize,
     parsed: Option<Header>,
     /// Alignment padding followed by exactly the sealed bytes read so far.
@@ -174,12 +176,14 @@ impl Reading {
         {
             return Err(Error::Format);
         }
+        let layout = Header::layout()?;
+        if layout.frame_len() > record::HEADER_CAP {
+            return Err(Error::FrameTooLarge);
+        }
         Ok(Self {
             payload_align,
-            prefix: [0; 4],
-            prefix_read: 0,
-            header: [0; record::HEADER_CAP],
-            header_len: 0,
+            layout,
+            prefixed_header: [0; 4 + record::HEADER_CAP],
             header_read: 0,
             parsed: None,
             body: Vec::new(),
@@ -195,35 +199,28 @@ impl Reading {
         ledger: &mut Ledger,
         binding: &Binding,
     ) -> Result<bool, Error> {
-        // Keep offsets across cancellation. A buffered record can finish in
-        // one turn, with at most one read of each prefix, header and body.
-        if self.prefix_read < 4 {
-            let n = read.read(&mut self.prefix[self.prefix_read..]).await?;
-            if n == 0 {
-                return Err(Error::ConnectionResetByPeer);
-            }
-            self.prefix_read += n;
-            if self.prefix_read != 4 {
-                return Ok(false);
-            }
-            let length = u32::from_be_bytes(self.prefix) as usize;
-            if length == 0 || length > record::HEADER_CAP {
-                return Err(Error::Format);
-            }
-            self.header_len = length;
-        }
         if self.parsed.is_none() {
-            let n = read
-                .read(&mut self.header[self.header_read..self.header_len])
-                .await?;
+            // Every valid header has the same width. Read the prefix and
+            // header together without taking any bytes from the sealed body.
+            let end = 4 + self.layout.frame_len();
+            let start = self.header_read;
+            let n = read.read(&mut self.prefixed_header[start..end]).await?;
             if n == 0 {
                 return Err(Error::ConnectionResetByPeer);
             }
             self.header_read += n;
-            if self.header_read != self.header_len {
+            if start < 4 && self.header_read >= 4 {
+                let prefix = self.prefixed_header[..4]
+                    .try_into()
+                    .map_err(|_| Error::Format)?;
+                if u32::from_be_bytes(prefix) as usize != self.layout.frame_len() {
+                    return Err(Error::Format);
+                }
+            }
+            if self.header_read != end {
                 return Ok(false);
             }
-            let header = Header::decode(&self.header[..self.header_len])?;
+            let header = Header::decode_with_layout(&self.layout, &self.prefixed_header[4..end])?;
             let expected = if matches!(
                 header.kind()?,
                 Kind::Grant | Kind::GrantPair | Kind::GrantRun | Kind::Pong
@@ -263,13 +260,25 @@ impl Reading {
             self.body_end = self.body_start + encrypted;
             self.parsed = Some(header);
         }
-        let remaining = self.body_end - self.body.len();
-        if remaining != 0 {
+        for attempt in 0..BODY_READ_BUDGET {
+            let remaining = self.body_end - self.body.len();
+            if remaining == 0 {
+                break;
+            }
             // The retained allocation can fit multiple small records. Expose
             // only this body's remaining bytes to the transport.
-            let n = read
-                .read_buf(&mut (&mut self.body).limit(remaining))
-                .await?;
+            let mut dst = (&mut self.body).limit(remaining);
+            let next = read.read_buf(&mut dst);
+            let n = if attempt == 0 {
+                next.await?
+            } else {
+                // After making progress, never park waiting for another
+                // fragment. Return to the writer and grant scheduler.
+                let Some(result) = futures::future::poll_immediate(next).await else {
+                    break;
+                };
+                result?
+            };
             if n == 0 {
                 return Err(Error::ConnectionResetByPeer);
             }
@@ -278,8 +287,6 @@ impl Reading {
     }
     /// Release the completed record's state, keeping a small buffer.
     fn reset(&mut self) {
-        self.prefix_read = 0;
-        self.header_len = 0;
         self.header_read = 0;
         self.parsed = None;
         self.body_start = 0;
@@ -436,7 +443,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         let writing = self.writing.as_ref().and_then(|w| w.class) == Some(class);
         !self.failed && self.queued[class.index()].len() + usize::from(writing) < CREDIT_WINDOW
     }
-    /// Counted at enqueue, encoded only when this class's writer is free.
+    /// Counted at peer admission, encoded only when this class's writer is free.
     fn prepare(&self, header: Header, payload: &T) -> Result<Body<T>, Error> {
         let length = usize::try_from(header.plaintext).map_err(|_| Error::Format)?;
         let charge = length
@@ -472,10 +479,12 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         if !self.can_enqueue(class) {
             return Err((Error::Format, post));
         }
-        let length = match run::receive_credit_encoded_len::<T, E>(payload, self.maximum[i]) {
-            Ok(n) => n,
-            Err(e) => return Err((e, post)),
-        };
+        // Admission counted this exact payload. Recheck negotiated limits
+        // here and verify the actual encoded extent in PreparedRecord::new.
+        let length = post.payload_frame_len;
+        if let Err(e) = run::check_receive_credit_len::<E>(length, self.maximum[i]) {
+            return Err((e, post));
+        }
         if length > self.caps.for_topic(payload.topic()) {
             return Err((Error::InboundTopicCapExceeded, post));
         }
@@ -540,6 +549,15 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         // exclude an eligible application rank on an honest completing stream.
         const RANKS: usize = Class::SCHEDULE.len() * 3 + 2;
         if self.writing.is_some() {
+            return Ok(());
+        }
+        // Partial reads on a quiet writer need no weighted scan. A sent
+        // probe only waits for a Pong. The idle tail timer runs in step_inner.
+        if !check_grants
+            && self.pong.is_none()
+            && self.ping.as_ref().is_none_or(|(_, sent)| *sent)
+            && self.queued.iter().all(VecDeque::is_empty)
+        {
             return Ok(());
         }
         for offset in 0..RANKS {
@@ -622,14 +640,13 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
     fn receive(&mut self) -> Result<Option<PeerMessage<T>>, Error> {
         let header = self.reading.parsed.take().ok_or(Error::Format)?;
         let reservation = self.reading.reservation.take();
-        let header_bytes = self.reading.header;
-        let header_len = self.reading.header_len;
+        let prefixed_header = self.reading.prefixed_header;
         let start = self.reading.body_start;
         let mut body = core::mem::take(&mut self.reading.body);
         let outcome = self.receive_sealed(
             header,
             reservation,
-            &header_bytes[..header_len],
+            &prefixed_header[4..self.reading.header_read],
             &mut body[start..],
         );
         self.reading.body = body;
@@ -808,22 +825,17 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         result
     }
     async fn step_inner(&mut self) -> Result<Option<PeerMessage<T>>, Error> {
-        // Only a received request that may still lack a grant can be unblocked
-        // by capacity released elsewhere. Such a stream registers and enables
-        // its wake-up before examining reservations; the shared pool wakes
-        // registered waiters only after actual leases are released
-        // (ReleaseNotify). Streams with nothing to grant never register, so a
-        // release does not wake every peer task.
-        let pool = Arc::clone(&self.ledger.source.pool);
-        let changed = pool.changed.notified();
-        tokio::pin!(changed);
-        let awaiting_capacity = self.ledger.has_grant_candidate();
-        let _registration =
-            awaiting_capacity.then(|| super::BlockedOnRelease::register(pool.as_ref()));
-        if awaiting_capacity {
-            changed.as_mut().enable();
-        }
-        self.schedule(awaiting_capacity)?;
+        // A busy writer cannot schedule a grant. Otherwise register before
+        // trying the reservation, preserving the fence with ReleaseNotify.
+        let pool = (self.writing.is_none() && self.ledger.has_grant_candidate())
+            .then(|| Arc::clone(&self.ledger.source.pool));
+        let registration = pool.as_deref().map(super::BlockedOnRelease::register);
+        // ReleaseNotify uses notify_waiters, which covers Notified futures
+        // from creation, even before their first poll. Only a blocked stream
+        // needs to join the waiter list and install a waker.
+        let changed = pool.as_ref().map(|pool| pool.changed.notified());
+        self.schedule(pool.is_some())?;
+        let waiting = registration.filter(|_| self.writing.is_none());
         tokio::select! {
             complete = self.reading.advance::<E>(&mut *self.read, &mut self.ledger, &self.binding) => {
                 if complete? { self.receive() } else { Ok(None) }
@@ -878,7 +890,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 }
                 Ok(None)
             }
-            () = &mut changed, if awaiting_capacity => Ok(None),
+            Some(()) = futures::future::OptionFuture::from(changed), if waiting.is_some() => Ok(None),
         }
     }
 }

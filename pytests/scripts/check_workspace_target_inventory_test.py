@@ -22,7 +22,7 @@ TARGET_INVENTORY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(TARGET_INVENTORY)
 
 # Pin the default ceiling independently of the implementation.
-DEFAULTS = 25
+DEFAULTS = 24
 # The reviewed owner set fixes the declared count.
 DECLARED = TARGET_INVENTORY.EXPECTED_DECLARED_BIN_COUNT
 
@@ -33,21 +33,23 @@ def test_repository_target_inventory() -> None:
     assert TARGET_INVENTORY.check_metadata(metadata) == []
 
 
-def test_kaigi_hub_is_a_default_binary_with_a_specific_owner() -> None:
+def test_kaigi_hub_keeps_its_declared_owner_behind_hub_cli() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     owner = ("iroha_kaigi_route", "kaigi-hub")
-    assert owner in TARGET_INVENTORY.EXPECTED_DEFAULT_BINS
-    assert owner in TARGET_INVENTORY.resolved_default_bins(metadata)
+    assert owner in TARGET_INVENTORY.EXPECTED_DECLARED_BINS
+    defaults = TARGET_INVENTORY.resolved_default_bins(metadata)
+    assert owner not in defaults
 
-    # Replacing the hub keeps the same total and must still fail the owner check.
+    # A replacement behind the same feature evades both count checks.
     package = next(p for p in metadata["packages"] if p["name"] == owner[0])
     binary = next(t for t in package["targets"] if t["name"] == owner[1])
-    assert not binary.get("required-features")
+    assert binary["required-features"] == ["hub-cli"]
     binary["name"] = "unreviewed-hub"
-    assert len(TARGET_INVENTORY.resolved_default_bins(metadata)) == DEFAULTS
+    assert TARGET_INVENTORY.resolved_default_bins(metadata) == defaults
+    assert len(TARGET_INVENTORY.all_workspace_bins(metadata)) == DECLARED
     errors = TARGET_INVENTORY.check_metadata(metadata)
-    assert any("shipping binaries no longer enabled by default" in e and repr(owner) in e for e in errors)
-    assert any("non-shipping binaries enabled by default" in e and "unreviewed-hub" in e for e in errors)
+    assert any("reviewed binary owners are no longer declared" in e and repr(owner) in e for e in errors)
+    assert any("unreviewed binary owners are declared" in e and "unreviewed-hub" in e for e in errors)
 
 
 def test_operator_and_adoption_tools_require_their_own_build_selection() -> None:
@@ -57,6 +59,7 @@ def test_operator_and_adoption_tools_require_their_own_build_selection() -> None
     for owner, feature, requires, binaries in (
         ("irohad", "pq-launcher-bin", ["daemon"], {"iroha3d_pq"}),
         ("iroha_cli", "stock-operator-bin", ["cli"], {"iroha-stock"}),
+        ("iroha_kaigi_route", "hub-cli", ["dep:clap", "dep:tracing-subscriber"], {"kaigi-hub"}),
         ("iroha_torii", "taira-connect-bin", ["connect"], {"iroha-taira-connect"}),
         ("iroha_adoption_import", "adoption-tools", [], {
             "taira-observe-boundary", "taira-proof-export", "taira-replay-parliament",

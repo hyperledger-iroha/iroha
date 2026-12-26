@@ -102,7 +102,7 @@ theorem members_kept {c e who r} {w v : World Whole.State} (h : MembersDone c e 
   have hw := members_within c e who r
   have supply := hw.supply_eq rfl rfl rfl ((members_ok c e who r w v (u := ())).2 h)
   obtain ⟨s,n,_,_,rfl⟩ := h
-  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,supply⟩
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,supply⟩
 
 theorem sync_native {c : Members.Codec} {s z : Members.State} {p t : Option Native.Record}
     (h : Members.sync c s p t = .ok z) : z.native = s.native := by

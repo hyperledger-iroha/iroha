@@ -1480,6 +1480,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Record, BLOCK_HASH),
     ),
     function(
+        "crates/iroha_core/src/state/committed_hash_journal.rs",
+        "committed_entrypoint_binding",
+        1,
+        UseOwner::Other(Use::Record, BLOCK_HASH),
+    ),
+    function(
         "crates/iroha_core/src/state/deserialize_core.rs",
         "nexus_from_snapshot_runtime",
         1,

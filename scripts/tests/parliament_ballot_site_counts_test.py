@@ -1,5 +1,6 @@
 """Kernel inventory, exact schedules and refusals of the breakpoint campaign."""
 
+from dataclasses import replace
 from pathlib import Path
 import random
 import struct
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from check_parliament_ballot_canonical_resources_test import case as child_case, observed
 from parliament_ballot_image_double import Image
 import parliament_ballot_site_counts as counts
 
@@ -103,9 +105,19 @@ def test_control_page_round_trip_and_refusals():
     assert counts.read_page(bytes(raw), addresses) == {0x100004000: 5, 0x100004010: 0}
     with pytest.raises(ValueError, match="differs from its request"):
         counts.read_page(bytes(raw), addresses[::-1])
-    for wrong in ([], [1, 1], list(range(1, 8))):
+    for wrong in ([], [4, 4], [0], [False], [-4], [5], [1 << 64], list(range(4, 32, 4))):
         with pytest.raises(ValueError, match="invalid breakpoint set"):
             counts.page(wrong)
+        with pytest.raises(ValueError, match="invalid breakpoint set"):
+            counts.read_page(bytes(raw), wrong)
+
+
+def armed_page(addresses):
+    raw = bytearray(counts.page(addresses))
+    for index, address in enumerate(addresses):
+        struct.pack_into("<Q", raw, 24 + 16 * index, address % 7)
+    struct.pack_into("<Q", raw, 16 + 16 * counts.SLOTS, 1)
+    return bytes(raw)
 
 
 def test_every_site_needs_a_count():
@@ -227,7 +239,7 @@ def test_campaign_counts_all_blocks_in_groups_of_six(monkeypatch, tmp_path):
 
     def run(executable, counter, manifest, case, addresses, timeout):
         asked.append((case.name, len(addresses)))
-        return {address: address % 7 for address in addresses}, {}
+        return armed_page(addresses), observed(case).supervisor_evidence
 
     monkeypatch.setattr(counts, "run", run)
     result = counts.campaign(worker, "accel", library, [Path("fixture")], 1)
@@ -236,6 +248,18 @@ def test_campaign_counts_all_blocks_in_groups_of_six(monkeypatch, tmp_path):
     assert [size for name, size in asked if name == "one"] == [counts.SLOTS, total - counts.SLOTS]
     assert [len(row["counts"]) for row in result["cases"]] == [total, total]
     assert result["cases"][0]["context_sha256"] is None and result["worker_sha256"] == program.sha256
+    assert result["schema"] == "parliament-ballot-site-counts-v2"
+    sites = counts.inventory(program, "accel")
+    for row, case in zip(result["cases"], cases, strict=True):
+        assert counts.verify_pages(row, sites, case) == {site.address: site.address % 7 for site in sites}
+    with pytest.raises(ValueError, match="duplicate campaign"):
+        counts.campaign(worker, "accel", library, [Path("fixture")] * 2, 1)
+    with pytest.raises(ValueError, match="missing fixtures"):
+        counts.campaign(worker, "accel", library, [], 1)
+    monkeypatch.setattr(counts, "fixture", lambda directory: ("s3-valid", {"seats": 3}, []))
+    with pytest.raises(ValueError, match="missing or duplicate"):
+        counts.campaign(worker, "accel", library, [Path("fixture")], 1)
+    monkeypatch.setattr(counts, "fixture", lambda directory: ("s3-valid", {"seats": 3}, cases))
     program.sha256 = "another"
     with pytest.raises(ValueError, match="worker changed"):
         counts.campaign(worker, "accel", library, [Path("fixture")], 1)
@@ -256,12 +280,13 @@ def test_run_refuses_a_second_observer_and_clears_its_environment(monkeypatch, t
         struct.pack_into("<Q", raw, 24, 9)
         struct.pack_into("<Q", raw, 16 + 16 * counts.SLOTS, 1)
         control.write_bytes(raw)
+        return observed(case)
 
     monkeypatch.setattr(counts.probe, "supervisor", SimpleNamespace(run=supervise))
-    monkeypatch.setattr(counts.probe, "validate", lambda case, result: {"valid": True})
     monkeypatch.delenv("DYLD_INSERT_LIBRARIES", raising=False)
     monkeypatch.delenv("SITE_COUNTER_FILE", raising=False)
-    assert counts.run(worker, library, manifest, case, [64], 1) == ({64: 9}, {"valid": True})
+    raw, child = counts.run(worker, library, manifest, case, [64], 1)
+    assert counts.read_page(raw, [64]) == {64: 9} and child == observed(case).supervisor_evidence
     assert seen["command"][3:] == ["--network", "n", "--body", "b", "--units", "0"]
     assert seen["length"] == 15 and seen["library"] == str(library.resolve())
     assert "DYLD_INSERT_LIBRARIES" not in counts.os.environ and "SITE_COUNTER_FILE" not in counts.os.environ

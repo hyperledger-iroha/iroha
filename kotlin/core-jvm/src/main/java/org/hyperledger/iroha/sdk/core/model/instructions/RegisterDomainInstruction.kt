@@ -51,17 +51,11 @@ class RegisterDomainInstruction(
                 }
             }
             return RegisterDomainInstruction(
-                domainName = requireArgument(arguments, "domain"),
+                domainName = arguments.requiredArgument("domain"),
                 logo = arguments["logo"],
                 metadata = metadata,
                 arguments = arguments,
             )
-        }
-
-        private fun requireArgument(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

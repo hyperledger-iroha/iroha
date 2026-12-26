@@ -11,7 +11,7 @@ operators' machines without additional packaging.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 
 @dataclass
@@ -179,6 +179,10 @@ class StreamQuantStats:
                 self.low_vmaf_count += 1
 
 
+def _recommendation(action: str, reason: str, *, delta: float = 0.0) -> Dict[str, object]:
+    return {"action": action, "delta_percent": delta, "reason": reason}
+
+
 class TelemetryAnalyzer:
     """Aggregate telemetry samples and highlight regressions."""
 
@@ -224,21 +228,16 @@ class TelemetryAnalyzer:
             self.ingest_dict(sample)
 
     def build_report(self) -> Dict[str, object]:
-        series: List[Dict[str, object]] = []
-        for (stream_id, quant_table), stats in sorted(self._series.items()):
-            entry = self._build_entry(stream_id, quant_table, stats)
-            series.append(entry)
-
-        total_samples = sum(stat.samples for stat in self._series.values())
-        distinct_streams = len({key[0] for key in self._series})
-        distinct_tables = len({key[1] for key in self._series})
-
+        series = [
+            self._build_entry(stream_id, quant_table, stats)
+            for (stream_id, quant_table), stats in sorted(self._series.items())
+        ]
         return {
             "series": series,
             "summary": {
-                "streams": distinct_streams,
-                "quant_tables": distinct_tables,
-                "samples": total_samples,
+                "streams": len({stream for stream, _ in self._series}),
+                "quant_tables": len({table for _, table in self._series}),
+                "samples": sum(stat.samples for stat in self._series.values()),
                 "regressions": sum(1 for entry in series if entry["regression"]),
             },
         }
@@ -293,63 +292,44 @@ class TelemetryAnalyzer:
         rule: BaselineRule,
     ) -> Dict[str, object]:
         if stats.samples < self.min_samples:
-            return {
-                "action": "insufficient-data",
-                "delta_percent": 0.0,
-                "reason": f"only {stats.samples} samples (<{self.min_samples})",
-            }
+            return _recommendation(
+                "insufficient-data", f"only {stats.samples} samples (<{self.min_samples})"
+            )
 
         if avg_target is None or avg_target == 0:
             if stats.low_vmaf_count > 0:
-                return {
-                    "action": "loosen",
-                    "delta_percent": 0.0,
-                    "reason": "quality regression detected but target bitrate unavailable; lower quantiser manually",
-                }
-            return {
-                "action": "monitor",
-                "delta_percent": 0.0,
-                "reason": "target bitrate not provided; monitor manually",
-            }
+                return _recommendation(
+                    "loosen",
+                    "quality regression detected but target bitrate unavailable; "
+                    "lower quantiser manually",
+                )
+            return _recommendation("monitor", "target bitrate not provided; monitor manually")
 
-        ratio = avg_bitrate / avg_target if avg_target else 1.0
+        ratio = avg_bitrate / avg_target
         tolerance = rule.tolerance or self.default_tolerance
-        over_limit = ratio > 1 + tolerance
-        under_limit = ratio < 1 - tolerance
-
-        if over_limit and stats.low_vmaf_count == 0:
+        if ratio > 1 + tolerance and stats.low_vmaf_count == 0:
             delta = round((ratio - 1) * 100, 2)
-            return {
-                "action": "tighten",
-                "delta_percent": delta,
-                "reason": (
-                    f"average bitrate {avg_bitrate:.0f} bps exceeds target "
-                    f"{avg_target:.0f} bps by {delta:.2f}% without VMAF degradation"
-                ),
-            }
+            return _recommendation(
+                "tighten",
+                f"average bitrate {avg_bitrate:.0f} bps exceeds target "
+                f"{avg_target:.0f} bps by {delta:.2f}% without VMAF degradation",
+                delta=delta,
+            )
 
-        if under_limit or stats.low_vmaf_count > 0:
-            delta = round(abs(1 - ratio) * 100, 2)
-            reason_parts = []
-            if under_limit:
-                reason_parts.append(
-                    f"average bitrate {avg_bitrate:.0f} bps under target {avg_target:.0f} bps"
-                )
-            if stats.low_vmaf_count > 0:
-                reason_parts.append(
-                    f"{stats.low_vmaf_count} samples fell below VMAF floor {rule.vmaf_floor}"
-                )
-            return {
-                "action": "loosen",
-                "delta_percent": delta,
-                "reason": "; ".join(reason_parts),
-            }
-
-        return {
-            "action": "hold",
-            "delta_percent": 0.0,
-            "reason": "within tolerance and VMAF floor",
-        }
+        reasons = []
+        if ratio < 1 - tolerance:
+            reasons.append(
+                f"average bitrate {avg_bitrate:.0f} bps under target {avg_target:.0f} bps"
+            )
+        if stats.low_vmaf_count > 0:
+            reasons.append(
+                f"{stats.low_vmaf_count} samples fell below VMAF floor {rule.vmaf_floor}"
+            )
+        if reasons:
+            return _recommendation(
+                "loosen", "; ".join(reasons), delta=round(abs(1 - ratio) * 100, 2)
+            )
+        return _recommendation("hold", "within tolerance and VMAF floor")
 
     def __len__(self) -> int:
         return len(self._series)

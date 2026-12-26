@@ -618,12 +618,15 @@ def test_daemon_requires_offline_checks_including_both_live_store_refusals():
         assert daemon.minimum[f"check_{action}_refuses_a_store_owned_by_a_running_node"] == 1
     assert daemon.minimum["inventory_keeps_empty_locked_files_and_complete_nonempty_bytes"] == 1
     assert daemon.minimum["soracloud_runtime::tests::windows_inrou_egress_"] == 4
+    runtime = runner.ROOT / "crates/irohad/src/soracloud_runtime/tests"
+    startup_tests = (runtime / "part_04.rs").read_text(encoding="utf-8")
     for case in (
         "read_json_optional_treats_only_a_missing_file_as_absent",
-        "startup_rejects_invalid_persisted_snapshot_before_returning_handle",
+        "startup_discards_what_an_earlier_process_published",
     ):
         assert f"soracloud_runtime::tests::{case}" in daemon.filters
         assert daemon.minimum[case] == 1
+        assert f"fn {case}(" in startup_tests
 
 
 def test_daemon_requires_all_portable_receipt_tests_including_lock_and_process_custody():
@@ -696,8 +699,21 @@ def test_torii_issuer_expected_panic_counts_once_only_on_a_libtest_pass():
             runner.verify_result(focused, bad)
 
 
+def test_orchestrator_only_allows_the_three_explicit_cost_measurements():
+    library, = (
+        s for s in runner.GROUPS["sorafs"]
+        if s.package == "sorafs_orchestrator" and s.target == ("--lib",)
+    )
+    assert set(library.allowed_ignores) == {
+        "routing_authority::tests::measure_index_and_lookup_cost",
+        "soranet::tests::private_fetch::largest_private_read_at_production_cost",
+        "soranet::tests::selection_benchmark::benchmark_route_selection",
+    }
+
+
 def test_node_requires_root_walk_checkpointed_publication_and_ingest_leases():
     suite, = (s for s in runner.GROUPS["sorafs"] if s.package == "sorafs_node" and s.target == ("--lib",))
+    shutdown = "cooperative_shutdown_drains_an_active_store_and_admits_no_further_row"
     for case in (
         "windows_root_walk_allows_unrelated_sibling_changes",
         "windows_root_walk_rejects_indirect_parent_of_the_same_directory",
@@ -707,9 +723,11 @@ def test_node_requires_root_walk_checkpointed_publication_and_ingest_leases():
         "slow_fetch_renews_the_source_lease_until_atomic_storage_finishes",
         "missed_renewal_expires_the_claim_before_fetch_can_finish",
         "mutating_storage_soft_timeout_awaits_late_success_without_retry",
-        "cooperative_shutdown_drains_active_store_before_skipping_next_row",
+        shutdown,
     ):
         assert suite.minimum[case] == 1
+    ingest = runner.ROOT / "crates/sorafs_node/src/provider_ingest_runtime/tests/runtime.rs"
+    assert f"fn {shutdown}(" in ingest.read_text(encoding="utf-8")
 
 
 def test_node_cli_requires_original_receipts_and_both_proof_flows():

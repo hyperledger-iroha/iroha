@@ -446,14 +446,9 @@ impl Inner {
         // Cancellation and completion remain observable even after the native
         // storage latch closes; no pending original is stranded by an early return.
         self.poll_startups();
-        if self
-            .inputs
-            .state
-            .view()
-            .kura()
-            .native_consensus_gate()
-            .is_closed()
-        {
+        // Kura and its gate belong to State across all publication generations.
+        // Only the applied height and lane set below require a coherent view.
+        if self.inputs.state.kura().native_consensus_gate().is_closed() {
             return;
         }
         let (applied, lanes) = {

@@ -60,7 +60,7 @@ Run `make doctor` to check all of this and get the command that fixes anything m
 Everyday commands:
 
 ```bash
-cargo build                # The daemon, CLI, Kagami and the crates they use
+cargo build                # Default members, including the daemon, CLI and Kagami
 cargo test -p <crate>      # One crate's tests
 make dev-workflow          # Format check, then lint, build and test what your branch changed
 ```
@@ -91,10 +91,10 @@ Notes:
 - Full workspace build can take about 20 minutes.
 - Full workspace tests can take multiple hours.
 - On WSL, make sure the Windows-side `.wslconfig` gives the VM enough memory,
-  swap, and host disk headroom for a large Rust workspace. Plain `cargo test`
-  is now conservative by default; if the VM is still constrained, use
-  `scripts/run_full_tests.sh --wsl-safe --target-dir /tmp/iroha-wsl-tests` to
-  also serialize libtest execution.
+  swap, and host disk headroom for a large Rust workspace. For constrained VMs,
+  `scripts/run_full_tests.sh --wsl-safe --target-dir /tmp/iroha-wsl-tests`
+  defaults to one Cargo job and one test thread, disables incremental
+  compilation, and runs the non-integration tests one package at a time.
 - The workspace targets `std`; IVM is the sole Iroha VM. Wasm, WASI, and no-std implementations, SDK adapters, build targets, and release artifacts are prohibited.
 - Heavier local UI/media helpers are explicit features in default builds:
   `cargo run -p mochi-ui --features gui` for the egui desktop shell and
@@ -200,12 +200,24 @@ Swift, from the repository root. This builds the native bridge first; plain
 python3.12 scripts/test_swift_local.py
 ```
 
-Kotlin and Java consumers, from `kotlin/`. The Android modules also need JDK 21 and
-the Android SDK:
+Kotlin and Java consumer tests use JDK 21. Build the host bridge and fixture
+generator from this checkout before running the suite. From the repository
+root on macOS or Linux, with Cargo's default target directory, run
 
 ```bash
+cargo build --locked -p connect_norito_bridge --no-default-features --features privacy-production-enabled
+cargo build --locked -p kotlin-fixture-gen --features dev-tools
+export IROHA_NATIVE_LIBRARY_PATH="$PWD/target/debug"
+export IROHA_KOTLIN_FIXTURE_GEN_BIN="$IROHA_NATIVE_LIBRARY_PATH/kotlin-fixture-gen"
 cd kotlin
 ./gradlew :core-jvm:test --console=plain
+```
+
+The Android unit tests also need the Android SDK. See the
+[Kotlin build instructions](./kotlin/README.md#build-instructions) for the
+toolchain versions. From `kotlin/`, run
+
+```bash
 ./gradlew :client-android:testDebugUnitTest :kagemusha-wallet-android:testDebugUnitTest --console=plain
 ```
 
@@ -427,7 +439,8 @@ sibling `iroha-docs` checkout.
 Consensus is the sans-IO Sumeragi core in
 [`crates/iroha_sumeragi`](./crates/iroha_sumeragi), specified with its safety
 and liveness argument in [`specs/sumeragi.md`](./specs/sumeragi.md). Its
-deterministic simulator tests run with `cargo test -p iroha_sumeragi`, and
+deterministic simulator and Lean conformance tests run with
+`cargo test -p iroha_sumeragi --features sim`, and
 `scripts/sumeragi_mutation_gate.py` checks that every protocol mutation listed
 in the spec is killed by a named test.
 

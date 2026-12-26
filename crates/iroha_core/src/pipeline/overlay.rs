@@ -1304,7 +1304,7 @@ pub struct TxOverlay {
     entrypoint_authorization: Option<ContractEntrypointAuthorizationSnapshot>,
     lifecycle_completion: Option<OverlayLifecycleCompletion>,
     ivm_gas_used: Option<u64>,
-    completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+    completed_axt: Vec<crate::smartcontracts::ivm::host::CompletedAxt>,
     durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
     durable_state_authorizations:
         BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,
@@ -1612,7 +1612,7 @@ impl TxOverlay {
         instructions: Vec<InstructionBox>,
         execution_contexts: Vec<OverlayInstructionExecutionContext>,
         ivm_gas_used: u64,
-        completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+        completed_axt: Vec<crate::smartcontracts::ivm::host::CompletedAxt>,
         durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
         durable_state_authorizations: BTreeMap<
             StatePath,
@@ -1673,7 +1673,7 @@ impl TxOverlay {
     fn from_queued_execution(
         queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
         ivm_gas_used: u64,
-        completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+        completed_axt: Vec<crate::smartcontracts::ivm::host::CompletedAxt>,
         durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
         durable_state_authorizations: BTreeMap<
             StatePath,
@@ -1896,6 +1896,10 @@ impl TxOverlay {
                 .is_live_execution()
                 .then_some(state_tx.block_height());
             let has_contract_effect = self.lifecycle_completion.is_some()
+                || self
+                    .completed_axt
+                    .iter()
+                    .any(|record| record.authorization.is_some())
                 || self.effects.iter().any(|effect| {
                     matches!(effect.payload, QueuedEffectPayload::Emission(_))
                         || effect.execution_context.as_ref().is_some_and(|context| {
@@ -1941,6 +1945,11 @@ impl TxOverlay {
                     .iter()
                     .filter_map(|effect| effect.execution_context.as_ref())
                     .filter_map(|context| context.entrypoint_authorization.as_ref())
+                    .chain(
+                        self.completed_axt
+                            .iter()
+                            .filter_map(|record| record.authorization.as_deref()),
+                    )
                     .chain(
                         self.durable_state_authorizations
                             .values()
@@ -2129,6 +2138,8 @@ impl TxOverlay {
             crate::smartcontracts::ivm::host::HostExecutionArtifacts::record_completed_axt_states(
                 state_tx,
                 std::mem::take(&mut self.completed_axt),
+                self.entrypoint_authorization.as_ref(),
+                authority,
             )?;
             for (path, value) in &self.durable_state_overlay {
                 if let Some(authorization) = self
@@ -2204,7 +2215,7 @@ fn tx_overlay_from_host_queued<R: StateReadOnly>(
     state_ro: &R,
     queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
     ivm_gas_used: u64,
-    completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+    completed_axt: Vec<crate::smartcontracts::ivm::host::CompletedAxt>,
     durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
     durable_state_authorizations: BTreeMap<
         StatePath,

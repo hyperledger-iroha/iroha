@@ -29,6 +29,7 @@
     "vscode-textmate": "9.3.2"
   },
   "overrides": {
+    "minimatch": "11.0.12",
     "@azure/identity": {
       "@azure/msal-node": "7.1.2"
     }

@@ -56,7 +56,7 @@ EXTERNAL_GENERATED = {
 # The selected Kotodama build script reads both runtime tables and diagnostic
 # fixture assets in one invocation. Bind every original for each admitted output.
 KOTODAMA_GENERATOR_INPUTS = [
-    'build.rs', 'grammar/v1.lex', 'src/i18n/translations/messages.v1.tsv',
+    'build.rs', 'grammar/v1.lex', 'src/i18n/generator.rs', 'src/i18n/translations/messages.v1.tsv',
     'src/assets/diagnostics_v1/diagnostic_explanations_v1.tsv',
     'src/assets/diagnostics_v1/compile_fail_cases_v1.tsv',
     'src/assets/diagnostics_v1/secret_reject_cases_v1.tsv',
@@ -66,9 +66,9 @@ CANONICAL_GENERATED = {
         'kotodama_diagnostic_explanations.rs': (
             KOTODAMA_GENERATOR_INPUTS,
             'Canonical Kotodama build.rs emits its diagnostic explanation registry from the versioned diagnostic TSV; all build-script source assets are included in the actual source census.'),
-        'kotodama_i18n_v1_offsets.bin': (
+        'kotodama_i18n_v1.rs': (
             KOTODAMA_GENERATOR_INPUTS,
-            'Canonical Kotodama build.rs emits little-endian u32 byte offsets into the canonical translation TSV; all build-script source assets are included in the actual source census.'),
+            'The source census includes every build input used to generate typed Kotodama messages from the versioned translation TSV.'),
         'kotodama_v1_lexical.rs': (
             KOTODAMA_GENERATOR_INPUTS,
             'Canonical Kotodama build.rs emits lexical tables and editor patterns from grammar/v1.lex; all build-script source assets are included in the actual source census.'),

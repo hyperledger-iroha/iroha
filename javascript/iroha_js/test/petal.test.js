@@ -125,6 +125,7 @@ import {
   retryLevels,
 } from "../src/petal/decode.js";
 import { twoMeans } from "../src/petal/support.js";
+import { applyPoseInto } from "../src/petal/geometry.js";
 import { completeTriple, strongFinders } from "../src/petal/locate.js";
 import { renderPetalSquare } from "../src/petal/render.js";
 import { KANA_MEMORY, TURN_MEMORY } from "../src/petal/session.js";
@@ -1075,6 +1076,18 @@ test("turn lane sizes and ids are consistent", () => {
   assert.throws(() => turnFirstId(0.5, 0), TypeError);
 });
 
+test("frame indices wrap across readers, but lane headers must already fit on the wire", () => {
+  for (const lookup of [isBeaconFrame, (frame) => turnFirstId(frame, 0), (frame) => kanaFirstId(frame, "K0")]) {
+    assert.equal(lookup(-1), lookup(65535));
+    assert.equal(lookup(65536), lookup(0));
+    assert.throws(() => lookup(1.5), /frame must be an integer/u);
+  }
+  for (const header of [{ tag: 256, frame: 0 }, { tag: 0, frame: -1 }, { tag: 0, frame: 65536 }]) {
+    assert.throws(() => turnPacket(header, 0, []), /lane header/u);
+    assert.throws(() => kanaPacket(header, "K0", []), /lane header/u);
+  }
+});
+
 test("Gray labels differ in one bit between neighbouring turns", () => {
   for (let position = 0; position < 4; position += 1) {
     assert.equal(turnPosition(turnLabel(position)), position);
@@ -1470,6 +1483,30 @@ test("a fitted pose takes its source points onto distorted image points", () => 
   // without distortion the pose is the plain homography through the points
   const direct = PetalHomography.fromPoints(src, dst).values;
   plain.homography.values.forEach((value, index) => assert.ok(Math.abs(value - direct[index]) <= 1e-9 * Math.max(1, Math.abs(value))));
+});
+
+test("pose projection reuses scratch space without changing previous public results", () => {
+  const pose = new PetalPose(PetalHomography.identity(), 0.5, [1, 1], 25);
+  const point = pose.apply(4, 5);
+  const scratch = new Float64Array(2);
+  assert.deepEqual(point, [5.5, 7]);
+  assert.equal(applyPoseInto(pose, 4, 5, scratch), scratch);
+  assert.deepEqual([...scratch], point);
+  applyPoseInto(pose, 1, 1, scratch);
+  assert.deepEqual([...scratch], [1, 1]);
+  assert.deepEqual(point, [5.5, 7]);
+});
+
+test("readers distinguish malformed luma from an incomplete byte buffer", () => {
+  const frame = { pose: PetalPose.plain(PetalHomography.identity()), fields: [null, null, null, null] };
+  const header = { tag: 255, frame: 65535 };
+  const invalid = { width: 2, height: 2, data: new Float32Array(4) };
+  const short = { ...invalid, data: new Uint8ClampedArray(3) };
+  assert.throws(() => decodePetalFrame(invalid), /image must be a PetalLuma/u);
+  for (const read of [(image) => readTurns(image, frame), (image) => readKana(image, frame, header)]) {
+    assert.throws(() => read(invalid), /image must be a PetalLuma/u);
+    assert.deepEqual(read(short), [null, null, null, null]);
+  }
 });
 
 // ---------------------------------------------------------------- renderer

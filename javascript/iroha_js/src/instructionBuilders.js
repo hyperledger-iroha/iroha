@@ -4852,6 +4852,123 @@ export function buildUpdatePlainConvictionInstruction(options) {
   };
 }
 
+const CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1 = 160;
+const CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1 = 2_000;
+// The ledger refuses the same code points: controls, line and paragraph separators, and every
+// character that changes the direction of the text around it.
+const REFERENDUM_HIDDEN_CHARACTER =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
+
+function referendumText(value, name, maximumBytes, multiline) {
+  const text = assertString(value, name);
+  assertWellFormedUtf16(text, name);
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes === 0 || bytes > maximumBytes) {
+    fail(V_CODE_INVALID_STRING, `${name} must have 1 to ${maximumBytes} UTF-8 bytes`, name);
+  }
+  if (/^[ \n]|[ \n]$/u.test(text)) {
+    fail(V_CODE_INVALID_STRING, `${name} must not start or end with a space or line break`, name);
+  }
+  if (REFERENDUM_HIDDEN_CHARACTER.test(multiline ? text.replaceAll("\n", "") : text)) {
+    fail(
+      V_CODE_INVALID_STRING,
+      `${name} must not hold control or text-direction characters`,
+      name,
+    );
+  }
+  return text;
+}
+
+/**
+ * Build a `RegisterCitizen` instruction. `amount` is the total bond, not an increase.
+ * @param {{ owner: string, amount: KotodamaQuantity|string|bigint }} options
+ * @returns {{RegisterCitizen: object}}
+ */
+export function buildRegisterCitizenInstruction(options) {
+  const context = "registerCitizen";
+  const source = assertPlainObject(options, context);
+  assertExactFields(source, ["owner", "amount"], context);
+  return {
+    RegisterCitizen: {
+      owner: normalizeAccountId(source.owner, `${context}.owner`),
+      amount: asPositiveQuantity(source.amount, `${context}.amount`),
+    },
+  };
+}
+
+/**
+ * Build an `UnregisterCitizen` instruction, which releases the signer's bond.
+ * @param {{ owner: string }} options
+ * @returns {{UnregisterCitizen: object}}
+ */
+export function buildUnregisterCitizenInstruction(options) {
+  const context = "unregisterCitizen";
+  const source = assertPlainObject(options, context);
+  assertExactFields(source, ["owner"], context);
+  return {
+    UnregisterCitizen: { owner: normalizeAccountId(source.owner, `${context}.owner`) },
+  };
+}
+
+/**
+ * Build a `CreateCitizenReferendumV1` instruction: a public question from one citizen that every
+ * citizen can vote on. The voting window counts both heights.
+ * @param {object} options
+ * @returns {{CreateCitizenReferendumV1: object}}
+ */
+export function buildCreateCitizenReferendumInstruction(options) {
+  const context = "createCitizenReferendum";
+  const source = assertPlainObject(options, context);
+  const required = ["referendumId", "title", "question", "startHeight", "endHeight"];
+  assertAllowedFields(source, new Set([...required, "detailsDigest"]), context);
+  for (const field of required) {
+    if (source[field] === undefined) {
+      fail(V_CODE_INVALID_OBJECT, `${context}.${field} is required`, `${context}.${field}`);
+    }
+  }
+  const referendumId = normalizeGovernanceSelectorV1(
+    source.referendumId,
+    `${context}.referendumId`,
+  );
+  if (/^(?:0[xX])?[0-9a-fA-F]{64}$/u.test(referendumId)) {
+    fail(
+      V_CODE_INVALID_STRING,
+      `${context}.referendumId must not have the shape of a proposal identifier`,
+      `${context}.referendumId`,
+    );
+  }
+  const startHeight = asGovernanceU64JsonValue(source.startHeight, `${context}.startHeight`);
+  const endHeight = asGovernanceU64JsonValue(source.endHeight, `${context}.endHeight`);
+  if (startHeight > endHeight) {
+    fail(
+      V_CODE_VALUE_OUT_OF_RANGE,
+      `${context}.endHeight must not be before startHeight`,
+      `${context}.endHeight`,
+    );
+  }
+  return {
+    CreateCitizenReferendumV1: {
+      referendum_id: referendumId,
+      title: referendumText(
+        source.title,
+        `${context}.title`,
+        CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1,
+        false,
+      ),
+      question: referendumText(
+        source.question,
+        `${context}.question`,
+        CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1,
+        true,
+      ),
+      details_digest: optionalHashLiteral(source.detailsDigest, `${context}.detailsDigest`),
+      start_height: startHeight,
+      end_height: endHeight,
+    },
+  };
+}
+
 /**
  * Build a `ClaimTwitterFollowReward` instruction payload.
  * @param {{ bindingHash: object }} options
@@ -5766,6 +5883,110 @@ export function buildExpireConditionalEscrowInstruction(options) {
   return {
     ExpireConditionalEscrow: {
       escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+    },
+  };
+}
+
+// Marketplace escrow: a seller's offer, a buyer's payment and a court decision on a dispute.
+
+function assetEscrowIdOnly(options, context) {
+  const source = assertPlainObject(options, context);
+  assertExactFields(source, ["escrowId"], context);
+  return exactHashLiteral(source.escrowId, `${context}.escrowId`);
+}
+
+/**
+ * Build an `OpenAssetEscrow` instruction, which moves the seller's asset into custody.
+ * @param {{ escrowId: string, assetDefinitionId: string, amount: KotodamaQuantity|string|bigint, evidenceHashes?: string[] }} options
+ */
+export function buildOpenAssetEscrowInstruction(options) {
+  const context = "openAssetEscrow";
+  const source = assertPlainObject(options, context);
+  assertAllowedFields(
+    source,
+    new Set(["escrowId", "assetDefinitionId", "amount", "evidenceHashes"]),
+    context,
+  );
+  return {
+    OpenAssetEscrow: {
+      escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+      asset_definition: normalizeAssetDefinitionId(
+        source.assetDefinitionId,
+        `${context}.assetDefinitionId`,
+      ),
+      amount: asPositiveQuantity(source.amount, `${context}.amount`),
+      evidence_hashes: evidenceHashList(source.evidenceHashes, `${context}.evidenceHashes`),
+    },
+  };
+}
+
+/**
+ * Build an `AcceptAssetEscrow` instruction: the signer becomes the buyer.
+ * @param {{ escrowId: string }} options
+ */
+export function buildAcceptAssetEscrowInstruction(options) {
+  return { AcceptAssetEscrow: { escrow_id: assetEscrowIdOnly(options, "acceptAssetEscrow") } };
+}
+
+/**
+ * Build a `MarkEscrowPaymentSent` instruction: the buyer says the payment was sent.
+ * @param {{ escrowId: string }} options
+ */
+export function buildMarkEscrowPaymentSentInstruction(options) {
+  return { MarkEscrowPaymentSent: { escrow_id: assetEscrowIdOnly(options, "markEscrowPaymentSent") } };
+}
+
+/**
+ * Build a `ReleaseAssetEscrow` instruction: the seller gives the asset to the buyer.
+ * @param {{ escrowId: string }} options
+ */
+export function buildReleaseAssetEscrowInstruction(options) {
+  return { ReleaseAssetEscrow: { escrow_id: assetEscrowIdOnly(options, "releaseAssetEscrow") } };
+}
+
+/**
+ * Build a `CancelAssetEscrow` instruction: the asset goes back to the seller.
+ * @param {{ escrowId: string }} options
+ */
+export function buildCancelAssetEscrowInstruction(options) {
+  return { CancelAssetEscrow: { escrow_id: assetEscrowIdOnly(options, "cancelAssetEscrow") } };
+}
+
+/**
+ * Build an `OpenEscrowDispute` instruction, which gives the escrow to the court.
+ * @param {{ escrowId: string, evidenceHashes?: string[] }} options
+ */
+export function buildOpenEscrowDisputeInstruction(options) {
+  const context = "openEscrowDispute";
+  const source = assertPlainObject(options, context);
+  assertAllowedFields(source, new Set(["escrowId", "evidenceHashes"]), context);
+  return {
+    OpenEscrowDispute: {
+      escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+      evidence_hashes: evidenceHashList(source.evidenceHashes, `${context}.evidenceHashes`),
+    },
+  };
+}
+
+/**
+ * Build a `ResolveEscrowDispute` instruction. The ledger requires both amounts to add up to
+ * exactly the escrow amount.
+ * @param {{ escrowId: string, buyerAmount: KotodamaQuantity|string|bigint, sellerAmount: KotodamaQuantity|string|bigint, evidenceHashes?: string[] }} options
+ */
+export function buildResolveEscrowDisputeInstruction(options) {
+  const context = "resolveEscrowDispute";
+  const source = assertPlainObject(options, context);
+  assertAllowedFields(
+    source,
+    new Set(["escrowId", "buyerAmount", "sellerAmount", "evidenceHashes"]),
+    context,
+  );
+  return {
+    ResolveEscrowDispute: {
+      escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+      buyer_amount: asQuantity(source.buyerAmount, `${context}.buyerAmount`),
+      seller_amount: asQuantity(source.sellerAmount, `${context}.sellerAmount`),
+      evidence_hashes: evidenceHashList(source.evidenceHashes, `${context}.evidenceHashes`),
     },
   };
 }

@@ -1,11 +1,10 @@
-//! Host interface trait for handling syscalls, with default dummy implementations.
+//! Host interface for handling syscalls and a default host for local execution.
 //!
 //! The default host provides a minimal but functional set of syscalls used by
 //! the tests. It supports heap allocation and retrieval of private inputs so
 //! that zero‑knowledge programs can run without a custom environment.
 //!
-//! The host also exposes basic hardware feature discovery and Merkle-proof
-//! helpers used by some tests.
+//! The host provides execution summaries and Merkle proofs for memory and registers.
 use crate::error::{VmDeferral, VmTrap, trap_unless_deferred};
 mod stateless_memory;
 mod syscall_context;

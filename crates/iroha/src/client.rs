@@ -7140,10 +7140,6 @@ pub(crate) enum PreflightFailure {
     CompatibilityProbe,
     /// The node advertises an incompatible data model or transaction schema.
     IncompatibleNode,
-    /// The original payload read or canonical writer could not finish locally.
-    LocalResourceRefusal,
-    /// The payload bytes and hash are not one canonical signed transaction.
-    NonCanonicalPayload,
     /// The HTTP request could not be built.
     RequestBuild,
 }
@@ -15762,8 +15758,12 @@ impl AccountClient {
         &self,
         payload: &PreparedTransactionPayload,
     ) -> Result<HashOf<SignedTransaction>> {
+        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(
+            payload.as_bytes(),
+            payload.hash(),
+        )?;
         let send = self
-            .dispatch_prepared_transaction_payload(payload, None)
+            .dispatch_prepared_transaction_payload(payload, expected)
             .await
             .map_err(|(_, report)| report)?;
         match send.await {
@@ -15782,11 +15782,12 @@ impl AccountClient {
     /// classification is typed: it is established from the dispatch stage, the
     /// outcome-unknown evidence and the closed non-admission table, never from
     /// report text.
-    /// Complete preflight first. Poll the returned future to send once.
-    pub(crate) async fn dispatch_prepared_transaction_payload(
+    /// The caller derives both identities from these bytes, verifying the original
+    /// authorization and account binding for a workflow. Poll the returned future to send once.
+    async fn dispatch_prepared_transaction_payload(
         &self,
         payload: &PreparedTransactionPayload,
-        journal: Option<&crate::workflow::TransactionIdentityV1>,
+        expected: TransactionDispatchOutcomeUnknownIdentity,
     ) -> Result<
         impl std::future::Future<Output = PreparedDispatch> + Send + use<>,
         (PreflightFailure, eyre::Report),
@@ -15811,38 +15812,6 @@ impl AccountClient {
                     PreflightFailure::CompatibilityProbe
                 },
                 report,
-            ));
-        }
-        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(
-            payload.as_bytes(),
-            payload.hash(),
-        )
-        .map_err(|report| {
-            let local = report.chain().any(|cause| {
-                cause
-                    .downcast_ref::<iroha_version::error::Error>()
-                    .is_some_and(iroha_version::error::Error::is_local_resource_refusal)
-                    || cause
-                        .downcast_ref::<iroha_data_model::transaction::signed::EncodeRefusal>()
-                        .is_some_and(|refusal| refusal.is_local())
-            });
-            let cause = if local {
-                PreflightFailure::LocalResourceRefusal
-            } else {
-                PreflightFailure::NonCanonicalPayload
-            };
-            (cause, report)
-        })?;
-        // Compare both original byte arrays. Converting a journal digest to a typed
-        // hash alone can normalize its marker bit and hide a changed identity.
-        if let Some(identity) = journal
-            && (identity.signed_transaction_hash
-                != *Hash::from(expected.signed_transaction_hash).as_ref()
-                || identity.entrypoint_hash != *Hash::from(expected.entrypoint_hash).as_ref())
-        {
-            return Err((
-                PreflightFailure::NonCanonicalPayload,
-                eyre!("workflow identity differs from the signed transaction"),
             ));
         }
         let alias_policy = client.alias_cache_policy.clone();
@@ -32729,7 +32698,7 @@ mod tests {
                         if carries_account_auth {
                             json_response(
                                 StatusCode::FORBIDDEN,
-                                r#"{"code":"query_validation_failed","message":"canonical request account is not registered"}"#,
+                                r#"{"code":"canonical_account_not_registered","message":"Operation is not permitted: canonical request account is not registered"}"#,
                             )
                         } else {
                             json_response(StatusCode::OK, &compatible_capabilities_body())

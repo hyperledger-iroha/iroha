@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 IMAGE = "image: ${{ needs.ci_image.outputs.image }}"
 COUNTS = {
-    "nightly_sumeragi.yml": 11,
+    "nightly_sumeragi.yml": 12,
     "nightly_sumeragi_soak.yml": 2,
     "openapi.yml": 1,
     "pr.yml": 12,

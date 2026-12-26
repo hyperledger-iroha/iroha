@@ -2,7 +2,7 @@ name: Nightly Sumeragi Qualification
 
 # Sumeragi qualification (specs/sumeragi.md §13, specs/sumeragi_goals.md S1): every fault
 # scenario of the deterministic simulator at 10 000 seeds, and the §13.4 mutation gate with every
-# mutation killed by its named test.
+# mutation killed by its named test. The paid AMX suite also runs on three real roots.
 
 on:
   schedule:
@@ -79,6 +79,40 @@ jobs:
             sumeragi-simulator.log
             sumeragi-signing.log
             sumeragi-idle.log
+          if-no-files-found: error
+          retention-days: 14
+
+  native_amx_network:
+    needs: ci_image
+    name: Paid AMX across three roots, recovery and committee rotation
+    runs-on: [self-hosted, Linux, iroha2]
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 480
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+      - name: Run all AMX cases including the disposable crash probes
+        shell: bash
+        env:
+          VERGEN_GIT_SHA: ${{ github.sha }}
+        run: |
+          set -o pipefail
+          python3 scripts/native_amx_network.py | tee native-amx.log
+      - name: Retain AMX test verdicts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-amx-${{ github.run_id }}-${{ github.run_attempt }}
+          path: native-amx.log
           if-no-files-found: error
           retention-days: 14
 

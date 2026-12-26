@@ -26,12 +26,13 @@ pub(super) enum GossipPath {
 }
 
 impl GossipPath {
-    /// Keep small records raw on short paths. For large records, faster
-    /// matching can save more CPU than the extra bytes cost on a short link.
+    /// Keep small records raw on short paths. At 128 KiB and above,
+    /// reduce synchronous codec work even when local scheduling delays
+    /// inflate grant waits. The receiver enforces the same savings floor.
     fn level(self, length: usize) -> Option<i32> {
         if length < 16 * 1024 && self != Self::Delayed {
             None
-        } else if length >= 64 * 1024 && self == Self::Short {
+        } else if length >= 128 * 1024 || (length >= 64 * 1024 && self == Self::Short) {
             Some(-1)
         } else {
             Some(1)
@@ -230,7 +231,7 @@ impl Header {
     // below 128, so its only canonical Compact prefix is a single byte.
     const PAYLOAD_LEN: usize = 7 + 1 + 1 + 1 + 32 + 8 + 8 + 4;
 
-    fn layout() -> Result<ncore::FixedFrameLayout<Self>, Error> {
+    pub(super) fn layout() -> Result<ncore::FixedFrameLayout<Self>, Error> {
         const { assert!(ncore::default_encode_flags() == ncore::WireLayout::Compact.code()) };
         ncore::FixedFrameLayout::new(Self::PAYLOAD_LEN, ncore::WireLayout::Compact.code())
             .map_err(Error::NoritoCodec)
@@ -261,13 +262,25 @@ impl Header {
         norito::encode_canonical(self).map_err(Error::NoritoCodec)
     }
 
+    #[cfg(any(test, feature = "bench"))]
     pub(in crate::peer) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        Self::decode_with_layout(&Self::layout()?, bytes)
+    }
+
+    /// Validate the canonical header using the reader's fixed layout.
+    pub(super) fn decode_with_layout(
+        layout: &ncore::FixedFrameLayout<Self>,
+        bytes: &[u8],
+    ) -> Result<Self, Error> {
         if bytes.is_empty() || bytes.len() > HEADER_CAP {
             return Err(Error::Format);
         }
         // The layout validates the complete envelope and exact payload size.
         // Check every field prefix before interpreting its fixed-width bytes.
-        let payload = Self::layout()?.payload(bytes)?;
+        let payload: &[u8; Self::PAYLOAD_LEN] = layout
+            .payload(bytes)?
+            .try_into()
+            .map_err(|_| Error::Format)?;
         if [
             payload[0],
             payload[2],
@@ -405,23 +418,41 @@ impl PreparedRecord {
         let Some(limit) = compressed_limit(length) else {
             return Ok(record);
         };
-        // The writer already holds 2*length + ENVELOPE_BYTES. Keep the
-        // original record intact unless the second buffer meets the target.
         let start = record.sealed_start + core::mem::size_of::<aead::Nonce<E>>();
         let canonical = &record.bytes[start..start + length];
-        let mut packed = Vec::new();
-        if has_repetition(canonical)
-            && packed.try_reserve_exact(limit).is_ok()
-            && let Ok(n) = zstd_safe::compress(&mut packed, canonical, level)
-            && n <= limit
-        {
-            header.zstd_len = u32::try_from(n).map_err(|_| Error::FrameTooLarge)?;
-            record.write::<E>(&header, n, |out, prefix| {
-                out.extend_from_slice(prefix);
-                out.extend_from_slice(&packed);
-                Ok(())
-            })?;
+        if !has_repetition(canonical) {
+            return Ok(record);
         }
+
+        // Compress directly into the second buffer's final wire position.
+        // The required savings pay for its prefix, nonce and tag, so the
+        // two buffers together still fit 2 * length + ENVELOPE_BYTES.
+        let capacity = record.sealed_start + encrypted_len::<E>(limit)?;
+        let mut packed = Vec::new();
+        if capacity > length || packed.try_reserve_exact(capacity).is_err() {
+            return Ok(record);
+        }
+        packed.extend_from_slice(&record.bytes[..start]);
+        let mut destination = std::io::Cursor::new(&mut packed);
+        destination.set_position(start as u64);
+        let Ok(n) = zstd_safe::compress(&mut destination, canonical, level) else {
+            return Ok(record);
+        };
+        if n > limit {
+            return Ok(record);
+        }
+
+        // Only the authenticated header changes. Its fixed width leaves
+        // the length prefix and the start of the compressed body unchanged.
+        header.zstd_len = u32::try_from(n).map_err(|_| Error::FrameTooLarge)?;
+        if header.body_len()? != n
+            || packed.len() != start + n
+            || header.write_into(&mut packed[4..record.sealed_start])? != record.sealed_start - 4
+        {
+            return Err(Error::Format);
+        }
+        packed.resize(record.sealed_start + encrypted_len::<E>(n)?, 0);
+        record.bytes = packed;
         Ok(record)
     }
 
@@ -430,22 +461,6 @@ impl PreparedRecord {
         plaintext_len: usize,
         encode: impl FnOnce(&mut Vec<u8>, &[u8]) -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        let mut record = Self {
-            bytes: Vec::new(),
-            sealed_start: 0,
-        };
-        record.write::<E>(header, plaintext_len, encode)?;
-        Ok(record)
-    }
-
-    /// Reuse the wire allocation when replacing the body and its authenticated
-    /// header. Compressed and raw records share the same prefix and seal path.
-    fn write<E: Enc>(
-        &mut self,
-        header: &Header,
-        plaintext_len: usize,
-        encode: impl FnOnce(&mut Vec<u8>, &[u8]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
         let expected = header.body_len()?;
         if plaintext_len != expected || encrypted_len::<E>(0)? > MAX_CRYPTO_OVERHEAD {
             return Err(Error::Format);
@@ -462,17 +477,19 @@ impl PreparedRecord {
                 .map_err(|_| Error::Format)?
                 .to_be_bytes(),
         );
-        self.bytes.clear();
-        self.bytes
+        let mut bytes = Vec::new();
+        bytes
             .try_reserve_exact(total)
             .map_err(|_| Error::FrameTooLarge)?;
-        encode(&mut self.bytes, &prefix[..headroom])?;
-        if self.bytes.len() != headroom + plaintext_len {
+        encode(&mut bytes, &prefix[..headroom])?;
+        if bytes.len() != headroom + plaintext_len {
             return Err(Error::Format);
         }
-        self.bytes.resize(total, 0);
-        self.sealed_start = sealed_start;
-        Ok(())
+        bytes.resize(total, 0);
+        Ok(Self {
+            bytes,
+            sealed_start,
+        })
     }
 
     pub(super) fn seal<E: Enc>(
@@ -521,11 +538,33 @@ pub(super) fn expand_gossip<'a>(
     {
         return Err(Error::Format);
     }
-    // Reading::new validated the power-of-two alignment and its envelope.
-    scratch
-        .try_reserve_exact(length + align - 1)
-        .map_err(|_| Error::FrameTooLarge)?;
-    let offset = stream::aligned_body_start(scratch, 0, align);
+    // A Vec destination lets zstd initialize the output directly. Only
+    // expose its full capacity when it matches the grant exactly and the
+    // allocation already satisfies the archive's alignment.
+    scratch.clear();
+    if scratch.capacity() < length {
+        *scratch = Vec::new();
+        scratch
+            .try_reserve_exact(length)
+            .map_err(|_| Error::FrameTooLarge)?;
+    }
+    let mut offset = stream::aligned_body_start(scratch, 0, align);
+    if scratch.capacity() == length && offset == 0 {
+        if zstd_safe::decompress(scratch, packed) != Ok(length) || scratch.len() != length {
+            return Err(Error::Format);
+        }
+        return Ok(scratch);
+    }
+    // Drop an unaligned allocation before reserving padded space. The
+    // grant covers one scratch buffer, including its alignment padding.
+    if scratch.capacity() < offset + length {
+        *scratch = Vec::new();
+        scratch
+            .try_reserve_exact(length + align - 1)
+            .map_err(|_| Error::FrameTooLarge)?;
+        offset = stream::aligned_body_start(scratch, 0, align);
+    }
+    // An oversized destination must still expose only the granted length.
     scratch.resize(offset + length, 0);
     let frame = &mut scratch[offset..];
     if zstd_safe::decompress(frame, packed) != Ok(length) {
@@ -773,6 +812,54 @@ mod gossip_tests {
     }
 
     #[test]
+    fn compressed_records_fit_the_second_buffer_and_preserve_wire_bytes() {
+        let cipher = crypto();
+        for (size, path, level) in [
+            (4096, GossipPath::Delayed, 1),
+            (64 * 1024, GossipPath::Short, -1),
+            (128 * 1024, GossipPath::Delayed, -1),
+            (256 * 1024, GossipPath::Unknown, -1),
+        ] {
+            // A partly opaque frame exercises both the output bound and a
+            // nontrivial compressed body behind the fixed header.
+            let mut payload = vec![0; size];
+            StdRng::from_seed([54; 32]).fill_bytes(&mut payload[size / 4..]);
+            let (header, record, canonical) = prepared_on_path(&payload, Topic::TxGossip, path);
+            let mut expected = Vec::with_capacity(compressed_limit(canonical.len()).unwrap());
+            zstd_safe::compress(&mut expected, &canonical, level).unwrap();
+            assert_eq!(header.zstd_len as usize, expected.len());
+            assert!(record.bytes.capacity() <= canonical.len());
+            let allocation = record.bytes.as_ptr();
+            let mut wire = record.seal(&cipher).unwrap();
+            assert_eq!(allocation, wire.as_ptr());
+            let start = 4 + header_len_prefix(&wire).unwrap();
+            let (prefix, sealed) = wire.split_at_mut(start);
+            assert_eq!(prefix[4..], header.bytes().unwrap());
+            assert_eq!(open(&cipher, &prefix[4..], sealed).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn expansion_reuses_the_granted_scratch_and_exposes_only_the_frame() {
+        let body = vec![37; 64 * 1024];
+        let packed = zstd::bulk::compress(&body, 1).unwrap();
+        for (alignment, extra) in [(1, 0), (8, 64), (512, 511)] {
+            let mut scratch = vec![0xAA; body.len() + extra];
+            let allocation = scratch.as_ptr();
+            let frame = expand_gossip(&packed, body.len(), alignment, &mut scratch).unwrap();
+            assert_eq!(frame.as_ptr() as usize % alignment, 0);
+            assert_eq!(frame, body);
+            assert_eq!(scratch.as_ptr(), allocation);
+            assert_eq!(scratch.capacity(), body.len() + extra);
+        }
+        let mut small = vec![0; 10];
+        let frame = expand_gossip(&packed, body.len(), 512, &mut small).unwrap();
+        assert_eq!(frame.as_ptr() as usize % 512, 0);
+        assert_eq!(frame, body);
+        assert!(small.capacity() <= body.len() + 511);
+    }
+
+    #[test]
     fn opaque_small_restricted_and_non_gossip_records_stay_raw() {
         let mut opaque = vec![0; 64 * 1024];
         StdRng::from_seed([33; 32]).fill_bytes(&mut opaque);
@@ -843,6 +930,17 @@ mod gossip_tests {
                 .zstd_len,
             0
         );
+    }
+
+    #[test]
+    fn large_gossip_uses_fast_matching_even_when_grants_are_delayed() {
+        let threshold = 128 * 1024;
+        for path in [GossipPath::Unknown, GossipPath::Delayed] {
+            assert_eq!(path.level(threshold - 1), Some(1));
+            assert_eq!(path.level(threshold), Some(-1));
+            assert_eq!(path.level(1024 * 1024), Some(-1));
+        }
+        assert_eq!(GossipPath::Short.level(threshold), Some(-1));
     }
 
     #[test]
@@ -924,6 +1022,7 @@ mod gossip_tests {
         assert!(expand_gossip(&packed, size + 1, 8, &mut scratch).is_err());
         assert!(expand_gossip(&packed, size - 1, 8, &mut scratch).is_err());
         assert!(scratch.is_empty());
+        assert_eq!(scratch.capacity(), 0);
         // Corrupt only the checksum. The length checks still pass, so this
         // case exercises rejection after the decoder writes to scratch.
         codec
@@ -939,7 +1038,9 @@ mod gossip_tests {
             Ok(corrupt.len())
         );
         assert!(expand_gossip(&corrupt, size, 8, &mut scratch).is_err());
-        assert!(scratch.len() >= size);
+        // The codec initializes the Vec's length only on success. Capacity
+        // confirms this frame reached expansion after passing the size checks.
+        assert!(scratch.capacity() >= size);
     }
 
     #[test]

@@ -29,7 +29,7 @@ SOURCE_DIRECTORIES = (ZKP, BALLOT, "vendor/aes/src/")
 # A changed pin requires reviewing the trace against the changed implementation.
 # Portable and accelerated field products use the same caller-owned limb
 # buffers. Native CPU detection remains subject to the native/TLS exclusion.
-REVIEWED_SOURCE_SHA256 = "97ea0a5171cdf327e86a5cd2aec1be60060328cfc91976c67fed064f30b519aa"
+REVIEWED_SOURCE_SHA256 = "6a9c621325d6da32f8d24dfe13b6a820ed04c1d67114610018c5ad083850c936"
 RUST_SOURCE_SHA256: dict[str, str] = {
     "alloc/alloc.rs": "3949baaebc3310d1a88a097d3b31b02445bfcad74b196ea4f6ea776de368ab97",
     "alloc/raw_vec/mod.rs": "cda0e96514e65a55b8ed559b02b7bc5f2dcb7854695a501ac0b03b0eeab0361c",

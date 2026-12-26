@@ -2783,7 +2783,7 @@ fn genuine_wide_decimal_supply_and_transfer_retain_original_values_without_narro
     );
 }
 
-fn with_sealed_quantity_source_census(
+pub(super) fn with_sealed_quantity_source_census(
     action: impl FnOnce(&mut StateBlock<'_>, &SignedBlock, &AssetId, &AssetId),
 ) {
     with_quantity_source_census_before_seal(

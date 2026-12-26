@@ -27,6 +27,57 @@ PROTECTED_DRAFT = json.loads(
 )
 
 
+@pytest.mark.parametrize(
+    ("field", "attribute", "entry"),
+    [
+        ("gov_contracts", "gov_contracts", "gov_contracts"),
+        ("manifests", "contract_manifests", "manifest"),
+        ("code_bytes", "contract_code_bytes", "code_bytes"),
+        ("proposals", "gov_proposals", "proposal"),
+        ("locks", "gov_locks", "locks"),
+        ("tallies", "gov_tallies", "tally"),
+    ],
+)
+def test_mock_fixture_maps_validate_before_replacing_state(
+    field: str, attribute: str, entry: str
+) -> None:
+    state = _MockState()
+    artifact = field in ("manifests", "code_bytes")
+    key = "7/" + "ab" * 32 if artifact else "MixedCase"
+    state._gov_config(json.dumps({field: {key: {"value": 1}}}).encode())
+    expected = {key.lower() if field == "proposals" else key: {"value": 1}}
+    assert getattr(state, attribute) == expected
+
+    for invalid, label in [([], field), ({"bad": 1}, f"{entry} entry")]:
+        with pytest.raises(ValueError, match=f"^{label} must be an object$"):
+            state._gov_config(json.dumps({field: invalid}).encode())
+        assert getattr(state, attribute) == expected
+    if artifact:
+        with pytest.raises(ValueError, match="artifact fixture key"):
+            state._gov_config(json.dumps({field: {"bad": {}}}).encode())
+    state._gov_config(json.dumps({field: None}).encode())
+    assert getattr(state, attribute) == {}
+
+
+def test_mock_unlock_stats_coerce_fixture_values_and_restore_defaults() -> None:
+    state = _MockState()
+    defaults = state._gov_unlock_stats().body
+    state._gov_config(
+        b'{"unlock_stats":{"height_current":" 7 ","expired_locks_now":2.5,'
+        b'"referenda_with_expired":true,"last_sweep_height":" "}}'
+    )
+    assert json.loads(state._gov_unlock_stats().body) == {
+        "height_current": 7,
+        "expired_locks_now": 2,
+        "referenda_with_expired": 1,
+        "last_sweep_height": 0,
+    }
+    with pytest.raises(ValueError, match="unlock_stats.height_current must be an integer"):
+        state._gov_config(b'{"unlock_stats":{"height_current":null}}')
+    state._gov_config(b"{}")
+    assert state._gov_unlock_stats().body == defaults
+
+
 def test_proposal_mock_requires_the_canonical_operator_field() -> None:
     state = _MockState()
     payload = {

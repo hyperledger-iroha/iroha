@@ -48,8 +48,17 @@ theorem replace_guards {c who old target} {w v : World State}
       Retention.receiptsClear w.fam.receipts old = true ∧
       w.fam.retained.monetary.rekeyClear old = true := by
   obtain ⟨m,⟨ha,r,_,x,⟨rd,hp,_⟩,_⟩,_⟩ := replace_replaced h
-  obtain ⟨_,_,_,hr,hc,hm⟩ := scan_ok hp.scan
+  obtain ⟨_,_,_,hr,hc,hm,_⟩ := scan_ok hp.scan
   exact ⟨ha.quiet,ha.changes,ha.fresh,hc,hr,hm⟩
+
+/-- A new key does not free its owner to open another citizen referendum: the open one follows, and
+the replacement is refused if the new ID already has one. -/
+theorem replace_keeps_open_referendum {c who old target} {w v : World State}
+    (h : (replace c who old target).run w = .ok ((),v)) :
+    w.fam.refs.referenda.Follow old (c.members.account target) v.fam.refs.referenda := by
+  obtain ⟨m,hm,rfl⟩ := replace_replaced h
+  have b := replaced_referenda hm
+  exact b
 
 /-- Successful controller replacement excludes a retained anonymous Parliament bond. -/
 theorem replace_anonymous_clear {c who old target} {w v : World State}
@@ -169,6 +178,10 @@ isi "iroha.account.controller.replace" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn configure_roles(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_public_lane(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_rekey_keeps_one_open_referendum(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_citizens(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_citizen_referenda(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn open_referendum_of<'world>(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_governance(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_oracle(",
     "crates/iroha_core/src/smartcontracts/isi/multisig/parliament_rekey.rs::pub(super) fn ensure_account_rekey_preserves_bindings(",
@@ -190,7 +203,7 @@ isi "iroha.account.controller.replace" where
   effects := [replace_within]
   authority := [replace_authority]
   conservation := [replace_balances]
-  invariant := [replace_objects, replace_guards, replace_keeps_payees, replace_anonymous_clear, replace_backed]
+  invariant := [replace_objects, replace_guards, replace_keeps_payees, replace_keeps_open_referendum, replace_anonymous_clear, replace_backed]
   property := [stranded_counterexample, reserve_escape_counterexample, exempt_authority_counterexample,
     removed_account_refuses_credit]
 

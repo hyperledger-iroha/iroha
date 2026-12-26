@@ -4,10 +4,13 @@
 //! failed overdue releases. Release transcripts carry fixed-width account
 //! commitments. Controller membership is stored separately.
 
+use std::borrow::Cow;
+
 use mv::storage::StorageReadOnly;
 
 use super::{
-    AccountId, GovernanceLockCustody, GovernanceLocksForReferendum, Hash, StateTransaction,
+    AccountId, GovernanceLockCustody, GovernanceLockRecord, GovernanceLocksForReferendum, Hash,
+    StateTransaction, WorldReadOnly,
 };
 use crate::fastpq::{
     FastpqSourceStatementBuildLimits,
@@ -176,6 +179,42 @@ pub(super) fn validate_retained<'a>(
         append(owner, custody)?;
     }
     Ok(())
+}
+
+/// Check whether the next block, at `height`, has room for a ballot of `owner`.
+///
+/// This is [`StateTransaction::validate_fastpq_governance_lock`] for a reader of the committed
+/// World. The start of that block first releases the locks that expired in the last committed
+/// block. A lock that expired earlier failed its release and stays in the corpus.
+///
+/// # Errors
+/// Returns the reason that the instruction would report.
+pub(crate) fn validate_next_block_governance_lock(
+    world: &impl WorldReadOnly,
+    referendum: &str,
+    owner: &AccountId,
+    custody: &GovernanceLockCustody,
+    height: u64,
+) -> Result<(), String> {
+    let due = |lock: &GovernanceLockRecord| lock.expiry_height.checked_add(1) == Some(height);
+    let groups: Vec<_> = world
+        .governance_locks()
+        .iter()
+        .filter_map(|(id, locks)| {
+            if !locks.locks.values().any(due) {
+                return Some((id, Cow::Borrowed(locks)));
+            }
+            let mut left = locks.clone();
+            left.locks.retain(|_, lock| !due(lock));
+            (!left.locks.is_empty()).then_some((id, Cow::Owned(left)))
+        })
+        .collect();
+    validate_retained(
+        world.parameters().block().fastpq_source(),
+        groups.iter().map(|(id, locks)| (*id, locks.as_ref())),
+        Some((referendum, owner, custody)),
+        None,
+    )
 }
 
 impl StateTransaction<'_, '_> {

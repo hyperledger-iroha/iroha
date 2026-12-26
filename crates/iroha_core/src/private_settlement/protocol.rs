@@ -1270,6 +1270,7 @@ mod tests {
     }
 
     /// The BCK26 certificate batch measures BLS-normal committees only.
+    #[cfg(target_vendor = "apple")]
     fn bls_aggregate_bytes_v1(signature: &PrivateSettlementQuorumSignatureV1) -> &[u8] {
         match signature {
             PrivateSettlementQuorumSignatureV1::BlsNormal(aggregate) => aggregate.as_bytes(),

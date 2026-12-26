@@ -49,7 +49,7 @@ cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_sto
 The manifest builder exposes the same registry data for pipeline scripts:
 
 ```bash
-cargo run -p sorafs_car --bin sorafs_manifest_builder -- --list-chunker-profiles
+cargo run -p sorafs_car --features cli --bin sorafs_manifest_builder -- --list-chunker-profiles
 ```
 
 Use `--promote-profile=<handle>` to emit the metadata block that reviewers paste
