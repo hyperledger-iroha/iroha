@@ -359,6 +359,10 @@ mod tests {
         let pin = |h: &str| hex::decode(h).unwrap().try_into().unwrap();
         for (cut, expected) in [(CUTS[0], 1260), (CUT, 1261)] {
             let result = super::super::project("{}", "{}", cut.0, pin(cut.1), &[]);
+            assert_eq!(
+                super::super::retained_journal("{}", "{}", cut.0, &[]),
+                Err(expected)
+            );
             assert_eq!(result.err(), Some(expected));
         }
         assert_eq!(
@@ -463,6 +467,18 @@ mod tests {
         assert_eq!(
             hex::encode(pin),
             "ec73fcfcc857a78d61a569585e19ca803cf7a1a686077e41a0c2790927eafa5b"
+        );
+        let archive = ClosedHistory {
+            evidence: "ab",
+            index: "c".into(),
+            journal: "journal".into(),
+            commitment: pin,
+        };
+        assert_eq!(archive.len(), 5);
+        assert_eq!(archive.journal(), "journal");
+        assert_eq!(
+            archive.commitment(),
+            commitment(archive.evidence(), archive.index())
         );
         assert_ne!(pin, commitment("a", "bc"));
         assert_ne!(pin, commitment("ab ", "c"));
