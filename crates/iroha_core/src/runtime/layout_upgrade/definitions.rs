@@ -559,8 +559,7 @@ mod tests {
 
         let counts = super::super::table("world.sccp_pending_counts").unwrap();
         let cursor = |network| {
-            norito::codec::encode_bare_with_layout(&(network, 1_u32), WireLayout::Compact)
-                .unwrap()
+            norito::codec::encode_bare_with_layout(&(network, 1_u32), WireLayout::Compact).unwrap()
         };
         let mut record = MigrationRecordV1::started(2);
         record.stages = 1;
@@ -660,7 +659,11 @@ mod tests {
                 catalog,
                 &copying,
                 &known,
-                |id| if *id == skip { Some(&faulted) } else { ready(id) },
+                |id| if *id == skip {
+                    Some(&faulted)
+                } else {
+                    ready(id)
+                },
                 network,
                 MigrationStep::CutOver,
                 4,

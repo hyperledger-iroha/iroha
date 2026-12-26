@@ -87,7 +87,12 @@ returns `null` so polling can continue after Torii restarts or cache eviction.
 The only other valid response is `200` with the exact closed status payload and a canonical
 marked transaction hash (64 lowercase hexadecimal characters with an odd final nibble). Empty
 `200`, `202`, `204`, and every other HTTP status fail closed.
-`ToriiClient.submitTransaction` validates `data_model_version` from `/v1/node/capabilities` and
-throws `ToriiDataModelMismatchError` when it differs from the SDK's built-in value.
+Before a single or batch transaction POST, the Node.js `ToriiClient` checks
+`/v1/node/capabilities`. A different `data_model_version` raises
+`ToriiDataModelMismatchError`. The advertised `signed_transaction_schema_hash_hex`
+must exactly match the 32 lowercase hexadecimal characters of Rust's
+[`SignedTransaction` schema hash](../../../fixtures/norito_rpc/schema_hashes.json).
+A missing, malformed or different hash stops submission. Only a successful
+check is cached, so a later submission retries a failed probe.
 See {doc}`torii_retry_policy` for the full table of defaults, override knobs,
 and error-handling expectations that governance audits during JS4/JS7 reviews.

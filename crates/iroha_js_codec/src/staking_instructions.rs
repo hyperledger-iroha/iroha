@@ -13,9 +13,9 @@ use norito::json::{self, Value};
 
 use crate::{CodecError, CodecResult};
 
-// Validate reserved metadata at the JSON signing boundary. Core checks the
-// nominator's consent against the registered rate at execution.
-fn validate_commission(instruction: &InstructionBox) -> CodecResult<()> {
+// Preserve both bounded and commission-only terms at the signing boundary.
+// Core checks the selected registration rule and the nominator's full consent.
+fn validate_delegation_contract(instruction: &InstructionBox) -> CodecResult<()> {
     let typed = instruction.as_any();
     let metadata = if let Some(candidate) = typed.downcast_ref::<RegisterPublicLaneCandidate>() {
         &candidate.registration.metadata
@@ -26,7 +26,7 @@ fn validate_commission(instruction: &InstructionBox) -> CodecResult<()> {
     } else {
         return Ok(());
     };
-    iroha_data_model::nexus::DelegationTerms::read(metadata).map_err(crate::codec_error)?;
+    iroha_data_model::nexus::DelegationContract::read(metadata).map_err(crate::codec_error)?;
     Ok(())
 }
 
@@ -39,7 +39,7 @@ macro_rules! staking_codec {
                     crate::exact_json_object_fields(value, &[stringify!($ty)], "staking instruction envelope")?;
                     let instruction: $ty = crate::strict_typed_instruction(payload, stringify!($ty))?;
                     let instruction = instruction.into();
-                    validate_commission(&instruction)?;
+                    validate_delegation_contract(&instruction)?;
                     Ok(instruction)
                 })());
             })+
@@ -86,8 +86,9 @@ mod tests {
         account::AccountId,
         asset::{AssetDefinitionId, AssetId},
         nexus::{
-            DelegationTerms, PublicLaneMonetaryPlanV1, PublicLaneMonetaryPreconditionV1,
-            PublicLaneMonetaryRegistrationV1, PublicLaneMonetaryScopeV1,
+            DelegationContract, DelegationTerms, PublicLaneMonetaryPlanV1,
+            PublicLaneMonetaryPreconditionV1, PublicLaneMonetaryRegistrationV1,
+            PublicLaneMonetaryScopeV1,
         },
     };
     use iroha_model_base::{domain::DomainId, metadata::Metadata, peer::PeerId, topology::LaneId};
@@ -183,6 +184,34 @@ mod tests {
             .insert(DelegationTerms::COMMISSION.parse().unwrap(), 10_001_u32);
         let value = crate::instruction_to_json_value(&candidate.into()).unwrap();
         assert!(crate::value_to_instruction(value).is_err());
+    }
+
+    #[test]
+    fn staking_json_preserves_bounded_delegation_and_rejects_invalid_terms() {
+        let registration = |limit: u64, commission: u32| {
+            let mut typed = candidate().registration;
+            typed
+                .metadata
+                .insert(DelegationContract::LIMIT.parse().unwrap(), limit);
+            typed
+                .metadata
+                .insert(DelegationContract::COMMISSION.parse().unwrap(), commission);
+            crate::instruction_to_json_value(&typed.into()).unwrap()
+        };
+        let instruction = crate::value_to_instruction(registration(u64::MAX, 9_999)).unwrap();
+        let restored = instruction
+            .as_any()
+            .downcast_ref::<RegisterPublicLaneValidator>()
+            .unwrap();
+        assert_eq!(
+            DelegationContract::read(&restored.metadata).unwrap(),
+            Some(DelegationContract {
+                limit_xor_minor: Some(u64::MAX),
+                commission_bps: 9_999,
+            })
+        );
+        assert!(crate::value_to_instruction(registration(0, 0)).is_err());
+        assert!(crate::value_to_instruction(registration(u64::MAX, 10_000)).is_err());
     }
 
     #[test]

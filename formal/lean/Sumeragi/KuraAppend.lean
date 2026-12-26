@@ -726,6 +726,11 @@ then holds. The `*_exact` theorems show that each Rust order returns exactly wha
 original order returns, including every refusal and its first error. The laws, as
 discharged in Rust:
 
+* When keyed AXT source receipts are selected, the checked proposal stages
+  prepaid carrier membership before execution. Keyed attachment checks the
+  signed source again before installation. A refusal at either site returns
+  before a seal is minted. `sealAfterAttach_exact` starts with the measured
+  attachment and makes no claim about membership admission.
 * `Seal` is minted by `attach_execution_outputs` after `OutputProposal::install`
   accepts the value under the frozen write-once limits. The exclusive owner lends
   only a shared proposal through the last commitment check. Reuse requires only

@@ -232,6 +232,13 @@ theorem supported_activation_checked_parliament {b id r s x row}
   have passed := supported_activation_native_pass ok activated support
   cases hp : x.native .parliament <;> simp [nativePass, hp] at *
 
+/-- A supporting release only activates a successor after its private sponsorship check. -/
+theorem supported_activation_checked_sponsorship {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated)
+    (support : x.support = .supported) : x.native .privateSponsorship = true := by
+  have passed := supported_activation_native_pass ok activated support
+  cases hp : x.native .privateSponsorship <;> simp [nativePass, hp] at *
+
 def modelWork (w : Work) : Upgrade.Work := ⟨w.id, w.record, fun s => checks (w.observations s)⟩
 
 theorem completed_step {b waiting s w row} (ok : stepRow b waiting s w = some row) :

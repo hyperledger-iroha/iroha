@@ -26,6 +26,19 @@ The PR workflow runs locked Clippy, build,
 test, and documentation commands for the resulting package sets, then exposes
 one required aggregate result.
 
+The [isolated test workflow](../.github/workflows/rust_package_isolation.yml)
+runs weekly and on manual dispatch. It checks the complete lane inventory
+against locked Cargo metadata, including members outside the default set.
+Each package gets a separate `cargo test --locked --no-run --package` invocation
+so another member cannot supply a missing dependency feature. Tool packages
+whose test targets all require `dev-tools` enable it for that invocation only.
+No test binaries run. The scanner support package declares no test targets.
+
+Preview the groups with `python3 scripts/rust_ci.py isolated-tests --matrix`.
+Reproduce a subset with
+`python3 scripts/rust_ci.py isolated-tests --packages iroha,iroha_cli`.
+Add `--dry-run` to print the commands without compiling.
+
 Run `scripts/ci_check_shielded_merkle.sh` for the shielded commitment vectors
 and membership proofs, or `scripts/sm_interop_matrix.sh` for SM2 and SM3
 interoperability with available OpenSSL and Tongsuo tools; it fails when no tool

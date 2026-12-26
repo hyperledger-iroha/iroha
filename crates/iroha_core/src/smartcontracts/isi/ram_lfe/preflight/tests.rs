@@ -217,7 +217,8 @@ fn fresh_execution_uses_the_registered_function_and_exact_replay_domain() {
     other_scope.replay.domain = RamLfeReplayDomainV1::IdentifierClaim;
     fixture.consumed = Some(other_scope);
     let pending = fixture.execution().unwrap();
-    assert_eq!(pending.receipt, fixture.receipt.commitment().unwrap());
+    let snapshot = pending;
+    assert_eq!(snapshot.receipt, fixture.receipt.commitment().unwrap());
     assert_eq!(pending.function, fixture.policy.function.id().unwrap());
     assert_eq!(pending.next_receipts, 3);
     assert_eq!(fixture.receipts, 2);
@@ -255,8 +256,9 @@ fn paired_claim_binds_opening_requester_output_and_lifetime_count() {
     let mut fixture = Fixture::new(RamLfeReplayDomainV1::IdentifierClaim);
     assert!(matches!(fixture.execution(), Err(Error::WrongContext)));
     let pending = fixture.claim().unwrap();
+    let snapshot = pending;
     assert_eq!(
-        pending.execution.receipt,
+        snapshot.execution.receipt,
         fixture.receipt.commitment().unwrap()
     );
     assert_eq!(pending.opening, fixture.opening.commitment().unwrap());
