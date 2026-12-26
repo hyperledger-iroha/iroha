@@ -15348,44 +15348,74 @@ mod tests {
     }
     #[test]
     fn npos_bootstrap_signs_the_validators_own_delegation_terms() {
-        use iroha_data_model::nexus::DelegationTerms;
+        use iroha_core::runtime::{
+            catalog::npos_election_genesis_parameter_v1, commission_only_genesis_parameter,
+        };
+        use iroha_data_model::nexus::DelegationContract;
+
         init_instruction_registry();
-        let mut metadata = Metadata::default();
-        metadata.insert(DelegationTerms::COMMISSION.parse().unwrap(), 1_000_u32);
-        let network = build_with_isolated_permit(
-            NetworkBuilder::new()
+        let bounded = Some(5_000_000_000_u64);
+        let election = npos_election_genesis_parameter_v1().unwrap();
+        let commission = commission_only_genesis_parameter().unwrap();
+        for (recipe, limit_xor_minor) in [
+            (None, bounded),
+            (Some(&election), bounded),
+            (Some(&commission), None),
+        ] {
+            let mut metadata = Metadata::default();
+            metadata.insert(DelegationContract::COMMISSION.parse().unwrap(), 1_000_u32);
+            if let Some(limit) = limit_xor_minor {
+                metadata.insert(DelegationContract::LIMIT.parse().unwrap(), limit);
+            }
+            let mut builder = NetworkBuilder::new()
                 .with_peers(4)
                 .with_auto_populated_trusted_peers()
                 .with_npos_genesis_bootstrap(
                     SumeragiNposParameters::default().min_self_bond().clone(),
                 )
-                .with_npos_genesis_validator_metadata(metadata),
-        );
-        let genesis = network.genesis();
-        let terms = genesis
-            .0
-            .external_transactions()
-            .filter_map(|transaction| match transaction.instructions() {
-                Executable::Instructions(instructions) => Some(instructions),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<RegisterPublicLaneValidator>()
-            })
-            .map(|registration| DelegationTerms::read(&registration.metadata).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            terms,
-            vec![
-                Some(DelegationTerms {
-                    commission_bps: 1_000,
-                });
-                4
-            ]
-        );
+                .with_npos_genesis_validator_metadata(metadata);
+            if let Some(selection) = recipe {
+                builder = builder.with_genesis_instruction(SetParameter::new(Parameter::Custom(
+                    selection.clone(),
+                )));
+            }
+            let network = build_with_isolated_permit(builder);
+            let signed = genesis_instructions(&network);
+            let selections = signed.iter().filter_map(|instruction| {
+                let parameter = instruction.as_any().downcast_ref::<SetParameter>()?;
+                match parameter.inner() {
+                    Parameter::Custom(custom)
+                        if custom.id() == election.id() || custom.id() == commission.id() =>
+                    {
+                        Some(custom)
+                    }
+                    _ => None,
+                }
+            });
+            assert!(
+                selections.eq(recipe),
+                "genesis changed the selected registration or election"
+            );
+            let terms = signed
+                .iter()
+                .filter_map(|instruction| {
+                    let registration = instruction
+                        .as_any()
+                        .downcast_ref::<RegisterPublicLaneValidator>()?;
+                    Some(DelegationContract::read(&registration.metadata).unwrap())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                terms,
+                vec![
+                    Some(DelegationContract {
+                        limit_xor_minor,
+                        commission_bps: 1_000,
+                    });
+                    4
+                ]
+            );
+        }
     }
     #[test]
     fn npos_bootstrap_adds_validator_instructions() {

@@ -1122,6 +1122,9 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // implementation changes how the epoch boundary draws from the admitted pool.
     let candidate: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::staking::RegisterPublicLaneCandidate>;
+    // Both candidate and direct registration read this owner in their common admission path.
+    let validator: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::staking::RegisterPublicLaneValidator>;
     // The handler resolves the same binding during advert admission and placement reconciliation.
     let inrou_advert: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::soracloud::AdvertiseSoracloudInrouHost>;
@@ -1175,6 +1178,13 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
             std::collections::BTreeMap::from([(
                 crate::runtime::catalog::additions::NPOS_ELECTION.rebinds[0],
                 candidate,
+            )]),
+        ),
+        (
+            crate::runtime::catalog::additions::STAKING_COMMISSION.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::STAKING_COMMISSION.rebinds[0],
+                validator,
             )]),
         ),
         (

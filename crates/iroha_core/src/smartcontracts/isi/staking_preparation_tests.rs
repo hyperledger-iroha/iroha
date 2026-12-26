@@ -270,6 +270,63 @@ fn bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity() 
 }
 
 #[test]
+fn commission_only_activation_preserves_the_incumbents_signed_capacity() {
+    let (chain, _, escrow) = signed_incumbent_custody(delegation_fixture_terms());
+    let state = chain.state();
+    activate_commission_only_registrations(state);
+    let mut block = state.block(original_staking_header(state));
+    let mut tx = block.transaction_for_callback_testing();
+    let owner = escrow.account();
+    let lane = LaneId::SINGLE;
+    let source = AssetId::new(escrow.definition().clone(), ALICE_ID.clone());
+    Mint::asset_quantity(1_001_u64, source.clone())
+        .execute(&ALICE_ID, &mut tx)
+        .unwrap();
+
+    // A pending operator withdrawal is still held, but consumes no nomination capacity.
+    SchedulePublicLaneUnbond {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: owner.clone(),
+        amount: 100_u64.into(),
+        request_id: Hash::new("operator withdrawal"),
+        release_at_ms: tx.block_unix_timestamp_ms(),
+    }
+    .execute(owner, &mut tx)
+    .unwrap();
+    let plan = prepare_bond_at_cut(&tx, owner, &ALICE_ID, Quantity::from(1_000_u64)).unwrap();
+    let mut nomination = BondPublicLaneStake {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: ALICE_ID.clone(),
+        amount: plan.amount.clone(),
+        monetary_plan: plan,
+        metadata: commission_only_fixture_terms(),
+    };
+    let err = nomination.clone().execute(&ALICE_ID, &mut tx).unwrap_err();
+    assert!(err.to_string().contains("exact delegation terms"), "{err}");
+    nomination.metadata = delegation_fixture_terms();
+    nomination.execute(&ALICE_ID, &mut tx).unwrap();
+    let err = prepare_bond_at_cut(&tx, owner, &ALICE_ID, Quantity::one()).unwrap_err();
+    assert!(err.to_string().contains("signed capacity"), "{err}");
+    let err = BondPublicLaneStake {
+        lane_id: lane,
+        validator: owner.clone(),
+        staker: ALICE_ID.clone(),
+        amount: Quantity::one(),
+        monetary_plan: fixture_bond_plan(&tx, lane, owner, &ALICE_ID, Quantity::one()),
+        metadata: delegation_fixture_terms(),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap_err();
+    assert!(err.to_string().contains("signed capacity"), "{err}");
+    assert_eq!(
+        tx.world.assets.get(&source).unwrap().as_ref(),
+        &Quantity::one()
+    );
+}
+
+#[test]
 fn pending_only_nomination_keeps_its_slot_but_does_not_meet_the_floor() {
     let (chain, _, escrow) =
         signed_incumbent_with_limits(delegation_fixture_terms(), 0, nonzero!(2_u32));
@@ -315,8 +372,9 @@ fn pending_only_nomination_keeps_its_slot_but_does_not_meet_the_floor() {
     }
     let err = prepare(&tx, "0.5").unwrap_err();
     assert!(err.to_string().contains("minimum nomination"), "{err}");
-    prepare(&tx, "1").expect("the minimum is inclusive");
-    // The pending-only share still owns the last slot.
+    prepare(&tx, "1").expect("the signed ceiling is inclusive");
+    // The pending-only share still owns the last slot. A different staker
+    // cannot spend the same one XOR of monetary headroom on a new position.
     let newcomer = stake_index_demand_account(83);
     Register::account(Account::new(newcomer.clone()))
         .execute(&staker, &mut tx)
@@ -337,7 +395,8 @@ fn pending_only_nomination_keeps_its_slot_but_does_not_meet_the_floor() {
         );
     };
     assert_full(&tx);
-    prepare(&tx, "11").expect("an existing nominator can bond its full available balance");
+    let err = prepare(&tx, "1.000000001").unwrap_err();
+    assert!(err.to_string().contains("signed capacity"), "{err}");
     assert_eq!(
         tx.world.assets.get(&source).unwrap().as_ref(),
         &Quantity::from(11_u64)

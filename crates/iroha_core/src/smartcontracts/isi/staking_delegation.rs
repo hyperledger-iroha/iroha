@@ -1,7 +1,7 @@
 //! Nomination admission, liability and owner-directed refunds.
 
 use super::*;
-use iroha_data_model::nexus::DelegationTerms;
+use iroha_data_model::nexus::DelegationContract;
 
 fn invalid(message: &'static str) -> Error {
     Error::InvariantViolation(message.into())
@@ -43,22 +43,62 @@ pub(super) fn check_new_share_capacity(
 
 pub(super) fn registered_terms(
     validator: &PublicLaneValidatorRecord,
-) -> Result<DelegationTerms, Error> {
-    DelegationTerms::read(&validator.metadata)
+) -> Result<DelegationContract, Error> {
+    DelegationContract::read(&validator.metadata)
         .map_err(invalid)?
         .ok_or_else(|| invalid("validator has not opted into delegation"))
 }
 
-/// The nominator signs the commission agreed at registration.
+/// Execution requires the nominator's own signature over the registered terms.
 pub(super) fn admit(
+    world: &impl WorldReadOnly,
     validator: &PublicLaneValidatorRecord,
+    amount: &Quantity,
     consent: &Metadata,
-) -> Result<(), Error> {
+) -> Result<(), Attempt<Error>> {
     let terms = registered_terms(validator)?;
-    if DelegationTerms::read(consent).map_err(invalid)? != Some(terms) {
-        return Err(invalid(
-            "nomination must sign the validator's exact delegation terms",
-        ));
+    if DelegationContract::read(consent).map_err(invalid)? != Some(terms) {
+        return Err(invalid("nomination must sign the validator's exact delegation terms").into());
+    }
+    check_capacity(world, validator, amount, terms)
+}
+
+/// Pending nominations consume capacity until the funds leave custody.
+pub(super) fn check_capacity(
+    world: &impl WorldReadOnly,
+    validator: &PublicLaneValidatorRecord,
+    amount: &Quantity,
+    terms: DelegationContract,
+) -> Result<(), Attempt<Error>> {
+    // The retained contract, not the current registration policy, determines
+    // whether a top-up needs the validator's custody and pending self stake.
+    if terms.limit_xor_minor.is_none() {
+        return Ok(());
+    }
+    let key = (validator.lane_id, validator.validator.clone());
+    let (_, custody) = world
+        .public_lane_stake_custody()
+        .get(&key)
+        .ok_or_else(|| invalid("delegation requires retained validator custody"))?;
+    let mut delegated = custody
+        .checked_sub(&validator.self_stake)
+        .map_err(|_| invalid("self bond exceeds validator custody"))?;
+    if let Some(own) = world.public_lane_stake_shares().get(&stake_key(
+        validator.lane_id,
+        &validator.validator,
+        &validator.validator,
+    )) {
+        for pending in own.pending_unbonds.values() {
+            delegated = delegated
+                .checked_sub(&pending.amount)
+                .map_err(|_| invalid("pending self stake exceeds validator custody"))?;
+        }
+    }
+    let after = delegated
+        .checked_add(amount)
+        .map_err(|_| invalid("nomination overflow"))?;
+    if !terms.covers(&after) {
+        return Err(invalid("delegation exceeds validator's signed capacity").into());
     }
     Ok(())
 }

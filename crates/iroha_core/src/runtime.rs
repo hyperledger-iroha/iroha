@@ -57,8 +57,12 @@ use mv::storage::Storage;
 pub use catalog::citizen_referenda::citizen_referenda_enabled;
 pub use catalog::kaigi_sessions::kaigi_sessions_enabled;
 pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
-pub(crate) use catalog::single_rebind::{inrou_watermarks_enabled, nomination_weighted_election};
-pub use catalog::{CatalogError, ReleaseCatalog, release_catalog};
+pub(crate) use catalog::single_rebind::{
+    commission_only_registration, inrou_watermarks_enabled, nomination_weighted_election,
+};
+pub use catalog::{
+    CatalogError, ReleaseCatalog, commission_only_genesis_parameter, release_catalog,
+};
 pub use retirement::source_ownership;
 
 /// The definitions a new World is founded with: the baseline's.
@@ -126,6 +130,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::KAIGI_SESSIONS.module
         || through == catalog::additions::NPOS_ELECTION.module
         || through == catalog::additions::INROU_WATERMARKS.module
+        || through == catalog::additions::STAKING_COMMISSION.module
         || through == catalog::additions::CITIZEN_REFERENDA.module
         || through == catalog::additions::PRIVATE_SWAP.module
         || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
@@ -153,6 +158,7 @@ pub fn activate_additions_for_testing(
                 || addition.module == catalog::additions::KAIGI_SESSIONS.module
                 || addition.module == catalog::additions::NPOS_ELECTION.module
                 || addition.module == catalog::additions::INROU_WATERMARKS.module
+                || addition.module == catalog::additions::STAKING_COMMISSION.module
                 || addition.module == catalog::additions::CITIZEN_REFERENDA.module
                 || addition.module == catalog::additions::MULTISIG_REGISTRATION.module
                 || addition.module == catalog::additions::SORAFS_RELIABILITY.module)

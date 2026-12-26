@@ -13,6 +13,16 @@ candidate; all outstanding gates must run against this source.
 The selected design replaces retired layouts and paths; backward-compatible
 decoders, aliases, shims and parallel implementations are prohibited.
 
+The baseline registration owner requires a signed positive nomination capacity
+and a commission below 10,000 basis points when opting into delegation.
+The `iroha.staking.commission.v1` addition rebinds the registration policy for
+both direct and candidate registrations. Its new tenures may opt in with
+a commission alone, including 10,000 basis points. Both owners accept
+self-staking without delegation fields. Each bond must match the retained
+tenure exactly. Preparation, execution and restored custody enforce its
+capacity across active and pending nominations. Neither activation nor
+rollback changes outstanding signed limits or reprices service.
+
 The staking candidate changes the pinned stake-share and validator-status
 layouts, historical reward cohorts and claim accounting. A running root needs
 a governed successor and an authenticated cutover. Reconstruct deposit heights,

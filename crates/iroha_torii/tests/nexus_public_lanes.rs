@@ -103,6 +103,10 @@ async fn nexus_public_lane_endpoints_list_records() {
         Value::from(500_u64)
     );
     assert_eq!(
+        json["items"][0]["metadata"]["delegation_limit_xor_minor"],
+        Value::from(250_000_000_000_u64)
+    );
+    assert_eq!(
         json["items"][0]["total_stake"],
         Value::from("1250".to_string())
     );
@@ -199,6 +203,10 @@ fn public_lane_fixture() -> PublicLaneFixture {
     staking.stake_escrow_account_id = escrow_id.clone();
     staking.slash_sink_account_id = escrow_id.clone();
     let mut terms = Metadata::default();
+    terms.insert(
+        "delegation_limit_xor_minor".parse().unwrap(),
+        250_000_000_000_u64,
+    );
     terms.insert("operator_commission_bps".parse().unwrap(), 500_u32);
     let mut metadata = terms.clone();
     metadata.insert(

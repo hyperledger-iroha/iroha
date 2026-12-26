@@ -17,7 +17,8 @@ use iroha_data_model::{
     asset::{AssetBalancePolicy, AssetBalanceScope, AssetDefinitionId, AssetId},
     governance::types::BeaconSessionId,
     nexus::{
-        DelegationTerms, PublicLaneStakeShare, PublicLaneValidatorRecord, PublicLaneValidatorStatus,
+        DelegationContract, PublicLaneStakeShare, PublicLaneValidatorRecord,
+        PublicLaneValidatorStatus,
     },
 };
 use iroha_primitives::numeric::{NumericSpec, Quantity, XorQuantity};
@@ -303,7 +304,7 @@ impl StakeStoreV1 {
             {
                 return Err(reject);
             }
-            DelegationTerms::read(&registration.metadata).map_err(|_| reject)?;
+            DelegationContract::read(&registration.metadata).map_err(|_| reject)?;
             let (asset, held) = bindings.custody.get(&key).ok_or(reject)?;
             if asset.definition() != &bindings.xor_definition
                 || asset.scope() != &AssetBalanceScope::Global

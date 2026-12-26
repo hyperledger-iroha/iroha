@@ -812,9 +812,10 @@ fn pricing(
 
 /// Capacity and commission every genesis validator signs for its whole tenure.
 fn validator_terms() -> Result<Metadata> {
-    use iroha::data_model::nexus::DelegationTerms;
+    use iroha::data_model::nexus::DelegationContract;
     let mut terms = Metadata::default();
-    terms.insert(DelegationTerms::COMMISSION.parse()?, COMMISSION_BPS);
+    terms.insert(DelegationContract::LIMIT.parse()?, 1_000_000_000_000_u64);
+    terms.insert(DelegationContract::COMMISSION.parse()?, COMMISSION_BPS);
     Ok(terms)
 }
 
