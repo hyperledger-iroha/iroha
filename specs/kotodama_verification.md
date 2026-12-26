@@ -553,6 +553,8 @@ use the ordinary concrete export.
 | `koto build --upgrade-from <previous.to> <source>` | check a single replacement before publication, including its retained-state obligations and bytecode comparison for specified code |
 | `koto verify --max-ivm-gas <N> <source>` | check a prepared-call execution gas bound for every public entry in the compared image (section 7.1). Implies `--bytecode` |
 | `koto build --max-ivm-gas <N> <source>…` | require the same bound for every root before publishing any output. Implies `--bytecode` |
+| `koto verify --max-ivm-return-gas <N> <source>` | bound prepared calls reaching normal return, including a returned error. Excludes traps and peak reservations (section 7.1) |
+| `koto build --max-ivm-return-gas <N> <source>…` | require the normal-return bound for every root before publication. Implies `--bytecode` |
 | `koto verify --queued-ledger` | prove public method contracts at source level after an arbitrary queued prefix, including all supplied callees |
 | `koto verify --callee <source>` | verify the source of an imported seiyaku first and use its clauses at the calls to the artifact it compiles to (section 3); repeatable; with `--bytecode` the callee's bytecode is compared too |
 | `koto build` | prove a specified unit before publication. Accepts the same `--callee`, `--queued-ledger`, `--host-profile`, `--zk`, `--zk-trace-cycles` and `--bytecode` inputs as verification |
@@ -777,6 +779,12 @@ them. The expressions cannot predict the outcome, authenticate the actual receip
 derive the fee schedule. Partition-specific fee routing, additional admission transfers
 and triggers require separate accounting. Arithmetic in these scenarios is mathematical
 and may expose a deficit. No scenario authorizes an overdraft.
+
+For an actual direct payment, the [Core settlement audit](kotodama_settlement.md)
+checks the signed input, deployed image, sealed result, physical balances,
+supply and fee funding against independently specified expectations. Its inputs
+must come from authenticated execution or replay. A successful audit of a
+charged rejection confirms rollback and the fee, not transfer of the principal.
 
 ## 9. Trust boundary
 
@@ -1317,3 +1325,35 @@ same functions, so they share their meaning: a misunderstanding of what an opera
 matter of sections 3 and 8, not of the comparison. Outside it are executions that run out of gas,
 memory, stack or state size, entries at which a durable scalar does not exist (other than
 `hajimari`), what the network does after the invocation, and access hints, which only schedule.
+
+## 10. Production host and four-validator qualification
+
+Run the [qualification script](../scripts/qualify_kotodama.py) with Python 3.11
+or newer, the repository Rust toolchain and pinned Lean. Use a fresh evidence
+directory, with space for both builds. For example, from the repository root run
+
+```sh
+python3 scripts/qualify_kotodama.py ../kotodama-evidence \
+  --bin-target ../kotodama-daemons --test-target ../kotodama-tests
+```
+
+The script builds the daemon with ordinary features. A separate test build
+enables Core fixtures. It checks Lean certificates for the [driver](../integration_tests/tests/threshold_escrow/drain.ko)
+and its [conditional liveness theorem](kotodama_liveness.md), compares the
+deployed image with the proof, and requires a prepared normal-return bound
+within the signed 10,000,000 gas budget. The independently checked receipt
+reports whole-transaction gas. Do not compare that number directly to the
+prepared-call bound.
+
+The host cases exercise signed calls, charged rollback, exhaustion and
+sponsorship. The network cases require real validator processes. The paid
+scenario uses four permissioned validators, a base fee of one plus 0.00005
+per unit of gas and a genesis block gas budget matching the signed limit. It checks progress and terminal
+rollback, escrow principal, receipts, supply and certified output agreement.
+Replay from genesis checks the exact deposit against the World views on both
+sides of its block. Other scenarios exercise restarts and leader replacement.
+
+Read `qualification.json` together with the proof and transcripts. A passing
+run identifies the tested inputs and binaries on that machine. It does not
+certify release packaging, other host profiles or hardware, or service under
+arbitrary network faults. Treat raw test logs as local diagnostic data.

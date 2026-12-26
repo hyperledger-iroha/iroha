@@ -130,13 +130,14 @@ fn reconcile(
     let fee = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
     ensure!(
         settlement.outcome == Outcome::Applied
-            && settlement.charge == Quantity::one()
+            && settlement.charge > Quantity::one()
             && settlement.payer == Some(AssetId::of(fee, ALICE_ID.clone()))
     );
     claim.amount = 9_u32.into();
     ensure!(verify_payment(before, after, &block, 0, &claim).is_err());
     eprintln!(
-        "KOTODAMA_REPLAYED method=deposit tx={deposit_hash} height={deposit_height} tip={final_height} principal=10 fee=1"
+        "KOTODAMA_REPLAYED method=deposit tx={deposit_hash} height={deposit_height} tip={final_height} principal=10 fee={}",
+        settlement.charge
     );
     Ok(())
 }

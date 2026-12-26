@@ -356,12 +356,12 @@ fn numeric_prices_bound_every_shipping_v1_debit() {
     {
         check_numeric(number, Success, |vm| {
             let mut install = |bytes: Vec<u8>| vm.alloc_host_tlv(&bytes).unwrap();
-            let a = install(encode_int(&8_u64.into()).unwrap());
-            let b = install(encode_int(&2_u64.into()).unwrap());
-            let d = install(encode_decimal(&"8".parse().unwrap()).unwrap());
-            let e = install(encode_decimal(&"2".parse().unwrap()).unwrap());
-            let q = install(encode_quantity(&"8".parse().unwrap()).unwrap());
-            let r = install(encode_quantity(&"2".parse().unwrap()).unwrap());
+            let int_eight = install(encode_int(&8_u64.into()).unwrap());
+            let int_two = install(encode_int(&2_u64.into()).unwrap());
+            let decimal_eight = install(encode_decimal(&"8".parse().unwrap()).unwrap());
+            let decimal_two = install(encode_decimal(&"2".parse().unwrap()).unwrap());
+            let quantity_eight = install(encode_quantity(&"8".parse().unwrap()).unwrap());
+            let quantity_two = install(encode_quantity(&"2".parse().unwrap()).unwrap());
             let round = RoundingModeV1::NearestEven.tag();
             match number {
                 SYSCALL_INT_FROM_I64 | SYSCALL_INT_FROM_U64 => vec![u64::MAX],
@@ -370,28 +370,36 @@ fn numeric_prices_bound_every_shipping_v1_debit() {
                 | SYSCALL_INT_ISQRT
                 | SYSCALL_INT_ABS
                 | SYSCALL_DECIMAL_FROM_INT
-                | SYSCALL_QUANTITY_FROM_INT => vec![a],
+                | SYSCALL_QUANTITY_FROM_INT => vec![int_eight],
                 SYSCALL_INT_ADD..=SYSCALL_INT_GE
                 | SYSCALL_INT_WRAP_ADD..=SYSCALL_INT_WRAP_MUL
-                | SYSCALL_INT_MIN..=SYSCALL_INT_MEAN => vec![a, b],
+                | SYSCALL_INT_MIN..=SYSCALL_INT_MEAN => vec![int_eight, int_two],
                 SYSCALL_DECIMAL_NEG
                 | SYSCALL_QUANTITY_FROM_DECIMAL
                 | SYSCALL_DECIMAL_TO_INT_EXACT
-                | SYSCALL_DECIMAL_TO_INT_TRUNC => vec![d],
+                | SYSCALL_DECIMAL_TO_INT_TRUNC => vec![decimal_eight],
                 SYSCALL_DECIMAL_ADD..=SYSCALL_DECIMAL_DIV_EXACT
-                | SYSCALL_DECIMAL_EQ..=SYSCALL_DECIMAL_GE => vec![d, e],
-                SYSCALL_DECIMAL_TO_INT_ROUND => vec![d, 0, 0, round],
-                SYSCALL_DECIMAL_DIV_ROUND => vec![d, e, b, round],
-                SYSCALL_DECIMAL_MUL_DIV_ROUND => vec![d, e, e, b, round],
-                SYSCALL_QUANTITY_TO_DECIMAL => vec![q],
+                | SYSCALL_DECIMAL_EQ..=SYSCALL_DECIMAL_GE => vec![decimal_eight, decimal_two],
+                SYSCALL_DECIMAL_TO_INT_ROUND => vec![decimal_eight, 0, 0, round],
+                SYSCALL_DECIMAL_DIV_ROUND => vec![decimal_eight, decimal_two, int_two, round],
+                SYSCALL_DECIMAL_MUL_DIV_ROUND => {
+                    vec![decimal_eight, decimal_two, decimal_two, int_two, round]
+                }
+                SYSCALL_QUANTITY_TO_DECIMAL => vec![quantity_eight],
                 SYSCALL_QUANTITY_ADD
                 | SYSCALL_QUANTITY_SUB
                 | SYSCALL_QUANTITY_RATIO_EXACT
-                | SYSCALL_QUANTITY_EQ..=SYSCALL_QUANTITY_GE => vec![q, r],
-                SYSCALL_QUANTITY_MUL_DECIMAL | SYSCALL_QUANTITY_DIV_DECIMAL_EXACT => vec![q, e],
-                SYSCALL_QUANTITY_DIV_DECIMAL_ROUND => vec![q, e, b, round],
-                SYSCALL_QUANTITY_RATIO_ROUND => vec![q, r, b, round],
-                SYSCALL_QUANTITY_MUL_DIV_ROUND => vec![q, e, e, b, round],
+                | SYSCALL_QUANTITY_EQ..=SYSCALL_QUANTITY_GE => vec![quantity_eight, quantity_two],
+                SYSCALL_QUANTITY_MUL_DECIMAL | SYSCALL_QUANTITY_DIV_DECIMAL_EXACT => {
+                    vec![quantity_eight, decimal_two]
+                }
+                SYSCALL_QUANTITY_DIV_DECIMAL_ROUND => {
+                    vec![quantity_eight, decimal_two, int_two, round]
+                }
+                SYSCALL_QUANTITY_RATIO_ROUND => vec![quantity_eight, quantity_two, int_two, round],
+                SYSCALL_QUANTITY_MUL_DIV_ROUND => {
+                    vec![quantity_eight, decimal_two, decimal_two, int_two, round]
+                }
                 _ => panic!("missing V1 staged gas replay for {number:#x}"),
             }
         });

@@ -29,9 +29,13 @@ contract subject and complete image on both sides, and reads the exact output wi
 governance prefix in the output tree.
 
 For a nonzero charge it checks the [Nexus receipt](nexus_fee_model.md#execution-receipts)
-against the signed input, payer or sponsor revision, cap, height, encoded length, gas
-limit, route and original schedule. The authenticated execution supplies the actual work
-counts. The audit rechecks fee arithmetic. It applies the principal debit and credit
+against the signed input, payer or sponsor revision, cap, height, encoded length,
+route and original schedule. The authenticated receipt supplies actual gas. The audit
+requires zero native instructions for a direct call. It checks the authority against
+the bound witness in both views and accounts for the [first-use controller
+record](account_id_commitment.md) separately. Only that record can add gas outside
+the signed contract limit. The audit rechecks fee arithmetic and applies principal
+debit and credit
 only on success, then subtracts the burn from the payer's physical balance and total
 supply. This ordering also handles the fee asset as principal and the receiver as payer.
 It checks every unrelated balance and supply, including insertions and removals.
@@ -58,8 +62,10 @@ It cannot attest arbitrary durable state, predict inclusion or establish finalit
 
 [Core tests](../crates/iroha_core/src/state/output_kotodama_settlement_tests.rs) compile
 a contract, seed the existing deployment and funds, sign the invocation and seal actual
-Network output. They cover a receiver paying fees, a second transfer failing after the
-first, a sponsored success and rejection, a stale revision and mismatched evidence.
+Network output. They compare a per-gas charge to the single-input block's own gas
+counter on success, a second transfer failing after the first, and exhaustion of
+a one-unit VM limit. They cover a receiver paying fees, a sponsored success and
+rejection, a stale revision and mismatched evidence.
 Run `cargo test -p iroha_core --lib -- kotodama_settlement` with the repository toolchain.
 
 The [four-validator fixture](../integration_tests/tests/threshold_escrow/settlement.rs)
@@ -69,7 +75,7 @@ validator's stopped store and runs Strict replay from the original signed genesi
 the exact certified tip. The replay callback retains World views immediately before
 and after the single-input deposit, even though later blocks release those funds.
 The audit requires the original transaction and image, the ten-unit deposit from
-Alice to Bob, and a separate one-unit fee paid by Alice. It rejects a nine-unit claim
+Alice to Bob, and the separate metered fee paid by Alice. It rejects a nine-unit claim
 against the same evidence. The fixture uses permissioned consensus, disabled
 snapshots and a maximum of 32 blocks. Run
 `cargo test -p integration_tests --test core_api paid_progress_and_escrow_settle_on_four_validators -- --nocapture`
