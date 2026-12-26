@@ -55,9 +55,11 @@ jobs:
           cache: pip
           cache-dependency-path: python/iroha_python/requirements-ci.lock
       - name: Install hash-locked Python test dependencies
-        run: >-
-          python -m pip install --require-hashes --only-binary=:all:
-          -r python/iroha_python/requirements-ci.lock
+        run: |
+          python -m venv "$RUNNER_TEMP/python-sdk"
+          echo "$RUNNER_TEMP/python-sdk/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/python-sdk/bin/python" -m pip install --require-hashes --only-binary=:all: \
+            -r python/iroha_python/requirements-ci.lock
       - name: Build the localnet and Python binding from this checkout
         env:
           IROHA_PYTHON_SKIP_RUNTIME_LINK: "1"
@@ -65,6 +67,15 @@ jobs:
           cargo build --locked -p irohad --bin iroha3d -p iroha_cli --bin iroha -p iroha_kagami --bin kagami
           cargo build --locked -p iroha_python_rs --lib
           install -m 755 "$CARGO_TARGET_DIR/debug/libiroha_python_rs.so" python/iroha_native/src/iroha_native/_crypto.abi3.so
+      # The bounded Requests worker uses python -I, so it cannot use pytest's
+      # source paths or PYTHONPATH. Give it the same SDK and native binding.
+      - name: Install SDK packages for isolated Python workers
+        run: |
+          python -I -m pip install --no-index --no-deps --no-build-isolation \
+            python/norito_py python/iroha_torii_client python/iroha_python
+          site_dir="$(python -I -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
+          cp -R python/iroha_native/src/iroha_native "$site_dir/"
+          python -I -c 'import norito.header, iroha_python.sorafs, iroha_torii_client'
       - name: Run both Python suites on a disposable four-validator network
         env:
           IROHA_TORII_URL: http://127.0.0.1:8080

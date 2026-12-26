@@ -31,6 +31,24 @@ def test_main_push_runs_the_native_javascript_suite_only():
         assert f"  {job}:\n    if: github.event_name != 'push'" in workflow
 
 
+def test_python_ci_installs_the_same_owners_for_isolated_requests_workers():
+    """A child using python -I cannot see pytest's path changes or PYTHONPATH."""
+    workflow = (WORKFLOWS / "python-checks.yml").read_text(encoding="utf-8")
+    commands = [
+        'python -m venv "$RUNNER_TEMP/python-sdk"',
+        'echo "$RUNNER_TEMP/python-sdk/bin" >> "$GITHUB_PATH"',
+        '"$RUNNER_TEMP/python-sdk/bin/python" -m pip install --require-hashes',
+        'install -m 755 "$CARGO_TARGET_DIR/debug/libiroha_python_rs.so"',
+        "python -I -m pip install --no-index --no-deps --no-build-isolation",
+        "python/norito_py python/iroha_torii_client python/iroha_python",
+        'cp -R python/iroha_native/src/iroha_native "$site_dir/"',
+        "python -I -c 'import norito.header, iroha_python.sorafs, iroha_torii_client'",
+        "bash python/iroha_python/scripts/run_checks.sh",
+    ]
+    positions = [workflow.index(command) for command in commands]
+    assert positions == sorted(positions)
+
+
 @pytest.mark.parametrize("failure", ["", "setup", "sdk", "transport"])
 def test_python_ci_runs_both_suites_and_cleans_up_on_failure(tmp_path, failure):
     workflow = (WORKFLOWS / "python-checks.yml").read_text(encoding="utf-8")
