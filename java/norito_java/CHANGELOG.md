@@ -1,6 +1,9 @@
 # Changelog
 
 ## v0.1.0 (unreleased)
+- The Rust Norito JSON parser now limits array and object nesting to 128
+  levels. This change leaves the binding implementation unchanged. JVM parity
+  tests were skipped because the test host lacked a JDK.
 - Revalidated parity after the Rust Norito accelerator-output hardening now
   rejects malformed Stage-1 structural tapes and invalid GPU zstd output
   lengths before consuming helper results; Java bindings required no
