@@ -2510,11 +2510,15 @@ pub mod escrow;
 pub mod escrow_control;
 /// Hidden-function-backed identifier policy instructions.
 pub mod identifier;
+pub mod installed_sccp;
+pub mod installed_settlement;
+pub mod installed_soracloud;
 /// KAGEMUSHA wallet ledger boundary.
 pub mod kagemusha_wallet;
 /// Kaigi collaboration instructions.
 pub mod kaigi;
 pub mod kaigi_session;
+pub mod layout_successors;
 /// Mint and burn instruction variants and helpers.
 pub mod mint_burn;
 /// Musubi package registry instructions.
