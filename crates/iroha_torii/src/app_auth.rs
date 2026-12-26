@@ -687,7 +687,7 @@ pub fn verify_canonical_request(
 
 #[cfg(all(test, feature = "app_api"))]
 mod tests {
-    use std::{sync::Mutex, time::Instant};
+    use std::time::Instant;
 
     use axum::http::Uri;
     use iroha_core::{
@@ -710,6 +710,7 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
+    use crate::tests_runtime_handlers::app_auth_test_guard as test_guard;
 
     const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
 
@@ -770,21 +771,18 @@ mod tests {
         block.commit().expect("commit account alias for test");
     }
 
-    #[cfg(test)]
-    fn test_guard(config: CanonicalRequestAuthConfig) -> impl Drop {
-        static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        struct Guard(std::sync::MutexGuard<'static, ()>);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                configure(CanonicalRequestAuthConfig::default()).expect("default app-auth config");
-            }
-        }
-        let guard = TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        configure(config).expect("valid app-auth test config");
-        Guard(guard)
+    #[test]
+    fn policy_reload_excludes_parallel_handler_resets() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let busy = std::thread::spawn(|| {
+            matches!(
+                crate::tests_runtime_handlers::APP_AUTH_TEST_LOCK.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        })
+        .join()
+        .expect("handler lock probe");
+        assert!(busy, "handler tests could reset the active app-auth policy");
     }
 
     #[test]

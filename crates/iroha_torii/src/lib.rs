@@ -37122,11 +37122,16 @@ pub(crate) mod tests_runtime_handlers {
         Arc::new(inner)
     }
 
+    /// Every test using the singleton app-auth policy must share this lock, including
+    /// content, VPN and router tests that only need the default policy.
+    pub(crate) static APP_AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     pub(crate) fn app_auth_test_guard(
         config: crate::app_auth::CanonicalRequestAuthConfig,
     ) -> impl Drop {
-        static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-        struct Guard(MutexGuard<'static, ()>);
+        struct Guard {
+            _lock: MutexGuard<'static, ()>,
+        }
         impl Drop for Guard {
             fn drop(&mut self) {
                 crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::default())
@@ -37134,11 +37139,11 @@ pub(crate) mod tests_runtime_handlers {
             }
         }
 
-        let guard = TEST_LOCK
+        let guard = APP_AUTH_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         crate::app_auth::configure(config).expect("valid app-auth test config");
-        Guard(guard)
+        Guard { _lock: guard }
     }
 
     pub(crate) fn world_with_account(account_id: &AccountId) -> World {
@@ -38261,7 +38266,7 @@ pub(crate) mod tests_runtime_handlers {
         let mut headers = HeaderMap::new();
         headers.insert(
             crate::HEADER_ACCOUNT,
-            account.to_string().parse().expect("account header"),
+            HeaderValue::from_bytes(account.to_string().as_bytes()).expect("account header"),
         );
         headers.insert(
             crate::HEADER_SIGNATURE,
@@ -54440,6 +54445,7 @@ mod tests {
 
     #[tokio::test]
     async fn alias_resolve_returns_route_unavailable_when_authoritative_route_is_offline() {
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
         let authority_keypair = KeyPair::random();
         let authority = AccountId::new(authority_keypair.public_key().clone());
         let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::alias-resolve-offline"));
@@ -54810,6 +54816,7 @@ mod tests {
 
     #[tokio::test]
     async fn alias_lookup_by_account_merges_cross_dataspace_aliases_and_recomputes_total() {
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
         let authority_keypair = KeyPair::random();
         let authority = AccountId::new(authority_keypair.public_key().clone());
         let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::alias-lookup-fanout"));
@@ -54986,6 +54993,7 @@ mod tests {
     #[tokio::test]
     async fn alias_lookup_by_account_returns_empty_fanout_result_when_offline_route_has_no_reachable_aliases()
      {
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
         let authority_keypair = KeyPair::random();
         let authority = AccountId::new(authority_keypair.public_key().clone());
         let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::alias-lookup-offline"));
@@ -58653,6 +58661,7 @@ mod tests {
     #[tokio::test]
     async fn alias_resolve_index_returns_permission_denied_when_denied_routes_block_miss_fallback()
     {
+        let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
         let authority_keypair = KeyPair::random();
         let authority = AccountId::new(authority_keypair.public_key().clone());
         let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::alias-index-miss-offline"));
