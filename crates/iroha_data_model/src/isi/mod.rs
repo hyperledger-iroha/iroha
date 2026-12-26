@@ -353,6 +353,7 @@ impl_direct_instruction_box!(
     crate::isi::kaigi_session::RefundKaigiUsageV1,
     crate::isi::kaigi_session::PruneKaigiV1,
 );
+impl_direct_instruction_box!(crate::isi::citizen_referendum::CreateCitizenReferendumV1);
 impl_direct_instruction_box!(
     crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
     crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
@@ -2493,6 +2494,7 @@ pub mod bond;
 pub mod bridge;
 /// Shared chain-level due-work maintenance.
 pub mod chain;
+pub mod citizen_referendum;
 /// Confidential registry management instructions.
 pub mod confidential;
 /// Content lane instructions.

@@ -1639,6 +1639,24 @@ impl RuntimeApiRouterFixture {
         runtime_deps: ToriiRuntimeDeps,
         configure: impl FnOnce(&mut iroha_config::parameters::actual::Root),
     ) -> Self {
+        let (torii, child, data_dir) = Self::server(chain_id, kura, state, runtime_deps, configure);
+        Self {
+            router: torii
+                .api_router_for_tests()
+                .expect("test Torii router initializes"),
+            _kiso_child: child,
+            _data_dir: data_dir,
+        }
+    }
+
+    /// Build a server without its router, with the worker and the directory that it needs.
+    pub(crate) fn server(
+        chain_id: &'static str,
+        kura: Arc<Kura>,
+        state: Arc<IrohaState>,
+        runtime_deps: ToriiRuntimeDeps,
+        configure: impl FnOnce(&mut iroha_config::parameters::actual::Root),
+    ) -> (Torii, iroha_futures::supervisor::Child, tempfile::TempDir) {
         let (mut cfg, data_dir) = isolated_router_config();
         configure(&mut cfg);
         let (kiso, child) = KisoHandle::start(cfg.clone());
@@ -1673,13 +1691,7 @@ impl RuntimeApiRouterFixture {
             ),
         )
         .expect("valid Torii runtime API fixture");
-        Self {
-            router: torii
-                .api_router_for_tests()
-                .expect("test Torii router initializes"),
-            _kiso_child: child,
-            _data_dir: data_dir,
-        }
+        (torii, child, data_dir)
     }
 
     pub(crate) async fn shutdown(self) {

@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from .crypto import Instruction
 
 # Reserved registration and bond metadata; see `DelegationTerms` in iroha_data_model.
-_DELEGATION_LIMIT = "delegation_limit_xor_minor"
+_RETIRED_DELEGATION_LIMIT = "delegation_limit_xor_minor"
 _OPERATOR_COMMISSION = "operator_commission_bps"
 # Field order of each Rust instruction in crates/iroha_data_model/src/isi/staking.rs.
 _LAYOUTS: dict[str, tuple[Any, ...]] = {
@@ -69,20 +69,13 @@ _LAYOUTS: dict[str, tuple[Any, ...]] = {
 
 @dataclass(frozen=True)
 class StakingDelegationTermsV1:
-    """Nomination terms a validator registers and each nominator restates exactly."""
+    """Commission in basis points. Zero opens nominations without charging commission."""
 
-    limit_xor_minor: int
     commission_bps: int
 
     def __post_init__(self) -> None:
-        if type(self.limit_xor_minor) is not int or not 0 < self.limit_xor_minor < 1 << 64:
-            raise ValueError("delegation limit must be a nonzero u64 count of 10^-9 XOR")
         if type(self.commission_bps) is not int or not 0 <= self.commission_bps < 10_000:
-            raise ValueError("operator commission must be below 10000 basis points")
-
-    def covers(self, amount: KotodamaQuantity) -> bool:
-        """Return whether the limit admits this exact amount."""
-        return amount.mantissa * 1_000_000_000 <= self.limit_xor_minor * 10**amount.scale
+            raise ValueError("operator commission must be an integer from 0 to 9999 basis points")
 
 
 @dataclass(frozen=True)
@@ -162,10 +155,9 @@ def _signed_metadata(
     if metadata is not None and not isinstance(metadata, Mapping):
         raise TypeError("metadata must be a mapping")
     values = dict(metadata or {})
-    if _DELEGATION_LIMIT in values or _OPERATOR_COMMISSION in values:
-        raise ValueError("metadata cannot restate delegation terms; pass delegation")
+    if _RETIRED_DELEGATION_LIMIT in values or _OPERATOR_COMMISSION in values:
+        raise ValueError("metadata cannot contain reserved delegation fields")
     if delegation is not None:
-        values[_DELEGATION_LIMIT] = delegation.limit_xor_minor
         values[_OPERATOR_COMMISSION] = delegation.commission_bps
     return values
 
@@ -220,7 +212,7 @@ def build_bond_public_lane_stake_instruction(
     delegation: StakingDelegationTermsV1 | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> StakingInstructionV1:
-    """Build a self-bond, or a nomination that restates terms covering the amount."""
+    """Build a self-bond or a nomination that restates the registered commission."""
     signed = _signed_metadata(metadata, delegation)
     if staker == validator and delegation is not None:
         raise ValueError("a self-bond cannot change the registered delegation terms")
@@ -236,8 +228,6 @@ def build_bond_public_lane_stake_instruction(
         staker=staker,
         amount=amount,
     )
-    if delegation is not None and not delegation.covers(amount):
-        raise ValueError("the nomination exceeds the signed delegation limit")
     return _instruction(
         "BondPublicLaneStake", lane_id, validator, staker, amount, signed, prepared.plan
     )

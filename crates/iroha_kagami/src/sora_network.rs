@@ -405,6 +405,85 @@ mod tests {
         }
     }
 
+    /// Execute the signed genesis of a bundle as a starting node does, and tell whether the
+    /// network selects citizen referenda.
+    fn starts_with_citizen_referenda(bundle: std::path::PathBuf) -> bool {
+        use iroha_config::node_config::{NodeConfigOptions, NodeFile, open_node_config};
+        use iroha_core::{
+            runtime::citizen_referenda_enabled, state::WorldReadOnly as _,
+            sumeragi::startup::apply_genesis,
+        };
+        use iroha_data_model::parameter::system::ConsensusMode;
+        use iroha_deploy::genesis::staging::{
+            configured_initial_genesis_state, staged_genesis_chain_discriminant,
+        };
+        use iroha_genesis::{
+            GenesisBlock, RawGenesisTransaction, validate_prepared_genesis_bundle,
+        };
+
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let manifest = RawGenesisTransaction::from_path(bundle.join("genesis.json"))
+                    .expect("generated manifest");
+                let _discriminant = staged_genesis_chain_discriminant(&manifest);
+                let peer = NodeFile::Path(bundle.join("peer0.toml"));
+                let (user, _) = open_node_config(peer, NodeConfigOptions::default())
+                    .expect("open the generated peer config")
+                    .read()
+                    .expect("read the generated peer config");
+                let config = user.parse().expect("generated peer config");
+                let validated = validate_prepared_genesis_bundle(
+                    &std::fs::read(bundle.join("genesis.signed.nrt")).expect("signed genesis"),
+                    &manifest,
+                    &config.genesis.public_key,
+                    config.genesis.expected_hash,
+                )
+                .expect("the signed genesis matches its manifest");
+                let genesis = GenesisBlock(validated.block().clone());
+                let (state, _storage, authority) =
+                    configured_initial_genesis_state(&manifest, Some(&config), &genesis)
+                        .expect("the State of a new node");
+                apply_genesis(&state, genesis.0, &authority, ConsensusMode::Npos, None)
+                    .expect("the node applies its genesis");
+                citizen_referenda_enabled(state.view().world().runtime_selection())
+                    .expect("a complete selection")
+            })
+            .expect("spawn")
+            .join()
+            .expect("genesis execution")
+    }
+
+    #[test]
+    fn a_network_selects_citizen_referenda_only_with_the_option() {
+        let parent = tempfile::tempdir().unwrap();
+        for option in [None, Some("citizen-referenda")] {
+            let output = parent.path().join(option.unwrap_or("plain"));
+            let mut args = vec![
+                "kagami-sora-network-test",
+                "--out-dir",
+                output.to_str().unwrap(),
+                "--profile",
+                "nexus",
+                "--bind-host",
+                "127.0.0.1",
+                "--public-host",
+                "127.0.0.1",
+                "--seed",
+                "citizen-referenda-foundation",
+            ];
+            if let Some(foundation) = option {
+                args.extend(["--runtime-foundation", foundation]);
+            }
+            TestArgs::try_parse_from(args)
+                .expect("parse the foundation option")
+                .generate
+                .run(&mut BufWriter::new(Vec::new()))
+                .expect("generate the network");
+            assert_eq!(starts_with_citizen_referenda(output), option.is_some());
+        }
+    }
+
     #[test]
     fn ed25519_faucet_rejects_public_chains_and_data_space_profiles_before_output() {
         let parent = tempfile::tempdir().unwrap();

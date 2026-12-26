@@ -53,6 +53,7 @@ use iroha_data_model::runtime::{
 };
 use mv::storage::Storage;
 
+pub use catalog::citizen_referenda::citizen_referenda_enabled;
 pub use catalog::kaigi_sessions::kaigi_sessions_enabled;
 pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
 pub use catalog::{CatalogError, ReleaseCatalog, release_catalog};
@@ -121,6 +122,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::MULTISIG_REGISTRATION.module
         || through == catalog::additions::SCCP_RISK.module
         || through == catalog::additions::KAIGI_SESSIONS.module
+        || through == catalog::additions::CITIZEN_REFERENDA.module
         || through == catalog::additions::PRIVATE_SWAP.module
         || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
         || through == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
@@ -145,6 +147,7 @@ pub fn activate_additions_for_testing(
             || ((addition.module == catalog::additions::RESTRICTED_DATASPACE_READ.module
                 || addition.module == catalog::additions::SCCP_RISK.module
                 || addition.module == catalog::additions::KAIGI_SESSIONS.module
+                || addition.module == catalog::additions::CITIZEN_REFERENDA.module
                 || addition.module == catalog::additions::MULTISIG_REGISTRATION.module
                 || addition.module == catalog::additions::SORAFS_RELIABILITY.module)
                 && addition.rebinds.keys().all(|wire| {

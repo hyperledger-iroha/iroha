@@ -7794,7 +7794,7 @@ async fn push_authenticate_device_request(
             "push_auth_required",
             "signed account headers are required",
         )),
-        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(_))) => {
+        Err(error) if crate::app_auth::refuses_canonical_credentials(&error) => {
             Err(push_error_response(
                 StatusCode::UNAUTHORIZED,
                 "push_auth_invalid",
@@ -39972,6 +39972,12 @@ impl Torii {
 
                 GOV_CITIZENS_COUNT => canonical_account_get(handler_gov_citizen_count, app_state, 0);
                 GOV_CITIZEN_STATUS => canonical_account_get(handler_gov_citizen_status, app_state, 0);
+                GOV_REFERENDA_LIST => canonical_account_get(gov::account_reads::handle_referenda, app_state, 0);
+                GOV_PARLIAMENT_ATTEMPTS_LIST => canonical_account_get(gov::account_reads::handle_parliament_attempts, app_state, 0);
+                GOV_CITIZENSHIP_RELEASE => canonical_account_get(gov::account_reads::handle_citizenship_release, app_state, 0);
+                GOV_ESCROWS_LIST => canonical_account_get(gov::account_reads::handle_escrows, app_state, 0);
+                GOV_ESCROW_GET => canonical_account_get(gov::account_reads::handle_escrow, app_state, 0);
+                GOV_COURT_DISPUTES => canonical_account_get(gov::account_reads::handle_court_disputes, app_state, 0);
             );
         }
     }

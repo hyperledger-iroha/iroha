@@ -649,6 +649,12 @@ named_route_policy_test!(
                 runtime_governance::GOV_CONTRACT_GET,
                 runtime_governance::GOV_CITIZENS_COUNT,
                 runtime_governance::GOV_CITIZEN_STATUS,
+                runtime_governance::GOV_REFERENDA_LIST,
+                runtime_governance::GOV_PARLIAMENT_ATTEMPTS_LIST,
+                runtime_governance::GOV_CITIZENSHIP_RELEASE,
+                runtime_governance::GOV_ESCROWS_LIST,
+                runtime_governance::GOV_ESCROW_GET,
+                runtime_governance::GOV_COURT_DISPUTES,
             ],
             RoutePolicyExpectation {
                 path_normalization: Some(PathNormalization::Strict),

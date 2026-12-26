@@ -110,10 +110,6 @@ fn reward_stake_config(
     *original = Parameter::Custom(staking.into_custom_parameter().unwrap());
     let terms = |operator: u8| {
         let mut metadata = Metadata::default();
-        metadata.insert(
-            DelegationTerms::LIMIT.parse().unwrap(),
-            u64::from(STAKE_PER_VALIDATOR - SELF_BOND) * 1_000_000_000,
-        );
         let rate = if operator == 2 { commission_bps } else { 0 };
         metadata.insert(
             DelegationTerms::COMMISSION.parse().unwrap(),

@@ -6749,15 +6749,16 @@ A reviewed preparation becomes a signable instruction through
 const instruction = buildBondPublicLaneStakeInstruction(prepared, {
   networkId, networkPrefix, xorAssetDefinitionId, laneId: 0,
   validator, staker, amount: "250",
-  delegation: { limitXorMinor: 18446744073709551615n, commissionBps: 525 },
+  delegation: { commissionBps: 525 },
 });
 ```
 
 Each term is compared with the prepared request, and any difference throws.
-Direct registration needs a preparation requested with `candidate: false`. A
-nomination restates the validator's delegation terms, which must cover the
-amount; a self-bond omits them. Withdrawal and reward amounts come from the
-preparation, so review them before signing.
+Direct registration needs a preparation requested with `candidate: false`.
+Omit `delegation` at registration for self-stake only. Set `commissionBps` to
+an integer from 0 to 9999 to accept nominations. Zero means no commission.
+A nomination restates that exact commission. A self-bond omits it.
+Review the withdrawal and reward amounts in the preparation before signing.
 
 Staking instructions carry `u64` values as exact JSON integer tokens. Integers
 above 2^53 - 1 are `bigint` in instruction objects, and an unsafe `number` is

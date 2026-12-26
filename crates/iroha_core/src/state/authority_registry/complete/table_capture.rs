@@ -293,6 +293,16 @@ capture_world_table_once!(
     kaigi_deposits,
     "world.kaigi_deposits"
 );
+capture_world_table_once!(
+    capture_citizen_referenda_once,
+    citizen_referenda,
+    "world.citizen_referenda"
+);
+capture_world_table_once!(
+    capture_citizen_referendum_proposers_once,
+    citizen_referendum_proposers,
+    "world.citizen_referendum_proposers"
+);
 capture_world_table_once!(capture_sccp_risk_once, sccp_risk, "world.sccp_risk");
 capture_world_table_once!(
     capture_sccp_release_at_once,
@@ -1051,6 +1061,8 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_kaigi_roster_pages_once::MATERIALIZER,
     capture_kaigi_seats_once::MATERIALIZER,
     capture_kaigi_deposits_once::MATERIALIZER,
+    capture_citizen_referenda_once::MATERIALIZER,
+    capture_citizen_referendum_proposers_once::MATERIALIZER,
     capture_sccp_risk_once::MATERIALIZER,
     capture_sccp_release_at_once::MATERIALIZER,
     capture_priced_settlement_bundles_once::MATERIALIZER,
@@ -1551,6 +1563,8 @@ mod tests {
             "world.kaigi_roster_pages",
             "world.kaigi_seats",
             "world.kaigi_deposits",
+            "world.citizen_referenda",
+            "world.citizen_referendum_proposers",
             "world.sccp_risk",
             "world.sccp_release_at",
             "world.priced_settlement_bundles",

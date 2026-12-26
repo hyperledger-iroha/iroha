@@ -805,7 +805,6 @@ fn pricing(
 fn validator_terms() -> Result<Metadata> {
     use iroha::data_model::nexus::DelegationTerms;
     let mut terms = Metadata::default();
-    terms.insert(DelegationTerms::LIMIT.parse()?, 1_000_000_000_000_u64);
     terms.insert(DelegationTerms::COMMISSION.parse()?, COMMISSION_BPS);
     Ok(terms)
 }

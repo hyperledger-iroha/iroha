@@ -9,10 +9,12 @@ fn role_reads_publish_their_refusals_and_exact_rows() {
     // A GET authenticates in its handler, which refuses a lone account header separately.
     const GET_CODES: &[&str] = &[
         "alias_auth_invalid",
+        "canonical_account_not_registered",
         "canonical_authentication_invalid",
         "canonical_authentication_required",
     ];
     const POST_CODES: &[&str] = &[
+        "canonical_account_not_registered",
         "canonical_authentication_invalid",
         "canonical_authentication_required",
     ];

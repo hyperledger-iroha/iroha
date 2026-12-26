@@ -61,6 +61,7 @@ use iroha_data_model::governance::{
         BallotScopeV1, ParliamentBallotBoardRecordV1, ParliamentCredentialRecordV1,
         RuntimeEnactmentReceiptV1,
     },
+    citizen_referendum::CitizenReferendumV1,
     types::AssignmentId,
 };
 use iroha_data_model::kaigi::{
@@ -414,6 +415,7 @@ pub(crate) use output_capacity::{
     VerifiedExecutionOutput,
 };
 mod fastpq_governance_source;
+pub(crate) use fastpq_governance_source::validate_next_block_governance_lock;
 mod fastpq_quantity_archive;
 pub(crate) mod fastpq_quantity_capture;
 pub(crate) use fastpq_quantity_capture::{
@@ -1662,6 +1664,8 @@ macro_rules! with_world_overlay_fields {
             kaigi_roster_pages,
             kaigi_seats,
             kaigi_deposits,
+            citizen_referenda,
+            citizen_referendum_proposers,
             sccp_risk,
             sccp_release_at,
             priced_settlement_bundles,
@@ -4830,6 +4834,11 @@ pub struct WorldData {
     pub(crate) kaigi_seats: Storage<KaigiSeatKeyV1, KaigiSeatV1>,
     /// Deposits that Kaigi members made for metered service.
     pub(crate) kaigi_deposits: Storage<KaigiSeatKeyV1, KaigiDepositV1>,
+    /// Citizen referenda: author, words and creation height (`iroha.governance.referenda.v1`
+    /// addition, `specs/governance_pipeline.md`).
+    pub(crate) citizen_referenda: Storage<String, CitizenReferendumV1>,
+    /// Latest citizen referendum of each proposer.
+    pub(crate) citizen_referendum_proposers: Storage<AccountId, String>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -5995,6 +6004,11 @@ pub struct WorldBlockFields<'world> {
     pub(crate) kaigi_seats: StorageField<'world, KaigiSeatKeyV1, KaigiSeatV1>,
     /// Deposits that Kaigi members made for metered service.
     pub(crate) kaigi_deposits: StorageField<'world, KaigiSeatKeyV1, KaigiDepositV1>,
+    /// Citizen referenda: author, words and creation height (`iroha.governance.referenda.v1`
+    /// addition, `specs/governance_pipeline.md`).
+    pub(crate) citizen_referenda: StorageField<'world, String, CitizenReferendumV1>,
+    /// Latest citizen referendum of each proposer.
+    pub(crate) citizen_referendum_proposers: StorageField<'world, AccountId, String>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: StorageField<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -7372,6 +7386,8 @@ impl WorldBlock<'_> {
             kaigi_roster_pages,
             kaigi_seats,
             kaigi_deposits,
+            citizen_referenda,
+            citizen_referendum_proposers,
             sccp_risk,
             sccp_release_at,
             priced_settlement_bundles,
@@ -7978,6 +7994,11 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) kaigi_seats: WorldMap<'block, 'world, KaigiSeatKeyV1, KaigiSeatV1>,
     /// Deposits that Kaigi members made for metered service.
     pub(crate) kaigi_deposits: WorldMap<'block, 'world, KaigiSeatKeyV1, KaigiDepositV1>,
+    /// Citizen referenda: author, words and creation height (`iroha.governance.referenda.v1`
+    /// addition, `specs/governance_pipeline.md`).
+    pub(crate) citizen_referenda: WorldMap<'block, 'world, String, CitizenReferendumV1>,
+    /// Latest citizen referendum of each proposer.
+    pub(crate) citizen_referendum_proposers: WorldMap<'block, 'world, AccountId, String>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: WorldMap<'block, 'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -10460,6 +10481,11 @@ pub struct WorldView<'world> {
     pub(crate) kaigi_seats: StorageView<'world, KaigiSeatKeyV1, KaigiSeatV1>,
     /// Deposits that Kaigi members made for metered service.
     pub(crate) kaigi_deposits: StorageView<'world, KaigiSeatKeyV1, KaigiDepositV1>,
+    /// Citizen referenda: author, words and creation height (`iroha.governance.referenda.v1`
+    /// addition, `specs/governance_pipeline.md`).
+    pub(crate) citizen_referenda: StorageView<'world, String, CitizenReferendumV1>,
+    /// Latest citizen referendum of each proposer.
+    pub(crate) citizen_referendum_proposers: StorageView<'world, AccountId, String>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: StorageView<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -11240,13 +11266,6 @@ pub struct WorldView<'world> {
     )]
     pub(crate) parliament_attempt_counts: CellView<'world, ParliamentAttemptCountsV1>,
     /// Derived distinct-attempt reference counts for each Parliament member account.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retains read guards for the complete World snapshot"
-        )
-    )]
     pub(crate) parliament_member_reference_counts:
         StorageView<'world, AccountId, ParliamentMemberReferenceCountsV1>,
     /// Active hidden-ballot phase windows eligible for compact casting snapshots.
@@ -11260,10 +11279,6 @@ pub struct WorldView<'world> {
     pub(crate) parliament_required_beacon_pulse_slots:
         StorageView<'world, (BeaconSessionId, u64), BTreeSet<GovernanceAttemptId>>,
     /// Certified governance attempts keyed by their exact enactment height.
-    #[expect(
-        dead_code,
-        reason = "retains read guards for the complete World snapshot"
-    )]
     pub(crate) parliament_certified_enactments:
         StorageView<'world, u64, BTreeSet<GovernanceAttemptId>>,
     /// Exact attempt contributors grouped by TLE key session and opening deadline.
@@ -12548,6 +12563,20 @@ pub struct GovernanceReferendumRecord {
     pub plain_result: iroha_data_model::governance::conviction::PlainVotingResultV1,
 }
 impl GovernanceReferendumRecord {
+    /// Whether the referendum is closed in a block at `height`: it is closed now, or
+    /// `apply_block_start_world_transitions` closes it before that block's transactions.
+    #[must_use]
+    pub fn is_closed_at(&self, height: u64) -> bool {
+        match (self.status, self.mode) {
+            (GovernanceReferendumStatus::Closed, _) => true,
+            (_, GovernanceReferendumMode::Plain) => self.h_end < height,
+            (GovernanceReferendumStatus::Open, GovernanceReferendumMode::Zk) => {
+                self.h_end.checked_add(1) == Some(height)
+            }
+            (GovernanceReferendumStatus::Proposed, GovernanceReferendumMode::Zk) => false,
+        }
+    }
+
     /// Validate the mode/context pairing without deriving any policy from current configuration.
     ///
     /// # Errors
@@ -12751,6 +12780,20 @@ pub struct GovernanceLockCustody {
     pub bond_escrow_account: iroha_data_model::account::AccountId,
     /// Account receiving any slashed balance.
     pub slash_receiver_account: iroha_data_model::account::AccountId,
+}
+impl GovernanceLockCustody {
+    /// The custody of every public ballot under a referendum's frozen policy.
+    #[must_use]
+    pub fn of_plain_ballots(
+        policy: &iroha_data_model::governance::conviction::PlainConvictionPolicyV1,
+    ) -> Self {
+        Self {
+            escrowed: true,
+            asset_definition_id: policy.asset_definition_id.clone(),
+            bond_escrow_account: policy.bond_escrow_account.clone(),
+            slash_receiver_account: policy.slash_receiver_account.clone(),
+        }
+    }
 }
 /// Lock record for governance voting (plain mode)
 #[derive(norito::NoritoSchema)]
@@ -15879,6 +15922,27 @@ pub(crate) struct DeferredGovernanceBallotPenaltyV1 {
     pub(crate) ballot_rejection_reason: String,
 }
 
+/// The referendum or election that a ballot names, or `None` for every other instruction.
+///
+/// This is the one list of the ballots that a transaction can sign. Whoever handles a signed
+/// ballot reads its selector here, so that no kind of ballot is a fault to one of them.
+pub(crate) fn governance_ballot_selector(
+    instruction: &iroha_data_model::isi::InstructionBox,
+) -> Option<&String> {
+    use iroha_data_model::isi::governance::{CastPlainBallot, CastZkBallot, UpdatePlainConviction};
+
+    let instruction = instruction.as_any();
+    if let Some(cast) = instruction.downcast_ref::<CastPlainBallot>() {
+        Some(&cast.referendum_id)
+    } else if let Some(update) = instruction.downcast_ref::<UpdatePlainConviction>() {
+        Some(&update.referendum_id)
+    } else {
+        instruction
+            .downcast_ref::<CastZkBallot>()
+            .map(|cast| &cast.election_id)
+    }
+}
+
 /// Return the exact standalone direct governance ballot carried by an executable.
 ///
 /// A ballot cast or conviction update may be represented by an instruction-list
@@ -15890,20 +15954,9 @@ pub(crate) fn standalone_governance_ballot_instruction_v1(
 ) -> core::result::Result<Option<iroha_data_model::isi::InstructionBox>, &'static str> {
     use iroha_data_model::transaction::{Executable, executable::ExecutableBatchItem};
 
-    fn is_ballot(instruction: &iroha_data_model::isi::InstructionBox) -> bool {
-        instruction
-            .as_any()
-            .downcast_ref::<iroha_data_model::isi::governance::CastPlainBallot>()
-            .is_some()
-            || instruction
-                .as_any()
-                .downcast_ref::<iroha_data_model::isi::governance::UpdatePlainConviction>()
-                .is_some()
-            || instruction
-                .as_any()
-                .downcast_ref::<iroha_data_model::isi::governance::CastZkBallot>()
-                .is_some()
-    }
+    let is_ballot = |instruction: &iroha_data_model::isi::InstructionBox| {
+        governance_ballot_selector(instruction).is_some()
+    };
 
     match executable {
         Executable::Instructions(instructions) => {
@@ -23257,6 +23310,10 @@ macro_rules! world_ro_accessors {
             storage kaigi_seats: KaigiSeatKeyV1 => KaigiSeatV1;
             /// Deposits that Kaigi members made for metered service.
             storage kaigi_deposits: KaigiSeatKeyV1 => KaigiDepositV1;
+            /// Citizen referenda: author, words and creation height.
+            storage citizen_referenda: String => CitizenReferendumV1;
+            /// Latest citizen referendum of each proposer.
+            storage citizen_referendum_proposers: AccountId => String;
             /// SCCP per-revision exposure accounting.
             storage sccp_risk: u64 => iroha_data_model::sccp::risk::SccpRiskV1;
             /// Liability-clock release time for each registered burn.
@@ -27283,6 +27340,8 @@ impl WorldTransaction<'_, '_> {
             kaigi_roster_pages: _,
             kaigi_seats: _,
             kaigi_deposits: _,
+            citizen_referenda: _,
+            citizen_referendum_proposers: _,
             sccp_risk: _,
             sccp_release_at: _,
             priced_settlement_bundles: _,
@@ -27779,6 +27838,8 @@ impl WorldTransaction<'_, '_> {
         self.kaigi_roster_pages.apply();
         self.kaigi_seats.apply();
         self.kaigi_deposits.apply();
+        self.citizen_referenda.apply();
+        self.citizen_referendum_proposers.apply();
         self.sccp_risk.apply();
         self.sccp_release_at.apply();
         self.priced_settlement_bundles.apply();

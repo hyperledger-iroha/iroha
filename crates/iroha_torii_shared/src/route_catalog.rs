@@ -3363,6 +3363,28 @@ pub mod runtime_governance {
     /// Read citizenship status for one account.
     pub const GOV_CITIZEN_STATUS: RouteDescriptor =
         app_signed_get("governance.citizen.status", "/v1/gov/citizens/{account_id}");
+    /// List standalone referenda with the caller's own ballots.
+    pub const GOV_REFERENDA_LIST: RouteDescriptor =
+        app_signed_get("governance.referendum.list", "/v1/gov/referenda");
+    /// List Parliament attempts with the caller's own seats, invitations and actions.
+    pub const GOV_PARLIAMENT_ATTEMPTS_LIST: RouteDescriptor = app_signed_get(
+        "governance.parliament.attempt.list",
+        "/v1/gov/parliament/attempts",
+    );
+    /// Read whether the caller's citizenship bond can be released.
+    pub const GOV_CITIZENSHIP_RELEASE: RouteDescriptor = app_signed_get(
+        "governance.citizenship.release",
+        "/v1/gov/citizenship/release",
+    );
+    /// List the escrows in which the caller is a party.
+    pub const GOV_ESCROWS_LIST: RouteDescriptor =
+        app_signed_get("governance.escrow.list", "/v1/gov/escrows");
+    /// Read one escrow that the caller may see.
+    pub const GOV_ESCROW_GET: RouteDescriptor =
+        app_signed_get("governance.escrow.read", "/v1/gov/escrows/{escrow_id}");
+    /// List the court docket for holders of the court permission.
+    pub const GOV_COURT_DISPUTES: RouteDescriptor =
+        app_signed_get("governance.court.dispute.list", "/v1/gov/court/disputes");
     /// Complete route family registered by `add_runtime_governance_routes`.
     pub const ROUTES: &[RouteDescriptor] = &[
         ZK_ROOTS,
@@ -3441,6 +3463,12 @@ pub mod runtime_governance {
         GOV_CONTRACT_GET,
         GOV_CITIZENS_COUNT,
         GOV_CITIZEN_STATUS,
+        GOV_REFERENDA_LIST,
+        GOV_PARLIAMENT_ATTEMPTS_LIST,
+        GOV_CITIZENSHIP_RELEASE,
+        GOV_ESCROWS_LIST,
+        GOV_ESCROW_GET,
+        GOV_COURT_DISPUTES,
     ];
 }
 #[path = "route_catalog/sorafs_pop.rs"]

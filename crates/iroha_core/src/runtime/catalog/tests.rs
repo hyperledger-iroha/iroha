@@ -628,6 +628,9 @@ mod addition_tests {
         for composition in catalog.kaigi_session_compositions.values() {
             expected.extend(composition.definitions());
         }
+        for composition in catalog.citizen_referendum_compositions.values() {
+            expected.extend(composition.definitions());
+        }
         for composition in catalog.padding_compositions.values() {
             expected.extend(composition.definitions());
         }

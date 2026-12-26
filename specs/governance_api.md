@@ -668,6 +668,77 @@ Code Size Cap
   (timed-OVN in current source, retired by the ballot decision);
   Torii does not translate an equal public stage ballot into that protocol.
 
+### Account reads
+
+Six canonical-account signed `GET` routes answer for the account that signed the
+request. No row shows another account's ballot, seat or invitation.
+
+| Route | Answer |
+| --- | --- |
+| `/v1/gov/referenda` | Standalone referenda with frozen policy, tally, decision, the caller's ballot and what the next block accepts from the caller; the limits for a citizen referendum. Typed proposals are left out. |
+| `/v1/gov/parliament/attempts` | Parliament attempts with stage, status and required bodies; the caller's seats, invitations and currently legal member actions, each with the IDs that its transition needs. |
+| `/v1/gov/citizenship/release` | The caller's bond and what holds it. |
+| `/v1/gov/escrows` | Escrows in which the caller is the seller or the buyer. |
+| `/v1/gov/escrows/{escrow_id}` | One escrow: for its parties; for `CanResolveEscrowDispute` holders when disputed or resolved; for every account while it is an open marketplace offer. |
+| `/v1/gov/court/disputes` | The docket: escrows with `status` `DISPUTED` (default) or `RESOLVED`, for holders of `CanResolveEscrowDispute`. |
+
+- Every answer has `version`, and `clock` with the committed height, its block time and
+  the target block time. Heights, times, weights and amounts are canonical decimal
+  strings; Parliament IDs are 64 lowercase hexadecimal characters; hashes are hash
+  literals; a missing value is `null`.
+- Lists return rows in ascending ID order. `limit` is 1 to 50, default 25. `cursor` is
+  the `next_cursor` of the page before and is bound to its list, and for the docket to
+  its status.
+- "What the next block accepts" comes from Core functions beside the execution rules and
+  is evaluated at the committed height plus one. It is advice: a transaction can land in
+  a later block.
+- `releasable` says whether the next block accepts `UnregisterCitizen` from the caller.
+  What the start of that block ends holds no bond: a referendum past its window, and a
+  certified Parliament attempt whose enactment is due. An attempt of the anonymous family
+  is the exception. Its end depends on the time and the pulse of the next block, so it is
+  a blocker until a committed block has ended it.
+- Each bond blocker has a `code`. `OPEN_REFERENDUM_PROPOSAL` (the caller's own citizen
+  referendum has not closed) and `OPEN_REFERENDUM_BALLOT` name a referendum;
+  `PARLIAMENT_ATTEMPT` and `ANONYMOUS_PARLIAMENT_ATTEMPT` name an attempt. They are
+  listed in this order. At most 50 are listed, and `blockers_truncated` says whether more
+  exist. There is at most one `OPEN_REFERENDUM_PROPOSAL`, so truncation never hides it.
+- Errors use the ordinary envelope: 400 `invalid_limit`, `invalid_cursor`,
+  `invalid_status`, `invalid_escrow_id`; 403 `court_permission_required`; 404
+  `escrow_not_found`, which is the same for an unknown escrow and for one that the caller
+  may not read.
+- The signer is checked first, as on every signed governance route: 401
+  `canonical_authentication_required` without a signature, 403
+  `canonical_account_not_registered` for an account that is not on the ledger, and 403
+  `query_validation_failed` for a refused signature or public key. The account is looked
+  up before the signature is checked. An unregistered signer therefore gets the same
+  answer from the docket, and with a bad query.
+- `creation.refusal` is `FEATURE_NOT_ACTIVE` until the network selects
+  `iroha.governance.referenda.v1` (`governance_pipeline.md`, "Citizen referenda").
+- `creation.available` does not check the voting asset. A referendum freezes the asset's
+  decimal scale, so on a network whose voting asset (`gov.voting_asset_id`) has no fixed
+  scale every `CreateCitizenReferendumV1` is refused with "the voting asset has no fixed
+  decimal scale", although `available` is `true`. This is a setup error of the network and
+  not a state of the caller.
+- `ballot.minimum_duration_blocks` is the shortest lock that the next block accepts. A ballot
+  in a citizen referendum has a longest lock too: the largest of one conviction step,
+  `(max_conviction - 1) * conviction_step_blocks`, the blocks from `start_height` to
+  `end_height`, and for an update the duration of the ballot that it replaces. A longer lock
+  adds no weight and is refused. The limit is the same in every block, so a ballot that is
+  included later than the next block stays valid. There is no field for it. Before the
+  opening the answer is `NOT_OPEN_YET`; read the shortest lock again when voting is open.
+- `ballot.refusal` is `BALLOT_CAPACITY_REACHED` when the next block would refuse the caller's
+  ballot because the ledger retains as many public ballots as it can. The limit counts
+  every retained ballot of every referendum, slashed ones included, until its lock is
+  released. It is `fastpq_source.mandatory.max_retained_obligations`, 64 in the bootstrap
+  profile, and cannot change after genesis. The refusal says nothing about other voters.
+  An update replaces its own entry, so a full ledger never refuses it. The byte allowance
+  beside the limit is one release times the number of ballots, and is not used up earlier.
+- The closed schemas are in the OpenAPI document. `fixtures/governance/account_reads_v1.json`
+  holds one answer of each route, written by Torii and read by the JavaScript client.
+
+A member's own transition can be built and signed locally from the listed IDs. JSON carries
+a 32-byte `result_root` as an array of 32 numbers in both directions.
+
 ### Governance defaults (iroha_config `gov.*`)
 
 Governance execution is parameterised via `iroha_config`:

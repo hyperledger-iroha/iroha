@@ -850,6 +850,8 @@ Generate a Sora network bundle without starting validators
     The baseline and the isolated private swap module
   - `sorafs-reliability`:
     The baseline and the complete SoraFS reliability rules
+  - `citizen-referenda`:
+    The baseline and public referenda that citizens create
 
 
 
@@ -984,6 +986,8 @@ Generate a genesis configuration and standard-output in JSON format
     The baseline and the isolated private swap module
   - `sorafs-reliability`:
     The baseline and the complete SoraFS reliability rules
+  - `citizen-referenda`:
+    The baseline and public referenda that citizens create
 
 * `--allowed-signing <ALGO>` — Explicit ordinary signing/controller algorithms in ascending canonical tag order. Repeat this flag for every selected member; duplicates and omissions are not filled in
 
