@@ -1821,7 +1821,18 @@ test("the largest candidates win when clutter precedes them", () => {
   // decoys large enough to pass the size-class filter: only ranking the
   // candidates largest first keeps the real finders among the ten combined
   const large = Array.from({ length: 12 }, (_, i) => blob(10 + 7 * i, 5, 40));
-  assert.deepEqual(selectQuad([...large, ...real]), real);
+  assert.deepEqual(selectQuad(Object.freeze([...large, ...real])), real);
+});
+
+test("equal sizes keep discovery order at the ten-finder limit", () => {
+  const blob = (x, y) => ({ x, y, size: 30 });
+  const square = [blob(0, 0), blob(220, 0), blob(220, 220), blob(0, 220)];
+  const line = Array.from({ length: 10 }, (_, i) => blob(1000 + i, 0));
+  const crowded = [...line, ...square];
+  assert.equal(selectQuad(crowded), null);
+  assert.equal(selectTriple(crowded), null);
+  assert.deepEqual(selectQuad([...square, ...line]), square);
+  assert.deepEqual(selectTriple([...square, ...line]).corners, square);
 });
 
 test("a blank image has no finders", () => {
@@ -1865,6 +1876,24 @@ function locatorFrame() {
   const encoder = new PetalStreamEncoder(new Uint8Array(200).fill(9), 1);
   return squareLuma(encoder.cells(1), 512, 2);
 }
+
+test("equal finders preserve fallback order and return independent candidates", () => {
+  const image = new PetalLuma(200, 200);
+  for (const cy of [25, 175]) {
+    for (const cx of [25, 175]) {
+      for (let y = cy - 10; y <= cy + 10; y += 1) {
+        for (let x = cx - 10; x <= cx + 10; x += 1) {
+          if ((x - cx) ** 2 + (y - cy) ** 2 <= 100) image.data[y * image.width + x] = 250;
+        }
+      }
+    }
+  }
+  const sets = locateCandidates(image);
+  assert.deepEqual(sets.map((set) => set.inferred), [null, null, null, null, null, 2]);
+  for (const set of sets) assert.deepEqual(set.corners, sets[0].corners);
+  sets[0].corners[0].x = -1;
+  assert.equal(sets[4].corners[0].x, 25.5);
+});
 
 test("a hidden blossom yields an inferred candidate", () => {
   const luma = locatorFrame();

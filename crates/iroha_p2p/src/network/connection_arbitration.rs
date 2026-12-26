@@ -1,12 +1,15 @@
 //! Central authenticated-session arbitration before any per-PeerId reader bind.
 //! Entries are admitted only for the network's existing capped connection ids.
 //! Both endpoints order the full identity-authenticated session hash identically.
-use crate::peer::{ConnectionId, message::Authenticated, tenure::ReaderPermit};
+use crate::peer::{
+    ConnectionId,
+    message::Authenticated,
+    tenure::{ReaderPermit, ReaderReleases},
+};
 use iroha_model_base::peer::PeerId;
 use std::{
     collections::{BTreeMap, HashMap},
-    future::Future,
-    pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 use tokio::sync::{oneshot, watch};
@@ -29,6 +32,7 @@ pub(super) struct Admission {
 pub(super) struct Arbitration {
     entries: BTreeMap<ConnectionId, Entry>,
     selected: HashMap<PeerId, ConnectionId>,
+    releases: Arc<ReaderReleases>,
 }
 impl Arbitration {
     /// Admit a verified, already connection-count-reserved identity.
@@ -153,7 +157,7 @@ impl Arbitration {
             self.cancel(id);
             return;
         }
-        let (permit, released) = ReaderPermit::channel();
+        let (permit, released) = ReaderPermit::channel(Arc::clone(&self.releases));
         // Observe release before publishing permission. A receiver cancelled
         // during send drops this same permit, waking the connection owner.
         entry.released = Some(released);
@@ -163,7 +167,10 @@ impl Arbitration {
     }
     /// Drain ready release notifications with the actor's existing service budget.
     pub(super) fn ready_release(&mut self) -> Option<ConnectionId> {
-        self.entries.iter_mut().find_map(|(&id, entry)| {
+        if !self.releases.take_pending() {
+            return None;
+        }
+        let ready = self.entries.iter_mut().find_map(|(&id, entry)| {
             entry
                 .released
                 .as_mut()
@@ -171,18 +178,19 @@ impl Arbitration {
                     Ok(()) | Err(oneshot::error::TryRecvError::Closed) => Some(id),
                     Err(oneshot::error::TryRecvError::Empty) => None,
                 })
-        })
+        });
+        // Several permits can close before one scan. Keep draining in
+        // connection order until a complete scan finds no closed reader.
+        if ready.is_some() {
+            self.releases.mark_pending();
+        }
+        ready
     }
     /// Wake from physical reader completion, independent of final consumers.
     pub(super) fn poll_released(&mut self, cx: &mut Context<'_>) -> Poll<ConnectionId> {
-        for (&id, entry) in &mut self.entries {
-            if let Some(released) = &mut entry.released
-                && Pin::new(released).poll(cx).is_ready()
-            {
-                return Poll::Ready(id);
-            }
-        }
-        Poll::Pending
+        // A concurrent close must either be visible to this check or wake us.
+        self.releases.register(cx.waker());
+        self.ready_release().map_or(Poll::Pending, Poll::Ready)
     }
     /// Retire exactly one physical reader and permit its selected successor.
     pub(super) fn released(&mut self, id: ConnectionId) {

@@ -19851,9 +19851,116 @@ fn retained_inrou_placement_requires_same_trusted_guest_artifact() -> Result<(),
     Ok(())
 }
 #[test]
+fn inrou_baseline_refresh_prunes_unrenewed_expired_hosts() -> Result<(), eyre::Report> {
+    use iroha_test_samples::CARPENTER_KEYPAIR;
+
+    // Taira height 136 followed a gap long enough for two heartbeats to expire.
+    // Refreshing the still-live host alone does not run placement reconciliation.
+    let refresh_ms = 1_797_931_187_686;
+    let initial_ms = refresh_ms - 281_000;
+    permissioned_soracloud_state!(kura, state);
+    soracloud_transaction_at!(state, header, block, stx, initial_ms);
+    for (account, key) in [
+        (&*BOB_ID, &*BOB_KEYPAIR),
+        (&*CARPENTER_ID, &*CARPENTER_KEYPAIR),
+    ] {
+        Register::account(Account::new(account.clone()))
+            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+        record_signer(&mut stx, key);
+        insert_active_public_lane_validator(&mut stx, account.clone(), 500);
+    }
+    for (account, key, expiry) in [
+        (&*ALICE_ID, &*ALICE_KEYPAIR, 1_797_931_177_953),
+        (&*BOB_ID, &*BOB_KEYPAIR, 1_797_931_182_226),
+        (&*CARPENTER_ID, &*CARPENTER_KEYPAIR, refresh_ms + 1_000),
+    ] {
+        let capability = sample_inrou_host_capability(account.clone(), initial_ms, expiry);
+        isi::AdvertiseSoracloudInrouHost {
+            provenance: inrou_host_advertise_provenance_for(key, &capability),
+            capability,
+        }
+        .execute(account, &mut stx)?;
+    }
+    stx.apply();
+    block.commit_world_overlay_for_testing()?;
+
+    soracloud_transaction_at!(state, refresh_header, refresh_block, heartbeat, refresh_ms);
+    let capability =
+        sample_inrou_host_capability(CARPENTER_ID.clone(), refresh_ms, refresh_ms + 300_000);
+    isi::AdvertiseSoracloudInrouHost {
+        provenance: inrou_host_advertise_provenance_for(&CARPENTER_KEYPAIR, &capability),
+        capability,
+    }
+    .execute(&CARPENTER_ID, &mut heartbeat)?;
+    heartbeat.apply();
+
+    let mut refresh = refresh_block.transaction();
+    set_current_transaction_hash(&mut refresh, b"renew-expired-host");
+    assert!(
+        refresh
+            .world
+            .soracloud_inrou_host_capabilities
+            .get(&BOB_ID)
+            .is_some_and(|record| !record.is_active_at(refresh_ms)
+                && !record.watermark_lapsed_at(refresh_ms))
+    );
+    let capability =
+        sample_inrou_host_capability(ALICE_ID.clone(), refresh_ms, refresh_ms + 300_000);
+    isi::AdvertiseSoracloudInrouHost {
+        provenance: inrou_host_advertise_provenance(&capability),
+        capability,
+    }
+    .execute(&ALICE_ID, &mut refresh)?;
+    let hosts = &refresh.world.soracloud_inrou_host_capabilities;
+    assert!(
+        hosts.get(&BOB_ID).is_none(),
+        "the expired row must leave the World"
+    );
+    for account in [&*CARPENTER_ID, &*ALICE_ID] {
+        assert_eq!(
+            hosts.get(account).expect("renewed host").advertised_at_ms,
+            refresh_ms
+        );
+    }
+    Ok(())
+}
+#[test]
+fn inrou_baseline_reconciliation_prunes_live_advert_after_peer_rotation() -> Result<(), eyre::Report>
+{
+    permissioned_soracloud_state!(kura, state);
+    soracloud_transaction_at!(state, header, block, stx, 100);
+    let capability = sample_inrou_host_capability(ALICE_ID.clone(), 100, 1_000);
+    isi::AdvertiseSoracloudInrouHost {
+        provenance: inrou_host_advertise_provenance(&capability),
+        capability,
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    stx.world
+        .public_lane_validators
+        .get_mut(&(LaneId::SINGLE, ALICE_ID.clone()))
+        .expect("active validator fixture")
+        .peer_id = PeerId::from(BOB_KEYPAIR.public_key().clone());
+    isi::ReconcileSoracloudInrouPlacements.execute(&ALICE_ID, &mut stx)?;
+    assert!(
+        stx.world
+            .soracloud_inrou_host_capabilities
+            .get(&ALICE_ID)
+            .is_none()
+    );
+    Ok(())
+}
+fn activate_inrou_watermarks(state: &State) {
+    crate::runtime::activate_additions_for_testing(
+        &state.world,
+        crate::runtime::catalog::additions::INROU_WATERMARKS.module,
+    )
+    .expect("select Inrou host watermarks");
+}
+#[test]
 fn inrou_reconciliation_excludes_inactive_validator_with_live_capability()
 -> Result<(), eyre::Report> {
     permissioned_soracloud_state!(kura, state);
+    activate_inrou_watermarks(&state);
     let mut bundle = sample_hosted_http_service_bundle("portal", "1.0.0", 0);
     bundle.service.replicas = NonZeroU16::new(1).expect("nonzero replicas");
     soracloud_transaction_at!(state, deploy_header, deploy_block, deploy_tx, 100);
@@ -19931,6 +20038,7 @@ fn inrou_reconciliation_excludes_inactive_validator_with_live_capability()
 fn inrou_peer_rotation_prunes_stale_capability_and_stops_sticky_placement_immediately()
 -> Result<(), eyre::Report> {
     permissioned_soracloud_state!(kura, state);
+    activate_inrou_watermarks(&state);
     let mut bundle = sample_hosted_http_service_bundle("rotated_peer_portal", "1.0.0", 0);
     bundle.service.replicas = NonZeroU16::new(1).expect("nonzero replicas");
     soracloud_transaction_at!(state, deploy_header, deploy_block, deploy_tx, 100);
@@ -20009,6 +20117,7 @@ fn inrou_peer_rotation_prunes_stale_capability_and_stops_sticky_placement_immedi
 #[test]
 fn inrou_reconciliation_prunes_expired_host_capability() -> Result<(), eyre::Report> {
     permissioned_soracloud_state!(kura, state);
+    activate_inrou_watermarks(&state);
     let mut bundle = sample_hosted_http_service_bundle("expired_portal", "1.0.0", 0);
     bundle.service.replicas = NonZeroU16::new(1).expect("nonzero replicas");
     soracloud_transaction_at!(state, deploy_header, deploy_block, deploy_tx, 100);

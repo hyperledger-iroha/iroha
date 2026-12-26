@@ -41,6 +41,7 @@
 
 pub mod acquisition;
 mod audit;
+pub(in crate::sumeragi) use audit::{ProposalStage, ProposalTiming};
 pub mod barrier;
 pub mod custody;
 pub mod exec;

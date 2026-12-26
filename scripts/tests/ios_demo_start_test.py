@@ -22,9 +22,7 @@ class IosDemoStartSafetyTest(unittest.TestCase):
         for option in (
             "--config",
             "--artifacts",
-            "--artifacts-dir",
             "--telemetry-profile",
-            "--profile",
         ):
             with self.subTest(option=option):
                 result = subprocess.run(
@@ -37,6 +35,18 @@ class IosDemoStartSafetyTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(f"{option} requires a value", result.stderr)
                 self.assertNotIn("unbound variable", result.stderr)
+
+    def test_undocumented_option_aliases_are_rejected(self) -> None:
+        for option in ("--artifacts-dir", "--profile"):
+            with self.subTest(option=option):
+                result = subprocess.run(
+                    ["bash", str(SCRIPT), option, "example", "--help"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"Unknown option: {option}", result.stderr)
 
     def test_state_fields_and_credentials_flow_without_real_cargo(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

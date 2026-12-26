@@ -93,6 +93,10 @@ on:
       - "scripts/formal/fastpq_amx_contract.py"
       - "scripts/formal/fastpq_public_replay.py"
       - "scripts/formal/fastpq_degree_replay.py"
+      - "scripts/formal/fastpq_challenge_replay.py"
+      - "scripts/zk_semantic_profile_reference.py"
+      - "specs/zk_primitive_workloads.json"
+      - "fixtures/fastpq/q77-transcript-profile.json"
       - "scripts/formal/fastpq_transform_replay.py"
       - "scripts/formal/amx_reservation_replay.py"
       - "scripts/formal/amx_decision_replay.py"
@@ -243,6 +247,7 @@ jobs:
         run: |
           lake build Fastpq
           lake env leanchecker Fastpq
+          lake env lean tools/FastpqSecurityAudit.lean
           lake env lean --run tools/FastpqFieldVectors.lean --check
       - name: Check native AMX safety and liveness
         working-directory: formal/lean

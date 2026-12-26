@@ -2943,7 +2943,9 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    committee equality. Context IDs never depend on which exact quorum produced a local receipt.
    Ordinary candidate admission, activation, rebinding and election use the incumbent voting
    algorithm. Each election filters by one algorithm before selecting the largest allowed
-   `3f+1` committee with [nomination-weighted sequential Phragmén](npos_election.md).
+   `3f+1` committee. The baseline ranks eligible seats by the authenticated
+   seed and peer ID. A root selecting `iroha.npos.election.v1` uses
+   [nomination-weighted sequential Phragmén](npos_election.md).
    Stake affects the selection only. Each seat has one vote. Fewer than four eligible
    seats yield no preparation.
 

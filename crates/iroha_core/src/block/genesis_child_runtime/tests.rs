@@ -497,13 +497,14 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
 }
 
 /// Every optional universal foundation, by the marker its release tool signs.
-fn markers() -> [CustomParameter; 5] {
+fn markers() -> [CustomParameter; 6] {
     [
         crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sorafs_reliability_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::npos_election_genesis_parameter_v1().unwrap(),
     ]
 }
 
@@ -682,7 +683,7 @@ fn sorafs_reliability_installation_is_pristine_scoped_and_rollback_safe() {
 
 #[test]
 fn citizen_referenda_installation_is_pristine_scoped_and_rollback_safe() {
-    let [_, _, _, parameter, _] = markers();
+    let [_, _, _, parameter, ..] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     // One new instruction and two empty tables. The two ballot instructions are rebound.
@@ -711,7 +712,7 @@ fn citizen_referenda_installation_is_pristine_scoped_and_rollback_safe() {
 #[test]
 fn an_sccp_network_can_also_be_founded_with_citizen_referenda() {
     use crate::{runtime::citizen_referenda_enabled, smartcontracts::isi::sccp::risk};
-    let [_, sccp, _, referenda, parameter] = markers();
+    let [_, sccp, _, referenda, parameter, ..] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     let selected = |marker: &CustomParameter| {
@@ -734,6 +735,16 @@ fn an_sccp_network_can_also_be_founded_with_citizen_referenda() {
             .count(),
         10
     );
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn npos_election_installation_is_pristine_scoped_and_rollback_safe() {
+    let [.., parameter] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    assert!(!crate::runtime::nomination_weighted_election(&catalog.baseline).unwrap());
+    assert!(crate::runtime::nomination_weighted_election(&found.selection).unwrap());
     global_installation_is_pristine_scoped_and_rollback_safe(parameter);
 }
 

@@ -15,6 +15,9 @@ internal open class HttpTransportScope private constructor(
     /** Reject use of the same account executor for a credential-free transport. */
     fun requireSeparateExecutor(candidate: HttpTransportExecutor) {
         require(candidate !== this && candidate !== backend) { "A separate HTTP executor is required" }
+        if (backend is OkHttpTransportExecutor && candidate is OkHttpTransportExecutor) {
+            require(!candidate.sharesPoolWith(backend)) { "A separate connection pool is required" }
+        }
     }
 
     override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> =

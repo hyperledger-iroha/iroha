@@ -710,13 +710,13 @@ DIRECT_PYTHON_POLICY="$(
     "${IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME}" \
     "${IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME_DIRECTORY_STATE}" \
     "${DIRECT_PYTHON_POLICY_PATH}" \
-    "1.14.1"
+    "1.15.0"
 )"
 expect_wrapper_rejection \
   "Python-build policy marker is not exactly authenticated" \
   env \
   IROHA_PRIVACY_AUTHENTICATED_PYO3_PYTHON="${DIRECT_PYTHON_POLICY_PATH}" \
-  IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION=1.14.1 \
+  IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION=1.15.0 \
   IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY="${DIRECT_PYTHON_POLICY}-near-miss" \
   PYO3_PYTHON="${DIRECT_PYTHON_POLICY_PATH}" \
   IROHA_PYTHON_SKIP_RUNTIME_LINK=1 \
@@ -2126,7 +2126,7 @@ printf '%s\n' \
   'if [[ "${1:-}" == "-c" ]]; then echo "3.12"; exit 0; fi' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "--version" ]]; then echo "Python 3.12.0"; exit 0; fi' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "-c" ]]; then' \
-  '  case "${3:-}" in *"version(\"maturin\")"*) echo "1.14.1" ;; *) echo "3.12" ;; esac' \
+  '  case "${3:-}" in *"version(\"maturin\")"*) echo "1.15.0" ;; *) echo "3.12" ;; esac' \
   '  exit 0' \
   'fi' \
   '# BEGIN explicitly inert source-pin dispatch control.' \
@@ -2197,7 +2197,12 @@ printf '%s\n' \
   '      esac' \
   '    done < <(compgen -e || true)' \
   '    case " $* " in' \
-  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --require-hashes --only-binary=:all: --force-reinstall -r "*) ;;' \
+  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --require-hashes --only-binary=:all: --force-reinstall -r "*)' \
+  '        site_packages="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/lib/python3.12/site-packages"' \
+  '        mkdir -p "${site_packages}"' \
+  '        printf "import os; var = %bSETUPTOOLS_USE_DISTUTILS%b; enabled = os.environ.get(var, %blocal%b) == %blocal%b; enabled and __import__(%b_distutils_hack%b).add_shim(); \n" "\047" "\047" "\047" "\047" "\047" "\047" "\047" "\047" >"${site_packages}/distutils-precedence.pth"' \
+  '        if [[ "${FAKE_SETUPTOOLS_STARTUP_NEAR_MISS:-0}" == "1" ]]; then printf "%s\n" "import stale_plugin" >>"${site_packages}/distutils-precedence.pth"; fi' \
+  '        ;;' \
   '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir wheel --no-deps --no-index --no-build-isolation --wheel-dir "*)' \
   '        [[ "${isolated_bytecode_disabled}" == "1" ]] || { echo "pure SDK wheel build must disable bytecode" >&2; exit 119; }' \
   '        previous=""' \
@@ -2262,12 +2267,16 @@ printf '%s\n' \
   '    rustc_manifest="${native_manifest}"' \
   '    rustc_profile="release"' \
   '    rustc_message_format="json-render-diagnostics"' \
+  '    rustc_crate_type="cdylib"' \
+  '    rustc_strip="strip=none"' \
   '    case "${FAKE_MATURIN_ARG_NEAR_MISS:-}" in' \
   '      "") ;;' \
   '      metadata-manifest) metadata_manifest="${metadata_manifest}x" ;;' \
   '      rustc-manifest) rustc_manifest="${rustc_manifest}x" ;;' \
   '      rustc-profile) rustc_profile="debug" ;;' \
   '      rustc-message) rustc_message_format="short" ;;' \
+  '      rustc-crate-type) rustc_crate_type="staticlib" ;;' \
+  '      rustc-strip) rustc_strip="strip=symbols" ;;' \
   '      *) exit 120 ;;' \
   '    esac' \
   '    metadata_environment_command=(env)' \
@@ -2275,6 +2284,8 @@ printf '%s\n' \
   '    if [[ "${FAKE_MATURIN_CARGO_ENV_NEAR_MISS:-}" == "metadata-wrong" ]]; then metadata_environment_command+=("CARGO=${CARGO}x"); fi' \
   '    if [[ "${FAKE_MATURIN_REORDER_CARGO:-0}" != "1" ]]; then' \
   '      "${metadata_environment_command[@]}" cargo metadata --format-version 1 --manifest-path "${metadata_manifest}" --locked --offline' \
+  '      # Maturin 1.15 also asks for the dependency tree and only warns when that is refused.' \
+  '      if cargo tree --manifest-path "${native_manifest}" --edges normal,build,dev --prefix none --format "{p}|{f}" --color never --locked --offline --target all >/dev/null 2>&1; then echo "cargo tree was not refused" >&2; exit 121; fi' \
   '    fi' \
   '    case "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR:-}" in' \
   '      1.99.1-aarch64-apple-darwin) host_triple="aarch64-apple-darwin"; maturin_host_kind="darwin" ;;' \
@@ -2321,10 +2332,10 @@ printf '%s\n' \
   '      [[ "${omit_policy}" == "CARGO_ENCODED_RUSTFLAGS" ]] || rustc_environment+=("CARGO_ENCODED_RUSTFLAGS=${encoded_rustflags}")' \
   '      [[ "${omit_policy}" == "MACOSX_DEPLOYMENT_TARGET" ]] || rustc_environment+=("MACOSX_DEPLOYMENT_TARGET=${macosx_deployment_target}")' \
   '      "${rustc_environment_command[@]}" "${rustc_environment[@]}" \' \
-  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib -- -C "${rustc_link_arg}"' \
+  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib --crate-type "${rustc_crate_type}" -- -C "${rustc_strip}" -C "${rustc_link_arg}"' \
   '    elif [[ "${FAKE_MATURIN_SKIP_RUSTC:-0}" != "1" ]]; then' \
   '      "${rustc_environment_command[@]}" "${rustc_environment[@]}" \' \
-  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib' \
+  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib --crate-type "${rustc_crate_type}" -- -C "${rustc_strip}"' \
   '    fi' \
   '    if [[ "${FAKE_MATURIN_REORDER_CARGO:-0}" == "1" ]]; then' \
   '      "${metadata_environment_command[@]}" cargo metadata --format-version 1 --manifest-path "${metadata_manifest}" --locked --offline' \
@@ -3619,6 +3630,21 @@ expect_failure \
   PATH="${INTEGRATION_BIN}:${PATH}" \
   bash "${PROVISION_HELPER_ROOT}/check_privacy_python_sdk.sh"
 rm "${FAKE_SITE_PACKAGES}/sitecustomize.py"
+# The job removes the known setuptools startup file, never a changed one.
+expect_failure \
+  "forbidden Python startup injection" \
+  run_python_guard_for_root "${INTEGRATION_ROOT}" \
+  env \
+  FAKE_SETUPTOOLS_STARTUP_NEAR_MISS=1 \
+  IROHA_PRIVACY_CARGO_LOCKFILE_PATH="${INTEGRATION_SELECTED_LOCK}" \
+  IROHA_PRIVACY_REAL_CARGO="${INTEGRATION_BIN}/cargo" \
+  PRIVACY_PYTHON_SDK_ROOT="${INTEGRATION_ROOT}" \
+  PRIVACY_PYTHON_SDK_PYTHON_BIN="${TEST_PYTHON}" \
+  PRIVACY_PYTHON_SDK_TEST_MODE=1 \
+  PRIVACY_PYTHON_SDK_TEST_VENV="${INTEGRATION_VENV}" \
+  PATH="${INTEGRATION_BIN}:${PATH}" \
+  bash "${PROVISION_HELPER_ROOT}/check_privacy_python_sdk.sh"
+rm "${FAKE_SITE_PACKAGES}/distutils-precedence.pth"
 
 for ambient_variable in \
   CARGO \
@@ -3879,7 +3905,11 @@ expected_arguments = (
         "--manifest-path",
         manifest_path,
         "--lib",
+        "--crate-type",
+        "cdylib",
         "--",
+        "-C",
+        "strip=none",
         "-C",
         "link-args=-Wl,-install_name,@rpath/iroha_native._crypto.abi3.so",
     ],
@@ -4294,7 +4324,7 @@ run_maturin_policy_negative_control() {
     rustc-link-arg)
       variable_name="FAKE_MATURIN_RUSTC_LINK_ARG_NEAR_MISS"
       variable_value="1"
-      expected_failure="Maturin Cargo arguments do not match pinned 1.14.1"
+      expected_failure="Maturin Cargo arguments do not match pinned 1.15.0"
       ;;
     python-sys)
       variable_name="FAKE_MATURIN_PYTHON_SYS_NEAR_MISS"
@@ -4382,13 +4412,14 @@ for maturin_policy_negative in \
   run_maturin_policy_negative_control "${maturin_policy_negative}"
 done
 for maturin_argument_near_miss in \
-  metadata-manifest rustc-manifest rustc-profile rustc-message; do
+  metadata-manifest rustc-manifest rustc-profile rustc-message \
+  rustc-crate-type rustc-strip; do
   case "${maturin_argument_near_miss}" in
     metadata-manifest) expected_maturin_argument_delta=0 ;;
     *) expected_maturin_argument_delta=1 ;;
   esac
   expect_integration_failure_delta \
-    "Maturin Cargo arguments do not match pinned 1.14.1" \
+    "Maturin Cargo arguments do not match pinned 1.15.0" \
     "${expected_maturin_argument_delta}" 0 \
     run_python_guard_for_root "${INTEGRATION_ROOT}" \
     env \
@@ -4763,7 +4794,7 @@ grep -Fq 'Maturin metadata must select the authenticated Cargo wrapper' \
 grep -Fq 'Maturin rustc must not inherit the Cargo selector environment' \
   "${WRAPPER_PATH}"
 grep -Fq 'assert_authenticated_maturin_arguments' "${WRAPPER_PATH}"
-grep -Fq 'Maturin Cargo arguments do not match pinned 1.14.1' "${WRAPPER_PATH}"
+grep -Fq 'Maturin Cargo arguments do not match pinned 1.15.0' "${WRAPPER_PATH}"
 grep -Fq 'IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY' "${WRAPPER_PATH}"
 grep -Fq 'native Cargo invocation rejected an unauthenticated Python-build surface' \
   "${WRAPPER_PATH}"

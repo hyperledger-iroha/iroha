@@ -18366,6 +18366,15 @@
             "exprs": {
               "HEADER_CAP": "512"
             }
+          },
+          {
+            "path": "crates/iroha_p2p/src/peer/receive_credit/stream.rs",
+            "symbols": [
+              "BODY_READ_BUDGET"
+            ],
+            "exprs": {
+              "BODY_READ_BUDGET": "4"
+            }
           }
         ]
       },
@@ -21517,6 +21526,18 @@
         ]
       },
       {
+        "path": "crates/iroha_data_model/src/governance/citizen_referendum.rs",
+        "reason": "Core rejects a CreateCitizenReferendumV1 whose title or question exceeds its UTF-8 field limit. These governance rules constrain the text of one instruction. The enclosing transaction remains subject to transaction.max_tx_bytes and transaction.max_instructions.",
+        "symbols": [
+          "CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1",
+          "CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1"
+        ],
+        "exprs": {
+          "CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1": "160",
+          "CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1": "2_000"
+        }
+      },
+      {
         "reason": "Parliament anonymous-ballot wire-schema caps and the ceilings of the node verifier budget: the canonical envelope of one anonymous input (E_max, 262,144 bytes) and its complete entrypoint wire reservation (E_wire, 263,168 bytes), the authenticated ballot context and published sealed list (C_max, 163,840 bytes), the verifier input charged to one verification (E_max + C_max = 425,984 bytes), the structural ceilings of the committed per-block ballot verification budgets (8 reservations, 3,407,872 verifier-input bytes) the governance block-start row caps (256 KiB, 1 KiB and 16 KiB) and their partition (1,048,576 complete row bytes in 256 rows, at most two rows per positioned item and sixteen prelude rows). These are fixed product schema bounds, not local scheduling allowances. TransactionEntrypoint now carries the canonical anonymous input, whose data-model codec enforces its structure and byte cap. Governance block-start rows are ExecutionOutputV1::GovernanceBlockStart, bounded by their own partition and row caps on the complete row frame. Core depends on the iroha_parliament_ballot crate. On a root whose committed selection installs the anonymous Parliament family, the queue's ballot partition and block execution verify each ballot, and block validation charges it against the per-block budget the parent block commits. The declared item proof.anonymous_ballot_verifier_budget owns the classification of each verifier and output budget with its enforcement sites and boundary tests. The stored board record (the context cap, 512 bytes per sealed seat and an 8 KiB allowance) and the credential registration input frame (164 KiB) are product schema caps of the same kind.",
         "files": [
           {
@@ -23325,11 +23346,13 @@
             "path": "crates/iroha_core/src/telemetry.rs",
             "symbols": [
               "CHANNEL_CAPACITY",
-              "ACCOUNTS_GAUGE_MAX_DOMAINS"
+              "ACCOUNTS_GAUGE_MAX_DOMAINS",
+              "BATCH_LIMIT"
             ],
             "exprs": {
               "CHANNEL_CAPACITY": "1024",
-              "ACCOUNTS_GAUGE_MAX_DOMAINS": "256"
+              "ACCOUNTS_GAUGE_MAX_DOMAINS": "256",
+              "BATCH_LIMIT": "16"
             }
           },
           {
@@ -28914,6 +28937,20 @@
         }
       },
       {
+        "path": "crates/iroha_torii/src/gov/account_reads.rs",
+        "reason": "Torii's governance reads return 25 rows by default and at most 50. The same ceiling truncates the displayed citizenship bond blockers. A cursor encodes an eight-byte list tag and up to 128 key bytes in hexadecimal. These limits govern read requests and responses only. They do not decide a vote or a bond release.",
+        "symbols": [
+          "DEFAULT_LIMIT",
+          "MAX_LIMIT",
+          "MAX_TEXT"
+        ],
+        "exprs": {
+          "DEFAULT_LIMIT": "25",
+          "MAX_LIMIT": "50",
+          "MAX_TEXT": "2 * (8 + 128)"
+        }
+      },
+      {
         "reason": "Field ceilings of registered bond terms, checked by `BondTerms::validate` when `RegisterBond` is admitted (specs/finance/bond_ops.md, section 1): the number of scheduled cash flows of one bond, the ISO 6166 ISIN, ISO 10962 CFI and ISO 17442 LEI identifier lengths, the BDT version label length, and the longest payment grace period (366 days; its day length is recorded with the terms of excluded limits). They bound one record of the bond product, which travels in one instruction bounded by transaction.max_tx_bytes and transaction.max_instructions; recording is paged by the separately named page size, so none of them sizes a quantity on the path.",
         "path": "crates/iroha_data_model/src/bond.rs",
         "symbols": [
@@ -31170,9 +31207,9 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/gov.rs",
+              "path": "crates/iroha_torii/src/gov/account_reads.rs",
               "sites": {
-                "e.tally.len() >= 2": 1
+                "election.tally.len() >= 2": 1
               }
             },
             {
@@ -32463,6 +32500,17 @@
           ]
         },
         {
+          "reason": "XOR minor-unit conversion checks that the input fits the 72-byte U576 buffer before copying four bytes per u32 digit. This checks the numeric representation width. It does not limit the number of candidates or nominations.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/epoch_election/phragmen.rs",
+              "sites": {
+                "digits.len() > bytes.len() / 4": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Under specs/sumeragi.md section 1, a voting committee has 3f + 1 members with f from 1 to 10, so at least 4 and at most 31, and an epoch has at least three blocks. The wire ceiling of a signer set is the listed transport.max_committee_size (1,024), far above them. The fault bound f is written `(n - 1) / 3` where a readiness quorum of n - f is counted. The native cadence of a SoraFS authority term grid applies the same three-block epoch minimum. The installation estimate and roster check use the same committee range. A beacon row carries f + 1 coefficients and identifies a zero-based seat. The first PQ beacon epoch needs four heights to freeze after genesis. The upgrade rehearsal reports insufficient support beyond f missing members.",
           "files": [
             {
@@ -32478,9 +32526,9 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/sumeragi/epoch_election.rs",
+              "path": "crates/iroha_core/src/sumeragi/epoch_election/phragmen.rs",
               "sites": {
-                "self.count < 4": 1
+                "cap < 4": 1
               }
             },
             {

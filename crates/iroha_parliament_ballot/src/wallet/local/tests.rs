@@ -228,6 +228,37 @@ fn a_confirmed_vote_survives_restart_and_cannot_change_or_lose_its_intent() {
 }
 
 #[test]
+fn the_host_cannot_receive_a_ballot_that_expired_during_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("seat");
+    let pending = || {
+        Pending::Ballot(
+            PrivateDirectory::open_or_create(&path).unwrap(),
+            BallotSubmissionV1::relay_v1(ENVELOPE.to_vec()).unwrap(),
+            Some(100),
+        )
+    };
+    assert!(matches!(
+        pending().publish_with_clock(|| Ok(100)),
+        Err(Error::Window)
+    ));
+    assert!(!path.join(READY).exists());
+
+    // The first reading permits publication. The read after sync must suppress
+    // the return value on either expiry or clock failure, including saved relays.
+    for late in [Ok(100), Ok(101), Err(Error::Window)] {
+        let mut readings = [Ok(99), late].into_iter();
+        assert!(matches!(
+            pending().publish_with_clock(|| readings.next().unwrap()),
+            Err(Error::Window)
+        ));
+        assert_eq!(readings.len(), 0);
+        assert!(std::fs::read(path.join(READY)).unwrap() == ENVELOPE);
+    }
+    assert!(pending().publish_with_clock(|| Ok(99)).unwrap() == ENVELOPE);
+}
+
+#[test]
 fn a_cancelled_enrollment_does_not_publish_its_registration() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("cancelled");

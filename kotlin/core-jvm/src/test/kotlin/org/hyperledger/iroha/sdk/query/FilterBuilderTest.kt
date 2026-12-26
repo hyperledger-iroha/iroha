@@ -196,6 +196,16 @@ class FilterBuilderTest {
     }
 
     @Test
+    fun totalMembershipLimitPrecedesDuplicateValues() {
+        val full = field("a").isIn(0 until 1_024)
+        val duplicate = Filter.Membership(FieldPath.of("a"), MembershipOperator.IN, listOf(Json.of(1), Json.of(1)))
+        val filter = Filter.And(List(4) { full } + duplicate)
+        val expected = "filter exceeds the total membership values limit of 4096"
+        assertEquals(expected, assertFailsWith<InvalidFilterException> { filter.validate() }.message)
+        assertEquals(expected, assertFailsWith<InvalidFilterException> { Filter.fromJson(filter.toJson()) }.message)
+    }
+
+    @Test
     fun jsonFormErrorsNameTheNode() {
         val unknownOp = assertFailsWith<InvalidFilterException> {
             Filter.fromJson("""{"op":"and","args":[{"op":"eq","args":["a",1]},{"op":"like","args":["b","x"]}]}""")
@@ -206,6 +216,10 @@ class FilterBuilderTest {
         assertEquals("unknown member `x`; a filter node has only `op` and `args`", extra.message)
         val binary = assertFailsWith<InvalidFilterException> { Filter.fromJson("""{"op":"eq"}""") }
         assertEquals("`eq` takes [\"field\", value] (at `args`)", binary.message)
+        val nested = assertFailsWith<InvalidFilterException> {
+            Filter.fromJson("""{"op":"not","args":[{"op":"or","args":[{"op":"eq"}]}]}""")
+        }
+        assertEquals("`eq` takes [\"field\", value] (at `args[0].args[0].args`)", nested.message)
         assertEquals(Filter.parse("a = 1"), Filter.fromJson(Json.of("a = 1")))
         assertFailsWith<FilterSyntaxException> { Filter.fromJson(Json.of("a =")) }
     }
@@ -271,6 +285,21 @@ class FilterBuilderTest {
     }
 
     @Test
+    fun bulkCombinatorsFlattenOnlyTheMatchingOuterGroup() {
+        val a = field("a") eq 1
+        val b = field("b") eq 2
+        val c = field("c") eq 3
+        val both = a and b
+        val either = a or b
+        val nested = Filter.parse("(a = 1 and b = 2) and c = 3")
+        val once = sequenceOf(both, either, nested).constrainOnce().asIterable()
+        assertEquals(Filter.And(listOf(a, b, either, both, c)), Filter.all(once))
+        assertEquals(Filter.Or(listOf(a, b, both, either, c)), Filter.any(either, both, Filter.Or(listOf(either, c))))
+        assertTrue(Filter.any(listOf(either)) === either)
+        assertTrue(Filter.all(nested) === nested)
+    }
+
+    @Test
     fun syntaxErrorsCarryPositionsInTheMessage() {
         val error = assertFailsWith<FilterSyntaxException> { Filter.parse("a = 1\nand b ~ 2") }
         assertEquals("unexpected character `~` (line 2, column 7)", error.message)
@@ -285,6 +314,7 @@ class FilterBuilderTest {
     fun sortKeysRenderWithBackticks() {
         assertEquals("-quantity", field("quantity").desc().toString())
         assertEquals("metadata.`ui-order`", SortKey.asc("metadata.ui-order").toString())
+        assertEquals("_A2.and.`2nd`", SortKey.parseList("_A2.and.`2nd`").single().toString())
         assertEquals("desc", SortKey.asc("desc").toString())
         assertEquals("-`not`", SortKey.desc("not").toString())
         assertEquals(listOf(SortKey.desc("quantity"), SortKey.asc("id")), SortKey.parseList("-quantity, id"))

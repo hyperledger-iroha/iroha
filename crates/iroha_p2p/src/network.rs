@@ -512,10 +512,23 @@ fn should_stop_high_actor_drain(
 ) -> bool {
     drained >= drain_limit || service_pending || shutdown_requested
 }
+/// Only consecutive ready receives need a forced yield. If this receive
+/// returned Pending and then won the select, the actor already yielded.
+async fn receive_low<T>(receiver: &mut mpsc::Receiver<T>) -> (Option<T>, bool) {
+    let mut waited = false;
+    std::future::poll_fn(|cx| {
+        let message = receiver.poll_recv(cx);
+        if message.is_pending() {
+            waited = true;
+        }
+        message.map(|value| (value, waited))
+    })
+    .await
+}
 /// Allow up to four ready low-priority messages between explicit yields.
 /// Each one still passes through the full actor select and priority drains.
-fn should_yield_actor(low_turns: &mut usize, ready_low: bool, post_capacity: usize) -> bool {
-    if ready_low && *low_turns + 1 < post_capacity.min(4) {
+fn should_yield_actor(low_turns: &mut usize, low_only: bool, post_capacity: usize) -> bool {
+    if low_only && *low_turns + 1 < post_capacity.min(4) {
         *low_turns += 1;
         false
     } else {
@@ -9466,6 +9479,18 @@ async fn receive_control_update<T: Clone + Send + Sync>(
     };
     Some(Arc::unwrap_or_clone(update))
 }
+/// Keep the watch subscription armed across unrelated actor turns. Cancelling
+/// a single `next` leaves the pending change and its waker in the stream.
+fn control_updates<T: Clone + Send + Sync>(
+    receiver: &ControlUpdateReceiver<T>,
+) -> impl futures::Stream<Item = T> + use<T> {
+    use futures::StreamExt as _;
+    futures::stream::unfold(receiver.clone(), |mut receiver| async move {
+        let update = receive_control_update(&mut receiver).await?;
+        Some((update, receiver))
+    })
+    .fuse()
+}
 #[cfg(test)]
 fn test_network_actor_progress_budget() -> Arc<NetworkActorProgressBudget> {
     NetworkActorProgressBudget::new(usize::MAX / 8, 8, 8)
@@ -13280,6 +13305,24 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         } else {
             None
         };
+        use futures::StreamExt as _;
+        let shutdown = shutdown_signal.receive();
+        let topology_updates = control_updates(&self.update_topology_receiver);
+        let peers_updates = control_updates(&self.update_peers_receiver);
+        let validator_dial_roster_updates =
+            control_updates(&self.update_validator_dial_roster_receiver);
+        let peer_capabilities_updates = control_updates(&self.update_peer_capabilities_receiver);
+        let acl_updates = control_updates(&self.update_acl_receiver);
+        let trusted_peers_updates = control_updates(&self.update_trusted_peers_receiver);
+        tokio::pin!(
+            shutdown,
+            topology_updates,
+            peers_updates,
+            validator_dial_roster_updates,
+            peer_capabilities_updates,
+            acl_updates,
+            trusted_peers_updates
+        );
         let mut low_turns = 0;
         loop {
             self.peer_tasks.retain(|task| !task.is_finished());
@@ -13441,15 +13484,13 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     self.refresh_hostnames_ttl();
                 }
                 // Update topology is relative low rate message (at most once every block)
-                Some(update_topology) = receive_control_update(&mut self.update_topology_receiver) => {
+                Some(update_topology) = topology_updates.next() => {
                     self.set_current_topology(update_topology);
                 }
-                Some(update_peers) = receive_control_update(&mut self.update_peers_receiver) => {
+                Some(update_peers) = peers_updates.next() => {
                     self.set_current_peers_addresses(update_peers);
                 }
-                Some(update_validator_dial_control) = receive_control_update(
-                    &mut self.update_validator_dial_roster_receiver,
-                ) => {
+                Some(update_validator_dial_control) = validator_dial_roster_updates.next() => {
                     match update_validator_dial_control {
                         ValidatorDialControlUpdate::Roster(roster) => {
                             self.set_validator_dial_roster(roster);
@@ -13459,13 +13500,11 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                         }
                     }
                 }
-                Some(update_capabilities) = receive_control_update(
-                    &mut self.update_peer_capabilities_receiver,
-                ) => {
+                Some(update_capabilities) = peer_capabilities_updates.next() => {
                     self.set_peer_capabilities(update_capabilities);
                 }
                 // Apply ACL updates (hot reload)
-                Some(acl) = receive_control_update(&mut self.update_acl_receiver) => {
+                Some(acl) = acl_updates.next() => {
                     self.set_reply_source_acl(acl);
                 }
                 Some(handshake) = self.update_handshake_receiver.recv() => {
@@ -13477,9 +13516,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                         self.update_topology();
                     }
                 }
-                Some(trusted_update) = receive_control_update(
-                    &mut self.update_trusted_peers_receiver,
-                ) => {
+                Some(trusted_update) = trusted_peers_updates.next() => {
                     self.set_reply_source_trusted(trusted_update);
                 }
                 // Process staggered connect attempts
@@ -13583,7 +13620,10 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 }
 
                 // Low-priority network messages (gossip)
-                network_message = self.network_message_low_receiver.recv() => {
+                (network_message, waited) = receive_low(&mut self.network_message_low_receiver) => {
+                    if waited {
+                        low_turns = 0;
+                    }
                     let Some(network_message) = network_message else {
                         iroha_logger::debug!("All handles to network actor are dropped. Shutting down...");
                         break;
@@ -13604,11 +13644,14 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     }
                 }
                 // Low-priority inbound peer messages (gossip/sync)
-                Some(peer_message) = self.peer_message_low_receiver.recv() => {
+                (Some(peer_message), waited) = receive_low(&mut self.peer_message_low_receiver) => {
+                    if waited {
+                        low_turns = 0;
+                    }
                     self.peer_message(peer_message);
                     low_message = true;
                 }
-                () = shutdown_signal.receive() => {
+                () = &mut shutdown => {
                     iroha_logger::debug!("Shutting down due to signal");
                     break
                 }
@@ -13640,15 +13683,15 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             // A forced yield between every ready post adds a scheduler
             // round trip per destination. Never wait to form a batch, and
             // end it after a broadcast or any higher-priority drain.
-            let ready_low = low_message
+            // When queues empty, let the select register its wakers and
+            // park directly instead of scheduling a turn just to park.
+            let low_only = low_message
                 && outbound_safety_drained == 0
                 && inbound_safety_drained == 0
                 && service_drained == 0
                 && progress_drained == 0
-                && high_drained == 0
-                && (!self.network_message_low_receiver.is_empty()
-                    || !self.peer_message_low_receiver.is_empty());
-            if should_yield_actor(&mut low_turns, ready_low, self.post_queue_cap) {
+                && high_drained == 0;
+            if should_yield_actor(&mut low_turns, low_only, self.post_queue_cap) {
                 tokio::task::yield_now().await;
             }
         }

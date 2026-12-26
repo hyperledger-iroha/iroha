@@ -226,7 +226,7 @@ while [[ $# -gt 0 ]]; do
       PROFILE="release"
       shift
       ;;
-    --no-build|--skip-build)
+    --no-build)
       SKIP_TOOL_BUILD=true
       shift
       ;;

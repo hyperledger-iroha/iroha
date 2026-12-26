@@ -2,9 +2,9 @@
 """Replay the current Rust compact hash compiler's degree vectors in Lean.
 
 Compile the checkout's actual Blake2b equations, symbolic interner, ledger
-compiler and checked degree interpreters with rustc. Only the public compilation
-output is recorded, in a temporary directory. No Rust crate or fixture is needed
-in addition to the checked-out sources.
+compiler and checked degree interpreters with rustc. Compare the honest mask,
+arbitrary low-degree candidate and private next-row gradings independently.
+Only the public compilation output is recorded, in a temporary directory.
 """
 from pathlib import Path
 import subprocess
@@ -94,6 +94,21 @@ pub(super) fn export() {
     let widths = evaluate_node_degrees(&ledger.nodes, &inputs).unwrap();
     let slots = HashPlan { compiled: &ledger, trace_rows: TRACE_ROWS }.numerator_degree_bounds(&columns).unwrap();
     let slot_widths = slots.local.into_iter().chain(slots.transitions);
+    let candidates: [_; INPUT_CELLS] = core::array::from_fn(|i| {
+        PolynomialDegree::from_exclusive(if PUBLIC_COLUMNS.contains(&(i % hash::COLUMN_COUNT)) {
+            PUBLIC_POLYNOMIAL_DEGREE + 1
+        } else { 2 * TRACE_ROWS })
+    });
+    let private_next: [_; INPUT_CELLS] = core::array::from_fn(|i| {
+        let private = i >= hash::COLUMN_COUNT && !PUBLIC_COLUMNS.contains(&(i - hash::COLUMN_COUNT));
+        PolynomialDegree::from_exclusive(if private { 2 } else { 1 })
+    });
+    let candidate_regs = evaluate_node_degrees(&ledger.nodes, &candidates).unwrap();
+    let next_regs = evaluate_node_degrees(&ledger.nodes, &private_next).unwrap();
+    let candidate = ledger.numerator_degree_bounds(&candidates, mask).unwrap();
+    let next = ledger.numerator_degree_bounds(&private_next, PolynomialDegree::from_exclusive(1)).unwrap();
+    let candidate_slots = candidate.local.into_iter().chain(candidate.transitions);
+    let next_slots = next.local.into_iter().chain(next.transitions);
     println!("{} {} {} {} {} {} {}", ledger.nodes.len(), ledger.masks.len(),
              LOCAL_SLOTS, TRANSITION_SLOTS, mask.exclusive(), ledger.max_degree, usize::MAX);
     // compile() keeps only the maximum. Recover each original interner entry by
@@ -108,11 +123,13 @@ pub(super) fn export() {
             Node::Sub(j,k) => ("-", j as u64, k as u64),
             Node::Mul(j,k) => ("*", j as u64, k as u64),
         };
-        println!("{op} {a} {b} {} {}", builder.degrees[i], width.exclusive());
+        println!("{op} {a} {b} {} {} {} {}", builder.degrees[i], width.exclusive(),
+                 candidate_regs[i].exclusive(), next_regs[i].exclusive());
     }
     assert_eq!(builder.degrees.into_iter().max().unwrap_or(0), ledger.max_degree);
-    for (terms, width) in ledger.local.iter().chain(&ledger.transitions).zip(slot_widths) {
-        print!("{} {}", width.exclusive(), terms.len());
+    let grades = slot_widths.zip(candidate_slots).zip(next_slots);
+    for (terms, ((width, candidate), next)) in ledger.local.iter().chain(&ledger.transitions).zip(grades) {
+        print!("{} {} {} {}", width.exclusive(), candidate.exclusive(), next.exclusive(), terms.len());
         for t in terms { print!(" {} {}", t.expression, t.mask); }
         println!();
     }
@@ -130,7 +147,8 @@ def main():
                        cwd=ROOT, check=True)
         with trace.open("w") as output:
             subprocess.run([binary], stdout=output, check=True)
-        subprocess.run(["lake", "build", "Fastpq.QuadraticLedger"], cwd=lean, check=True)
+        subprocess.run(["lake", "build", "Fastpq.QuadraticLedger", "Fastpq.Security.PrivacyAffine"],
+                       cwd=lean, check=True)
         subprocess.run(["lake", "env", "lean", "--run", "tools/FastpqDegreeReplay.lean", str(trace)],
                        cwd=lean, check=True)
 

@@ -4849,6 +4849,11 @@ impl Queue {
         if let Some(reached) = self.pending_hash_state_view_handoff.lock().take() {
             let _ = reached.try_send(());
         }
+        if let Some(generation) = state.try_uncommitted_entrypoint_generation(&hash)
+            && let Some(pending) = self.external_pending_at_generation(hash, state, generation)
+        {
+            return pending;
+        }
         let view = state.view();
         let _guard = self.push_remove_lock.lock();
         self.txs.get(&hash).is_some_and(|tx| {
@@ -4856,6 +4861,29 @@ impl Queue {
                 && !self.is_expired(tx.as_accepted())
                 && !self.anonymous_ballot_decided(&hash, &view)
         })
+    }
+    /// Rejoin a replay-index miss to the original resident under the mutation
+    /// fence. Ordinary external carriers have just one replay identity. Sealed
+    /// reveals and anonymous ballots still need the complete State checks.
+    fn external_pending_at_generation(
+        &self,
+        hash: EntrypointHash,
+        state: &State,
+        generation: u64,
+    ) -> Option<bool> {
+        let _guard = self.push_remove_lock.lock();
+        let Some(tx) = self.txs.get(&hash) else {
+            return Some(false);
+        };
+        if !matches!(tx.entrypoint(), TransactionEntrypoint::External(_))
+            || tx.hash_as_entrypoint() != hash
+            || self.pending_ballots.lock().identity(&hash).is_some()
+        {
+            return None;
+        }
+        let pending = !self.is_expired(tx.as_accepted());
+        crate::state::is_stable_state_view_generation(generation, state.state_view_generation())
+            .then_some(pending)
     }
     /// Whether the byte-identical input still has healthy local pending custody.
     ///

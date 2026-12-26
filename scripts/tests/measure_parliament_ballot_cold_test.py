@@ -118,7 +118,8 @@ def test_charged_keeps_launch_time_raw_children_and_rejects_tampering(tmp_path, 
     assert report["primary"]["count"] == report["primary"]["misses"] == len(cases)
     assert len(report["misses"]) == 2 * len(cases)
     assert report["primary"]["first"] == 250_000_000 and not report["primary_below_limit"]
-    for key, value in (("input_sha256", "changed"), ("stderr_hex", "45"), ("exit", -1), ("command", [])):
+    for key, value in (("input_sha256", "changed"), ("stderr_hex", "45"), ("exit", -1), ("command", []),
+                       ("elapsed_ns", 250_000_000.0), ("sample", False), ("major_faults", -1)):
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         original = rows[0][key]
         rows[0][key] = value
@@ -127,6 +128,22 @@ def test_charged_keeps_launch_time_raw_children_and_rejects_tampering(tmp_path, 
             timing.charged_series(path, mode, identities, defaultdict(list))
         rows[0][key] = original
         write(path, rows)
+
+
+@pytest.mark.parametrize("scope", ["portable/charged/reg/valid", "portable/canonical/s3-valid",
+                                   "release-portable/candidate/vote3/cold_input_late_invalid",
+                                   "malformed-portable/candidate/registration/proof_counter_above_limit"])
+def test_portable_miss_cannot_hide_behind_a_passing_primary(monkeypatch, scope):
+    monkeypatch.setattr(timing, "SAMPLES", 2)
+    fast = [timing.cold.LIMIT_NS - 1, 1]
+    values = {"accel/charged/reg/valid": fast}
+    assert timing.summarize(values)["candidate_below_limit"] is False
+    report = timing.summarize({**values, scope: [1, timing.cold.LIMIT_NS]})
+    assert report["primary_below_limit"] and report["accelerated_candidate_below_limit"]
+    assert not report["portable_candidate_below_limit"] and not report["candidate_below_limit"]
+    assert report["misses"] == [{"series": scope, "index": 1, "elapsed_ns": timing.cold.LIMIT_NS, "primary": False}]
+    with pytest.raises(ValueError, match="invalid series"):
+        timing.summarize({**values, scope: [True, 1]})
 
 
 def test_canonical_raw_replay_cross_mode_and_miss_scopes(tmp_path, monkeypatch):
@@ -149,9 +166,34 @@ def test_canonical_raw_replay_cross_mode_and_miss_scopes(tmp_path, monkeypatch):
     summary = timing.summarize(timings)
     assert summary["primary"]["count"] == 6 and summary["primary"]["misses"] == 1
     assert len(summary["misses"]) == 14
+    # An internally rehashed manifest cannot make a contradictory verdict,
+    # claimed invocation or altered raw supervisor record credible.
+    root = folder / "cold"
+    for name, key, value, diagnostic in (
+            ("summary.json", "all_measured_calls_below_limit", True, "aggregate or verdict"),
+            ("s3-valid/sample-0001/invocation.json", "expected_exit", False, "mismatched cold"),
+            ("s3-valid/sample-0001/raw.json", "refund_permitted", 0, "supervisor record")):
+        path, manifest = root / name, root / "SHA256SUMS"
+        raw, inventory = path.read_bytes(), manifest.read_text()
+        path.write_text(json.dumps({**timing.read(path), key: value}))
+        manifest.write_text(inventory.replace(timing.probe.digest(raw) + "  " + name,
+                                              timing.hash_file(path) + "  " + name))
+        with pytest.raises(ValueError, match=diagnostic):
+            timing.canonical(tmp_path, mode, {}, defaultdict(list))
+        path.write_bytes(raw)
+        manifest.write_text(inventory)
     (folder / "cold/s3-valid/sample-0001/stdio").touch()
     with pytest.raises(ValueError, match="inventory"):
         timing.canonical(tmp_path, mode, identities, timings)
+
+
+def test_counter_lag_is_visible_and_never_replaces_elapsed_time():
+    usage = dict(user_ns=105, system_ns=7, minor_faults=2, major_faults=0, voluntary_switches=0,
+                 involuntary_switches=3, instructions=42, cycles=65)
+    result = timing.scheduling({"elapsed_ns": 100, "scheduling": usage})
+    assert result == {**usage, "cpu_ns": 112, "elapsed_ns": 100, "elapsed_minus_cpu_ns": -12}
+    result = timing.scheduling({"elapsed_ns": 120, "scheduling": {**usage, "runnable_ns": 108}})
+    assert result["runnable_minus_cpu_ns"] == -4 and result["elapsed_ns"] == 120
 
 
 def test_standalone_build_uses_three_serial_profiles_and_rechecks_artifacts(tmp_path, monkeypatch):
@@ -230,6 +272,8 @@ def test_complete_ordered_reconciliation_and_comparison(tmp_path, monkeypatch):
     assert timing.reconcile(root, before) == 0
     report = timing.read(root / "timing.json")
     assert report["primary"]["count"] == len(timing.CASES) * 2 * 4
+    for series, observations in report["standalone_scheduling"].items():
+        assert [sample["elapsed_ns"] for sample in observations] == report["elapsed_ns"][series]
     assert all(series == [0] for series in report["paired_delta_ns"].values())
     earlier = timing.read(before)
     earlier["cases"].popitem()

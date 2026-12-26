@@ -433,6 +433,20 @@ alongside directly routed work and fills the remaining slots from the Global FIF
 A block with merges and no
 transactions of its own is work: lanes never wait for lane-0 traffic.
 
+The Global builder may reuse the exact packed length once for the same
+unmetered proposal and original allocation pool. A certified range with
+`merged_count = 0` is already part of that proposal. The writer can fill
+the exact funded destination directly, subject to the current archive limit
+and full canonical length check. A nonzero count requires the ordinary
+projection of the original prefix and header roots. A retry without completed
+bytes measures again. A completed lend still requires the original ranges,
+physical parent, admission and Queue checks.
+
+When scanning a contiguous prefix, the proposer retains the last accepted
+height, certified hash and result after accounting for the frame's slots
+and time floor. It releases that decoded batch before reading the next one.
+Execution independently authenticates and expands the selected ranges.
+
 A fresh builder samples the number of verified ballot carriers in its local
 admission index, capped at `b0 = min(B_work, floor(B_bytes / 425,984))` under the
 parent's input policy. The global request runs the bounded expiry check before
@@ -1033,6 +1047,32 @@ For public validator, stake and reward queries, the serving peer binds the
 path selector and expected route to the same lane and data space. The State
 view supplying the rows must authorize public visibility. A manifest lookup
 across views also checks the original tip and lane incarnation before release.
+An incoming proxy read requires an explicit single route. Restricted, missing
+and mismatched assignments are indistinguishable to the caller. A successful
+upstream response must carry one matching lane header, one matching data
+space header and one `x-iroha-route-lane-incarnation` with the canonical
+hash from the view serving the rows. The envelope and all rows must name
+the selected lane. The requesting peer pins its assignment and incarnation
+before dispatch and rechecks both before returning success. A remote 401,
+403 or 404 yields the local missing-lane response without remote details.
+
+For an ordinary external transaction, a pending status read can join a
+committed replay-index miss to the exact unexpired Queue resident under
+the mutation fence. The journal and membership readers release before
+Queue acquisition. A changed publication, a busy index, a committed hit
+or a carrier needing extra replay checks takes the full State path.
+This observation grants no admission, signing or settlement authority.
+
+With driver audit logging at DEBUG, `scripts/sumeragi_transfer_phases.py`
+reports local Global builder attempts in `builds`. The six successive intervals
+cover initial State and demand sampling, merge selection, parent and retained
+source checks, FIFO selection, assembly including parent preparation, and
+encoding through admission. A merge refusal stops the timer as selection
+returns, before cleanup and refund callbacks. Other outcomes include cleanup
+in the final stage. Skipped stages record zero. Merge work counts directory ancestry
+walks and opens on the worker thread. `persistence` records body and safety
+record write attempts separately. Neither series establishes a signature,
+certificate or applied result.
 
 Global work (`iroha_core::sumeragi::lanes::work::GlobalBlockWork`) is read from each committed
 `G` block once, by the telemetry actor's classification of the committed chain, so speculative

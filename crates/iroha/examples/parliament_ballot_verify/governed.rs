@@ -3,7 +3,7 @@
 //! One finality cursor authenticates the prefix through the seal. The ordinary ballot
 //! reader independently verifies the whole interval including the positioned seal.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use iroha::data_model::{
     governance::{
@@ -32,13 +32,14 @@ use super::*;
 pub(super) struct Pins {
     change: [u8; 32],
     daemon: [u8; 32],
+    open_board: PathBuf,
 }
 
 pub(super) fn parse(args: &[OsString]) -> Result<(Option<Pins>, &[OsString])> {
     if !args.first().is_some_and(|arg| arg == "--governed") {
         return Ok((None, args));
     }
-    let [_, change, daemon, rest @ ..] = args else {
+    let [_, change, daemon, open_board, rest @ ..] = args else {
         bail!(USAGE);
     };
     let digest = |arg: &OsString| -> Result<[u8; 32]> {
@@ -49,8 +50,26 @@ pub(super) fn parse(args: &[OsString]) -> Result<(Option<Pins>, &[OsString])> {
     let pins = Pins {
         change: digest(change)?,
         daemon: digest(daemon)?,
+        open_board: PathBuf::from(open_board),
     };
     Ok((Some(pins), rest))
+}
+
+// The wallet received the empty board after the successor clock was established.
+// Preserve every anchor and the signed context. The full interval verifier checks
+// that same record against certified events and reconstructs every accepted entry.
+fn check_open_board(path: &Path, board: &BallotBoardV1) -> Result<()> {
+    let mut expected = board.record();
+    expected.closure = None;
+    expected.entries.clear();
+    let bytes = iroha_fs::read_regular(path, BALLOT_BOARD_RECORD_MAX_BYTES_V1)?;
+    match norito::verify_exact_canonical_frame(&expected, &bytes) {
+        Ok(()) => Ok(()),
+        Err(norito::Error::NonCanonicalEncoding) => {
+            bail!("archived open board differs from the pre-cast board")
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn original_notice(
@@ -115,6 +134,7 @@ pub(super) fn check(
             && policy.activation == policy.disable,
         "wrong candidate purpose, seal or policy"
     );
+    check_open_board(&pins.open_board, board)?;
     let mut scheduled = None;
     let mut supporters = BTreeSet::new();
     let mut proposed = false;
@@ -267,19 +287,52 @@ mod tests {
     use iroha::data_model::testing::native_finality::NativeFinalityFixture;
 
     #[test]
+    fn archived_open_board_preserves_the_clock_and_excludes_the_closure() -> Result<()> {
+        let mut board = BallotBoardV1::restore(read_board(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt"),
+        )?)?;
+        let premature = norito::encode_canonical(&board.record())?;
+        let opening = *board.opening().unwrap();
+        let clock = board.establish_casting_clock(opening.height + 1, opening.timestamp_ms + 1)?;
+        let mut opened = norito::encode_canonical(&board.record())?;
+        board.close(GovernanceAnchorV1 {
+            height: opening.height + 2,
+            position: 0,
+            timestamp_ms: clock.closing_ms,
+        })?;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("sealed-board.nrt");
+        assert!(check_open_board(&path, &board).is_err());
+        std::fs::write(&path, &opened)?;
+        check_open_board(&path, &board)?;
+        opened.push(0);
+        for wrong in [premature, opened, norito::encode_canonical(&board.record())?] {
+            std::fs::write(&path, wrong)?;
+            assert_eq!(
+                check_open_board(&path, &board).unwrap_err().to_string(),
+                "archived open board differs from the pre-cast board"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn independent_activation_requires_two_complete_pins_and_original_grants() -> Result<()> {
         let mut args = [
             "--governed".into(),
             "aa".repeat(32).into(),
             "bb".repeat(32).into(),
+            "sealed-board.nrt".into(),
             "board".into(),
         ];
         let (pins, rest) = parse(&args)?;
         let pins = pins.unwrap();
         assert_eq!(pins.change, [0xaa; 32]);
         assert_eq!(pins.daemon, [0xbb; 32]);
-        assert_eq!(rest, &args[3..]);
-        assert!(parse(&args[..2]).is_err());
+        assert_eq!(pins.open_board, Path::new("sealed-board.nrt"));
+        assert_eq!(rest, &args[4..]);
+        assert!(parse(&args[..3]).is_err());
         args[2] = "bb".repeat(31).into();
         assert!(parse(&args).is_err());
         let native = NativeFinalityFixture::new();

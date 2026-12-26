@@ -44,14 +44,32 @@ private final class BallotProtocol: URLProtocol, @unchecked Sendable {
             status = 503
             headers[mode == "compressed" ? "Content-Encoding" : "Content-Length"] = mode == "compressed" ? "gzip" : "65537"
             headers["Retry-After"] = "7"
-        case "refusal":
+        case "refusal", "invalid-utf8", "utf16", "code-newline", "wrong-media", "refusal-large",
+             "refusal-short", "refusal-long", "refusal-ambiguous":
             status = 429
-            bytes = Data(#"{"code":"anonymous_ballot_throttled","message":"remote text"}"#.utf8)
+            let refusal = #"{"code":"anonymous_ballot_throttled","message":"remote text"}"#
+            bytes = Data(refusal.utf8)
             headers["Retry-After"] = "3"
-            headers["Content-Type"] = "application/json"
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            switch mode {
+            case "invalid-utf8": bytes[bytes.count - 3] = 0xff
+            case "utf16": bytes = refusal.data(using: .utf16LittleEndian)!
+            case "code-newline": bytes = Data(#"{"code":"bad\n","message":"m"}"#.utf8)
+            case "wrong-media": headers["Content-Type"] = "text/plain"
+            case "refusal-large": bytes.append(Data(repeating: 32, count: 65_537 - bytes.count))
+            case "refusal-short": headers["Content-Length"] = String(bytes.count + 1)
+            case "refusal-long": headers["Content-Length"] = String(bytes.count - 1)
+            case "refusal-ambiguous":
+                headers["Content-Length"] = String(bytes.count)
+                headers["Transfer-Encoding"] = "chunked"
+            default: break
+            }
         case "redirect": status = 307; headers["Location"] = "/unexpected"
         case "wrong": status = 200; headers["Content-Type"] = "application/json"
         case "body": bytes = Data([1])
+        case "encoded-success": headers["Content-Encoding"] = "gzip"
+        case "missing-body": headers["Content-Length"] = "1"
+        case "bad-length": headers["Content-Length"] = "0, 0"
         case "empty": bytes = Data()
         case "large": headers["Content-Length"] = "1048577"
         default: break
@@ -65,6 +83,18 @@ private final class BallotProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class AnonymousBallotClientV1Tests: XCTestCase {
+    func testDevelopmentHTTPRequiresExplicitLocalOrigin() throws {
+        for host in ["localhost", "127.0.0.2", "[::1]", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1"] {
+            let base = try XCTUnwrap(URL(string: "http://\(host):8080"))
+            XCTAssertThrowsError(try AnonymousBallotClientV1(baseURL: base))
+            XCTAssertNoThrow(try AnonymousBallotClientV1(baseURL: base, allowLocalHTTP: true))
+        }
+        for host in ["node.localhost", "localhost.invalid", "8.8.8.8", "172.15.1.1", "172.32.0.1", "[::2]"] {
+            let base = try XCTUnwrap(URL(string: "http://\(host):8080"))
+            XCTAssertThrowsError(try AnonymousBallotClientV1(baseURL: base, allowLocalHTTP: true))
+        }
+    }
+
     func testWholeRecordsAndCredentialFreeSubmission() async throws {
         func transport(_ mode: String) throws -> AnonymousBallotClientV1 {
             try AnonymousBallotClientV1(baseURL: URL(string: "https://ballot.invalid/" + mode)!,
@@ -82,6 +112,15 @@ final class AnonymousBallotClientV1Tests: XCTestCase {
         let attemptHex = "c53a4fa9eae4964c1f6b2e60740ee721971fa82748df98af93bc606bea20fcc4"
         let board = bytes(scopeHex), attempt = bytes(attemptHex)
         let api = try transport("good"), frame = try fixture("ballot.nrt")
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await api.submitAnonymousBallot(frame)
+        }
+        do {
+            try await cancelled.value
+            XCTFail("Cancelled submission must not dispatch")
+        } catch is CancellationError {}
+        XCTAssertTrue(BallotProtocol.capture.take().isEmpty)
         try await api.submitAnonymousBallot(frame)
         let boardBytes = try await api.getAnonymousBallotBoard(scope: board)
         let attemptBytes = try await api.getAnonymousParliamentAttempt(id: attempt)
@@ -98,7 +137,8 @@ final class AnonymousBallotClientV1Tests: XCTestCase {
         ])
         XCTAssertEqual(observed[0].value(forHTTPHeaderField: "Content-Type"), "application/x-norito")
         for request in observed {
-            for name in ["Authorization", "Cookie", "X-API-Token", "X-Iroha-Account", "Referer"] {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Encoding"), "identity")
+            for name in ["Authorization", "Proxy-Authorization", "Cookie", "X-API-Token", "X-Iroha-Account", "Referer"] {
                 XCTAssertNil(request.value(forHTTPHeaderField: name))
             }
         }
@@ -107,7 +147,7 @@ final class AnonymousBallotClientV1Tests: XCTestCase {
         XCTAssertThrowsError(try AnonymousBallotClientV1(baseURL: URL(string: "http://127.0.0.1")!))
         await fails { try await api.submitAnonymousBallot(Data(repeating: 0, count: 262145)) }
         await fails { _ = try await api.getAnonymousParliamentAttempt(id: board) }
-        for mode in ["wrong", "body", "redirect"] {
+        for mode in ["wrong", "body", "redirect", "encoded-success", "missing-body", "bad-length"] {
             await fails { try await transport(mode).submitAnonymousBallot(frame) }
         }
         for mode in ["wrong", "empty", "large"] {
@@ -118,6 +158,15 @@ final class AnonymousBallotClientV1Tests: XCTestCase {
             XCTFail("Expected the node's refusal")
         } catch let error as AnonymousBallotErrorV1 {
             XCTAssertEqual(error, .refused(status: 429, code: "anonymous_ballot_throttled", retryAfterSeconds: 3))
+        }
+        for mode in ["invalid-utf8", "utf16", "code-newline", "wrong-media", "refusal-large",
+                     "refusal-short", "refusal-long", "refusal-ambiguous"] {
+            do {
+                try await transport(mode).submitAnonymousBallot(frame)
+                XCTFail("Expected a refusal for \(mode)")
+            } catch let error as AnonymousBallotErrorV1 {
+                XCTAssertEqual(error, .refused(status: 429, code: nil, retryAfterSeconds: 3), mode)
+            }
         }
         for mode in ["compressed", "oversized"] {
             do {

@@ -562,6 +562,7 @@ fn the_operator_registers_a_route_while_the_launch_gates_stay_closed() {
 /// Only the signed foundation gives a new network the definitions that both need.
 #[test]
 fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile() {
+    use crate::runtime::catalog;
     use iroha_data_model::sccp::governance::SccpActivateLightClientProfileActionV1;
     use iroha_sccp::light_client::profile::SccpLcProfileCatalogV1;
     let operator = authority(9);
@@ -569,12 +570,18 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
     let profile_hash = SccpLcProfileCatalogV1::compiled()
         .profile_hash(network, 2)
         .unwrap();
-    for foundation in [
-        None,
-        Some(crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap()),
-        Some(crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()),
+    for (foundation, founded) in [
+        (None, false),
+        (
+            Some(catalog::citizen_referenda_genesis_parameter_v1().unwrap()),
+            false,
+        ),
+        (Some(catalog::sccp_genesis_parameter_v1().unwrap()), true),
+        (
+            Some(catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()),
+            true,
+        ),
     ] {
-        let founded = foundation.is_some();
         let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
             config.genesis_parameters.push(Parameter::Custom(
                 sccp_operator::custom_parameter(&operator).unwrap(),
@@ -589,6 +596,16 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
         assert_eq!(
             super::super::risk::require_selected(&*stx.world).is_ok(),
             founded
+        );
+        // Every signed chain has an operator. Only the two recipes that include SCCP
+        // authorize a fifth registration and its corresponding empty route.
+        let kusd = SccpNetworkV1::TonTestnetKusd;
+        let escrow = super::super::escrow::escrow_account(stx.network_id(), kusd).unwrap();
+        assert_eq!(store::routes::len(&*stx.world), if founded { 5 } else { 4 });
+        assert_eq!(stx.world.account(&escrow).is_ok(), founded);
+        assert_eq!(
+            store::routes::get(&*stx.world, &kusd).map(|route| &route.escrow),
+            founded.then_some(&escrow)
         );
         let proposal = SccpGovernanceProposalV1 {
             network_id: *stx.network_id(),
