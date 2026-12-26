@@ -2061,7 +2061,7 @@ answers on publication or replay. The independently agreeing source reviews are
 `c12-endpoint-outer-first-quotient-review-1` and
 `c12-endpoint-only-rom-boundary-1` under `target/qualification`.
 
-The [local memo's equal-opening translation](kagemusha_local_zk_v1.md#appendix-b-equal-opening-translation-under-a-fixed-transcript-function)
+The [earlier memo's equal-opening translation](https://github.com/hyperledger-iroha/iroha/blob/d08883ce0fdf7439a0787a5e0799e8e187fdc720/specs/kagemusha_local_zk_v1.md#appendix-b-equal-opening-translation-under-a-fixed-transcript-function)
 also couples the complete IPA response under fixed RP57 when the commitment,
 actual evaluation and full entry prefix agree and xi is nonzero. This algebraic
 result neither supplies an efficient public sampler nor erases private Direct

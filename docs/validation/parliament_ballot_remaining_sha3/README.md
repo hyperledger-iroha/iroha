@@ -14,8 +14,13 @@ comparator and two substitution controls. All fixture, aggregate and closing
 assessment processes completed with known exit 0; no retry or partial case was
 used to complete the census.
 
-The [aggregate](../../../.codex/parliament-native-profile-remaining-sha3-review-successor-aggregate1-20261019/aggregate.json)
-and distinct [closing postcheck](../../../.codex/parliament-native-profile-remaining-sha3-review-successor-assessment-capture1-20261019/run/POSTCHECK.json)
+The review files below live outside the checkout. The [receipt](receipt.json)
+identifies the aggregate checksum list, postcheck and provenance correction.
+
+The aggregate (
+`.codex/parliament-native-profile-remaining-sha3-review-successor-aggregate1-20261019/aggregate.json`)
+and distinct closing postcheck (
+`.codex/parliament-native-profile-remaining-sha3-review-successor-assessment-capture1-20261019/run/POSTCHECK.json`)
 bind the exact ordered captures, source archives, process/start/invocation records,
 33 owner module objects and 59 review module objects per fixture. The closing
 check bookended 5,420 authenticated input paths. Its checker is byte-identical
@@ -25,7 +30,8 @@ states were compared during the fixture runs but were not retained, so the
 closing check does not reconstruct them or recompute their intermediate chains.
 The recorded round, decoder, mapping and trusted-runtime premises still apply.
 
-The [provenance correction](../../../.codex/parliament-b6-remaining-hash-continuation-20261018/OWNER_PROVENANCE_CORRECTION.json)
+The provenance correction (
+`.codex/parliament-b6-remaining-hash-continuation-20261018/OWNER_PROVENANCE_CORRECTION.json`)
 discloses that four owner dependencies executed from explicitly recovered paths.
 The older blanket `archived_or_restored_source_executed: false` label is
 inaccurate. Its immutable receipt remains unchanged, and the closing postcheck
