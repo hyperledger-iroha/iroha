@@ -41,7 +41,11 @@ qualification and four-validator delivery remain open.
 
 The compiled runtime baseline differs from the [frozen catalog](specs/runtime_baseline_catalog.json).
 The instruction registry omits `soracloud::SetSoracloudRuntimeState` and
-17 instruction layouts differ, including Parliament attempt creation.
+19 instruction layouts differ, including Parliament attempt creation and
+the private settlement instructions `iroha.private_settlement.register_atomic_prepare.v1`
+and `iroha.private_settlement.finalize_atomic_bundle.v1`. The latter two now
+carry suite-tagged committee signatures. Their installed wire IDs remain
+frozen on any root that selected the original encodings.
 The baseline and Parliament candidate selection checks fail. Another
 27 storage positions differ beyond the reviewed
 [fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv).
