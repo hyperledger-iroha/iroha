@@ -201,6 +201,7 @@ The release compiles each closed recipe from the baseline and these additions al
 | `runtime_private_swap_foundation_v1` | `iroha.private_swap.v1` | five bindings and four empty tables | `private_swap_genesis_parameter_v1` |
 | `runtime_sccp_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2` | two bindings, five rebindings, two empty tables and one verifier hook | `sccp_genesis_parameter_v1` |
 | `runtime_sorafs_reliability_foundation_v1` | `iroha.sorafs.reliability.v1` | seventeen existing SoraFS bindings move to its implementation; no interface or table is added | `sorafs_reliability_genesis_parameter_v1` |
+| `runtime_npos_election_foundation_v1` | `iroha.npos.election.v1` | one candidate registration binding selects [weighted elections](npos_election.md) | `npos_election_genesis_parameter_v1` |
 
 A recipe grants no child administrator authority and changes no service profile.
 Omitting every recipe preserves ordinary global genesis. A published recipe is

@@ -612,7 +612,7 @@ pub(crate) mod tests {
         // The merged lifecycle verifier independently checks the second owner.
         assert_eq!(
             hex::encode(catalog.baseline.id().unwrap().0),
-            "03f1f14261ae3b6bd156e578ea2c4476cb5a28ca4bcef228affe71be5bb46eff"
+            "65da3500a8b7d850c0f6b302c592c29ae86e731cd244356bbacf5261539af291"
         );
         for (selection, pinned) in [
             (

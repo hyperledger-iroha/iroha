@@ -1010,6 +1010,13 @@ pub mod kura {
         max_artifacts: FASTPQ_ARTIFACT_MAX_COUNT,
         max_total_bytes: FASTPQ_ARTIFACT_MAX_TOTAL_BYTES,
     };
+    /// Taira retains proof, producer and source records in one bounded Kura namespace.
+    /// These local storage limits leave proof admission and verification unchanged.
+    pub const TAIRA_FASTPQ_ARTIFACT_POLICY: KuraFastpqArtifactPolicy = KuraFastpqArtifactPolicy {
+        max_artifact_bytes: nonzero!(32_usize * 1024 * 1024),
+        max_artifacts: nonzero!(16_384_usize),
+        max_total_bytes: nonzero!(4_u64 * 1024 * 1024 * 1024),
+    };
     /// Default fsync policy for block persistence.
     pub const FSYNC_MODE: FsyncMode = FsyncMode::Batched;
     /// Default batching interval for fsync operations.

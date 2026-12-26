@@ -718,7 +718,7 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
         parameter::{CustomParameter, Parameter},
     };
     let catalog = release_catalog().unwrap();
-    assert_eq!(catalog.global_foundations().len(), 3);
+    assert_eq!(catalog.global_foundations().len(), 4);
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::new(b"ordinary global custom parameter"),
     ));

@@ -22,7 +22,7 @@
 //! storage definition and interface of the baseline and of the additions before it. Additions are
 //! therefore activated in declaration order, except the explicitly independent additions (the
 //! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle, multisig
-//! registration and Kaigi session additions)
+//! registration, Kaigi session and NPoS election additions)
 //! whose dependencies are exactly the baseline. Published dependency
 //! descriptors never change after a selection contains them.
 
@@ -117,7 +117,17 @@ pub const ADDITIONS: &[Addition] = &[
     STOCK_REPLAY,
     // Independent of every addition before it: its dependencies are exactly the baseline.
     KAIGI_SESSIONS,
+    NPOS_ELECTION,
 ];
+
+/// Keep the registered candidate interface and custody checks. Its selected owner
+/// determines the rule for drawing the next committee from eligible candidates.
+pub const NPOS_ELECTION: Addition = Addition {
+    module: "iroha.npos.election.v1",
+    instructions: &[],
+    rebinds: &["iroha.staking.register_public_lane_candidate"],
+    storage: &[],
+};
 
 /// Typed Kaigi calls: bounded headers, paged rosters, per-member media keys and payment for
 /// acknowledged service (`specs/kaigi_sessions.md`).

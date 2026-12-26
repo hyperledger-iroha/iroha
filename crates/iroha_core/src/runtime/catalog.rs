@@ -37,8 +37,8 @@ pub(crate) use global_foundation::{
     GlobalFoundation, has_foundation_form, names_global_foundation,
 };
 pub use global_foundation::{
-    private_swap_genesis_parameter_v1, sccp_genesis_parameter_v1,
-    sorafs_reliability_genesis_parameter_v1,
+    npos_election_genesis_parameter_v1, private_swap_genesis_parameter_v1,
+    sccp_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
 };
 pub(crate) mod ivm_c10;
 mod kagemusha_spartan;
@@ -48,6 +48,7 @@ pub mod migrations;
 mod native_amx_capture;
 mod native_escrow_capture;
 mod native_game_capture;
+pub(crate) mod npos_election;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
 pub(crate) mod private_settlement_padding;
@@ -198,6 +199,8 @@ pub struct ReleaseCatalog {
     sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Typed Kaigi call owners keyed by the predecessor bundle that answers the call instructions.
     kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Election owners composed with each candidate registration bundle.
+    npos_election_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Pool policy successors keyed by the exact preceding native bundle.
     padding_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
@@ -687,6 +690,7 @@ impl ReleaseCatalog {
             sorafs_reliability_compositions: BTreeMap::new(),
             sccp_risk_compositions: BTreeMap::new(),
             kaigi_session_compositions: BTreeMap::new(),
+            npos_election_compositions: BTreeMap::new(),
             padding_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
@@ -903,6 +907,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::MULTISIG_REGISTRATION.module
                 || addition.module == additions::SCCP_RISK.module
                 || addition.module == additions::KAIGI_SESSIONS.module
+                || addition.module == additions::NPOS_ELECTION.module
                 || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
                 || addition.module == additions::SORAFS_RELIABILITY.module
@@ -983,6 +988,7 @@ impl ReleaseCatalog {
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
         catalog.compile_kaigi_sessions()?;
+        catalog.compile_npos_election()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
@@ -1036,6 +1042,7 @@ impl ReleaseCatalog {
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
         catalog.compile_kaigi_sessions()?;
+        catalog.compile_npos_election()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_stock_replay()?;
         catalog.publish_migrations(migrations)?;
@@ -1663,6 +1670,8 @@ impl ReleaseCatalog {
             self.sccp_risk_for(current)?
         } else if module == additions::KAIGI_SESSIONS.module {
             self.kaigi_sessions_for(current)?
+        } else if module == additions::NPOS_ELECTION.module {
+            self.npos_election_for(current)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             self.padding_for(current)?
         } else if module == additions::SORAFS_RELIABILITY.module {
@@ -1741,6 +1750,8 @@ impl ReleaseCatalog {
             Some(additions::SCCP_RISK.rebinds[0])
         } else if module == additions::KAIGI_SESSIONS.module {
             Some(additions::KAIGI_SESSIONS.rebinds[0])
+        } else if module == additions::NPOS_ELECTION.module {
+            Some(additions::NPOS_ELECTION.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])
         } else if module == additions::SORAFS_RELIABILITY.module {

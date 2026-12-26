@@ -497,11 +497,12 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
 }
 
 /// Every optional universal foundation, by the marker its release tool signs.
-fn markers() -> [CustomParameter; 3] {
+fn markers() -> [CustomParameter; 4] {
     [
         crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sorafs_reliability_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::npos_election_genesis_parameter_v1().unwrap(),
     ]
 }
 
@@ -558,7 +559,7 @@ fn a_foundation_name_that_this_release_does_not_publish_is_refused() {
     let named = |name: &str, payload: &CustomParameter| {
         CustomParameter::new(name.parse().unwrap(), payload.payload().clone())
     };
-    let [_, _, reliability] = markers();
+    let [_, _, reliability, _] = markers();
     for name in [
         "runtime_sorafs_reliabillity_foundation_v1",
         "runtime_sorafs_reliability_foundation_v2",
@@ -600,7 +601,7 @@ fn assert_refused(root: SumeragiRootScope, parameters: &[CustomParameter]) {
 
 #[test]
 fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
-    let [parameter, _, _] = markers();
+    let [parameter, _, _, _] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     assert_eq!(
@@ -618,7 +619,7 @@ fn an_sccp_foundation_adds_only_accounting_and_the_second_ton_testnet_verifier()
         SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1, SccpLcProfileRefV1,
     };
     let catalog = crate::runtime::release_catalog().unwrap();
-    let [_, marker, _] = markers();
+    let [_, marker, _, _] = markers();
     let found = catalog.global_foundation(marker.id()).unwrap();
     assert!(!risk::selected(&catalog.baseline));
     assert!(risk::selected(&found.selection));
@@ -649,7 +650,7 @@ fn an_sccp_foundation_adds_only_accounting_and_the_second_ton_testnet_verifier()
 
 #[test]
 fn sorafs_reliability_installation_is_pristine_scoped_and_rollback_safe() {
-    let [_, _, parameter] = markers();
+    let [_, _, parameter, _] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     // The bundle rebinds existing instructions and adds no interface.
@@ -673,6 +674,16 @@ fn sorafs_reliability_installation_is_pristine_scoped_and_rollback_safe() {
     );
     assert!(!crate::runtime::sorafs_reliability_enabled(&catalog.baseline).unwrap());
     assert!(crate::runtime::sorafs_reliability_enabled(&found.selection).unwrap());
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn npos_election_installation_is_pristine_scoped_and_rollback_safe() {
+    let [_, _, _, parameter] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    assert!(!crate::runtime::nomination_weighted_election(&catalog.baseline).unwrap());
+    assert!(crate::runtime::nomination_weighted_election(&found.selection).unwrap());
     global_installation_is_pristine_scoped_and_rollback_safe(parameter);
 }
 

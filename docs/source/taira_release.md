@@ -23,9 +23,9 @@ initial setup, `~/.ssh/known_hosts` against the provisioning fingerprint.
 Each validator has an 8 GiB memory limit to accommodate startup and Inrou.
 Fresh OVH controllers use the `taira-edge` account, Torii ports 28880–28883
 and P2P ports 21337–21340. Installation checks all eight listeners before startup.
-Their networks use `https://reset.sorafs.taira.sora.org`, and peers 0 through 3 use
-`https://reset-1.sorafs.taira.sora.org` through `https://reset-4.sorafs.taira.sora.org`.
-`https://taira.sora.org` and its ports 9441–9444 belong to the original network.
+Public Taira (`2536F596…FAEE5B`) uses `https://taira.sora.org` on port 443.
+The original network (`4978D0BD…886D91`) has separate stores and uses ports
+9441–9444. Check the signed genesis hash before selecting a deployment.
 The native client rebasing command projects these routes without changing account
 or network identity. Existing profiles keep their selected ports.
 To update an existing profile, pass `--base-api-port 28880 --edge-user taira-edge`
@@ -902,15 +902,18 @@ signed source and release admission remain required. The implementation is
 
 ## Updating an initialized testnet
 
-Use this procedure only for a candidate that can restart the retained ledger.
-The [current candidate](../../status.md) cannot restart commissioned Taira.
-Keep the deployed binaries in service. Its World-only root requires genesis
-replay, which the configured upgrade checkpoint forbids. Preserve the original
-genesis, ledger, elections and historical signatures through the
-[governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
-Qualification requires matching replay from a positive-height snapshot on all
-four validators. Artifact preparation, a local plan and configuration checks
-cannot establish that result.
+Require matching native replay through the retained tip on all four stores.
+Public Taira permits full replay from the installed signed genesis at height
+zero. This re-executes existing blocks and retains the ledger. The original
+network instead requires commissioned history and a positive-height checkpoint
+under the [governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+Artifact preparation, a local plan and configuration checks cannot prove replay.
+
+For Taira (chain discriminant 369), the `--sora` profile allows Kura to retain
+16,384 FASTPQ artifacts, up to 32 MiB each and 4 GiB in total. Validators and
+observers use the same limits. An explicit or inherited `[kura.fastpq_artifacts]`
+table takes precedence as a unit. These limits govern local retention only.
+Proof validation and the runtime selection remain unchanged.
 
 A binary update changes the executable path while retaining the installed
 validator launcher. If the checked-out renderer differs, add

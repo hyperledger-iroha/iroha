@@ -15,6 +15,7 @@ pub struct SoraProfileSelection {
     storage: bool,
     discovery: bool,
     nts_enforcement: bool,
+    fastpq_artifacts: bool,
 }
 
 impl SoraProfileSelection {
@@ -55,6 +56,7 @@ impl SoraProfileSelection {
             storage: contains(&["sorafs", "storage", "enabled"]),
             discovery: contains(&["sorafs", "discovery", "discovery_enabled"]),
             nts_enforcement: contains(&["nts", "enforcement_mode"]),
+            fastpq_artifacts: contains(&["kura", "fastpq_artifacts"]),
         }
     }
 
@@ -63,7 +65,9 @@ impl SoraProfileSelection {
     /// Explicit geometry is preserved as a coherent unit. Omitted geometry may
     /// receive the bundled catalogs. Taira defaults to rejecting time-sensitive
     /// admissions when network time is unhealthy. Explicit storage, discovery
-    /// and time enforcement settings retain their parsed values.
+    /// and time enforcement settings retain their parsed values. Treat an explicit
+    /// `[kura.fastpq_artifacts]` table as one policy, including inherited limits.
+    /// This keeps the per-file and aggregate limits valid together.
     pub fn apply(self, config: &mut actual::Root) {
         let storage_enabled = config.torii.sorafs_storage.enabled;
         let discovery_enabled = config.torii.sorafs_discovery.discovery_enabled;
@@ -78,11 +82,16 @@ impl SoraProfileSelection {
         if self.discovery {
             config.torii.sorafs_discovery.discovery_enabled = discovery_enabled;
         }
-        if !self.nts_enforcement
-            && config.common.chain.as_ref() == TAIRA_CHAIN_ID
+        if config.common.chain.as_ref() == TAIRA_CHAIN_ID
             && *config.common.chain_discriminant.value() == TAIRA_CHAIN_DISCRIMINANT
         {
-            config.nts.enforcement_mode = actual::NtsEnforcementMode::Reject;
+            if !self.nts_enforcement {
+                config.nts.enforcement_mode = actual::NtsEnforcementMode::Reject;
+            }
+            if !self.fastpq_artifacts {
+                config.kura.fastpq_artifacts =
+                    crate::parameters::defaults::kura::TAIRA_FASTPQ_ARTIFACT_POLICY;
+            }
         }
     }
 }
@@ -118,6 +127,71 @@ mod tests {
         assert_eq!(config.nts.enforcement_mode, Warn);
         selection.apply(&mut config);
         assert_eq!(config.nts.enforcement_mode, Reject);
+    }
+
+    #[test]
+    fn taira_fastpq_storage_applies_to_sora_validators_and_observers() {
+        use crate::{
+            base::toml::Writer,
+            node_config::{NodeConfigOptions, open_node_config_source},
+            parameters::{actual::NodeRole, defaults::kura::FASTPQ_ARTIFACT_POLICY},
+        };
+        for (role, expected) in [
+            ("validator", NodeRole::Validator),
+            ("observer", NodeRole::Observer),
+        ] {
+            let mut table: toml::Table =
+                include_str!("../tests/fixtures/base.toml").parse().unwrap();
+            Writer::new(&mut table)
+                .write(["chain"], TAIRA_CHAIN_ID)
+                .write(["chain_discriminant"], i64::from(TAIRA_CHAIN_DISCRIMINANT))
+                .write(["sumeragi", "role"], role);
+            let selection = SoraProfileSelection::from_table(&table);
+            let node = open_node_config_source(
+                TomlSource::inline(table),
+                NodeConfigOptions { sora: true },
+            )
+            .unwrap();
+            let loaded = SoraProfileSelection::from_reader(node.reader());
+            assert_eq!(loaded, selection);
+            let mut config = node.read().unwrap().0.parse().unwrap();
+            assert_eq!(config.kura.fastpq_artifacts, FASTPQ_ARTIFACT_POLICY);
+            loaded.apply(&mut config);
+            assert_eq!(config.sumeragi.role, expected);
+            let limits = config.kura.fastpq_artifacts;
+            assert_eq!(limits.max_artifact_bytes.get(), 33_554_432);
+            assert_eq!(limits.max_artifacts.get(), 16_384);
+            assert_eq!(limits.max_total_bytes.get(), 4_294_967_296);
+            limits.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn taira_fastpq_storage_respects_chain_and_inherited_operator_policy() {
+        use crate::{base::WithOrigin, parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY};
+        let table: toml::Table = include_str!("../tests/fixtures/base.toml").parse().unwrap();
+        let selection = SoraProfileSelection::from_table(&table);
+        let mut config = actual::Root::from_toml_source(TomlSource::inline(table)).unwrap();
+        config.common.chain_discriminant = WithOrigin::inline(TAIRA_CHAIN_DISCRIMINANT);
+        selection.apply(&mut config);
+        assert_eq!(config.kura.fastpq_artifacts, FASTPQ_ARTIFACT_POLICY);
+        config.common.chain = TAIRA_CHAIN_ID.into();
+        config.common.chain_discriminant = WithOrigin::inline(753);
+        selection.apply(&mut config);
+        assert_eq!(config.kura.fastpq_artifacts, FASTPQ_ARTIFACT_POLICY);
+
+        config.common.chain_discriminant = WithOrigin::inline(TAIRA_CHAIN_DISCRIMINANT);
+        let inherited: toml::Table = "[kura.fastpq_artifacts]\nmax_artifacts = 1024"
+            .parse()
+            .unwrap();
+        let explicit = SoraProfileSelection::from_table(&inherited);
+        let reader = ConfigReader::new()
+            .with_toml_source(TomlSource::inline(inherited))
+            .with_toml_source(TomlSource::inline(toml::Table::new()));
+        assert_eq!(explicit, SoraProfileSelection::from_reader(&reader));
+        let _ = reader.into_result();
+        explicit.apply(&mut config);
+        assert_eq!(config.kura.fastpq_artifacts, FASTPQ_ARTIFACT_POLICY);
     }
 
     #[test]

@@ -47,8 +47,15 @@ const SORAFS_RELIABILITY: Recipe = Recipe {
     owner: additions::SORAFS_RELIABILITY.rebinds[0],
 };
 
+/// Use nomination-weighted elections from the first draw on a newly founded root.
+const NPOS_ELECTION: Recipe = Recipe {
+    name: "runtime_npos_election_foundation_v1",
+    modules: &[additions::NPOS_ELECTION.module],
+    owner: additions::NPOS_ELECTION.rebinds[0],
+};
+
 /// Every foundation of this release.
-const RECIPES: [Recipe; 3] = [PRIVATE_SWAP, SCCP, SORAFS_RELIABILITY];
+const RECIPES: [Recipe; 4] = [PRIVATE_SWAP, SCCP, SORAFS_RELIABILITY, NPOS_ELECTION];
 
 /// Whether `id` has the form reserved for foundation recipes, global or child, also when this
 /// release publishes no such foundation. A genesis that signs one must be understood in full:
@@ -203,4 +210,13 @@ pub fn sccp_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
 /// Returns an error if the release cannot compile the closed foundation.
 pub fn sorafs_reliability_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
     genesis_parameter(&SORAFS_RELIABILITY)
+}
+
+/// Sign this parameter into an original global genesis to select nomination-weighted
+/// Phragmén elections. A running network requires a governed runtime change set.
+///
+/// # Errors
+/// Returns an error if the release cannot compile the closed foundation.
+pub fn npos_election_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&NPOS_ELECTION)
 }

@@ -1101,6 +1101,10 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     let reliability: InstructionHandler = dispatch_sorafs_reliability;
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
     let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
+    // Candidate admission, signature checks and escrow stay identical. The bound
+    // implementation changes how the epoch boundary draws from the admitted pool.
+    let candidate: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::staking::RegisterPublicLaneCandidate>;
     let unclassified_pool: InstructionHandler = private_settlement::refuse_unclassified_pool;
     let native_game_import: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ImportGameUnitV1>;
@@ -1136,6 +1140,13 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .iter()
                 .map(|wire| (*wire, reliability))
                 .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::NPOS_ELECTION.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::NPOS_ELECTION.rebinds[0],
+                candidate,
+            )]),
         ),
         (
             crate::runtime::catalog::additions::MULTISIG_REGISTRATION.module,
