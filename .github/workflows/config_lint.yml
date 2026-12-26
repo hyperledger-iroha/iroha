@@ -1,0 +1,66 @@
+name: Dockerfile and TOML checks
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/config_lint.yml"
+      - "**/Dockerfile"
+      - "**/Dockerfile.*"
+      - "**/*.toml"
+  push:
+    branches: [main, optimizations]
+    paths:
+      - ".github/workflows/config_lint.yml"
+      - "**/Dockerfile"
+      - "**/Dockerfile.*"
+      - "**/*.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  config-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+      - name: Install Hadolint and Taplo
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o hadolint https://github.com/hadolint/hadolint/releases/download/v2.17.0/hadolint-linux-x86_64
+          curl -fsSL --retry 3 -o taplo.gz https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-x86_64.gz
+          sha256sum --check <<'CHECKSUMS'
+          f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3  hadolint
+          8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156  taplo.gz
+          CHECKSUMS
+          gzip -dc taplo.gz > taplo
+          chmod +x hadolint taplo
+      - name: Lint tracked Dockerfiles
+        run: |
+          set -euo pipefail
+          git ls-files -z '*Dockerfile' '*Dockerfile.*' ':!*dockerignore' |
+            xargs -0 -r "$RUNNER_TEMP/hadolint" --failure-threshold error --
+      - name: Check formatting of changed TOML files
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # Compare the PR merge result with its base, or cover the entire push.
+          if [[ "$BASE" =~ ^0+$ ]]; then
+            BASE=$(git hash-object -t tree -w /dev/null)
+          elif ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+          fi
+          git diff --name-only -z --diff-filter=ACMRT "$BASE" HEAD -- '*.toml' > "$RUNNER_TEMP/toml-files"
+          failed=0
+          while IFS= read -r -d '' file; do
+            [[ -f "$file" && ! -L "$file" ]] || continue
+            if ! "$RUNNER_TEMP/taplo" fmt --check - < "$file"; then
+              printf 'Check failed. To format, run taplo fmt %q\n' "./$file"
+              failed=1
+            fi
+          done < "$RUNNER_TEMP/toml-files"
+          exit "$failed"
