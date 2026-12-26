@@ -251,6 +251,13 @@ cd "${ROOT_DIR}/kotlin"
 "${PYTHON_BIN}" -I -S "${ROOT_DIR}/scripts/check_privacy_jvm_class_contract.py" \
   --classes "${ROOT_DIR}/kotlin/core-jvm/build/classes/kotlin/main"
 
+# The SDK jar is thin. A standalone JVM also needs its resolved Kotlin runtime.
+./gradlew --no-daemon -q :core-jvm:writeRuntimeClasspath
+CORE_JVM_RUNTIME_FILE="${ROOT_DIR}/kotlin/core-jvm/build/runtime-classpath.txt"
+[[ -s "${CORE_JVM_RUNTIME_FILE}" ]] || fail "core-jvm runtime classpath was not written"
+CORE_JVM_RUNTIME_CLASSPATH="$(<"${CORE_JVM_RUNTIME_FILE}")"
+[[ -n "${CORE_JVM_RUNTIME_CLASSPATH}" ]] || fail "core-jvm runtime classpath is empty"
+
 cd "${ROOT_DIR}/java/iroha_android"
 ./gradlew --no-daemon -q :core:test \
   --tests org.hyperledger.iroha.android.model.instructions.ProofAttachmentModelTests \
@@ -278,13 +285,14 @@ NORITO_RUNTIME_CLASSPATH_FILE="${NORITO_PROJECT_DIR}/build/runtime-classpath.txt
 NORITO_RUNTIME_CLASSPATH="$(<"${NORITO_RUNTIME_CLASSPATH_FILE}")"
 [[ -n "${NORITO_RUNTIME_CLASSPATH}" ]] \
   || fail "Norito runtime classpath is empty"
+JAVA_CONSUMER_CLASSPATH="${PRIVACY_CORE_JVM_JAR}:${CORE_JVM_RUNTIME_CLASSPATH}:${NORITO_RUNTIME_CLASSPATH}"
 "${JAVA_HOME}/bin/javac" \
-  -cp "${PRIVACY_CORE_JVM_JAR}:${NORITO_RUNTIME_CLASSPATH}" \
+  -cp "${JAVA_CONSUMER_CLASSPATH}" \
   -sourcepath "java/iroha_android/src/main/java:java/iroha_android/src/test/java:java/norito_java/src/main/java" \
   -d "${JAVA_OUT}" \
   java/iroha_android/src/test/java/org/hyperledger/iroha/android/model/instructions/VerifyingKeyInstructionUtilsTests.java
 "${JAVA_HOME}/bin/java" -ea -Djava.library.path="${NATIVE_LIBRARY_DIR}" \
-  -cp "${JAVA_OUT}:${PRIVACY_CORE_JVM_JAR}:${NORITO_RUNTIME_CLASSPATH}" \
+  -cp "${JAVA_OUT}:${JAVA_CONSUMER_CLASSPATH}" \
   org.hyperledger.iroha.android.model.instructions.VerifyingKeyInstructionUtilsTests
 
 [[ -f "${FIXTURE_GENERATOR}" && ! -L "${FIXTURE_GENERATOR}" && -x "${FIXTURE_GENERATOR}" ]] \
