@@ -135,13 +135,14 @@ fn make_network_builder_emits_only_native_sumeragi_config() -> Result<()> {
         lookup(&["network", "max_total_connections"]).and_then(TomlValue::as_integer),
         Some(i64::try_from(IZANAMI_MAX_TOTAL_CONNECTIONS).expect("connection capacity fits TOML"))
     );
-    assert_eq!(
-        lookup(&["sumeragi", "keys", "allowed_algorithms"])
-            .and_then(TomlValue::as_array)
-            .and_then(|algorithms| algorithms.first())
-            .and_then(TomlValue::as_str),
-        Some("bls_normal")
-    );
+    // A local override must not narrow the algorithm set committed in genesis.
+    assert!(lookup(&["sumeragi", "keys", "allowed_algorithms"]).is_none());
+    let configured = iroha_config::parameters::actual::SumeragiKeys::default().allowed_algorithms;
+    let committed: BTreeSet<_> = iroha_data_model::parameter::system::SumeragiParameters::default()
+        .key_allowed_algorithms
+        .into_iter()
+        .collect();
+    assert_eq!(configured, committed);
     for layer in &layers {
         let Some(sumeragi) = layer.get("sumeragi").and_then(TomlValue::as_table) else {
             continue;

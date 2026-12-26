@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.CookieJar
 import okhttp3.Dispatcher
 import okhttp3.Headers
 import okhttp3.MediaType
@@ -89,17 +90,36 @@ class OkHttpTransportExecutor private constructor(
     constructor(client: OkHttpClient, maximumResponseBytes: Long = DEFAULT_MAXIMUM_RESPONSE_BYTES) :
         this(client, false, maximumResponseBytes)
 
+    /** Check for session state that can bypass the caller's credential-free headers. */
+    internal fun requireCredentialFree() {
+        require(client.cookieJar === CookieJar.NO_COOKIES && client.cache == null) {
+            "Anonymous requests require an HTTP client without a cookie jar or cache"
+        }
+    }
+
+    /** Separate wrappers around one client still share connections. */
+    internal fun sharesPoolWith(other: OkHttpTransportExecutor): Boolean =
+        client.connectionPool === other.client.connectionPool
+
     override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> =
         dispatch(request, streaming = false) { response, _ ->
             response.use {
-                TransportResponse(
-                    response.code,
+                val headers = response.headers.toMultimap()
+                val errorLimit = if (response.isSuccessful) null else request.maximumErrorResponseBytes
+                val limit = minOf(maximumResponseBytes, request.maximumResponseBytes ?: maximumResponseBytes)
+                val body = try {
                     BoundedResponseBodyReader.read(
-                        response.body?.byteStream(), response.headers.toMultimap(),
-                        request.method, response.code,
-                        minOf(maximumResponseBytes, request.maximumResponseBytes ?: maximumResponseBytes),
-                    ),
-                    response.message, response.headers.toMultimap(), response.request.url.toUri(),
+                        response.body?.byteStream(), headers, request.method, response.code,
+                        minOf(limit, errorLimit ?: limit),
+                    )
+                } catch (error: IOException) {
+                    // A partial diagnostic must never supply a refusal code. All successful
+                    // responses and ordinary requests retain strict transport errors.
+                    if (errorLimit == null) throw error
+                    ByteArray(0)
+                }
+                TransportResponse(
+                    response.code, body, response.message, headers, response.request.url.toUri(),
                     redirected = false,
                 )
             }

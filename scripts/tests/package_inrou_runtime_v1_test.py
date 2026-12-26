@@ -32,6 +32,14 @@ sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
 
+def _custodied_directory() -> tempfile.TemporaryDirectory:
+    """Give a fixture root whose ancestors pass the production custody check.
+
+    Linux's shared /tmp fails it, as it should. GitHub Actions has a root that the runner owns.
+    """
+    return tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP"))
+
+
 def _write(path: Path, payload: bytes, mode: int) -> Path:
     path.write_bytes(payload)
     path.chmod(mode)
@@ -120,7 +128,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
                     MODULE.parse_ldd_output(output)
 
     def test_elf_parser_requires_one_canonical_interpreter(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary)
             executable = _write(root / "qemu", _elf64(), 0o755)
             identity = MODULE.inspect_elf(executable)
@@ -181,7 +189,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
                 )
 
     def test_distro_sources_resolve_merged_usr_loader_and_alternatives(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             library_dir = root / "usr/lib/aarch64-linux-gnu"
             library_dir.mkdir(parents=True, mode=0o755)
@@ -216,7 +224,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
                     )
 
     def test_distro_source_aliases_never_hide_untrusted_intermediate_custody(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             resolved = _write(root / "trusted-library", b"library", 0o644)
             intermediate = root / "intermediate"
@@ -249,7 +257,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
                     MODULE.validate_regular_source(alias, **kwargs)
 
     def test_distro_source_resolution_rejects_cycles_dangling_and_invalid_links(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             source = _write(root / "source", b"source", 0o644)
             alias = root / "alias"
@@ -265,7 +273,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), b"source")
 
     def test_distro_source_resolution_rejects_changed_alias_identity(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             _write(root / "source", b"source", 0o644)
             alias = root / "alias"
@@ -288,7 +296,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
                     )
 
     def test_distro_alias_targets_retain_regular_file_custody(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             source = _write(root / "source", b"source", 0o755)
             alias = root / "alias"
@@ -307,7 +315,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
                 MODULE.validate_regular_source(alias, **kwargs)
 
     def test_fixed_host_tools_admit_socat_package_alias_only(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             tools = root / "usr/bin"
             tools.mkdir(parents=True, mode=0o755)
@@ -338,7 +346,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
                     (tools / (name + "-real")).rename(tool)
 
     def test_atomic_materialization_matches_the_rust_manifest_contract(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             parent = Path(temporary).resolve()
             parent.chmod(0o700)
             sources = parent / "sources"
@@ -416,7 +424,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
                     MODULE._remove_staging_directory(destination)
 
     def test_install_rejects_a_symlinked_destination_ancestor(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             real_parent = root / "real"
             real_parent.mkdir(mode=0o700)
@@ -432,7 +440,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
             self.assertFalse((real_parent / "runtime-v1").exists())
 
     def test_publish_race_never_replaces_a_new_destination(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             parent = Path(temporary).resolve()
             parent.chmod(0o700)
             destination = parent / "runtime-v1"
@@ -463,7 +471,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
             self.assertIn("RENAME_NOREPLACE", source)
 
     def test_materializer_fsyncs_directories_bottom_up_and_fails_before_publish(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             parent = Path(temporary).resolve()
             parent.chmod(0o700)
             qemu = _write(parent / "qemu", b"qemu", 0o755)
@@ -525,7 +533,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
             self.assertEqual(list(parent.glob(".failed-runtime-v1.staging.*")), [])
 
     def test_materializer_rejects_symlink_and_hardlink_sources(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             parent = Path(temporary).resolve()
             parent.chmod(0o700)
             executable = _write(parent / "executable", b"payload", 0o755)
@@ -552,7 +560,7 @@ class InrouRuntimePackagerTests(unittest.TestCase):
                     self.assertEqual(list(parent.glob(f".{destination.name}.staging.*")), [])
 
     def test_copy_revalidates_all_source_custody_metadata_after_copy(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             parent = Path(temporary).resolve()
             source = _write(parent / "source", b"attested-payload", 0o755)
             source_identity = source.stat()
@@ -667,7 +675,7 @@ class QemuCapabilityTests(unittest.TestCase):
         )
 
     def test_exact_parser_property_supports_help_exit_one(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             record = self.record(Path(temporary).resolve())
             def inspect_pinned_fd(descriptor):
                 self.assertEqual(os.read(descriptor, 100), b"fixed executable bytes")
@@ -685,7 +693,7 @@ class QemuCapabilityTests(unittest.TestCase):
             (1, self.HELP + b"qemu: startup failed\n"),
             (1, self.HELP + b"\xff"),
         ]
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             record = self.record(Path(temporary).resolve())
             for response in outputs:
                 with self.subTest(response=response), mock.patch.object(MODULE, "_qemu_parser_help", return_value=response):
@@ -693,7 +701,7 @@ class QemuCapabilityTests(unittest.TestCase):
                         self.probe(record)
 
     def test_probe_rejects_changed_source_and_copy_rejects_replacement(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             record = self.record(root)
             with mock.patch.object(MODULE, "_qemu_parser_help", return_value=(1, self.HELP)):
@@ -709,12 +717,12 @@ class QemuCapabilityTests(unittest.TestCase):
                 self.assertFalse((root / "copied").exists())
 
     def test_missing_source_is_a_packaging_error(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             with self.assertRaisesRegex(MODULE.PackagingError, "cannot pin runtime source"):
                 MODULE.RuntimeFile(MODULE.QEMU_TARGET, Path(temporary) / "absent", 0o555)
 
     def test_probe_rejects_source_mutation_during_help(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             record = self.record(Path(temporary).resolve())
             def mutate(_descriptor):
                 record.source.write_bytes(b"changed during parser invocation")
@@ -724,7 +732,7 @@ class QemuCapabilityTests(unittest.TestCase):
                     self.probe(record)
 
     def test_unavailable_probe_fails_with_bounded_diagnostic(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             record = self.record(Path(temporary).resolve())
             with mock.patch.object(MODULE, "_qemu_parser_help", side_effect=OSError("sensitive excessive diagnostic")):
                 with self.assertRaisesRegex(MODULE.PackagingError, "OSError") as error:
@@ -761,7 +769,7 @@ class QemuCapabilityTests(unittest.TestCase):
             "/usr/share/qemu/kvmvapic.bin",
             "/usr/share/qemu/pvh.bin",
         )
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             for path in paths:
                 _write(root / Path(path).name, path.encode("ascii"), 0o644)
@@ -790,7 +798,7 @@ class QemuCapabilityTests(unittest.TestCase):
                     MODULE._remove_staging_directory(destination)
 
     def test_q35_requires_custodied_firmware_but_arm_virt_needs_none(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             files = self._collect_fixture(root, 183)
             self.assertEqual(
@@ -804,7 +812,7 @@ class QemuCapabilityTests(unittest.TestCase):
                 self._collect_fixture(root, 62)
 
     def test_collect_qualifies_same_closure_before_install(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with _custodied_directory() as temporary:
             root = Path(temporary).resolve()
             qemu = _write(root / "qemu", _elf64(), 0o755)
             setpriv = _write(root / "setpriv", _elf64(), 0o755)

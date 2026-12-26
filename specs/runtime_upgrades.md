@@ -116,10 +116,17 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   until it is declared. Every baseline instruction's payload layout is pinned too
   (`runtime_baseline_instruction_layouts.tsv`, checked by `iroha_data_model`'s
   `baseline_instruction_layouts_stay_frozen`), because an interface descriptor names only the
-  payload's nominal type. The test authenticates the entire 410-row capture and compares every
-  wire ID and layout in order. The foundation binds all 410 instructions, including
+  payload's nominal type. The test authenticates the 410-row capture and checks every
+  wire ID in order. The foundation catalog binds all 410 instructions, including
   `soracloud::SetSoracloudRuntimeState`. The service handler checks the caller's
-  authority before accepting a report. `CommitGameCheckpointV1` still carries the two-field
+  authority before accepting a report.
+  For fresh genesis, 19 payloads use the [reviewed target layouts](runtime_successor_instruction_layouts.tsv).
+  The test checks those layouts, all 391 unchanged layouts and the digest of all
+  410 strict registrations. `RegisterAtomicPrivateSettlementPrepareV1`
+  and `FinalizeAtomicPrivateSettlementV1` carry suite-tagged quorum signatures through their
+  phase certificates. The [storage evidence](runtime_pq_genesis_storage_layouts.md) covers
+  the corresponding staged locks and receipts. These pins cannot change an installed selection.
+  `CommitGameCheckpointV1` still carries the two-field
   `SignedGameCheckpointV1`. `iroha.game.stock_replay.v1` adds the independent
   `CommitStockCheckpointV1` and `SettleStockSessionV1` interfaces, a
   `SignedStockCheckpointV1` payload with a required replay vector and
@@ -150,25 +157,6 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   definition IDs or State commitments, and their initial capture does not qualify an older
   release. A layout change requires the existing codec to remain or a governed storage successor
   and migration; regenerating this fixture does not authorize it.
-
-  The read-only [installed source preflight](../crates/iroha_core/src/runtime/migration/installed.rs)
-  binds to one State view. It checks closure, release support and exact published
-  descriptors before inspecting bytes supplied by the authenticated source owner.
-  It checks the original interface and wire ID of each of the 19 retained frame
-  types. A successor envelope cannot substitute for one of those frames.
-  The [SCCP row projection](../crates/iroha_data_model/src/isi/installed_sccp/storage.rs)
-  covers the 20 direct tables whose keys or values reach the network selector.
-  Both codecs must reproduce each key and value in bare compact Norito.
-  This preserves the TON testnet XOR route, its escrow
-  and the shared chain client. It refuses an installed row carrying the new KUSD
-  profile. The [layout checks](../crates/iroha_core/src/state/authority_registry/storage_layout/installed.rs)
-  compare the source graphs with the frozen evidence and the targets with the
-  World registry. Trigger actions, manifests and stored proposals have separate
-  owners. The [migration candidate](#governed-layout-replacement-candidate) uses
-  the projection for both bounded staging and its write barrier. Live support
-  requires the selected State owners and a governed cutover. Neither the projection nor
-  the [successor instruction envelopes](../crates/iroha_data_model/src/isi/layout_successors.rs)
-  enables a launch gate.
 
   This release declares the following additions, in activation order:
   `iroha.runtime.endorsed_change_set_proposal.v1`, and `iroha.game_partition.v1`, which adds the
@@ -261,6 +249,34 @@ The candidate is available for offline qualification. It grants no support
 attestation and cannot be activated by the current dispatcher. The release
 guards for the installed registry and State remain mandatory.
 
+The [installed source preflight](../crates/iroha_core/src/runtime/migration/installed.rs)
+binds to one State view. It checks closure, release support and exact published
+descriptors before inspecting authenticated bytes supplied by the caller.
+Each of the 19 retained instruction frames must match its original interface
+and wire ID. A successor envelope cannot substitute for one of those frames.
+
+The [SCCP projection](../crates/iroha_data_model/src/isi/installed_sccp/storage.rs)
+checks bare compact Norito keys and values of 20 direct tables, including each
+route's ID and genesis-derived escrow and each light client's chain and parameters.
+The installed selector accepts the TON testnet XOR route and refuses the new KUSD
+profile. Both codecs must reproduce the exact source bytes.
+
+For the seven other tables, [retained row inspection](../crates/iroha_core/src/runtime/layout_upgrade/preflight.rs)
+requires the exact selected baseline storage ID and bare compact V1 leaves.
+It checks the source and successor types for the owned trigger action, contract manifest
+and governance proposal. Manifest inspection and copy require the artifact key's
+code hash and the presence of the ABI hash. Artifact verification remains with
+the contract owner. For settlement and SoraCloud rows inspection shares the
+offline program's typed checks and discards the projected leaf. It compares a
+retained signed receipt's canonical payload with the exact source leaf.
+A live obligation still requires the original owner. The Ironwood trigger table
+has its own storage identity and cannot use this baseline projection.
+
+[Layout checks](../crates/iroha_core/src/state/authority_registry/storage_layout/installed.rs)
+compare the source schemas with the frozen evidence and the targets with the
+World registry. Inspection, copy and mirroring use the same compact leaves.
+These checks do not establish row membership, authority or readiness for cutover.
+
 - [Instruction pairs](../crates/iroha_data_model/src/isi/layout_successors.rs)
   assign 19 distinct IDs. An unsigned successor envelope takes a fresh signature.
   A source frame is checked only with its assigned installed codec. The five-network
@@ -285,7 +301,8 @@ guards for the installed registry and State remain mandatory.
 - Settlement receipts retain their exact signed frames. Roster membership and
   historical finality still depend on the authenticated source State. Staged locks
   must drain under their original owner. A live replica observation or suspended
-  lease requires resolution before migration. No process generation, assignment,
+  lease requires resolution before migration. Cutover and retirement drafts also
+  check the original lock and replica tables for emptiness. No process generation, assignment,
   proof or permission is synthesized.
 - Cutover requires every copy complete. The draft replaces affected native
   dependencies and bindings together, preserving invocation limits and permissions.
@@ -294,8 +311,9 @@ guards for the installed registry and State remain mandatory.
 
 The [successor instruction](runtime_successor_instruction_layouts.tsv) and
 [storage](runtime_successor_storage_layouts.tsv) evidence files are test inputs.
-They neither change the frozen captures nor authorize transitions. The seven
-fresh-genesis-only deltas are outside this migration. Before declaring live
+They neither change the frozen captures nor authorize transitions. The candidate
+covers 29 of the [36 storage positions changed for fresh genesis](runtime_pq_genesis_storage_layouts.md).
+The seven staking and epoch changes are outside this migration. Before declaring live
 support, bind the typed codecs to both the dispatch and State owners, including
 snapshot restoration and historical replay, and qualify the entire composition.
 
@@ -1407,7 +1425,7 @@ snapshot of this release above `H`, and `--check-replay` refuses to start below 
 ### Taking over a Taira store
 
 This release does not take over a store that a660d601da wrote. An earlier build read and replayed
-one on a disposable network, but seven stored World values have changed since
+one on a disposable network, but 36 stored World positions have changed since
 ([inventory](runtime_pq_genesis_storage_layouts.md)), as have account identities. A stake share
 stored without liability lots does not decode, and no governed successor or migration of these
 values exists. The [recorded decision](account_id_commitment.md#92-owner-decision-and-taira)

@@ -1,0 +1,812 @@
+--- /dev/null
++++ b/src/bin/control-wallet.rs
+@@ -0,0 +1,163 @@
++//! Local offline verification of the coefficient-bound two-parent profile.
++use anyhow::{Context, Result, bail, ensure};
++use kagemusha_pq_recursive::{
++    Engine, Settlement, Verifier,
++    grant::{AuthoritySet, Grant},
++};
++use sha2::{Digest, Sha256};
++use std::{
++    env,
++    fs::{self, File},
++    io::{Read, Write},
++    path::Path,
++    time::Instant,
++};
++
++fn scope() -> [u8; 32] {
++    Sha256::digest(b"isolated-recursive-wallet/local/test-unit/epoch-1").into()
++}
++
++fn timed<T>(stage: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
++    let started = Instant::now();
++    let result = f().with_context(|| format!("stage {stage}"))?;
++    let wall_us = started.elapsed().as_micros();
++    let hwm = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
++        s.lines().find_map(|l| {
++            l.strip_prefix("VmHWM:")?
++                .split_whitespace()
++                .next()?
++                .parse::<u64>()
++                .ok()
++        })
++    });
++    println!(
++        "stage={stage} wall_us={wall_us} vm_hwm_kib={}",
++        hwm.map_or("na".to_owned(), |x| x.to_string())
++    );
++    std::io::stdout().flush()?;
++    Ok(result)
++}
++
++fn reconcile<'a>(
++    engine: &'a Verifier,
++    g: &'a Grant,
++    exit0: &[u8],
++    exit1: &[u8],
++) -> Result<Settlement<'a>> {
++    let mut book = Settlement::new(engine, g)?;
++    ensure!(timed("settle_0", || book.settle(exit0))? == (0, 91));
++    ensure!(timed("settle_1", || book.settle(exit1))? == (1, 8));
++    ensure!(book.remaining() == 1 && book.settle(exit0).is_err() && book.settle(exit1).is_err());
++    ensure!(book.remaining() == 1);
++    println!("reserve=100 payout_0=91 payout_1=8 fee_retained=1 replay_rejected=true");
++    Ok(book)
++}
++
++fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
++    let mut buf = Vec::new();
++    File::open(dir.join(format!("{name}.bin")))?
++        .take((2 << 20) + 1)
++        .read_to_end(&mut buf)?;
++    ensure!(!buf.is_empty() && buf.len() <= 2 << 20, "record length");
++    Ok(buf)
++}
++
++// Recheck the exported test session, whose public roster is supplied by the test.
++// An application must get its trust anchors independently.
++fn audit(engine: &Verifier, dir: &Path) -> Result<()> {
++    let bytes = read(dir, "pins")?;
++    let (public, rest) = bytes.as_chunks::<1952>();
++    ensure!(rest.is_empty());
++    let pins = AuthoritySet::new(public.try_into()?)?;
++    let grant = Grant::verify(&pins, scope(), engine.key_id(), 100, &read(dir, "grant")?)?;
++    let book = reconcile(engine, &grant, &read(dir, "exit0")?, &read(dir, "exit1")?)?;
++    for (index, expected) in [(1, (0, 1, 10, 0)), (2, (1, 0, 4, 1)), (3, (0, 1, 3, 0))] {
++        let request = read(dir, &format!("request{index}"))?;
++        let payment = read(dir, &format!("payment{index}"))?;
++        let credit = read(dir, &format!("credit{index}"))?;
++        ensure!(
++            book.covered_transfer(&request, &payment, &credit)? == expected,
++            "wrong terms"
++        );
++        println!(
++            "verified_leg={index} request_bytes={} payment_bytes={} credit_bytes={}",
++            request.len(),
++            payment.len(),
++            credit.len()
++        );
++    }
++    Ok(())
++}
++
++fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
++    ensure!(
++        value.len() == 2 * N
++            && value
++                .bytes()
++                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
++        "expected lowercase hexadecimal pin"
++    );
++    let mut out = [0; N];
++    for (i, b) in out.iter_mut().enumerate() {
++        *b = u8::from_str_radix(&value[2 * i..2 * i + 2], 16)?;
++    }
++    Ok(out)
++}
++
++fn report(engine: &Verifier, counts: &[usize]) {
++    let pin = engine.key_id().map(|x| format!("{x:02x}")).concat();
++    println!(
++        "pin={pin} rows={} proof_limit_bytes={} workers={} gates={counts:?}",
++        engine.rows(),
++        engine.proof_bytes(),
++        rayon::current_num_threads()
++    );
++}
++
++fn execute() -> Result<()> {
++    let args = env::args().skip(1).collect::<Vec<_>>();
++    let arguments = args.iter().map(String::as_str).collect::<Vec<_>>();
++    // The pin is supplied independently of the test roster. Rebuild the
++    // complete local verifier in every process. No peer-selected setup.
++    match arguments.as_slice() {
++        ["pin"] => {}
++        ["verify", pin, _] => {
++            parse_hex::<32>(pin)?;
++        }
++        _ => bail!("expected pin or verify PIN DIR"),
++    }
++    let (engine, counts) = timed("compile", Engine::compile_with_stats)?;
++    report(&engine, &counts);
++    if let Some(expected) = arguments.get(1) {
++        ensure!(
++            parse_hex::<32>(expected)? == engine.key_id(),
++            "unexpected circuit"
++        );
++    }
++    match arguments.as_slice() {
++        ["pin"] => Ok(()),
++        ["verify", _, path] => timed("verify_public", || audit(&engine, Path::new(path))),
++        _ => bail!("unexpected arguments"),
++    }
++}
++
++fn main() -> Result<()> {
++    std::thread::Builder::new()
++        .stack_size(16 << 20)
++        .spawn(execute)?
++        .join()
++        .map_err(|_| anyhow::anyhow!("worker failed"))?
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn installation_pins_are_full_length_and_canonical() {
++        assert_eq!(parse_hex::<2>("01af").unwrap(), [1, 175]);
++        for invalid in ["1af", "0001af", "01Ag", "01AF", " 1af", "00é"] {
++            assert!(parse_hex::<2>(invalid).is_err());
++        }
++    }
++}
+--- a/src/recursive/packed/circuit.rs
++++ b/src/recursive/packed/circuit.rs
+@@ -62,6 +62,10 @@
+         let mut source = Vec::with_capacity(self.fields.len());
+         for cap in p.caps {
+             source.extend(cap.elements);
++        }
++        validate_groups(&p.coefficients)?;
++        for group in &p.coefficients {
++            source.extend_from_slice(group);
+         }
+         for value in &p.claims {
+             source.extend(value.0);
+@@ -209,19 +213,42 @@
+     }
+ }
+
+-pub(in crate::recursive) fn constrain(
++type Coefficients = [[Target; GROUP_WORDS]; 3];
++
++fn read_coefficients(b: &mut B, read: &mut Reader) -> Coefficients {
++    // Both parent slots have a full set of these targets, including
++    // blank slots. Enforce the exact LE56 × 36, LE32 packing in-circuit.
++    let coefficients: [[Target; GROUP_WORDS]; 3] = std::array::from_fn(|_| {
++        std::array::from_fn(|i| {
++            let t = read.next();
++            if i + 1 == GROUP_WORDS {
++                b.range_check(t, chunk_bits(i));
++            } else {
++                // 4^28 = 2^56 < p. One quartic gate gives all 28 radix-4
++                // digits plus exact recomposition, with no unused limbs.
++                b.split_le_base::<4>(t, chunk_bits(i) / 2)
++                    .expect("56-bit scalar fits Goldilocks");
++            }
++            t
++        })
++    });
++    coefficients
++}
++
++struct PhaseChallenges {
++    c: Transcript,
++    betas: Vec<Target>,
++    gammas: Vec<Target>,
++    alphas: Vec<Target>,
++    z: Ext,
++}
++
++fn phase_challenges(
+     b: &mut B,
+-    common: &Common,
+-    [key, fixed]: [Hash; 2],
+-    public: Vec<Target>,
+-) -> Parent {
+-    let fields = b.add_virtual_targets(wire::PROOF_WORDS - fri::WORDS - QUERIES * 4 * DEPTH * 4);
+-    let mut read = Reader(fields.clone().into_iter());
+-    let [wire, products, quotient] = std::array::from_fn(|_| read.digest());
+-    let y: Vec<_> = (0..CLAIMS)
+-        .map(|_| ExtensionTarget([read.next(), read.next()]))
+-        .collect();
+-    let pi = b.hash_n_to_hash_no_pad::<H>(public.clone());
++    [key, fixed, pi]: [Hash; 3],
++    [wire, products, quotient]: [Hash; 3],
++    coefficients: &Coefficients,
++) -> PhaseChallenges {
+     let mut c = Transcript::new(b);
+     c.observe_elements(
+         &b.constants(
+@@ -235,12 +262,50 @@
+     for h in [key, fixed, pi, wire] {
+         c.observe_hash(&h);
+     }
++    c.observe_elements(&coefficients[0]);
+     let betas = c.get_n_challenges(b, 2);
+     let gammas = c.get_n_challenges(b, 2);
+     c.observe_hash(&products);
++    c.observe_elements(&coefficients[1]);
+     let alphas = c.get_n_challenges(b, 2);
+     c.observe_hash(&quotient);
++    c.observe_elements(&coefficients[2]);
+     let z = c.get_extension_challenge(b);
++    PhaseChallenges {
++        c,
++        betas,
++        gammas,
++        alphas,
++        z,
++    }
++}
++
++pub(in crate::recursive) fn constrain(
++    b: &mut B,
++    common: &Common,
++    [key, fixed]: [Hash; 2],
++    public: Vec<Target>,
++) -> Parent {
++    let fields = b.add_virtual_targets(wire::PROOF_WORDS - fri::WORDS - QUERIES * 4 * DEPTH * 4);
++    let mut read = Reader(fields.clone().into_iter());
++    let [wire, products, quotient] = std::array::from_fn(|_| read.digest());
++    let coefficients = read_coefficients(b, &mut read);
++    let y: Vec<_> = (0..CLAIMS)
++        .map(|_| ExtensionTarget([read.next(), read.next()]))
++        .collect();
++    let pi = b.hash_n_to_hash_no_pad::<H>(public.clone());
++    let PhaseChallenges {
++        mut c,
++        betas,
++        gammas,
++        alphas,
++        z,
++    } = phase_challenges(
++        b,
++        [key, fixed, pi],
++        [wire, products, quotient],
++        &coefficients,
++    );
+     let reduction = Reduction::bind(b, &mut c, common, z, &y);
+     let vars = EvaluationTargets {
+         local_constants: &y[..7],
+@@ -337,3 +402,116 @@
+         tail,
+     }
+ }
++
++#[test]
++fn both_slots_match_native_phase_schedule_and_reject_excess_bits() -> Result<()> {
++    let mut b = B::new(crate::suite::config());
++    let mut pw = PartialWitness::new();
++    let mut slots = Vec::new();
++    let mut assignments = Vec::new();
++    for slot in 0..2 {
++        let roots: [Digest; 6] = std::array::from_fn(|i| Digest {
++            elements: std::array::from_fn(|k| F::from_canonical_usize(1 + slot * 24 + 4 * i + k)),
++        });
++        let roots_t = roots.map(|d| b.constant_hash(d));
++        let fields = b.add_virtual_targets(3 * GROUP_WORDS);
++        let mut reader = Reader(fields.clone().into_iter());
++        let targets = read_coefficients(&mut b, &mut reader);
++        assert!(reader.0.next().is_none());
++        let group: [CoefficientGroup; 3] = std::array::from_fn(|phase| {
++            let bytes: [u8; GROUP_BYTES] =
++                std::array::from_fn(|i| (17 * i + 3 * slot + phase) as u8);
++            coefficient_group(&bytes).unwrap()
++        });
++        let PhaseChallenges {
++            betas,
++            gammas,
++            alphas,
++            z,
++            ..
++        } = phase_challenges(
++            &mut b,
++            [roots_t[0], roots_t[1], roots_t[2]],
++            [roots_t[3], roots_t[4], roots_t[5]],
++            &targets,
++        );
++        let mut c = Fs::new();
++        c.observe_elements(
++            &DOMAIN
++                .iter()
++                .copied()
++                .map(F::from_canonical_u8)
++                .collect::<Vec<_>>(),
++        );
++        for root in &roots[..3] {
++            c.observe_hash::<H>(*root);
++        }
++        let mut expected = Vec::new();
++        for (i, payload) in group.iter().enumerate() {
++            observe_phase(&mut c, roots[3 + i], payload);
++            expected.extend(c.get_n_challenges(if i == 0 { 4 } else { 2 }));
++        }
++        let observed: Vec<_> = betas
++            .into_iter()
++            .chain(gammas)
++            .chain(alphas)
++            .chain(z.0)
++            .collect();
++        pw.set_target_arr(&observed, &expected)?;
++        slots.extend(fields);
++        assignments.extend_from_slice(group.as_flattened());
++    }
++    let data = b.build_with_options::<Config>(false);
++    let evaluate = |values: &[F]| -> Result<()> {
++        let mut assignment = pw.clone();
++        assignment.set_target_arr(&slots, values)?;
++        generate_partial_witness(assignment, &data.prover_only, &data.common)?;
++        Ok(())
++    };
++    evaluate(&assignments)?;
++
++    // All 222 changed chunk values must disagree with the original challenges.
++    for index in 0..slots.len() {
++        let mut changed = assignments.clone();
++        changed[index] = F::from_canonical_u64(changed[index].to_canonical_u64() ^ 1);
++        assert!(evaluate(&changed).is_err());
++    }
++    // 32-bit final chunks use the existing binary gate with the high bits
++    // constrained to zero. Test those without prescribing the challenges.
++    for i in (GROUP_WORDS - 1..slots.len()).step_by(GROUP_WORDS) {
++        let mut wrong = assignments.clone();
++        wrong[i] = F::from_canonical_u64(1u64 << 32);
++        let mut assignment = PartialWitness::new();
++        assignment.set_target_arr(&slots, &wrong)?;
++        assert!(generate_partial_witness(assignment, &data.prover_only, &data.common).is_err());
++    }
++    Ok(())
++}
++
++#[test]
++fn quartic_gate_rejects_bit_56_and_invalid_limbs() {
++    use plonky2::gates::{base_sum::BaseSumGate, gate::Gate};
++    // Evaluate all polynomial residuals. The split generator alone only
++    // assigns limbs and need not reject out-of-range integers in release.
++    let gate = BaseSumGate::<4>::new(28);
++    let hash = Digest::ZERO;
++    let residuals = |w: &[E]| {
++        <BaseSumGate<4> as Gate<F, 2>>::eval_unfiltered(
++            &gate,
++            EvaluationVars {
++                local_constants: &[],
++                local_wires: w,
++                public_inputs_hash: &hash,
++            },
++        )
++    };
++    let mut wires = [E::from(F::from_canonical_u64(3)); 29];
++    wires[0] = E::from(F::from_canonical_u64((1u64 << 56) - 1));
++    assert!(residuals(&wires).iter().all(|&x| x == E::ZERO));
++    wires[0] += E::ONE;
++    assert_ne!(residuals(&wires)[0], E::ZERO);
++    // Recomposition is now exact but 4 is not a radix-4 digit.
++    wires[1] += E::ONE;
++    assert_eq!(residuals(&wires)[0], E::ZERO);
++    assert_ne!(residuals(&wires)[1], E::ZERO);
++}
+--- a/src/recursive/packed/mod.rs
++++ b/src/recursive/packed/mod.rs
+@@ -62,7 +62,45 @@
+ const Z: usize = 30;
+ const GROUPS: usize = 42;
+ const QUERIES: usize = 22;
+-const DOMAIN: &[u8] = b"KP/PRIVATE/PAIR/1";
++const DOMAIN: &[u8] = b"KP/COEFF/PAIR/1";
++const GROUP_BYTES: usize = 256;
++const GROUP_WORDS: usize = GROUP_BYTES.div_ceil(7);
++type CoefficientGroup = [F; GROUP_WORDS];
++const _: () = assert!(GROUP_WORDS == 37 && GROUP_BYTES % 7 == 4);
++
++fn chunk_bits(index: usize) -> usize {
++    if index + 1 == GROUP_WORDS { 32 } else { 56 }
++}
++
++// Exact injection of 256 uninterpreted payload bytes, preserving their order.
++// The companion handles the q64 row encoding. This wallet binds the bytes.
++fn coefficient_group(bytes: &[u8]) -> Result<CoefficientGroup> {
++    ensure!(bytes.len() == GROUP_BYTES, "coefficient commitment length");
++    let mut words = [F::ZERO; GROUP_WORDS];
++    for (slot, chunk) in words.iter_mut().zip(bytes.chunks(7)) {
++        let mut raw = [0u8; 8];
++        raw[..chunk.len()].copy_from_slice(chunk);
++        *slot = F::from_canonical_u64(u64::from_le_bytes(raw));
++    }
++    Ok(words)
++}
++
++fn validate_groups(groups: &[CoefficientGroup; 3]) -> Result<()> {
++    for group in groups {
++        for (index, &word) in group.iter().enumerate() {
++            ensure!(
++                word.to_canonical_u64() < 1u64 << chunk_bits(index),
++                "coefficient commitment width"
++            );
++        }
++    }
++    Ok(())
++}
++
++fn observe_phase(c: &mut Fs, root: Digest, payload: &CoefficientGroup) {
++    c.observe_hash::<H>(root);
++    c.observe_elements(payload);
++}
+ const _: () = assert!(tree::CHUNK == D);
+
+ #[derive(Clone)]
+@@ -74,6 +112,7 @@
+ pub(crate) struct Packed {
+     pub(super) seal: [F; pair::WORDS],
+     caps: [Digest; 3],
++    coefficients: [CoefficientGroup; 3],
+     claims: Vec<E>,
+     queries: Vec<Vec<Opening>>,
+     tail: fri::Tail,
+@@ -223,7 +262,9 @@
+     // Its uncompressed Merkle trees are local scratch and are never opened.
+     let wire_batch = Batch::from_stripes(wires, 6, true, 0);
+     let wire = Panel::commit(1, &wire_batch.polynomials)?;
+-    c.observe_hash::<H>(wire.root());
++    let mut stream = coefficient_stream::Delivery::start()?;
++    let phase0 = stream.phase(53, &wire_batch.polynomials)?;
++    observe_phase(&mut c, wire.root(), &phase0);
+     let betas = c.get_n_challenges(2);
+     let gammas = c.get_n_challenges(2);
+     let mut parts = all_wires_permutation_partial_products(&witness, &betas, &gammas, data, common);
+@@ -233,7 +274,8 @@
+     let product_batch =
+         Batch::from_stripes(zs.into_par_iter().map(|p| p.ifft()).collect(), 6, true, 0);
+     let product = Panel::commit(2, &product_batch.polynomials)?;
+-    c.observe_hash::<H>(product.root());
++    let phase1 = stream.phase(10, &product_batch.polynomials)?;
++    observe_phase(&mut c, product.root(), &phase1);
+     let alphas = c.get_n_challenges(2);
+     let quotient = compute_quotient_polys(
+         common,
+@@ -254,11 +296,24 @@
+         chunks.extend(poly.chunks(N));
+     }
+     let quotient = Panel::commit(3, &chunks)?;
++    let phase2 = stream.phase(16, &chunks)?;
+     drop(chunks);
+-    c.observe_hash::<H>(quotient.root());
++    observe_phase(&mut c, quotient.root(), &phase2);
+     let z = c.get_extension_challenge::<2>();
+     let panels = [fixed, &wire, &product, &quotient];
+     let (claims, qs) = composition(panels, z);
++    stream.finish(
++        z,
++        &claims[47..128],
++        &expected,
++        [
++            data.circuit_digest,
++            fixed.root(),
++            wire.root(),
++            product.root(),
++            quotient.root(),
++        ],
++    )?;
+     let (weights, _) = bind(&mut c, common, z, &claims)?;
+     let coeffs = reduce(&qs, &weights);
+     drop(qs);
+@@ -271,6 +326,7 @@
+     let result = Packed {
+         seal: expected[expected.len() - pair::WORDS..].try_into()?,
+         caps: [wire.root(), product.root(), quotient.root()],
++        coefficients: [phase0, phase1, phase2],
+         claims,
+         queries: queries?,
+         tail,
+@@ -298,13 +354,14 @@
+ ) -> Result<Checked> {
+     ensure!(public.ends_with(&p.seal), "commitment public inputs");
+     let (mut c, pi) = start(common, key, fixed, public)?;
++    validate_groups(&p.coefficients)?;
+     let [wire, products, quotient] = p.caps;
+-    c.observe_hash::<H>(wire);
++    observe_phase(&mut c, wire, &p.coefficients[0]);
+     let betas = c.get_n_challenges(2);
+     let gammas = c.get_n_challenges(2);
+-    c.observe_hash::<H>(products);
++    observe_phase(&mut c, products, &p.coefficients[1]);
+     let alphas = c.get_n_challenges(2);
+-    c.observe_hash::<H>(quotient);
++    observe_phase(&mut c, quotient, &p.coefficients[2]);
+     let z = c.get_extension_challenge::<2>();
+     let y = &p.claims;
+     let (weights, targets) = bind(&mut c, common, z, y)?;
+@@ -399,3 +456,214 @@
+         self.caps[0].elements[0] += F::ONE;
+     }
+ }
++
++// Host-only measurement with a trusted companion in this executable's directory.
++// The raw source columns stay in the two prover processes. Each returned
++// commitment payload enters both the native and the recursive transcript.
++mod coefficient_stream {
++    use super::*;
++    use sha2::{Digest as _, Sha256};
++    use std::{
++        io::{Read, Write},
++        process::{Child, Command, Stdio},
++        sync::atomic::{AtomicUsize, Ordering},
++    };
++    use zeroize::Zeroizing;
++
++    static NEXT: AtomicUsize = AtomicUsize::new(0);
++
++    pub(super) struct Delivery {
++        process: Child,
++        index: usize,
++        phase: usize,
++    }
++
++    // The fixed phase reply is a success byte followed by exactly 256 bytes.
++    // finish() still enforces EOF and a successful companion exit.
++    fn receive_phase(mut input: impl Read) -> Result<CoefficientGroup> {
++        let mut ack = [0u8; 1];
++        input.read_exact(&mut ack)?;
++        ensure!(ack == [1], "coefficient phase rejected");
++        let mut bytes = [0u8; GROUP_BYTES];
++        input.read_exact(&mut bytes)?;
++        coefficient_group(&bytes)
++    }
++
++    #[test]
++    fn phase_reply_has_exact_success_byte_and_payload() {
++        let mut data = vec![1u8; GROUP_BYTES + 1];
++        for n in [0, 1, GROUP_BYTES] {
++            assert!(receive_phase(&data[..n]).is_err());
++        }
++        data[0] = 0;
++        assert!(receive_phase(data.as_slice()).is_err());
++        data[0] = 1;
++        let mut reader = data.as_slice();
++        assert_eq!(
++            receive_phase(&mut reader).unwrap(),
++            coefficient_group(&data[1..]).unwrap()
++        );
++        assert!(reader.is_empty());
++    }
++
++    impl Delivery {
++        pub(super) fn start() -> Result<Self> {
++            let index = NEXT
++                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
++                .map_err(|_| anyhow::anyhow!("proof counter exhausted"))?;
++            let executable = std::env::current_exe()?;
++            let companion = executable
++                .parent()
++                .context("executable directory")?
++                .join("coeff-driver");
++            let process = Command::new(companion)
++                .arg(index.to_string())
++                .stdin(Stdio::piped())
++                .stdout(Stdio::piped())
++                .stderr(Stdio::inherit())
++                .spawn()
++                .context("starting the local coefficient companion")?;
++            Ok(Self {
++                process,
++                index,
++                phase: 0,
++            })
++        }
++
++        pub(super) fn phase(
++            &mut self,
++            count: usize,
++            columns: &[PolynomialCoeffs<F>],
++        ) -> Result<CoefficientGroup> {
++            ensure!(
++                [53, 10, 16].get(self.phase) == Some(&count)
++                    && columns.len() == count
++                    && columns.iter().all(|column| column.len() == N),
++                "coefficient phase shape"
++            );
++            let out = self.process.stdin.as_mut().context("coefficient writer")?;
++            let mut bytes = Zeroizing::new([0u8; 8192]);
++            for column in columns {
++                for block in column.coeffs.chunks(1024) {
++                    for (slot, x) in bytes.chunks_exact_mut(8).zip(block) {
++                        slot.copy_from_slice(&x.to_canonical_u64().to_le_bytes());
++                    }
++                    out.write_all(&bytes[..block.len() * 8])?;
++                }
++            }
++            out.flush()?;
++            let group = receive_phase(self.process.stdout.as_mut().context("phase reader")?)?;
++            self.phase += 1;
++            Ok(group)
++        }
++
++        pub(super) fn finish(
++            mut self,
++            z: E,
++            evaluations: &[E],
++            public: &[F],
++            digests: [Digest; 5],
++        ) -> Result<()> {
++            ensure!(self.phase == 3 && evaluations.len() == 81 && public.len() == 182);
++            let mut out = self.process.stdin.take().context("coefficient writer")?;
++            for value in [z, shifted(z)].iter().chain(evaluations) {
++                for limb in value.0 {
++                    out.write_all(&limb.to_canonical_u64().to_le_bytes())?;
++                }
++            }
++            let mut reference = Sha256::new();
++            for x in public
++                .iter()
++                .copied()
++                .chain(digests.iter().flat_map(|h| h.elements))
++            {
++                let bytes = x.to_canonical_u64().to_le_bytes();
++                out.write_all(&bytes)?;
++                reference.update(bytes);
++            }
++            out.flush()?;
++            drop(out);
++            let mut ack = self
++                .process
++                .stdout
++                .take()
++                .context("acknowledgement reader")?;
++            ensure!(
++                ack.read(&mut [0u8; 1])? == 0,
++                "unexpected companion response"
++            );
++            ensure!(
++                self.process.wait()?.success(),
++                "coefficient companion failed"
++            );
++            // The first four proofs are internal in this fixture.
++            if self.index >= 4 {
++                let mut key = String::with_capacity(128);
++                for word in digests[..2].iter().flat_map(|h| h.elements) {
++                    for b in word.to_canonical_u64().to_le_bytes() {
++                        std::fmt::Write::write_fmt(&mut key, format_args!("{b:02x}"))?;
++                    }
++                }
++                eprintln!(
++                    "archived_index={} ref_sha256={} public_key_le={key}",
++                    self.index,
++                    reference
++                        .finalize()
++                        .iter()
++                        .map(|b| format!("{b:02x}"))
++                        .collect::<String>()
++                );
++            }
++            Ok(())
++        }
++    }
++
++    impl Drop for Delivery {
++        fn drop(&mut self) {
++            // Close both anonymous pipes and reap the child on early return too.
++            drop(self.process.stdin.take());
++            drop(self.process.stdout.take());
++            let _ = self.process.wait();
++        }
++    }
++}
++
++#[test]
++fn group_encoding_is_injective_and_checked_at_all_positions() {
++    let raw: [u8; GROUP_BYTES] = std::array::from_fn(|i| i as u8);
++    let group = coefficient_group(&raw).unwrap();
++    assert_eq!(group[0].to_canonical_u64(), 0x06050403020100);
++    assert_eq!(group[36].to_canonical_u64(), 0xfffefdfc);
++    let mut bytes = Vec::new();
++    for (i, v) in group.into_iter().enumerate() {
++        bytes.extend_from_slice(&v.to_canonical_u64().to_le_bytes()[..chunk_bits(i) / 8]);
++    }
++    assert_eq!(bytes, raw);
++    assert!(coefficient_group(&raw[..255]).is_err());
++    assert!(coefficient_group(&[0; 257]).is_err());
++    let max = coefficient_group(&[255; 256]).unwrap();
++    validate_groups(&[max; 3]).unwrap();
++    for index in 0..3 {
++        for k in 0..37 {
++            let mut groups = [max; 3];
++            groups[index][k] = F::from_canonical_u64(1u64 << chunk_bits(k));
++            assert!(validate_groups(&groups).is_err());
++        }
++    }
++}
++
++#[test]
++fn group_enters_immediately_after_the_root() {
++    let raw = coefficient_group(&[0x95; GROUP_BYTES]).unwrap();
++    let root = Digest {
++        elements: [F::ONE; 4],
++    };
++    let mut actual = Fs::new();
++    let mut expected = Fs::new();
++    for _ in 0..3 {
++        observe_phase(&mut actual, root, &raw);
++        expected.observe_hash::<H>(root);
++        expected.observe_elements(&raw);
++        assert_eq!(actual.get_n_challenges(4), expected.get_n_challenges(4));
++    }
++}
+--- a/src/recursive/packed/wire.rs
++++ b/src/recursive/packed/wire.rs
+@@ -2,14 +2,14 @@
+ use super::*;
+ use norito::{DecodeLimits, NoritoDeserialize, NoritoSchema, NoritoSerialize};
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+-#[norito_schema(name = "iroha::kagemusha_pq::PrivatePairOpeningV1")]
++#[norito_schema(name = "iroha::kagemusha_pq::CoefficientPairOpeningV1")]
+ struct Frame {
+     version: u8,
+     words: Vec<u8>,
+ }
+ pub(super) const WORDS: usize = PROOF_WORDS + pair::WORDS;
+ pub(super) const PROOF_WORDS: usize =
+-    12 + 2 * CLAIMS + QUERIES * (GROUPS + 3 * SALT + 4 * BITS * 4) + fri::WORDS;
++    12 + 3 * GROUP_WORDS + 2 * CLAIMS + QUERIES * (GROUPS + 3 * SALT + 4 * BITS * 4) + fri::WORDS;
+ pub(in crate::recursive) const LIMIT: usize = WORDS * 8 + 256;
+
+ impl Packed {
+@@ -18,6 +18,9 @@
+         out.extend(self.seal);
+         for cap in self.caps {
+             out.extend(cap.elements);
++        }
++        for group in &self.coefficients {
++            out.extend_from_slice(group);
+         }
+         for value in &self.claims {
+             out.extend(value.0);
+@@ -35,6 +38,7 @@
+         out
+     }
+     pub(in crate::recursive) fn encode(&self) -> Result<Vec<u8>> {
++        validate_groups(&self.coefficients)?;
+         let words = self
+             .fields()
+             .into_iter()
+@@ -66,6 +70,8 @@
+         let caps = std::array::from_fn(|_| Digest {
+             elements: std::array::from_fn(|_| read()),
+         });
++        let coefficients = std::array::from_fn(|_| std::array::from_fn(|_| read()));
++        validate_groups(&coefficients)?;
+         let claims = (0..CLAIMS)
+             .map(|_| QuadraticExtension([read(), read()]))
+             .collect();
+@@ -92,6 +98,7 @@
+         let p = Self {
+             seal,
+             caps,
++            coefficients,
+             claims,
+             queries,
+             tail,
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -100,7 +100,7 @@
+ fn builder(role: u8) -> B {
+     let mut b = B::new(config());
+     let mut domain =
+-        b"IROHA-KAGEMUSHA-PQ/CYCLIC-PRIVATE-PAIR/1/QP1.6.0/P2/W53-R40/22-6-1/INTENT/TEN".to_vec();
++        b"IROHA-KAGEMUSHA-PQ/CYCLIC-COEFF-PAIR/1/QP1.6.0/P2/W53-R40/22-6-1/INTENT/TEN".to_vec();
+     domain.push(role);
+     b.set_domain_separator(domain.into_iter().map(F::from_canonical_u8).collect());
+     b

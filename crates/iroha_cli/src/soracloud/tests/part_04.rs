@@ -2960,11 +2960,18 @@ fn deploy_of_a_bundle_without_its_entrypoint_pins_nothing() {
     let error = format!("{error:#}");
     assert!(error.contains("would start on no host"), "{error}");
     assert!(
-        server
-            .requests()
-            .iter()
-            .all(|request| request.method == "GET"),
-        "nothing may be pinned, signed or submitted"
+        error.contains("does not contain the entrypoint `/app/server.mjs`"),
+        "{error}"
+    );
+    // Torii reads effective account permissions through a signed POST.
+    let requests = server.requests();
+    assert!(
+        matches!(requests.as_slice(), [status, permissions]
+            if status.method == "GET" && status.path == "/v1/soracloud/status"
+                && permissions.method == "POST"
+                && permissions.path.starts_with("/v1/accounts/")
+                && permissions.path.ends_with(MOCK_PERMISSIONS_ROUTE)),
+        "only status and permission reads may precede bundle rejection"
     );
 }
 #[test]

@@ -311,6 +311,7 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     write: Box<dyn AsyncWrite + Send + Unpin>,
     reading: Reading,
     writing: Option<Writing>,
+    read_first: bool,
     ledger: Ledger,
     queued: [VecDeque<Queued<T>>; CLASS_COUNT],
     send_bytes: [Arc<SharedByteBudget>; CLASS_COUNT],
@@ -331,6 +332,9 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     remote_pings: run::InboundPingLimiter,
     path_delay: path_delay::PathDelay,
     last_gossip_len: usize,
+    /// Two equal-size ordinary requests establish demand independently of
+    /// scheduler jitter. Spending an advance cannot train this counter.
+    isolated_requests: u8,
     /// Next exact successor and number of remaining consecutive grants.
     advance: Option<(Header, usize)>,
     /// At most one timer on an otherwise idle delayed stream. No per-step allocation.
@@ -394,6 +398,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             write,
             reading,
             writing: None,
+            read_first: false,
             ledger: Ledger::new(source),
             queued: std::array::from_fn(|_| VecDeque::new()),
             send_bytes: bytes
@@ -415,6 +420,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             remote_pings: run::InboundPingLimiter::new(Instant::now(), idle_timeout),
             path_delay: path_delay::PathDelay::default(),
             last_gossip_len: 0,
+            isolated_requests: 0,
             advance: None,
             pending_tail: None,
             expected_tail: None,
@@ -436,6 +442,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         }
         if self.ping.is_none() {
             self.ping = Some((Header::ping(self.binding.outgoing, self.next_ping)?, false));
+            self.isolated_requests = 0;
         }
         Ok(())
     }
@@ -515,6 +522,9 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         let mut phase = Phase::Waiting;
         if class == Class::Low {
             let advance = self.advance.take();
+            if !small_gossip || !immediate || self.last_gossip_len != length {
+                self.isolated_requests = 0;
+            }
             if small_gossip && immediate {
                 if let Some((next_header, remaining)) = advance
                     && next_header == header
@@ -525,11 +535,10 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         self.advance = Some((successor, remaining - 1));
                     }
                     phase = Phase::GrantedRun;
-                } else if self.last_gossip_len == length
-                    && self.path_delay.allows_run()
-                    && next < u64::MAX
-                {
+                } else if self.isolated_requests == 2 && next < u64::MAX {
                     header = header.with_kind(Kind::RequestRun);
+                } else {
+                    self.isolated_requests = (self.isolated_requests + 1).min(2);
                 }
             }
             self.last_gossip_len = if small_gossip { length } else { 0 };
@@ -551,12 +560,16 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         if self.writing.is_some() {
             return Ok(());
         }
-        // Partial reads on a quiet writer need no weighted scan. A sent
-        // probe only waits for a Pong. The idle tail timer runs in step_inner.
+        // Skip the weighted scan between fragments when all posts await
+        // grants. Requests are issued in FIFO order, so grants form a
+        // prefix and unsent requests a suffix of each class queue.
         if !check_grants
             && self.pong.is_none()
             && self.ping.as_ref().is_none_or(|(_, sent)| *sent)
-            && self.queued.iter().all(VecDeque::is_empty)
+            && self.queued.iter().all(|queue| {
+                !queue.front().is_some_and(|p| p.phase.granted())
+                    && !queue.back().is_some_and(|p| p.phase == Phase::Waiting)
+            })
         {
             return Ok(());
         }
@@ -836,11 +849,16 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         let changed = pool.as_ref().map(|pool| pool.changed.notified());
         self.schedule(pool.is_some())?;
         let waiting = registration.filter(|_| self.writing.is_none());
-        tokio::select! {
-            complete = self.reading.advance::<E>(&mut *self.read, &mut self.ledger, &self.binding) => {
-                if complete? { self.receive() } else { Ok(None) }
-            }
-            done = async {
+        enum Progress {
+            Read(bool),
+            Write(bool),
+            Released,
+        }
+        let progress = {
+            let read = self
+                .reading
+                .advance::<E>(&mut *self.read, &mut self.ledger, &self.binding);
+            let write = async {
                 if self.writing.is_none() {
                     let Some((timer, key)) = &mut self.pending_tail else {
                         return std::future::pending().await;
@@ -851,7 +869,8 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         Class::Low,
                         key.sequence,
                         usize::try_from(key.plaintext).map_err(|_| Error::Format)?,
-                    )?.with_kind(Kind::Tail);
+                    )?
+                    .with_kind(Kind::Tail);
                     // Cancellation while the socket is blocked must leave
                     // the writer free for a real post, grant or heartbeat.
                     let mut marker = Writing::control(&self.crypto, header)?;
@@ -865,32 +884,58 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         return Ok(false);
                     }
                 }
-                self.writing.as_mut().expect("scheduled writer").advance(&mut *self.write).await
-            } => {
-                if done? {
-                    // Drop the flushed record and its lease before promoting
-                    // the next head. Its grant may already have arrived.
-                    let Writing { class, tail, .. } = self.writing.take().expect("completed writer");
-                    if let Some(key) = tail
-                        && self.path_delay.path() == record::GossipPath::Delayed
-                        && self.queued.iter().all(VecDeque::is_empty)
-                    {
-                        self.pending_tail = Some((Box::pin(tokio::time::sleep(TAIL_DELAY)), key));
-                    }
-                    if let Some(class) = class {
-                        let queue = &self.queued[class.index()];
-                        if let Some(head) = queue.front() {
-                            let Body::Retained(payload) = &head.body else {
-                                return Err(Error::Format);
-                            };
-                            let prepared = self.prepare(head.header, payload)?;
-                            self.queued[class.index()][0].body = prepared;
-                        }
+                self.writing
+                    .as_mut()
+                    .expect("scheduled writer")
+                    .advance(&mut *self.write)
+                    .await
+            };
+            let released = futures::future::OptionFuture::from(changed);
+            // Alternate first poll after progress. A ready request or grant
+            // must not repeatedly lose to buffered reads, and a busy writer
+            // must still service the peer. A blocked half never holds up I/O.
+            if self.read_first {
+                tokio::select! {
+                    biased;
+                    r = read => Progress::Read(r?),
+                    w = write => Progress::Write(w?),
+                    Some(()) = released, if waiting.is_some() => Progress::Released,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    w = write => Progress::Write(w?),
+                    Some(()) = released, if waiting.is_some() => Progress::Released,
+                    r = read => Progress::Read(r?),
+                }
+            }
+        };
+        self.read_first = !matches!(progress, Progress::Read(_));
+        match progress {
+            Progress::Read(true) => self.receive(),
+            Progress::Read(false) | Progress::Write(false) | Progress::Released => Ok(None),
+            Progress::Write(true) => {
+                // Drop the flushed record and its lease before promoting
+                // the next head. Its grant may already have arrived.
+                let Writing { class, tail, .. } = self.writing.take().expect("completed writer");
+                if let Some(key) = tail
+                    && self.path_delay.path() == record::GossipPath::Delayed
+                    && self.queued.iter().all(VecDeque::is_empty)
+                {
+                    self.pending_tail = Some((Box::pin(tokio::time::sleep(TAIL_DELAY)), key));
+                }
+                if let Some(class) = class {
+                    let queue = &self.queued[class.index()];
+                    if let Some(head) = queue.front() {
+                        let Body::Retained(payload) = &head.body else {
+                            return Err(Error::Format);
+                        };
+                        let prepared = self.prepare(head.header, payload)?;
+                        self.queued[class.index()][0].body = prepared;
                     }
                 }
                 Ok(None)
             }
-            Some(()) = futures::future::OptionFuture::from(changed), if waiting.is_some() => Ok(None),
         }
     }
 }

@@ -15892,6 +15892,67 @@ fn torii_route_for_public_lane_id(
     }
     Ok(route)
 }
+#[cfg(feature = "app_api")]
+fn is_public_lane_read(endpoint: ToriiReadEndpointV1) -> bool {
+    matches!(
+        endpoint,
+        ToriiReadEndpointV1::NexusPublicLaneValidators
+            | ToriiReadEndpointV1::NexusPublicLaneStake
+            | ToriiReadEndpointV1::NexusPublicLaneRewards
+    )
+}
+/// Resolve before ordinary proxy diagnostics can disclose a changed assignment.
+#[cfg(feature = "app_api")]
+fn check_public_lane_destination(
+    app: &AppState,
+    route: RoutingDecision,
+) -> Result<iroha_crypto::Hash, Error> {
+    let view = app.state.view();
+    if routing::public_lane_route(&view, route.lane_id)? != route
+        || !view.is_lane_active_for_authority(route.lane_id)
+    {
+        return Err(routing::public_lane_not_found());
+    }
+    view.lane_incarnations
+        .get(&route.lane_id)
+        .copied()
+        .ok_or_else(routing::public_lane_not_found)
+}
+#[cfg(feature = "app_api")]
+const PUBLIC_LANE_INCARNATION: &str = "x-iroha-route-lane-incarnation";
+
+/// Pin the local assignment before starting transport. The producer reports its
+/// incarnation from the same State view that supplied the returned rows.
+#[cfg(feature = "app_api")]
+struct PublicLaneRead<'a> {
+    app: &'a AppState,
+    route: RoutingDecision,
+    incarnation: iroha_crypto::Hash,
+}
+#[cfg(feature = "app_api")]
+fn pin_public_lane_read(
+    app: &AppState,
+    endpoint: ToriiReadEndpointV1,
+    route: RoutingDecision,
+) -> Result<Option<PublicLaneRead<'_>>, Error> {
+    if !is_public_lane_read(endpoint) {
+        return Ok(None);
+    }
+    let incarnation = check_public_lane_destination(app, route)?;
+    Ok(Some(PublicLaneRead {
+        app,
+        route,
+        incarnation,
+    }))
+}
+
+#[cfg(feature = "app_api")]
+fn public_lane_denial(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    )
+}
 /// An authenticated forwarder supplies the route and path separately. Bind both
 /// before decoding the query. The producer checks the route against its own view.
 #[cfg(feature = "app_api")]
@@ -15908,6 +15969,30 @@ fn check_public_lane_selector(
         return Err(routing::public_lane_not_found());
     }
     Ok(())
+}
+/// Torii returns exactly one decimal header for each half of a successful route.
+#[cfg(feature = "app_api")]
+fn public_lane_headers_match(headers: &HeaderMap, route: RoutingDecision) -> bool {
+    let exact = |key: &'static str, expected: String| {
+        let mut values = headers.get_all(key).iter();
+        values
+            .next()
+            .is_some_and(|value| value.as_bytes() == expected.as_bytes())
+            && values.next().is_none()
+    };
+    exact("x-iroha-route-lane-id", route.lane_id.as_u32().to_string())
+        && exact(
+            "x-iroha-route-dataspace-id",
+            route.dataspace_id.as_u64().to_string(),
+        )
+}
+#[cfg(feature = "app_api")]
+fn invalid_public_lane_response() -> Response {
+    torii_proxy_error_response(
+        StatusCode::BAD_GATEWAY,
+        "invalid_proxy_response",
+        "public lane response does not identify the requested route",
+    )
 }
 #[cfg(feature = "app_api")]
 fn finish_public_lane_read(
@@ -20883,6 +20968,26 @@ async fn execute_torii_read_via_public_dataspace_upstream(
     };
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Bind the upstream's own route before replacing transport headers. A hidden
+    // selector carries neither a route nor a body supplied by another data space.
+    let public_lane = is_public_lane_read(request.endpoint);
+    if public_lane && public_lane_denial(status) {
+        return routing::public_lane_not_found().into_response();
+    }
+    let incarnation = if public_lane && status.is_success() {
+        let mut claims = response.headers().get_all(PUBLIC_LANE_INCARNATION).iter();
+        let Some(claim) = claims.next() else {
+            return invalid_public_lane_response();
+        };
+        if claims.next().is_some()
+            || !public_lane_headers_match(response.headers(), routing_decision)
+        {
+            return invalid_public_lane_response();
+        }
+        Some(claim.clone())
+    } else {
+        None
+    };
     let content_type = response
         .headers()
         .get(axum::http::header::CONTENT_TYPE.as_str())
@@ -20915,7 +21020,9 @@ async fn execute_torii_read_via_public_dataspace_upstream(
                 code,
                 format!("failed to read public dataspace upstream response from `{url}`: {error}"),
             );
-            insert_routing_headers(&mut response, routing_decision, "external");
+            if !public_lane {
+                insert_routing_headers(&mut response, routing_decision, "external");
+            }
             return response;
         }
     };
@@ -20931,7 +21038,14 @@ async fn execute_torii_read_via_public_dataspace_upstream(
             .headers_mut()
             .insert(HeaderName::from_static("x-iroha-reject-code"), reject_code);
     }
-    insert_routing_headers(&mut response, routing_decision, "external");
+    if let Some(incarnation) = incarnation {
+        response
+            .headers_mut()
+            .insert(PUBLIC_LANE_INCARNATION, incarnation);
+    }
+    if !public_lane || status.is_success() {
+        insert_routing_headers(&mut response, routing_decision, "external");
+    }
     response
 }
 #[cfg(feature = "app_api")]
@@ -21073,12 +21187,8 @@ async fn execute_torii_read_request_locally_admitted(
         Ok(plan) => plan,
         Err(response) => return response,
     };
-    if matches!(
-        request.endpoint,
-        ToriiReadEndpointV1::NexusPublicLaneValidators
-            | ToriiReadEndpointV1::NexusPublicLaneStake
-            | ToriiReadEndpointV1::NexusPublicLaneRewards
-    ) && let Err(error) = check_public_lane_selector(&request, routing_decision)
+    if is_public_lane_read(request.endpoint)
+        && let Err(error) = check_public_lane_selector(&request, routing_decision)
     {
         return error.into_response();
     }
@@ -21740,6 +21850,12 @@ async fn execute_torii_read_for_route(
             .get(&routing_decision.dataspace_id)
             .cloned()
     {
+        if is_public_lane_read(request.endpoint)
+            && let Err(error) = check_public_lane_selector(&request, routing_decision)
+                .and_then(|()| check_public_lane_destination(app, routing_decision))
+        {
+            return error.into_response();
+        }
         return execute_torii_read_via_public_dataspace_upstream(
             upstream_url,
             routing_decision,
@@ -21906,16 +22022,28 @@ async fn execute_torii_single_route_read_with_format(
         body,
     );
     request.response_format = response_format;
+    let public_lane = match pin_public_lane_read(app, endpoint, route) {
+        Ok(pin) => pin,
+        Err(error) => {
+            return hold_query_fanout_memory_in_response_body(error.into_response(), reservation);
+        }
+    };
     let response = COLLECTION_READ_MEMORY_RESERVATION
         .scope(
             reservation.clone(),
             execute_torii_read_for_route(app, route, request, None),
         )
         .await;
-    let response =
-        match bound_torii_single_route_response(response, response_format, &mut budget).await {
-            Ok(response) | Err(response) => response,
-        };
+    let response = match bound_torii_single_route_response(
+        response,
+        response_format,
+        &mut budget,
+        public_lane,
+    )
+    .await
+    {
+        Ok(response) | Err(response) => response,
+    };
     let response =
         sanitize_exact_alias_route_response(app, route, endpoint, &request_body, response).await;
     hold_query_fanout_memory_in_response_body(response, reservation)
@@ -22677,16 +22805,26 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
         #[cfg(feature = "app_api")]
         ToriiProxyRequestKindV1::Read(read_request) => {
             let routing_decision: RoutingDecision = read_request.expected_route.into();
-            let routing_decision =
+            let routing_decision = if is_public_lane_read(read_request.endpoint) {
+                if let Err(error) = check_public_lane_destination(app, routing_decision) {
+                    return error.into_response();
+                }
+                routing_decision
+            } else {
                 match validate_incoming_read_proxy_route(app, routing_decision, "read") {
                     Ok(route) => route,
                     Err(response) => return response,
-                };
+                }
+            };
             execute_incoming_torii_read_request_locally_bounded(app, read_request, routing_decision)
                 .await
         }
         #[cfg(feature = "app_api")]
         ToriiProxyRequestKindV1::ReadFanout(read_request) => {
+            // A fanout envelope has no expected route to bind the lane selector to.
+            if is_public_lane_read(read_request.endpoint) {
+                return routing::public_lane_not_found().into_response();
+            }
             match torii_nexus_route(app.as_ref()) {
                 Ok(nexus_route) => {
                     let _ = nexus_route;

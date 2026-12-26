@@ -48,6 +48,7 @@ def test_pr_workflow_runs_panic_recovery_guard_and_regressions() -> None:
 @pytest.mark.parametrize(
     "relative",
     (
+        "crates/irohad/src/game_partition.rs",
         "crates/irohad/src/sorafs_provider_ingest_runtime/https_source.rs",
         "crates/irohad/src/external_software_signer/musubi_attestation.rs",
         "crates/irohad/src/musubi_publication_service/private_tls_ingress.rs",
@@ -2021,6 +2022,7 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
     "crates/iroha_core/src/executor/executable_source.rs",
     "crates/iroha_core/src/executor/signed_source_observation.rs",
     "crates/iroha_core/src/executor/root_scope/tests/decode_refusal.rs",
+    "crates/iroha_core/src/executor/root_scope/tests/multisig_calls.rs",
     "crates/iroha_core/src/executor_stream_token_gateway_direct_source_tests.rs",
     "crates/iroha_core/src/executor_stream_token_gateway_permission_tests.rs",
     "crates/iroha_core/src/executor_stream_token_gateway_check_permission_tests.rs",

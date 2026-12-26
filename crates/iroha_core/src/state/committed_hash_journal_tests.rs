@@ -17,6 +17,25 @@ fn committed_entrypoint_binding_distinguishes_absence_from_missing_journal() {
 }
 
 #[test]
+fn pending_observation_requires_an_unindexed_carrier_and_a_completed_publication() {
+    let state = blank_test_state();
+    let input = dummy_accepted_transaction().hash_as_entrypoint();
+    let initial = state.try_uncommitted_entrypoint_generation(&input).unwrap();
+    assert_eq!(initial, state.state_view_generation());
+    {
+        let mut publication = state.state_view_publication();
+        let _writer = publication.begin();
+        assert_eq!(state.try_uncommitted_entrypoint_generation(&input), None);
+    }
+    let fresh = state.try_uncommitted_entrypoint_generation(&input).unwrap();
+    assert!(!is_stable_state_view_generation(initial, fresh));
+    state
+        .transactions
+        .record_committed_entrypoint_membership_for_tests([input], NonZeroUsize::MIN);
+    assert_eq!(state.try_uncommitted_entrypoint_generation(&input), None);
+}
+
+#[test]
 fn committed_entrypoint_binding_waits_for_complete_publication() {
     use std::sync::mpsc;
 

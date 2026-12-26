@@ -123,9 +123,12 @@ overlap child execution. Canonical supervised time includes process
 overhead and is reported separately from the worker's verification interval.
 
 `timing/timing.json` retains every duration, series distribution, first
-sample and miss. The diagnostic fails at or above 250,000,000 ns for any
-primary sample or accelerated candidate malformed verification. Portable
-timings are descriptive. To compare two runs, supply the first
+sample and miss. Its standalone scheduling records keep raw counters and
+signed differences between elapsed, runnable and CPU time. Counter lag
+can make a difference negative. The combined diagnostic fails at or above
+250,000,000 ns for any primary sample, portable candidate cold call or
+candidate malformed control in either mode. The canonical collector alone
+reports portable misses separately. To compare two runs, supply the first
 `timing/timing.json` to the second driver's `--compare` option. Comparisons
 require identical input identities, retries, verdicts, debits and sample
 positions. Keep single-threaded fixture mining for reproducible stamps.

@@ -1559,7 +1559,7 @@ fn mock_request_signatures(request: &CapturedHttpRequest) -> Option<Vec<Manifest
     let own = ["provenance", "bundle_provenance", "finalize_provenance"]
         .into_iter()
         .filter_map(|name| request.get(name));
-    // Every listed service must have provenance. The request itself may omit a field.
+    // Top-level fields depend on the endpoint. Every listed service must be signed.
     services
         .chain(own.map(Some))
         .map(|signature| json::from_value(signature?.clone()).ok())
@@ -1572,26 +1572,43 @@ fn mock_request_signatures_preserves_service_order_and_requires_each_service_sig
         |payload: &[u8]| signed_manifest_provenance(&key, payload).expect("sign mock change");
     let web = sign(b"web");
     let api = sign(b"api");
-    let bundle = sign(b"bundle");
-    let signatures = |body: Value| {
+    let app = sign(b"app");
+    let signatures = |path: &str, body: Value| {
         mock_request_signatures(&CapturedHttpRequest {
             method: "POST".to_owned(),
-            path: "/v1/soracloud/apps/upgrade".to_owned(),
+            path: path.to_owned(),
             api_token: None,
             body: json::to_vec(&body).expect("encode mock request"),
         })
     };
+    let upgrade = "/v1/soracloud/apps/upgrade";
     let request = norito::json!({
         "upgrade_services": [{"provenance": web}, {"provenance": api}],
-        "bundle_provenance": bundle,
+        "provenance": app,
     });
     let incomplete = norito::json!({
         "deploy_services": [{"provenance": web}, {"name": "api"}],
-        "bundle_provenance": bundle,
+        "provenance": app,
     });
-    assert_eq!(signatures(request), Some(vec![web, api, bundle]));
-    assert_eq!(signatures(incomplete), None);
-    assert_eq!(signatures(norito::json!({"provenance": null})), None);
+    let unsigned = norito::json!({"upgrade_services": [{}], "provenance": app});
+    assert_eq!(signatures(upgrade, request), Some(vec![web, api, app]));
+    assert_eq!(signatures(upgrade, incomplete), None);
+    assert_eq!(signatures(upgrade, unsigned), None);
+    assert_eq!(
+        signatures(upgrade, norito::json!({"provenance": null})),
+        None
+    );
+
+    let bundle = sign(b"bundle");
+    let finalize = sign(b"finalize");
+    let upload = norito::json!({
+        "bundle_provenance": bundle,
+        "finalize_provenance": finalize,
+    });
+    assert_eq!(
+        signatures("/v1/soracloud/model/upload/register", upload),
+        Some(vec![bundle, finalize])
+    );
 }
 /// Add the instructions that Torii drafts for `request` to a draft that has none.
 fn mock_complete_draft(
@@ -1884,25 +1901,20 @@ fn a_draft_holds_exactly_the_changes_that_the_request_signed() {
     assert_eq!(decode(&draft(&[web, api, app])).unwrap().len(), 3);
     let (older, foreign_key) = (sign("older app"), soracloud_fixture_key_pair(0x35));
     let foreign = signed_manifest_provenance(&foreign_key, b"app").expect("sign foreign change");
+    let mut repeated = draft(&[web, api, app]);
+    repeated.push(repeated[2].clone());
     for refused in [
-        vec![web, app],
-        vec![web, api, api, app],
-        vec![api, web, app],
-        vec![web, api, &older],
-        vec![web, api, &foreign],
+        draft(&[web, app]),
+        draft(&[web, api, api, app]),
+        draft(&[api, web, app]),
+        draft(&[web, api, &older]),
+        draft(&[web, api, &foreign]),
+        repeated,
     ] {
-        let error = decode(&draft(&refused))
-            .expect_err("another change")
-            .to_string();
+        let error = decode(&refused).expect_err("another change").to_string();
         assert!(error.contains("other changes"), "{error}");
         assert!(error.contains("No transaction was signed"), "{error}");
     }
-    let mut repeated = draft(&[web, api, app]);
-    repeated.push(repeated[2].clone());
-    let error = decode(&repeated)
-        .expect_err("a second app mutation")
-        .to_string();
-    assert!(error.contains("other changes"), "{error}");
 }
 #[test]
 fn decode_soracloud_tx_instructions_accepts_framed_payloads() {

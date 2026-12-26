@@ -10,8 +10,10 @@
 
 use std::cmp::Ordering;
 
-use iroha_data_model::NetworkId;
-use iroha_data_model::runtime::obligation::{MigrationRecordV1, MigrationStatusV1};
+use iroha_data_model::{
+    NetworkId,
+    runtime::obligation::{MigrationRecordV1, MigrationStatusV1},
+};
 use norito::{
     codec,
     core::{DecodeAttemptError, DecodeAttemptErrorKind, WireLayout, classify_decode_attempt},
@@ -19,6 +21,7 @@ use norito::{
 
 mod definitions;
 mod evidence;
+mod preflight;
 mod tables;
 pub use definitions::draft;
 
@@ -71,21 +74,16 @@ fn copy_leaf(bytes: &[u8]) -> Result<Vec<u8>, MigrationError> {
     Ok(copy)
 }
 
-fn leaf<T: codec::Decode>(bytes: &[u8], invalid: MigrationError) -> Result<T, MigrationError> {
+fn leaf<T: codec::Decode>(bytes: &[u8]) -> Result<T, DecodeAttemptError> {
     classify_decode_attempt(|| {
         let decoded = codec::decode_bare_with_layout(bytes, WireLayout::Compact)?;
         codec::verify_exact_payload_with_layout(&decoded, bytes, WireLayout::Compact)?;
         Ok(decoded)
     })
-    .map_err(|error| classify(error, invalid))
 }
 
 fn source<T: codec::Decode>(bytes: &[u8]) -> Result<T, MigrationError> {
-    leaf(bytes, MigrationError::InvalidSource)
-}
-
-fn target<T: codec::Decode>(bytes: &[u8]) -> Result<T, MigrationError> {
-    leaf(bytes, MigrationError::InvalidTarget)
+    leaf(bytes).map_err(|error| classify(error, MigrationError::InvalidSource))
 }
 
 /// A complete canonical key and value from the source storage owner.
@@ -159,12 +157,10 @@ pub fn stage(
         record.cursor.as_slice()
     };
     if !previous.is_empty() {
-        evidence::validate_key(namespace, previous)?;
         (table.compare)(previous, previous)?;
     }
     let mut effects = Vec::with_capacity(rows.len().min(limit));
     for (index, row) in rows.iter().enumerate() {
-        evidence::validate_key(namespace, row.key)?;
         if !previous.is_empty() && (table.compare)(previous, row.key)? != Ordering::Less {
             return Err(MigrationError::InvalidOrder);
         }
@@ -219,10 +215,6 @@ pub fn barrier(
     let table = table(namespace)?;
     if !record.barrier_holds() {
         return Err(MigrationError::WrongPhase);
-    }
-    evidence::validate_key(namespace, key)?;
-    if !record.staged() && !record.cursor.is_empty() {
-        evidence::validate_key(namespace, &record.cursor)?;
     }
     (table.compare)(key, key)?;
     if !record.staged()

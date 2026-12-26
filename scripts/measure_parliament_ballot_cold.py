@@ -20,7 +20,6 @@ import resource
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
 
 if __package__:
     from . import check_parliament_ballot_resource_contract as contract, prepare_parliament_ballot_workers as driver
@@ -151,8 +150,8 @@ def charged(root: Path, mode: str) -> None:
     cases = charged_cases()
     with (root / f"charged-{mode}.jsonl").open("x") as stream:
         for index in range(SAMPLES):
-            driver.idle()
             for case in cases:
+                driver.idle()
                 record.write_bytes(case["input"])
                 command = [str(binary), case["row"], case["role"], str(record), *case["flags"]]
                 before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -212,7 +211,19 @@ def phase_metric(metric: dict) -> int:
     return elapsed
 
 
-def standalone(path: Path, plan: tuple, source: str, identities: dict, timings: dict) -> None:
+def scheduling(metric: dict) -> dict:
+    """Keep signed counter differences. Runnable time can lag the CPU readings."""
+    elapsed = phase_metric(metric)
+    usage = metric["scheduling"]
+    cpu = usage["user_ns"] + usage["system_ns"]
+    result = {**usage, "elapsed_ns": elapsed, "cpu_ns": cpu, "elapsed_minus_cpu_ns": elapsed - cpu}
+    if "runnable_ns" in usage:
+        result["runnable_minus_cpu_ns"] = usage["runnable_ns"] - cpu
+    return result
+
+
+def standalone(path: Path, plan: tuple, source: str, identities: dict, timings: dict,
+               profiles: dict | None = None) -> None:
     """Require the full ordered stream. Pair proofs, retries, outcomes and exact malformed inputs."""
     label, build_label, rows, malformed = plan
     entries = iter(probe.strict_json(line) for line in path.read_text().splitlines())
@@ -243,7 +254,7 @@ def standalone(path: Path, plan: tuple, source: str, identities: dict, timings: 
                                 f"{label}: missing or misclassified mutation {mutation}")
                         identity = [item["record_shake256_32"], item["record_bytes"], item["outcome"]]
                         position = f"{key}/{mutation}"
-                        times = [(position, phase_metric(item["metric"]))]
+                        times = [(position, item["metric"])]
                     else:
                         retry, proof = item["retry_counter"], item["proof_shake256_32"]
                         size = sum(ledger.model.proof_layout(row, "vote" if seats else "registration").values())
@@ -259,10 +270,15 @@ def standalone(path: Path, plan: tuple, source: str, identities: dict, timings: 
                         seen.add(proof)
                         identity = {k: v for k, v in item.items() if k != "phases"}
                         position = f"{key}/{index}"
-                        times = [(f"{key}/{phase['name']}", phase_metric(phase["metric"])) for phase in item["phases"]]
-                    require(identities.setdefault(position, identity) == identity, f"{label}: unpaired {position}")
-                    for name, ns in times:
-                        timings[f"{label}/{name}"].append(ns)
+                        times = [(f"{key}/{phase['name']}", phase["metric"]) for phase in item["phases"]]
+                    require(ledger.counts.canonical(identities.setdefault(position, identity))
+                            == ledger.counts.canonical(identity), f"{label}: unpaired {position}")
+                    for name, metric in times:
+                        sample = scheduling(metric)
+                        series = f"{label}/{name}"
+                        timings[series].append(sample["elapsed_ns"])
+                        if profiles is not None:
+                            profiles.setdefault(series, []).append(sample)
                 summary = next(entries)
                 require(summary["kind"] == ("malformed_summary" if malformed else "case_summary") and
                         summary["case"] == case and summary["row"] == row and
@@ -280,9 +296,13 @@ def charged_series(path: Path, mode: str, identities: dict, timings: dict) -> No
         record = probe.strict_json(line)
         command = [str(path.parent / f"release-{mode}-{CHARGED}"), case["row"], case["role"],
                    str(path.parent / f"{mode}.record"), *case["flags"]]
-        require(record["sample"] == index and record["case"] == case["case"] and record["fixture"] == case["fixture"]
+        require(type(record["sample"]) is int and record["sample"] == index
+                and record["case"] == case["case"] and record["fixture"] == case["fixture"]
                 and record["input_sha256"] == probe.digest(case["input"]) and record["stderr_hex"] == ""
                 and record["command"] == command and type(record["exit"]) is int
+                and all(type(record[k]) is int and record[k] >= 0 for k in (
+                    "popen_ns", "elapsed_ns", "user_ns", "system_ns", "minor_faults", "major_faults",
+                    "voluntary_switches", "involuntary_switches"))
                 and 0 < record["popen_ns"] <= record["elapsed_ns"],
                 f"{mode}: charged launch differs")
         report = probe.strict_json(bytes.fromhex(record["stdout_hex"]).decode())
@@ -308,6 +328,16 @@ def canonical(workers: Path, mode: str, identities: dict, timings: dict) -> None
             summary["observations"] == len(summary["cases"]) and summary["profile_qualified"] is False and
             summary["worker_sha256"] == hash_file(root / driver.WORKER), f"{mode}: incomplete cold campaign")
     fixtures = cold.load_fixtures([workers / "fixtures" / name for name in cold.FULL], {})
+    require(summary["schema"] == "parliament-canonical-cold-v1" and summary["digests_unchanged"] is True
+            and summary["verification_limit_exclusive_ns"] == cold.LIMIT_NS
+            and summary["timing_gate_applies"] is (mode == "accel")
+            and summary["fixture_sha256"] == {name: item[2] for name, item in fixtures.items()}
+            and all(summary[field] == hash_file(root / file) for field, file in (
+                ("source_manifest_sha256", "source.sha256"), ("features_sha256", "features.json"),
+                ("build_record_sha256", "build-record.json")))
+            and all(summary[field] is False for field in ("hardware_qualified", "protocol_effect",
+                    "all_inputs_covered", "complete_workspace_certificate")) and summary["validity_only"] is True,
+            f"{mode}: inconsistent cold provenance or scope")
     expected = ((i, name) for i in range(1, SAMPLES + 1) for name in fixtures)
     for launch, ((index, name), row) in enumerate(zip(expected, summary["cases"], strict=True), 1):
         folder = root / name / f"sample-{index:04d}"
@@ -315,17 +345,28 @@ def canonical(workers: Path, mode: str, identities: dict, timings: dict) -> None
         invocation = read(folder / "invocation.json")
         command = [str(root / driver.WORKER), str(folder / "envelope.norito"), str(folder / "context.norito"),
                    "--network", manifest["network_id"], "--body", manifest["body_instance_id"], "--measure", "cold"]
-        require(invocation["command"] == command and not (folder / "journal.bin").exists(), "instrumented cold call")
+        expected_invocation = {"command": command, "input_lengths": list(original.lengths),
+                               "expected_exit": original.code, "expected_outcome": original.outcome,
+                               "expected_stage": original.stage}
+        require(ledger.counts.canonical(invocation) == ledger.counts.canonical(expected_invocation)
+                and not (folder / "journal.bin").exists(), "instrumented or mismatched cold call")
         require(row["pass"] is True and (row["sample"], row["fixture"], row["launch"]) == (index, name, launch)
-                and row == read(root / f"launch-{launch:05d}.json") and
+                and type(row["launch"]) is type(row["sample"]) is int
+                and row["evidence"] == str(folder.relative_to(root))
+                and (folder.parent / "manifest.json").read_bytes() == fixtures[name][1]
+                and ledger.counts.canonical(row) == ledger.counts.canonical(read(root / f"launch-{launch:05d}.json")) and
                 (folder / "envelope.norito").read_bytes() == original.envelope and
                 (folder / "context.norito").read_bytes() == original.context, f"wrong cold input {name}/{index}")
         raw = read(folder / "raw.json")
-        result = SimpleNamespace(returncode=raw["raw_exit"], stdout=(folder / "stdout.txt").read_text(),
-                                 stderr=(folder / "stderr.txt").read_text(), supervisor_evidence=raw)
+        result = ledger.worker_shapes.replay_child(raw, original)
+        require(result.stdout == (folder / "stdout.txt").read_text()
+                and result.stderr == (folder / "stderr.txt").read_text(), "changed supervisor output")
         report = probe.validate(replace(original, options=("--measure", "cold")), result)
         saved = read(folder / "result.json")
-        require(report == saved["report"] and saved["pass"] is True and row["cold_verification_ns"] ==
+        require(ledger.counts.canonical(report) == ledger.counts.canonical(saved["report"])
+                and saved["pass"] is True and saved["case"] == original.name
+                and type(saved["returncode"]) is int and saved["returncode"] == original.code
+                and row["arena_max_block_end"] == report["arena_max_block_end"] and row["cold_verification_ns"] ==
                 report["cold_verification_ns"] <= row["supervised_ns"] == math.ceil(saved["elapsed_seconds"] * 1e9),
                 f"wrong cold observation {name}/{index}")
         identity = [hashes["envelope.norito"], hashes["context.norito"], report["outcome"],
@@ -333,14 +374,21 @@ def canonical(workers: Path, mode: str, identities: dict, timings: dict) -> None
         require(identities.setdefault(name, identity) == identity, f"unpaired canonical {name}")
         timings[f"{mode}/canonical/{name}"].append(row["cold_verification_ns"])
         timings[f"{mode}/supervised/{name}"].append(row["supervised_ns"])
-    require(summary["aggregate"] == cold.measurements(summary["cases"]), "canonical aggregate differs")
+    aggregate = cold.measurements(summary["cases"])
+    below = aggregate["cold_verification_ns"]["misses"] == 0
+    per_case = {name: cold.measurements([row for row in summary["cases"] if row["fixture"] == name])
+                for name in fixtures}
+    require(summary["aggregate"] == aggregate and summary["measurements"] == per_case
+            and summary["all_measured_calls_below_limit"] is below
+            and summary["pass"] is (mode != "accel" or below), "canonical aggregate or verdict differs")
 
 
 def summarize(timings: dict) -> dict:
     """Keep the primary series separate from portable, malformed and launch diagnostics."""
     groups, misses, primary = {}, [], []
     for key, values in timings.items():
-        require(len(values) == SAMPLES, f"incomplete series {key}")
+        require(len(values) == SAMPLES and all(type(ns) is int and ns > 0 for ns in values),
+                f"incomplete or invalid series {key}")
         category, scope, *case = key.split("/")
         selected = (category == "accel" and scope in ("charged", "canonical") or
                     (category == "release-accel" or category.startswith("deploy-")) and
@@ -354,9 +402,19 @@ def summarize(timings: dict) -> dict:
     require(primary, "no primary samples")
     accelerated = not any(row["primary"] or row["series"].startswith("malformed-accel/candidate/")
                           for row in misses)
+    # The primary cohort is fixed for comparison with earlier runs. Include
+    # portable verification and all malformed candidate controls in the verdict.
+    # The supervised outer clock is reported separately. The charged worker
+    # series already includes process creation and exit.
+    portable_scopes = ("portable/charged/", "portable/canonical/", "release-portable/candidate/",
+                       "malformed-portable/candidate/")
+    portable = any(key.startswith(portable_scopes) for key in timings) and not any(
+        row["series"].startswith(portable_scopes) for row in misses)
     return {"series": groups, "misses": misses, "primary": cold.distribution(primary),
             "primary_below_limit": max(primary) < cold.LIMIT_NS, "profile_qualified": False,
             "accelerated_candidate_below_limit": accelerated,
+            "portable_candidate_below_limit": portable,
+            "candidate_below_limit": accelerated and portable,
             "limit_exclusive_ns": cold.LIMIT_NS}
 
 
@@ -373,12 +431,12 @@ def reconcile(root: Path, compare: Path | None) -> int:
             and campaign["observations"] == 2 * len(list(contract.cases(ROOT)))
             and campaign["records_sha256"] == hash_file(root / "campaign/cases.jsonl")
             and campaign["build_receipt_sha256"] == hash_file(root / "build.json"), "standalone reservation controls failed")
-    identities, timings, files = {}, defaultdict(list), {}
+    identities, timings, files, profiles = {}, defaultdict(list), {}, {}
     for plan in run_plan():
         name = plan[0]
         path = root / f"{name}.out"
         require((root / f"{name}.exit").read_text().strip() == "0", f"failed run {name}")
-        standalone(path, plan, source, identities, timings)
+        standalone(path, plan, source, identities, timings, profiles)
         files[path.name] = hash_file(path)
     driver.bound_inputs(root.parent)
     for mode in ledger.MODES:
@@ -389,7 +447,7 @@ def reconcile(root: Path, compare: Path | None) -> int:
         files[f"{mode}/cold/SHA256SUMS"] = hash_file(root.parent / mode / "cold/SHA256SUMS")
     report = summarize(timings)
     report.update(source_id=source, raw_sha256=files, build_sha256=hash_file(root / "build.json"),
-                  cases=identities, elapsed_ns=timings)
+                  cases=identities, elapsed_ns=timings, standalone_scheduling=profiles)
     if compare:
         old = read(compare)
         require(old["cases"] == identities and old["elapsed_ns"].keys() == timings.keys() and
@@ -400,7 +458,7 @@ def reconcile(root: Path, compare: Path | None) -> int:
     require(source == bound(root), "standalone evidence drift")
     probe.save_json(root / "timing.json", report)
     print(json.dumps(report["primary"], sort_keys=True))
-    return int(not report["accelerated_candidate_below_limit"])
+    return int(not report["candidate_below_limit"])
 
 
 def main(argv: list[str] | None = None) -> int:

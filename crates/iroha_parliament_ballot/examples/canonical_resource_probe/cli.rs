@@ -61,6 +61,15 @@ fn unsigned(value: &OsStr) -> Result<u64, ()> {
 }
 
 fn parse(args: &[OsString]) -> Result<Arguments<'_>, ()> {
+    // The site counter starts its server in a dylib constructor, before main.
+    // An allocation observer requires exclusive single-threaded entry. A cold
+    // report must never include an injected library, even with an empty path.
+    let instrumented = std::env::var_os("SITE_COUNTER_FILE").is_some()
+        || std::env::var_os("DYLD_INSERT_LIBRARIES").is_some();
+    parse_mode(args, instrumented)
+}
+
+fn parse_mode(args: &[OsString], instrumented: bool) -> Result<Arguments<'_>, ()> {
     if args.len() < 9 || !(args.len() - 3).is_multiple_of(2) {
         return Err(());
     }
@@ -123,7 +132,7 @@ fn parse(args: &[OsString]) -> Result<Arguments<'_>, ()> {
         }
         seen |= bit;
     }
-    if measure && journal.is_some() {
+    if (measure && journal.is_some()) || (instrumented && (measure || journal.is_some())) {
         return Err(());
     }
     Ok(Arguments {
@@ -287,6 +296,17 @@ mod tests {
             (parsed.heap_limit, parsed.units, parsed.input_bytes),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn injected_observer_precludes_journaling_and_cold_measurement() {
+        assert!(parse_mode(&arguments(), true).is_ok());
+        for pair in [["--measure", "cold"], ["--journal", "events.bin"]] {
+            let mut args = arguments();
+            args.extend(pair.map(OsString::from));
+            assert!(parse_mode(&args, false).is_ok());
+            assert!(parse_mode(&args, true).is_err());
+        }
     }
 
     #[test]

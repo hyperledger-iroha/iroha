@@ -27,9 +27,20 @@ def output(name):
     if name in (gate.PULSE, gate.ACTIVATION):
         stages = gate.STAGES if name == gate.ACTIVATION else gate.STAGES[:3]
         counters = {
+            "native_genesis": " validators=4 height=1",
+            "native_install": " validators=4 height=5",
+            "pulse_verified": " validators=4 height=7",
+            "citizens": " count=24",
+            "proposal_stored": " validators=4",
+            "sortition": " bodies=7 citizens=24",
+            "registrations_checked": " accepted=3 refused=2",
+            "open_restart": " validators=4",
+            "casts_checked": " accepted=2 submissions=3",
+            "closed": " validators=4 accepted=2 quorum=false",
+            "closed_restart": " validators=4",
             "signed_genesis": " testing=true activation=true",
             "activation_consent": " signatures=4",
-            "candidate_scheduled": " height=7",
+            "candidate_scheduled": " height=10",
             "candidate_attested": " validators=4",
             "candidate_activated": " height=20",
             "casting_opened": " findings=6 stamp_bits=28 window_ms=1800000",
@@ -38,7 +49,7 @@ def output(name):
         lines.extend(f"BALLOT_STAGE stage={stage}{counters.get(stage, '')}" for stage in stages)
     if name == gate.ACTIVATION:
         lines.extend([
-            f"BALLOT_REPLAY_PINS chain=local network={NETWORK} height=2 position=7",
+            f"BALLOT_REPLAY_PINS chain=local network={NETWORK} height=21 position=7",
             "GOVERNED_ACTIVATION_COMPLETE validators=4 addition=iroha.governance.parliament.anonymous.v1 "
             + "change_set=" + "ab" * 32 + " height=20",
         ])
@@ -65,6 +76,10 @@ class ActivationRunner(unittest.TestCase):
 
     def test_signed_genesis_consent_window_and_duplicate_counters_cannot_be_substituted(self):
         for marker, bad in (
+            ("refused=2", "refused=1"), ("signatures=4", "signatures=0 signatures=4"),
+            ("submissions=3", "submissions=2"), ("findings=6", "findings=5"),
+            ("bodies=7 citizens=24", "bodies=7 citizens=25"), ("quorum=false", "quorum=true"),
+            ("height=21 position", "height=20 position"), ("open_restart validators=4", "open_restart validators=3"),
             ("activation=true", "activation=false"), ("signatures=4", "signatures=3"),
             ("attested validators=4", "attested validators=3"), ("height=20", "height=7"),
             ("height=20", "height=true"), ("stamp_bits=28", "stamp_bits=1"),
@@ -80,11 +95,48 @@ class ActivationRunner(unittest.TestCase):
         self.assertEqual(other, "hash:22C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#7CA2")
         self.assertEqual(gate.wrong_network(other), NETWORK)
 
-    def test_empty_or_duplicated_discovery_fails(self):
-        for data in (b"", f"{gate.PULSE}: test\n".encode() * 2):
+    def test_empty_duplicated_or_unrecognized_discovery_fails(self):
+        listed = f"{gate.PULSE}: test\n".encode()
+        for data in (b"", listed * 2, listed + b"governed_activation::bad-name: test\n"):
             result = subprocess.CompletedProcess([], 0, data)
             with patch.object(subprocess, "run", return_value=result), self.assertRaises(ValueError):
                 gate.discover(Path("unused"), {}, True)
+
+    def test_source_cases_follow_explicit_paths_nested_modules_and_ignore_attributes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "core_api.rs").write_text(
+                '#[path = "other.rs"] mod unrelated;\n#[path = "activation.rs"] mod governed_activation;'
+            )
+            (root / "activation.rs").write_text(
+                '/* #[test] fn decoy() {} */\n'
+                'const TEXT: &str = r#"#[test] fn fake() {}"#;\n'
+                '#[test] fn first() {}\n#[cfg(unix)] #[path = "nested.rs"] pub(crate) mod harness;'
+            )
+            nested = root / "nested.rs"
+            nested.write_text(
+                '#[cfg(test)] mod checks { #[tokio::test] #[ignore = "needs native tools"] '
+                'async fn new_case() {} }'
+            )
+            cases, sources = gate.source_cases(root)
+            self.assertEqual(cases, {gate.GROUP + "first": False, gate.GROUP + "harness::checks::new_case": True})
+            self.assertEqual(sources["nested.rs"], gate.fingerprint(nested))
+            nested.write_text("#[test] fn first() {} #[test] fn first() {}")
+            with self.assertRaisesRegex(ValueError, "invalid activation test"):
+                gate.source_cases(root)
+            nested.write_text("mod implicit;")
+            with self.assertRaisesRegex(ValueError, "explicit path"):
+                gate.source_cases(root)
+
+    def test_stale_binary_missing_a_helper_or_changing_ignore_status_fails(self):
+        ignored = {gate.PULSE, gate.CANDIDATE, gate.ACTIVATION}
+        tests = [*ignored, gate.PREFIX, gate.GROUP + "helper"]
+        expected = {name: name in ignored for name in tests}
+        gate.check_inventory(expected, tests, ignored)
+        for names, skips in ((tests[:-1], ignored), (tests + [gate.GROUP + "stale"], ignored),
+                             (tests, ignored | {tests[-1]}), (tests, ignored - {gate.PULSE})):
+            with self.assertRaisesRegex(ValueError, "current source"):
+                gate.check_inventory(expected, names, skips)
 
     def test_inert_run_discovers_new_tests_and_controls_without_retaining_custody(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -95,16 +147,20 @@ class ActivationRunner(unittest.TestCase):
             output_dir = home / "evidence"
             archive = output_dir / "public-replay"
             proofs = archive / "proofs"
-            ignored = {gate.PULSE, gate.CANDIDATE, gate.ACTIVATION}
-            tests = ignored | {gate.PREFIX, gate.GROUP + "new_test"}
+            expected, sources = gate.source_cases(gate.ROOT / "integration_tests/tests")
+            ignored = {name for name, skip in expected.items() if skip}
+            tests = set(expected)
+            self.assertIn(gate.GROUP + "harness::tests::the_harness_notice_is_a_valid_committed_policy", tests)
+            self.assertTrue(any("::committee_status::status_observation_tests::" in name for name in tests))
             seen, runtimes = set(), []
+            damage = b"certified height 21: canonical proof checksum mismatch"
             receipt = json.dumps({
-                "chain": "local", "network_id": NETWORK, "seal": {"height": 2, "position": 7},
+                "chain": "local", "network_id": NETWORK, "seal": {"height": 21, "position": 7},
                 "blocks": 3, "accepted": 2, "rejected_duplicate": 0, "rejected_outside_window": 0,
                 "ballots_verified": 2, "other_scope_ballots": 0, "result_root": "ab" * 64,
-                "closure": {"opening_anchor": {"height": 3}, "casting_clock_height": 4,
+                "closure": {"opening_anchor": {"height": 22}, "casting_clock_height": 23,
                             "casting_clock_timestamp_ms": 10, "casting_window_ms": 1800000,
-                            "closing_ms": 1800010, "closure_anchor": {"height": 5, "timestamp_ms": 1800011},
+                            "closing_ms": 1800010, "closure_anchor": {"height": 24, "timestamp_ms": 1800011},
                             "seats": 3, "accepted_ballots": 2, "aye": 1, "nay": 1, "abstain": 0},
             }).encode()
 
@@ -120,6 +176,8 @@ class ActivationRunner(unittest.TestCase):
                     chain, network, source = args[3:6]
                     self.assertEqual(args[6], "--governed")
                     change, daemon = args[7:9]
+                    opened, closed = map(Path, args[9:11])
+                    self.assertEqual(closed, archive / "closed.nrt")
                     source = Path(source)
                     failure = None
                     if chain != "local":
@@ -130,16 +188,19 @@ class ActivationRunner(unittest.TestCase):
                         failure = b"wrong candidate change set"
                     elif daemon != gate.fingerprint(home / "iroha3d"):
                         failure = b"wrong candidate daemon"
+                    elif opened.read_bytes() != b"test-sealed":
+                        failure = b"archived open board differs from the pre-cast board"
                     elif args[-1] != "7":
                         failure = b"ballot receipt disagrees with its board or anchor"
                     else:
-                        for height in range(1, 6):
+                        for height in range(1, 25):
                             path = source / f"height-{height:05}.nrt"
                             if not path.exists():
                                 failure = f"block {height} is not available".encode()
                                 break
                             if path.read_bytes() != bytes([height]):
-                                failure = f"reading certified height {height}: damaged".encode()
+                                self.assertEqual(height, 21)
+                                failure = damage
                                 break
                     return subprocess.CompletedProcess(args, int(bool(failure)), b"" if failure else receipt, failure)
                 name = args[1]
@@ -155,7 +216,9 @@ class ActivationRunner(unittest.TestCase):
                     self.assertEqual(seen, tests)
                     proofs.mkdir()
                     (archive / "verified.json").write_bytes(receipt)
-                    for height in range(1, 6):
+                    (archive / "closed.nrt").write_bytes(b"test-closed")
+                    (archive / "sealed-board.nrt").write_bytes(b"test-sealed")
+                    for height in range(1, 25):
                         (proofs / f"height-{height:05}.nrt").write_bytes(bytes([height]))
                 return subprocess.CompletedProcess(args, 0, "\n".join(output(name)))
 
@@ -173,13 +236,43 @@ class ActivationRunner(unittest.TestCase):
             events = (output_dir / "stages.jsonl").read_text()
             self.assertNotIn("untrusted-message", events)
             records = [json.loads(line) for line in events.splitlines()]
+            self.assertEqual(records[1]["source_sha256"], sources)
             self.assertEqual(records[-1]["passed"], len(tests))
             self.assertEqual({row["control"] for row in records if "control" in row}, {
                 "offline", "wrong-network", "wrong-chain", "wrong-candidate", "wrong-daemon",
-                "wrong-seal-position", "missing-2", "missing-3",
-                "missing-4", "missing-5", "copy", "altered-seal", "original-after-controls",
+                "wrong-open-board", "wrong-seal-position", "missing-21", "missing-22",
+                "missing-23", "missing-24", "copy", "altered-seal", "original-after-controls",
             })
-            self.assertEqual((proofs / "height-00002.nrt").read_bytes(), b"\x02")
+            self.assertEqual((proofs / "height-00021.nrt").read_bytes(), bytes([21]))
+            replayed, = (row["authenticated_replay"] for row in records if "authenticated_replay" in row)
+            self.assertEqual(replayed["duplicate"], "no_committed_duplicate")
+            pins = ("local", NETWORK, "21", "7", "ab" * 32, gate.fingerprint(home / "iroha3d"))
+            observed = {"blocks": "3", "committed_duplicates": "0"}
+            env = {"CARGO_BUILD_JOBS": "1", "IROHA_TEST_SKIP_BUILD": "1"}
+            with patch.object(subprocess, "run", side_effect=inert):
+                damage = b"reading certified height 21: permission denied"
+                with self.assertRaisesRegex(ValueError, "altered-seal"):
+                    gate.replay(home, archive, pins, env, lambda _: None, observed)
+                (archive / "sealed-board.nrt").write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "offline"):
+                    gate.replay(home, archive, pins, env, lambda _: None, observed)
+                (archive / "sealed-board.nrt").write_bytes(b"test-sealed")
+            for changed, reason in ((receipt.replace(b'"nay": 1', b'"nay": true'), "integer"),
+                                    (receipt.replace(b'"nay": 1', b'"nay": 0, "nay": 1'), "duplicate")):
+                (archive / "verified.json").write_bytes(changed)
+                with self.assertRaisesRegex(ValueError, reason):
+                    gate.replay(home, archive, pins, {}, self.fail, observed)
+            (archive / "verified.json").write_bytes(receipt)
+            with self.assertRaisesRegex(ValueError, "inconsistent replay counters"):
+                gate.replay(home, archive, pins, {}, self.fail, {**observed, "committed_duplicates": "1"})
+            (archive / "unexpected").touch()
+            with self.assertRaisesRegex(ValueError, "unexpected public"):
+                gate.public_files(archive)
+            (archive / "unexpected").unlink()
+            (proofs / "height-00001.nrt").unlink()
+            (proofs / "height-00001.nrt").symlink_to(proofs / "height-00002.nrt")
+            with self.assertRaisesRegex(ValueError, "linked"):
+                gate.public_files(archive)
 
 
 if __name__ == "__main__":

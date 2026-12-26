@@ -401,6 +401,59 @@ async fn correlated_pong_retires_local_probe_with_empty_remote_ping_budget() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ready_credit_requests_alternate_with_buffered_reads() {
+    let mut f = Fixture::new();
+    for n in 1..=2 {
+        let (item, _ack) = post(AdmissionFixture::Low(n));
+        assert!(f.stream.enqueue(item).is_ok());
+        let request =
+            Header::request(f.stream.binding.incoming, Class::Lane, n.into(), 200).unwrap();
+        let wire = record::seal_record(&f.stream.crypto, &request, &[]).unwrap();
+        f.remote.write_all(&wire).await.unwrap();
+    }
+
+    // Both directions are ready throughout. The second Request is already
+    // scheduled when the first read wins and must make progress next.
+    for n in 1..=2 {
+        assert!(f.stream.step().await.unwrap().is_none());
+        assert_eq!(f.stream.authenticated_records(), n - 1);
+        assert!(f.stream.writing.is_none());
+        let request = f.read_control_record().await;
+        assert_eq!(request.kind().unwrap(), Kind::Request);
+        assert_eq!(request.sequence, n);
+        assert!(f.stream.step().await.unwrap().is_none());
+        assert_eq!(f.stream.authenticated_records(), n);
+        assert!(f.stream.writing.is_some());
+    }
+    assert!(f.stream.step().await.unwrap().is_none());
+    let grant = f.read_control_record().await;
+    assert_eq!(grant.kind().unwrap(), Kind::Grant);
+    assert_eq!(grant.sequence, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_partial_write_does_not_stall_inbound_credit() {
+    let (mut socket, remote) = tokio::io::duplex(256);
+    socket.write_all(&[0; 249]).await.unwrap();
+    let stream = Fixture::endpoint(&pool(3), socket, 80, 81);
+    let mut f = Fixture { stream, remote };
+    let (item, _ack) = post(AdmissionFixture::Low(1));
+    assert!(f.stream.enqueue(item).is_ok());
+    assert!(f.stream.step().await.unwrap().is_none());
+    assert_eq!(f.stream.writing.as_ref().unwrap().offset, 7);
+    for n in 1..=2 {
+        let request = Header::request(f.stream.binding.incoming, Class::Lane, n, 200).unwrap();
+        f.deliver(request).await.unwrap();
+        assert_eq!(f.stream.writing.as_ref().unwrap().offset, 7);
+    }
+    f.remote.read_exact(&mut [0; 249]).await.unwrap();
+    assert!(f.stream.step().await.unwrap().is_none());
+    let request = f.read_control_record().await;
+    assert_eq!(request.kind().unwrap(), Kind::Request);
+    assert_eq!(request.sequence, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn idle_writer_preserves_rank_and_resumes_for_a_grant_with_a_probe_in_flight() {
     let mut fixture = Fixture::new();
     let ping = fixture.local_probe().await;
@@ -466,6 +519,49 @@ async fn funded_grant_waits_only_for_the_socket_when_the_writer_is_full() {
         fixture.read_control_record().await,
         request.with_kind(Kind::Grant)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn buffered_input_cannot_lose_a_simultaneous_credit_release() {
+    use futures::FutureExt as _;
+
+    for read_first in [false, true] {
+        let pool = pool(3);
+        let mut f = Fixture::with_pool(&pool);
+        let lane = Class::Lane.index();
+        let held: Vec<_> = (0..pool.counts[lane])
+            .map(|_| f.stream.ledger.source.reserve(Class::Lane, 200).unwrap())
+            .collect();
+        let request = Header::request(f.stream.binding.incoming, Class::Lane, 1, 200).unwrap();
+        f.stream.ledger.request(request).unwrap();
+        let ping = Header::ping(f.stream.binding.incoming, 1).unwrap();
+        let wire = record::seal_record(&f.stream.crypto, &ping, &[]).unwrap();
+        f.stream.read_first = read_first;
+        {
+            let step = f.stream.step();
+            tokio::pin!(step);
+            assert!(step.as_mut().now_or_never().is_none());
+            assert_eq!(pool.blocked.load(Ordering::SeqCst), 1);
+            f.remote.write_all(&wire).await.unwrap();
+            drop(held);
+            assert!(step.await.unwrap().is_none());
+        }
+        assert_eq!(pool.blocked.load(Ordering::SeqCst), 0);
+        assert_eq!(f.stream.authenticated_records(), u64::from(read_first));
+        // A winning read retries the reservation on the very next turn.
+        // A winning release still gives the buffered ping a read turn.
+        if !read_first {
+            assert!(f.stream.step().await.unwrap().is_none());
+        }
+        assert_eq!(f.stream.authenticated_records(), 1);
+        assert!(f.stream.step().await.unwrap().is_none());
+        assert_eq!(f.stream.ledger.reservation_attempts[lane], 2);
+        assert_eq!(f.stream.ledger.granted[lane], 1);
+        assert_eq!(
+            f.read_control_record().await,
+            request.with_kind(Kind::Grant)
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -743,11 +839,16 @@ async fn a_grant_run_delivers_four_public_posts_then_needs_a_new_exchange() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn unclassified_paths_and_delayed_backlogs_keep_ordinary_gossip_requests() {
+async fn unclassified_paths_can_request_runs_but_delayed_backlogs_cannot() {
     let mut local = GossipLink::new(4);
     for n in 1..=3 {
         let value = Gossip::Public(n);
-        let ack = local.request(value, Kind::Request).await;
+        let kind = if n == 3 {
+            Kind::RequestRun
+        } else {
+            Kind::Request
+        };
+        let ack = local.request(value, kind).await;
         // Mid-range samples do not select either path.
         assert_eq!(step(&mut local.receiver).await, None);
         tokio::time::advance(Duration::from_millis(10)).await;
@@ -900,9 +1001,17 @@ async fn unused_advance_returns_before_ping_without_spending_the_sequence() {
     assert_eq!(step(&mut link.sender).await, None);
     assert!(!link.sender.probe_pending());
     let value = Gossip::Public(4);
-    let ack = link.request(value, Kind::RequestRun).await;
-    link.grant(2).await;
+    let ack = link.request(value, Kind::Request).await;
+    link.grant(1).await;
     link.data(value, ack).await;
+    // Both ordinary requests must follow the heartbeat, even though the
+    // previous delay samples still identify a slow path.
+    let fifth = link.request(Gossip::Public(5), Kind::Request).await;
+    link.grant(1).await;
+    link.data(Gossip::Public(5), fifth).await;
+    let sixth = link.request(Gossip::Public(6), Kind::RequestRun).await;
+    link.grant(2).await;
+    link.data(Gossip::Public(6), sixth).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -926,9 +1035,9 @@ async fn heartbeat_returns_only_the_unused_run_suffix_ahead_of_committed_data() 
     link.data_crossing_reply(Gossip::Public(4), fourth).await;
     assert!(!link.sender.probe_pending());
     assert_eq!(used(&link.receiver.ledger.source.pool.frames.low), 0);
-    let fifth = link.request(Gossip::Public(5), Kind::RequestRun).await;
+    let fifth = link.request(Gossip::Public(5), Kind::Request).await;
     assert_eq!(link.receiver.ledger.requests[i][0].header.sequence, 5);
-    link.grant(4).await;
+    link.grant(1).await;
     link.data(Gossip::Public(5), fifth).await;
 }
 
@@ -955,8 +1064,8 @@ async fn backlog_after_a_run_grant_replaces_the_suffix_but_keeps_its_committed_p
     assert_eq!(link.receiver.ledger.next[i], 6);
     assert_eq!(link.receiver.ledger.granted[i], 0);
     assert_eq!(used(&link.receiver.ledger.source.pool.frames.low), 0);
-    let sixth = link.request(Gossip::Public(6), Kind::RequestRun).await;
-    link.grant(4).await;
+    let sixth = link.request(Gossip::Public(6), Kind::Request).await;
+    link.grant(1).await;
     link.data(Gossip::Public(6), sixth).await;
 }
 
@@ -1235,7 +1344,7 @@ async fn a_tail_cannot_substitute_another_sequence_length_or_binding() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn fast_grants_avoid_three_exchanges_and_never_arm_a_tail() {
+async fn runs_continue_across_grant_delays_but_only_delayed_links_arm_a_tail() {
     let mut link = GossipLink::<LargeGossip>::with_maximum(8, 8192);
     for n in 1..=3 {
         let kind = if n == 3 {
@@ -1263,8 +1372,8 @@ async fn fast_grants_avoid_three_exchanges_and_never_arm_a_tail() {
     assert!(link.sender.advance.is_none());
     assert_eq!(used(&link.receiver.ledger.source.pool.frames.low), 0);
 
-    // A contrary wait stops new run requests. The already reserved
-    // successors still have to use their authenticated grant in order.
+    // A contrary wait changes the path hint, but the isolated requests
+    // still qualify for the next run after all advances have been spent.
     let ack = link.request(large(7), Kind::RequestRun).await;
     link.grant(4).await;
     assert_eq!(link.sender.path_delay.path(), record::GossipPath::Unknown);
@@ -1274,10 +1383,73 @@ async fn fast_grants_avoid_three_exchanges_and_never_arm_a_tail() {
         link.data(large(n), ack).await;
     }
     link.assert_quiet().await;
-    let ack = link.request(large(11), Kind::Request).await;
-    link.grant(1).await;
+    let ack = link.request(large(11), Kind::RequestRun).await;
+    link.grant(4).await;
     link.data(large(11), ack).await;
     assert_eq!(link.sender.path_delay.path(), record::GossipPath::Delayed);
+    assert!(link.sender.pending_tail.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sustained_isolated_demand_earns_a_run_despite_variable_grant_waits() {
+    let mut link = GossipLink::<LargeGossip>::with_maximum(8, 8192);
+    // Changing the grant delay on every exchange must not shift the run
+    // boundary. Ten deliveries need only four request/grant exchanges.
+    for (n, wait) in [(1, 2), (2, 9), (3, 30), (7, 6)] {
+        let kind = if n >= 3 {
+            Kind::RequestRun
+        } else {
+            Kind::Request
+        };
+        let ack = link.request(large(n), kind).await;
+        assert_eq!(step(&mut link.receiver).await, None);
+        tokio::time::advance(Duration::from_millis(wait)).await;
+        assert_eq!(step(&mut link.sender).await, None);
+        link.data(large(n), ack).await;
+        if n >= 3 {
+            for advance in n + 1..=n + 3 {
+                let ack = link.enqueue(large(advance));
+                link.data(large(advance), ack).await;
+            }
+        }
+    }
+    assert_eq!(link.sender.authenticated_records(), 4);
+    assert_eq!(link.receiver.authenticated_records(), 14);
+    assert_eq!(used(&link.receiver.ledger.source.pool.frames.low), 0);
+    link.assert_quiet().await;
+    link.sender.request_ping().unwrap();
+    let _ack = link.enqueue(large(11));
+    let next = &link.sender.queued[Class::Low.index()][0];
+    assert_eq!(next.header.kind().unwrap(), Kind::Request);
+}
+
+#[tokio::test(start_paused = true)]
+async fn isolated_request_count_resets_on_changed_or_queued_demand() {
+    for next in [Gossip::Restricted(3), Gossip::Larger(3), Gossip::Public(3)] {
+        let mut link = GossipLink::new(8);
+        for n in 1..=2 {
+            let value = Gossip::Public(n);
+            let ack = link.request(value, Kind::Request).await;
+            assert_eq!(step(&mut link.receiver).await, None);
+            tokio::time::advance(Duration::from_millis(8)).await;
+            assert_eq!(step(&mut link.sender).await, None);
+            link.data(value, ack).await;
+        }
+        let _third = link.enqueue(next);
+        let queue = &link.sender.queued[Class::Low.index()];
+        if next == Gossip::Public(3) {
+            assert_eq!(queue[0].header.kind().unwrap(), Kind::RequestRun);
+            let _fourth = link.enqueue(Gossip::Public(4));
+            assert_eq!(link.sender.isolated_requests, 0);
+        } else {
+            assert_eq!(queue[0].header.kind().unwrap(), Kind::Request);
+            assert!(link.sender.isolated_requests <= 1);
+        }
+        assert_eq!(step(&mut link.sender).await, None);
+        assert_eq!(step(&mut link.receiver).await, None);
+        let req = &link.receiver.ledger.requests[Class::Low.index()][0];
+        assert_eq!(req.header.kind().unwrap(), Kind::Request);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1312,10 +1484,10 @@ async fn a_short_link_backlog_still_schedules_ordinary_requests() {
 #[tokio::test(start_paused = true)]
 async fn ordinary_and_downgraded_grants_neither_send_nor_authorize_a_tail() {
     let mut local = GossipLink::<LargeGossip>::with_maximum(4, 8192);
-    for n in 1..=3 {
+    for n in 1..=2 {
         let ack = local.request(large(n), Kind::Request).await;
         assert_eq!(step(&mut local.receiver).await, None);
-        // Short enough for the compression hint, too slow for credit runs.
+        // The first two requests are ordinary even on a short path.
         tokio::time::advance(Duration::from_millis(4)).await;
         assert_eq!(step(&mut local.sender).await, None);
         local.data(large(n), ack).await;

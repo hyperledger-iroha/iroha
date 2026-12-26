@@ -1042,7 +1042,8 @@ mod tests {
 
         impl HttpTransport for Reused {
             fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
-                Some(self.0.upgrade()?)
+                let same = self.0.upgrade()?;
+                Some(same)
             }
 
             fn send_blocking(&self, _: TransportRequest) -> Result<Response<Bytes>> {

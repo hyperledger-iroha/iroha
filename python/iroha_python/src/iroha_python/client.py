@@ -273,13 +273,14 @@ from .stream_events import (
     decode_event,
 )
 from .torii_client_config_normalization import (
-    _coerce_duration_seconds,
-    _coerce_float,
+    _DEFAULT_RETRY_METHODS,
+    _DEFAULT_RETRY_STATUSES,
+    _HTTP_METHODS,
     _coerce_int,
-    _coerce_timeout_seconds,
     _normalize_headers,
-    _parse_retry_methods,
-    _parse_retry_statuses,
+    _normalize_retry_methods,
+    _normalize_retry_statuses,
+    _retry_options,
 )
 from .torii_client_governance_ballots import (
     bind_governance_ballot_network_id,
@@ -4148,8 +4149,8 @@ _DEFAULT_RESOLVED_CONFIG = _ToriiClientConfigDefaults(
     backoff_initial=0.5,
     backoff_multiplier=2.0,
     max_backoff=5.0,
-    retry_statuses=frozenset({429, 502, 503, 504}),
-    retry_methods=frozenset({"GET", "HEAD", "OPTIONS"}),
+    retry_statuses=_DEFAULT_RETRY_STATUSES,
+    retry_methods=_DEFAULT_RETRY_METHODS,
     default_headers={"Accept": "application/json"},
     auth_token=None,
     api_token=None,
@@ -10961,56 +10962,7 @@ def resolve_torii_client_config(
             },
             context="torii_client config",
         )
-        for milliseconds_key, seconds_key in (
-            ("timeout_ms", "timeout"),
-            ("backoff_initial_ms", "backoff_initial"),
-            ("max_backoff_ms", "max_backoff"),
-        ):
-            if source.get(milliseconds_key) is not None and source.get(seconds_key) is not None:
-                raise TypeError(
-                    f"torii_client config cannot contain both {milliseconds_key} "
-                    f"and {seconds_key}"
-                )
-        timeout = _coerce_timeout_seconds(
-            source.get("timeout_ms"),
-            default_value=source.get("timeout"),
-        )
-        if timeout is not None:
-            state["timeout"] = timeout
-        max_retries = _coerce_int(
-            source.get("max_retries"),
-            "max_retries",
-            allow_zero=True,
-        )
-        if max_retries is not None:
-            state["max_retries"] = max_retries
-        backoff_initial = _coerce_duration_seconds(
-            source.get("backoff_initial_ms"),
-            default_value=source.get("backoff_initial"),
-        )
-        if backoff_initial is not None:
-            state["backoff_initial"] = backoff_initial
-        backoff_multiplier = _coerce_float(
-            source.get("backoff_multiplier"),
-            "backoff_multiplier",
-            allow_zero=False,
-        )
-        if backoff_multiplier is not None:
-            if backoff_multiplier < 1.0:
-                raise ValueError("backoff_multiplier must be at least 1")
-            state["backoff_multiplier"] = backoff_multiplier
-        max_backoff = _coerce_duration_seconds(
-            source.get("max_backoff_ms"),
-            default_value=source.get("max_backoff"),
-        )
-        if max_backoff is not None:
-            state["max_backoff"] = max_backoff
-        statuses = _parse_retry_statuses(source.get("retry_statuses"))
-        if statuses is not None:
-            state["retry_statuses"] = statuses
-        methods = _parse_retry_methods(source.get("retry_methods"))
-        if methods is not None:
-            state["retry_methods"] = methods
+        state.update(_retry_options(source))
         headers = _copy_http_headers(
             _normalize_headers(source.get("default_headers")),
             "default_headers",
@@ -11540,8 +11492,6 @@ _PIPELINE_STATUS_KINDS = frozenset(
 _PIPELINE_STATUS_NOT_FOUND_CODE = "pipeline_transaction_status_not_found"
 _PIPELINE_STATUS_NOT_FOUND_MAX_BYTES = 4096
 _PIPELINE_STATUS_MAX_BYTES = 64 * 1024
-_DEFAULT_RETRY_STATUSES = frozenset({429, 502, 503, 504})
-_DEFAULT_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 # A custom status reader can delegate to get_transaction_status. Keep the original
 # wait budget scoped to its synchronous call without changing the reader API or
@@ -11549,7 +11499,6 @@ _DEFAULT_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _STATUS_WAIT_BUDGET: ContextVar[tuple[object, Optional[Callable[[], Optional[float]]]]] = (
     ContextVar("_STATUS_WAIT_BUDGET", default=(None, None))
 )
-_HTTP_METHODS = frozenset({"DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"})
 _ZK_X509_PRIVACY_PROTOCOL_ID_V1 = "iroha-zk-x509-stark-p256-v1"
 _CONTRACT_CALL_BATCH_BINDING_DOMAIN_V1 = b"iroha:contract-call-batch-binding:v1\0"
 _CONTRACT_CALL_BATCH_ARGUMENTS_DOMAIN_V1 = b"iroha:contract-call-batch-arguments:v1\0"
@@ -11634,37 +11583,6 @@ def _require_retry_count(value: Any) -> int:
     if value < 0:
         raise ValueError("max_retries must be a non-negative integer")
     return value
-
-
-def _normalize_retry_statuses(value: Optional[Iterable[Any]]) -> frozenset[int]:
-    if value is None:
-        return _DEFAULT_RETRY_STATUSES
-    if isinstance(value, (str, bytes, bytearray)):
-        raise TypeError("retry_on_status must be an iterable of HTTP status integers")
-    result: set[int] = set()
-    for status in value:
-        if isinstance(status, bool) or not isinstance(status, int):
-            raise TypeError("retry_on_status entries must be HTTP status integers")
-        if not 400 <= status <= 599:
-            raise ValueError("retry_on_status entries must be HTTP error statuses (400..599)")
-        result.add(status)
-    return frozenset(result)
-
-
-def _normalize_retry_methods(value: Optional[Iterable[Any]]) -> frozenset[str]:
-    if value is None:
-        return _DEFAULT_RETRY_METHODS
-    if isinstance(value, (str, bytes, bytearray)):
-        raise TypeError("retry_on_methods must be an iterable of HTTP method strings")
-    result: set[str] = set()
-    for method in value:
-        if not isinstance(method, str) or not method or method != method.strip():
-            raise TypeError("retry_on_methods entries must be non-empty HTTP method strings")
-        normalized = method.upper()
-        if normalized not in _HTTP_METHODS:
-            raise ValueError(f"retry_on_methods contains unsupported HTTP method {method!r}")
-        result.add(normalized)
-    return frozenset(result)
 
 
 websocket: Optional[ModuleType]

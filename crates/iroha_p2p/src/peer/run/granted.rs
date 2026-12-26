@@ -132,6 +132,19 @@ async fn dispatch<T: Pload + ClassifyTopic>(
     dispatch_or_queue(actor, &mut overflow[class.index()], workers, message)
 }
 
+/// Keep a single wait armed throughout the established stream. The owner
+/// only publishes true. Closing without a stop request leaves the peer live.
+async fn wait_for_termination(mut receiver: watch::Receiver<bool>) {
+    // A stop request must still win the biased select when I/O has exhausted
+    // its cooperative budget. Only the stop check is exempt from that budget.
+    if tokio::task::unconstrained(receiver.wait_for(|stop| *stop))
+        .await
+        .is_err()
+    {
+        std::future::pending::<()>().await;
+    }
+}
+
 pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
     args: RunPeerArgs<T, P>,
 ) {
@@ -307,17 +320,14 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
         let mut cursor = 0;
         let mut post_burst = 0;
         let mut posts_open = true;
-        let mut termination_open = true;
+        let termination = wait_for_termination(termination_receiver);
+        tokio::pin!(termination);
         loop {
-            if *termination_receiver.borrow_and_update() { break; }
             let eligible = Class::ALL.map(|class| stream.can_enqueue(class));
             let authenticated_before = stream.authenticated_records();
             tokio::select! {
                 biased;
-                changed = termination_receiver.changed(), if termination_open => {
-                    if changed.is_err() { termination_open = false; }
-                    else if *termination_receiver.borrow_and_update() { break; }
-                }
+                () = &mut termination => break,
                 () = &mut idle => { iroha_logger::debug!("Authenticated credit peer idle timeout"); break; }
                 _ = ping.tick() => { if stream.request_ping().is_err() { break; } }
                 post = next_post(&mut post_receivers, eligible, &mut cursor), if posts_open && post_burst < Class::COUNT => {
@@ -365,6 +375,24 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
 mod tests {
     use super::*;
     use crate::network::admission_class_tests::AdmissionFixture as Fixture;
+    #[tokio::test]
+    async fn established_stream_waits_for_a_stop_even_when_the_watch_closes() {
+        use futures::FutureExt as _;
+
+        let (_tx, rx) = watch::channel(true);
+        assert!(wait_for_termination(rx).now_or_never().is_some());
+        for stop in [false, true] {
+            let (tx, rx) = watch::channel(false);
+            let termination = wait_for_termination(rx);
+            tokio::pin!(termination);
+            assert!(termination.as_mut().now_or_never().is_none());
+            tx.send(false).unwrap();
+            assert!(termination.as_mut().now_or_never().is_none());
+            tx.send(stop).unwrap();
+            drop(tx);
+            assert_eq!(termination.now_or_never().is_some(), stop);
+        }
+    }
     #[tokio::test]
     async fn overflow_is_lazy_and_preserves_fifo_while_other_classes_progress() {
         let (actor, mut inbox) = mpsc::channel(1);

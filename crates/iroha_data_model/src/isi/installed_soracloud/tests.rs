@@ -219,6 +219,35 @@ fn deployment_migration_does_not_activate_suspensions_or_repair_invalid_rows() {
 }
 
 #[test]
+fn replica_key_checks_slot_bounds_even_when_the_value_matches() {
+    let mut installed = replica();
+    let mut key = (
+        installed.service_name.to_string(),
+        installed.service_version.clone(),
+        String::from("0"),
+    );
+    installed.replica_slot = 0;
+    assert_eq!(
+        SoraInrouReplicaRuntimeStateV1::validate_storage_key(&key),
+        Err(MigrationError::WrongKey)
+    );
+    assert_eq!(
+        installed.clone().migrate(&key),
+        Err(MigrationError::WrongKey)
+    );
+    installed.replica_slot = u16::MAX;
+    key.2 = installed.replica_slot.to_string();
+    SoraInrouReplicaRuntimeStateV1::validate_storage_key(&key).unwrap();
+    assert_eq!(
+        installed.clone().migrate(&key),
+        Err(MigrationError::LiveReplica)
+    );
+    installed.service_version = "invalid version".into();
+    key.1 = installed.service_version.clone();
+    assert_eq!(installed.migrate(&key), Err(MigrationError::WrongKey));
+}
+
+#[test]
 fn replica_migration_requires_canonical_key_and_an_empty_source_table() {
     let installed = replica();
     roundtrip(&installed);

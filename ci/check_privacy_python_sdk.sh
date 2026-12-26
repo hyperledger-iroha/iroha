@@ -419,6 +419,40 @@ for path in canonical_root.rglob("*"):
 PY
 }
 
+# setuptools installs one startup file that replaces the standard library's
+# distutils. Python 3.12 has no distutils, and setuptools works without the file.
+# Remove it only with its exact known content; anything else stays in place for
+# assert_no_python_startup_injection to refuse.
+remove_setuptools_startup_file() {
+  "${PYTHON_BIN}" -I - "${VENV_DIR}" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+KNOWN = (
+    b"import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
+    b"enabled = os.environ.get(var, 'local') == 'local'; "
+    b"enabled and __import__('_distutils_hack').add_shim(); \n"
+)
+path = (
+    Path(sys.argv[1]) / "lib/python3.12/site-packages/distutils-precedence.pth"
+)
+try:
+    metadata = os.stat(path, follow_symlinks=False)
+except FileNotFoundError:
+    raise SystemExit(0)
+if (
+    stat.S_ISREG(metadata.st_mode)
+    and metadata.st_nlink == 1
+    and metadata.st_size == len(KNOWN)
+    and path.resolve(strict=True) == path
+    and path.read_bytes() == KNOWN
+):
+    path.unlink()
+PY
+}
+
 capture_venv_distribution_names() {
   "${PYTHON_BIN}" -I - "${VENV_DIR}" <<'PY'
 import importlib.metadata
@@ -1036,6 +1070,7 @@ PIP_CONFIG_FILE=/dev/null \
   --only-binary=:all: \
   --force-reinstall \
   -r "${REQUIREMENTS_LOCKFILE}"
+remove_setuptools_startup_file
 assert_no_python_startup_injection
 if [[ "${TEST_MODE}" == "0" ]]; then
   assert_expected_venv_distributions 0
@@ -1045,8 +1080,8 @@ MATURIN_VERSION="$(
   "${VENV_DIR}/bin/python" -I -c \
     'from importlib.metadata import version; print(version("maturin"))'
 )"
-if [[ "${MATURIN_VERSION}" != "1.14.1" ]]; then
-  echo "error: privacy Python SDK requires authenticated Maturin 1.14.1" >&2
+if [[ "${MATURIN_VERSION}" != "1.15.0" ]]; then
+  echo "error: privacy Python SDK requires authenticated Maturin 1.15.0" >&2
   exit 1
 fi
 export IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION="${MATURIN_VERSION}"

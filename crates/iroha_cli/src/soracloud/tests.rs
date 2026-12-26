@@ -86,11 +86,11 @@ fn config_set_token_file_is_exclusive_and_command_local() {
     assert_eq!(
         ServiceParser::try_parse_from([
             "service",
-            "config-delete",
-            "--config-name",
-            "setting",
             "--api-token-file",
             "token",
+            "config-set",
+            "--config-name",
+            "setting",
         ])
         .unwrap_err()
         .kind(),
