@@ -40,6 +40,22 @@ dependencies {
     testImplementation(libs.junit.params)
 }
 
+// The standalone Java compatibility test runs outside Gradle. Resolve the
+// same runtime dependencies (including kotlin-stdlib) as the SDK itself.
+tasks.register("writeRuntimeClasspath") {
+    group = "help"
+    description = "Writes the resolved core-jvm runtime classpath for direct Java consumers."
+    val runtime = configurations.named("runtimeClasspath")
+    val output = layout.buildDirectory.file("runtime-classpath.txt")
+    inputs.files(runtime)
+    outputs.file(output)
+    doLast {
+        val destination = output.get().asFile
+        destination.parentFile.mkdirs()
+        destination.writeText("${runtime.get().asPath}\n")
+    }
+}
+
 java {
     sourceCompatibility = JavaVersion.VERSION_1_8
     targetCompatibility = JavaVersion.VERSION_1_8

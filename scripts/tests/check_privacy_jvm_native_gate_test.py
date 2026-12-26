@@ -192,6 +192,20 @@ def test_privacy_jvm_gate_builds_and_authenticates_native_abi() -> None:
     assert 'install -m 400 "${SELECTED_CARGO_LOCK}"' in gate
 
 
+def test_direct_java_consumer_uses_core_jvm_runtime_dependencies() -> None:
+    """Compile and execute the direct Java consumer with Kotlin's resolved runtime."""
+
+    build = read("kotlin/core-jvm/build.gradle.kts")
+    gate = read("ci/check_privacy_jvm_sdk.sh")
+    assert 'tasks.register("writeRuntimeClasspath")' in build
+    assert 'configurations.named("runtimeClasspath")' in build
+    assert ":core-jvm:writeRuntimeClasspath" in gate
+    assert 'kotlin/core-jvm/build/runtime-classpath.txt' in gate
+    assert 'JAVA_CONSUMER_CLASSPATH="${PRIVACY_CORE_JVM_JAR}:${CORE_JVM_RUNTIME_CLASSPATH}:${NORITO_RUNTIME_CLASSPATH}"' in gate
+    assert '-cp "${JAVA_CONSUMER_CLASSPATH}"' in gate
+    assert '-cp "${JAVA_OUT}:${JAVA_CONSUMER_CLASSPATH}"' in gate
+
+
 def test_privacy_jvm_workflow_provisions_exact_native_build_lane() -> None:
     workflow = read(".github/workflows/pr_privacy_sdk_guard.yml")
     job = jvm_job(workflow)

@@ -117,14 +117,16 @@ theorem stored {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
     simp [putHost, withHosts]
   · obtain ⟨_, _, _, _, _, _, _, rfl⟩ := reconcile_spec hs
     show (State.sweptHosts (putHost w.fam x.host)).find? _ = _
+    have keep : w.fam.env.keepAdvert x.host = true := by
+      simp [Env.keepAdvert, Host.canHost, hk, hv, hl, hb]
     have hc : State.sweptHosts (putHost w.fam x.host) = x.host ::
         ((w.fam.inrou.hosts.filter (·.validator != x.host.validator)).filter
-          fun y => !y.lapsed w.fam.env.nowMs).map
+          w.fam.env.keepAdvert).map
           fun y => if w.fam.env.peerBound y.validator y.peer = true then y else y.withdraw := by
       show ((x.host :: w.fam.inrou.hosts.filter (·.validator != x.host.validator)).filter
-          fun y => !y.lapsed w.fam.env.nowMs).map
+          w.fam.env.keepAdvert).map
           (fun y => if w.fam.env.peerBound y.validator y.peer = true then y else y.withdraw) = _
-      rw [List.filter_cons_of_pos (by simp [hk]), List.map_cons, if_pos hb]
+      rw [List.filter_cons_of_pos keep, List.map_cons, if_pos hb]
     rw [hc]
     exact List.find?_cons_of_pos (by simp)
 
@@ -234,6 +236,7 @@ theorem ended {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
       (show g.withdraw ∈ g.withdraw :: _ from List.mem_cons_self) (by
         show decide (g.advertisedAt + maxAdvertMs ≤ w.fam.env.nowMs) = false
         rw [hat]; exact decide_eq_false (by omega))
+      (Or.inr (by simp [Host.withdrawn, Host.withdraw]))
     exact ⟨y, hy, h1.trans hg, h2.trans hat⟩
 end Withdraw
 
@@ -256,6 +259,16 @@ theorem reconciled {a} {w w' : W} (h : (exec a).run w = .ok ((), w')) :
     PlacementsCurrent w'.fam ∧ w'.fam.svc = w.fam.svc ∧ w'.fam.seq = w.fam.seq := by
   obtain ⟨_, s, hs, rfl⟩ := (ok ..).1 h
   exact ⟨reconcile_current hs, (reconcile_frame hs).2.2.1, (reconcile_frame hs).2.1⟩
+
+/-- The selected advert owner determines which ended rows remain in the committed state. -/
+theorem retention {a} {w w' : W} (h : (exec a).run w = .ok ((), w')) :
+    (w.fam.env.inrouWatermarks = some false → ∀ x ∈ w'.fam.inrou.hosts, x.withdrawn = false →
+      x.canHost w.fam.env.nowMs = true ∧ w.fam.env.peerBound x.validator x.peer = true) ∧
+    (∀ x ∈ w.fam.inrou.hosts, x.lapsed w.fam.env.nowMs = false →
+      (w.fam.env.inrouWatermarks = some true ∨ x.withdrawn = true) →
+      ∃ y ∈ w'.fam.inrou.hosts, y.validator = x.validator ∧ y.advertisedAt = x.advertisedAt) := by
+  obtain ⟨_, s, hs, rfl⟩ := (ok ..).1 h
+  exact ⟨reconcile_baseline hs, reconcile_watermark hs⟩
 
 /-- All retained replicas count against capacity before new selection. Each keeps its
 validator, peer, ISA and incarnation, even while the service is unavailable. -/
@@ -303,6 +316,7 @@ isi "soracloud::AdvertiseSoracloudInrouHost" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_host_capability(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_newer_live_inrou_host_advert(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn inrou_host_heartbeat_only(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {"]
   model := Advertise.exec
@@ -316,6 +330,7 @@ isi "soracloud::WithdrawSoracloudInrouHost" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::WithdrawSoracloudInrouHost {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_inrou_host_withdraw_provenance(",
     "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements("]
   model := Withdraw.exec
   characterization := [Withdraw.ok]
@@ -326,6 +341,11 @@ isi "soracloud::WithdrawSoracloudInrouHost" where
 isi "soracloud::ReconcileSoracloudInrouPlacements" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::ReconcileSoracloudInrouPlacements {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_service_placement(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const INROU_WATERMARKS:",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn checked_binding<'a>(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn selected(",
+    "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn retain_inrou_replica_placement_for_lease(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",
@@ -337,6 +357,6 @@ isi "soracloud::ReconcileSoracloudInrouPlacements" where
   characterization := [Reconcile.ok]
   effects := [Reconcile.within]
   authority := [Reconcile.authority]
-  invariant := [Reconcile.reconciled, Reconcile.keeps_hosts]
+  invariant := [Reconcile.reconciled, Reconcile.retention, Reconcile.keeps_hosts]
 
 end Iroha.Isi.Soracloud.InrouHost
