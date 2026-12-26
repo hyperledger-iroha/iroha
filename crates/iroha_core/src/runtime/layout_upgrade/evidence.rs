@@ -1,6 +1,7 @@
 //! Governed row transforms for installed private settlement and SoraCloud evidence.
 //!
-//! Each input is a canonical key or value frame from the selected source table.
+//! Keys and values are bare compact State leaves. An installed receipt retains
+//! its canonical frame inside the successor value.
 //! A row carries no authority to recreate missing attestations or release a lock.
 
 use iroha_crypto::Hash;
@@ -16,12 +17,12 @@ use iroha_data_model::{
 };
 use iroha_model_base::name::Name;
 use norito::{
-    NoritoDeserialize, NoritoSerialize,
-    codec::{Decode, Encode},
+    codec::{Decode, Encode, encode_bare_with_layout},
+    core::{WireLayout, classify_decode_attempt},
     derive::{JsonDeserialize, JsonSerialize},
 };
 
-use super::MigrationError;
+use super::{MigrationError, classify, source, target};
 use crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1;
 
 const RECEIPTS: &str = "world.private_settlement_receipts";
@@ -65,26 +66,13 @@ enum PrivateSettlementStagedLockRecordV1 {
     },
 }
 
-// Norito's canonical decoder compares the complete re-encoded frame to its
-// input, including the header, declared layout, nested fields and final byte.
-fn source<T>(frame: &[u8]) -> Result<T, MigrationError>
-where
-    T: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-{
-    norito::decode_canonical(frame).map_err(|_| MigrationError::InvalidSource)
-}
-
-fn target<T>(value: &T) -> Result<Vec<u8>, MigrationError>
-where
-    T: NoritoSerialize + for<'de> NoritoDeserialize<'de> + PartialEq,
-{
-    let frame = norito::encode_canonical(value).map_err(|_| MigrationError::InvalidTarget)?;
-    let restored =
-        norito::decode_canonical::<T>(&frame).map_err(|_| MigrationError::InvalidTarget)?;
-    if &restored != value {
+fn encode_target<T: Decode + PartialEq>(value: &T) -> Result<Vec<u8>, MigrationError> {
+    let payload = classify_decode_attempt(|| encode_bare_with_layout(value, WireLayout::Compact))
+        .map_err(|error| classify(error, MigrationError::InvalidTarget))?;
+    if &target::<T>(&payload)? != value {
         return Err(MigrationError::InvalidTarget);
     }
-    Ok(frame)
+    Ok(payload)
 }
 
 fn cloud_error(error: cloud::MigrationError) -> MigrationError {
@@ -147,6 +135,32 @@ fn staged_lock(
     Err(MigrationError::DrainRequired)
 }
 
+/// Enforce the installed replica identity even when no value is available.
+/// Other tables use their typed key comparator directly.
+pub(super) fn validate_key(namespace: &str, key: &[u8]) -> Result<(), MigrationError> {
+    if namespace != REPLICAS {
+        return Ok(());
+    }
+    // The installed owner wrote (Name, exact version token, nonzero u16)
+    // as strings. Parsing alone would accept aliases such as "01" and "+1".
+    let (service, version, slot) = source::<(String, String, String)>(key)?;
+    let name = service
+        .parse::<Name>()
+        .map_err(|_| MigrationError::InvalidSource)?;
+    let number = slot
+        .parse::<u16>()
+        .map_err(|_| MigrationError::InvalidSource)?;
+    if name.as_ref() != service
+        || version.is_empty()
+        || version.chars().any(|c| c.is_whitespace() || c.is_control())
+        || number == 0
+        || number.to_string() != slot
+    {
+        return Err(MigrationError::InvalidSource);
+    }
+    Ok(())
+}
+
 /// Transform a single installed value while preserving the exact canonical key.
 pub(super) fn migrate(
     namespace: &str,
@@ -163,25 +177,35 @@ pub(super) fn migrate(
             let retained = receipt
                 .migrate(&id)
                 .map_err(|_| MigrationError::InvalidSource)?;
-            match &retained {
-                PrivateSettlementReceiptRecordV1::Installed(frame)
-                    if frame.canonical_bytes() == value =>
-                {
-                    target(&retained)
-                }
-                _ => Err(MigrationError::InvalidTarget),
+            let PrivateSettlementReceiptRecordV1::Installed(frame) = &retained else {
+                return Err(MigrationError::InvalidTarget);
+            };
+            // The source decoder already verified the exact compact encoding.
+            // Only the retained receipt has a header. Its payload must still
+            // match every source byte, including both sets of signatures.
+            let payload = classify_decode_attempt(|| {
+                norito::canonical_frame_payload::<PrivateSettlementReceiptV1>(
+                    frame.canonical_bytes(),
+                    WireLayout::Compact.code(),
+                )
+            })
+            .map_err(|error| classify(error, MigrationError::InvalidTarget))?;
+            if payload != value {
+                return Err(MigrationError::InvalidTarget);
             }
+            encode_target(&retained)
         }
         LOCKS => staged_lock(source(key)?, source(value)?),
         DEPLOYMENTS => {
             let name = source::<Name>(key)?;
             let service = source::<cloud::SoraServiceDeploymentStateV1>(value)?;
-            target(&service.migrate(&name).map_err(cloud_error)?)
+            encode_target(&service.migrate(&name).map_err(cloud_error)?)
         }
         REPLICAS => {
+            validate_key(namespace, key)?;
             let slot = source::<(String, String, String)>(key)?;
             let replica = source::<cloud::SoraInrouReplicaRuntimeStateV1>(value)?;
-            target(&replica.migrate(&slot).map_err(cloud_error)?)
+            encode_target(&replica.migrate(&slot).map_err(cloud_error)?)
         }
         _ => Err(MigrationError::UnknownTable),
     }

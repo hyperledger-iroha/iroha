@@ -99,7 +99,7 @@ fn storage_program(
         code: ImplementationCodeV1::Native {
             reference_closure: addition_digest(
                 &module,
-                &[b"ordered-copy-mirror-drain", &source.0, &id.0],
+                &[b"compact-v1-root-bound-copy-mirror-drain", &source.0, &id.0],
             ),
             module,
         },

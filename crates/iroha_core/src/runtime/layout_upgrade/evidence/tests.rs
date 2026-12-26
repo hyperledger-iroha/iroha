@@ -14,8 +14,8 @@ use iroha_data_model::{
 };
 use iroha_model_base::peer::PeerId;
 
-fn frame(value: &impl NoritoSerialize) -> Vec<u8> {
-    norito::encode_canonical(value).unwrap()
+fn leaf(value: &impl Encode) -> Vec<u8> {
+    encode_bare_with_layout(value, WireLayout::Compact).unwrap()
 }
 
 #[test]
@@ -39,16 +39,24 @@ fn migrated_deployment_keeps_the_exact_key_and_state_and_refuses_noncanonical_in
         service_lease: None,
         lease_volume_states: Vec::new(),
     };
-    let key = frame(&row.service_name);
-    let value = frame(&row);
+    let key = leaf(&row.service_name);
+    let value = leaf(&row);
     let migrated = migrate(DEPLOYMENTS, &key, &value).unwrap();
     let expected = row.clone().migrate(&row.service_name).unwrap();
-    assert_eq!(migrated, frame(&expected));
+    assert_eq!(migrated, leaf(&expected));
+    let framed_key = norito::encode_canonical(&row.service_name).unwrap();
+    let framed_value = norito::encode_canonical(&row).unwrap();
+    let fixed_value = encode_bare_with_layout(&row, WireLayout::Fixed).unwrap();
+    let dense_value = encode_bare_with_layout(&row, WireLayout::Dense).unwrap();
     let mut trailing = value.clone();
     trailing.push(0);
-    let other = frame(&"other".parse::<Name>().unwrap());
+    let other = leaf(&"other".parse::<Name>().unwrap());
     for (key, value) in [
         (&other[..], &value[..]),
+        (&framed_key[..], &value[..]),
+        (&key[..], &framed_value[..]),
+        (&key[..], &fixed_value[..]),
+        (&key[..], &dense_value[..]),
         (&key[1..], &value[..]),
         (&key[..], &trailing[..]),
         (&key[..], &value[..value.len() - 1]),
@@ -87,13 +95,13 @@ fn replica_slot_must_be_canonical_and_a_live_report_requires_drain() {
         last_error: None,
     };
     let key = |slot: &str| {
-        frame(&(
+        leaf(&(
             row.service_name.to_string(),
             row.service_version.clone(),
             slot.to_owned(),
         ))
     };
-    let value = frame(&row);
+    let value = leaf(&row);
     assert!(matches!(
         migrate(REPLICAS, &key("01"), &value),
         Err(MigrationError::InvalidSource)
@@ -196,43 +204,48 @@ fn installed_receipt() -> PrivateSettlementReceiptV1 {
 fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
     let receipt = installed_receipt();
     let id = receipt.manifest.bundle_id;
-    let original = frame(&receipt);
-    let oversized = vec![0; iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 + 1];
+    let original = leaf(&receipt);
+    let original_frame = norito::encode_canonical(&receipt).unwrap();
     assert!(matches!(
-        migrate(RECEIPTS, &frame(&id), &oversized),
+        migrate(RECEIPTS, &leaf(&id), &original_frame),
         Err(MigrationError::InvalidSource)
     ));
-    let migrated = migrate(RECEIPTS, &frame(&id), &original).unwrap();
-    let PrivateSettlementReceiptRecordV1::Installed(retained) =
-        norito::decode_canonical(&migrated).unwrap()
-    else {
+    let oversized = vec![0; iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 + 1];
+    assert!(matches!(
+        migrate(RECEIPTS, &leaf(&id), &oversized),
+        Err(MigrationError::InvalidSource)
+    ));
+    let migrated = migrate(RECEIPTS, &leaf(&id), &original).unwrap();
+    let PrivateSettlementReceiptRecordV1::Installed(retained) = target(&migrated).unwrap() else {
         panic!("installed public evidence must retain its frame")
     };
-    assert_eq!(retained.canonical_bytes(), original);
-    assert_eq!(retained.receipt().unwrap(), receipt);
+    assert_eq!(retained.canonical_bytes(), original_frame);
+    let restored = retained.receipt().unwrap();
+    assert_eq!(leaf(&restored), original);
+    assert_eq!(restored, receipt);
     let other = Hash::new(b"other bundle");
     assert!(matches!(
-        migrate(RECEIPTS, &frame(&other), &original),
+        migrate(RECEIPTS, &leaf(&other), &original),
         Err(MigrationError::InvalidSource)
     ));
     let mut bad = receipt.clone();
     bad.legs[0].commit.aggregate_signature[0] ^= 1;
     assert!(matches!(
-        migrate(RECEIPTS, &frame(&id), &frame(&bad)),
+        migrate(RECEIPTS, &leaf(&id), &leaf(&bad)),
         Err(MigrationError::InvalidSource)
     ));
 
     let prepared_bundle_digest = receipt.legs[0].commit.body.prepared_bundle_digest;
-    let bundle_key = frame(&PrivateSettlementStagedLockKeyV1::Bundle(id));
-    let resource_key = frame(&PrivateSettlementStagedLockKeyV1::Recipient(
+    let bundle_key = leaf(&PrivateSettlementStagedLockKeyV1::Bundle(id));
+    let resource_key = leaf(&PrivateSettlementStagedLockKeyV1::Recipient(
         receipt.legs[0].delta.encrypted_outputs[0].recipient,
     ));
-    let resource = frame(&PrivateSettlementStagedLockRecordV1::Resource {
+    let resource = leaf(&PrivateSettlementStagedLockRecordV1::Resource {
         bundle_id: id,
         prepared_bundle_digest,
         leg_ordinal: 0,
     });
-    let bundle = frame(&PrivateSettlementStagedLockRecordV1::Bundle {
+    let bundle = leaf(&PrivateSettlementStagedLockRecordV1::Bundle {
         registered_at_height: receipt.manifest.authority_context_height,
         pinned_locks: vec![],
         barrier: PrivateSettlementPrepareBarrierV1 {
@@ -250,7 +263,7 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
             Err(MigrationError::DrainRequired)
         ));
     }
-    let other_key = frame(&PrivateSettlementStagedLockKeyV1::Bundle(other));
+    let other_key = leaf(&PrivateSettlementStagedLockKeyV1::Bundle(other));
     for (key, value) in [
         (&resource_key, &bundle),
         (&bundle_key, &resource),
@@ -260,6 +273,89 @@ fn signed_receipt_survives_verbatim_but_both_types_of_lock_require_drain() {
             migrate(LOCKS, key, value),
             Err(MigrationError::InvalidSource)
         ));
+    }
+}
+
+#[test]
+fn barrier_deletions_require_exact_compact_keys_for_every_evidence_table() {
+    use super::super::{MigrationRecordV1, MigrationStatusV1, NetworkId, barrier};
+
+    let id = Hash::new(b"bundle");
+    let root = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(id));
+    let mut record = MigrationRecordV1::started(1);
+    record.status = MigrationStatusV1::Complete(2);
+    let service = "portal".parse::<Name>().unwrap();
+    let slot = (service.to_string(), "2026.4".to_owned(), "1".to_owned());
+    let lock = PrivateSettlementStagedLockKeyV1::Bundle(id);
+    for (namespace, key, framed) in [
+        (RECEIPTS, leaf(&id), norito::encode_canonical(&id).unwrap()),
+        (LOCKS, leaf(&lock), norito::encode_canonical(&lock).unwrap()),
+        (
+            DEPLOYMENTS,
+            leaf(&service),
+            norito::encode_canonical(&service).unwrap(),
+        ),
+        (
+            REPLICAS,
+            leaf(&slot),
+            norito::encode_canonical(&slot).unwrap(),
+        ),
+    ] {
+        let deletion = barrier(&root, namespace, &record, &key, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(deletion.key, key);
+        assert_eq!(deletion.value, None);
+        let mut trailing = key.clone();
+        trailing.push(0);
+        for invalid in [&framed[..], &trailing[..], &key[..key.len() - 1], &[]] {
+            assert_eq!(
+                barrier(&root, namespace, &record, invalid, None),
+                Err(MigrationError::InvalidSource)
+            );
+        }
+    }
+}
+
+#[test]
+fn replica_cursor_and_deletion_require_the_installed_identity() {
+    use super::super::{MigrationRecordV1, MigrationStatusV1, NetworkId, barrier, stage};
+    let root = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        Hash::new(b"root"),
+    ));
+    let mut record = MigrationRecordV1::started(1);
+    let key = |service: &str, version: &str, slot: &str| {
+        leaf(&(service.to_owned(), version.to_owned(), slot.to_owned()))
+    };
+    assert_eq!(
+        validate_key(REPLICAS, &key("portal", "v1", "65535")),
+        Ok(())
+    );
+    let mut completed = MigrationRecordV1::started(1);
+    completed.status = MigrationStatusV1::Complete(2);
+    for bad in [
+        key("", "v1", "1"),
+        key("portal", "", "1"),
+        key("portal", "v 1", "1"),
+        key("portal", "v\0", "1"),
+        key("portal", "v1", "0"),
+        key("portal", "v1", "01"),
+        key("portal", "v1", "+1"),
+        key("portal", "v1", "65536"),
+    ] {
+        assert_eq!(
+            validate_key(REPLICAS, &bad),
+            Err(MigrationError::InvalidSource)
+        );
+        assert_eq!(
+            barrier(&root, REPLICAS, &completed, &bad, None),
+            Err(MigrationError::InvalidSource)
+        );
+        record.cursor = bad;
+        assert_eq!(
+            stage(&root, REPLICAS, &record, &[]),
+            Err(MigrationError::InvalidSource)
+        );
     }
 }
 

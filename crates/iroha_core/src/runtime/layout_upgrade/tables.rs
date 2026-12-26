@@ -1,5 +1,5 @@
 //! Closed, typed row transformations. The storage owner supplies complete
-//! canonical frames, including for the owned projection of a data trigger.
+//! bare compact V1 leaves, including for the owned projection of a data trigger.
 //! Old and new network keys have identical bytes on the source domain.
 
 use std::cmp::Ordering;
@@ -16,12 +16,13 @@ use iroha_data_model::{
 use iroha_model_base::name::Name;
 use norito::{NoritoDeserialize, NoritoSerialize};
 
-use super::{MigrationError, evidence};
+use super::{MigrationError, classify, copy_leaf, evidence, source, target};
 use crate::{
     private_settlement::global_state::PrivateSettlementStagedLockKeyV1,
     smartcontracts::isi::triggers::set::LoadedActionDto,
     state::{self, GovernanceProposalStatus},
 };
+use iroha_data_model::NetworkId;
 
 #[derive(NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
 #[cfg_attr(test, derive(iroha_schema::IntoSchema))]
@@ -33,68 +34,50 @@ struct GovernanceProposalRecord {
     status: GovernanceProposalStatus,
 }
 
-fn source<T: NoritoSerialize + for<'de> NoritoDeserialize<'de>>(
-    bytes: &[u8],
-) -> Result<T, MigrationError> {
-    norito::decode_canonical(bytes).map_err(|_| MigrationError::InvalidSource)
-}
-
-fn target<T: NoritoSerialize + for<'de> NoritoDeserialize<'de>>(
-    bytes: &[u8],
-) -> Result<T, MigrationError> {
-    norito::decode_canonical(bytes).map_err(|_| MigrationError::InvalidTarget)
-}
-
-// The two-sided check is deliberate. Checking only the destination would
-// admit tag 70 into the predecessor, including in a proposal or trigger.
-// decode_canonical authenticates the layout and re-encodes the entire frame.
-fn unchanged<K, V, NewK, NewV>(_: &str, key: &[u8], value: &[u8]) -> Result<Vec<u8>, MigrationError>
-where
-    K: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-    V: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-    NewK: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-    NewV: NoritoSerialize + for<'de> NoritoDeserialize<'de>,
-{
+// Only the three indirect owners reach the network domain through
+// a trigger or governance record. The twenty SCCP tables use the
+// data-model owner's projection, including its escrow and client checks.
+fn unchanged<K: norito::codec::Decode, V: norito::codec::Decode, NewV: norito::codec::Decode>(
+    _: &NetworkId,
+    _: &str,
+    key: &[u8],
+    value: &[u8],
+) -> Result<Vec<u8>, MigrationError> {
     source::<K>(key)?;
     source::<V>(value)?;
-    target::<NewK>(key)?;
     target::<NewV>(value)?;
-    Ok(value.to_vec())
+    copy_leaf(value)
 }
 
-fn route(_: &str, key: &[u8], value: &[u8]) -> Result<Vec<u8>, MigrationError> {
-    if source::<old::SccpNetworkV1>(key)? != source::<old::SccpRouteV1>(value)?.network {
-        return Err(MigrationError::InvalidSource);
-    }
-    if target::<SccpNetworkV1>(key)? != target::<sccp::registry::SccpRouteV1>(value)?.network {
-        return Err(MigrationError::InvalidTarget);
-    }
-    Ok(value.to_vec())
+fn project_sccp(
+    network: &NetworkId,
+    namespace: &str,
+    key: &[u8],
+    value: &[u8],
+) -> Result<Vec<u8>, MigrationError> {
+    use old::storage::{MigrationError as Refusal, TABLES};
+    let projection = TABLES
+        .iter()
+        .find(|table| table.namespace() == namespace)
+        .ok_or(MigrationError::UnknownTable)?;
+    let (_, verified) = projection
+        .project(network, key, value)
+        .map_err(|reason| match reason {
+            Refusal::Source(e) => classify(e, MigrationError::InvalidSource),
+            Refusal::Target(e) => classify(e, MigrationError::InvalidTarget),
+            Refusal::RouteMismatch | Refusal::LightClientMismatch => MigrationError::InvalidSource,
+        })?;
+    copy_leaf(verified)
 }
 
-fn light_client(_: &str, key: &[u8], value: &[u8]) -> Result<Vec<u8>, MigrationError> {
-    if source::<old::SccpNetworkV1>(key)? != source::<old::SccpLightClientV1>(value)?.params.network
-    {
-        return Err(MigrationError::InvalidSource);
-    }
-    if target::<SccpNetworkV1>(key)?
-        != target::<sccp::light_client::SccpLightClientV1>(value)?
-            .params
-            .network
-    {
-        return Err(MigrationError::InvalidTarget);
-    }
-    Ok(value.to_vec())
-}
-
-fn compare<K: Ord + NoritoSerialize + for<'de> NoritoDeserialize<'de>>(
+fn compare<K: Ord + norito::codec::Decode>(
     key: &[u8],
     other: &[u8],
 ) -> Result<Ordering, MigrationError> {
     Ok(source::<K>(key)?.cmp(&source::<K>(other)?))
 }
 
-type Transform = fn(&str, &[u8], &[u8]) -> Result<Vec<u8>, MigrationError>;
+type Transform = fn(&NetworkId, &str, &[u8], &[u8]) -> Result<Vec<u8>, MigrationError>;
 type Compare = fn(&[u8], &[u8]) -> Result<Ordering, MigrationError>;
 #[cfg(test)]
 type SchemaPair = fn() -> (iroha_schema::MetaMap, iroha_schema::MetaMap);
@@ -121,8 +104,8 @@ fn pair<S: iroha_schema::IntoSchema, T: iroha_schema::IntoSchema>()
 }
 
 macro_rules! table {
-    ($name:literal, $key:literal, $value:literal, $k:ty => $new_k:ty, $v:ty => $new_v:ty) => {
-        table!($name, $key, $value, $k => $new_k, $v => $new_v, unchanged::<$k,$v,$new_k,$new_v>)
+    ($name:literal, false, true, $k:ty => $new_k:ty, $v:ty => $new_v:ty) => {
+        table!($name, false, true, $k => $new_k, $v => $new_v, unchanged::<$k,$v,$new_v>)
     };
     ($name:literal, $key:literal, $value:literal, $k:ty => $new_k:ty, $v:ty => $new_v:ty, $transform:expr) => {
         Table {
@@ -146,7 +129,7 @@ macro_rules! table {
             key_changed:false, value_changed:true,
             target_key:norito::schema::identity::nominal_name::<$k>,
             target_value:norito::schema::identity::nominal_name::<$v>,
-            transform: evidence::migrate,
+            transform: |_,namespace,key,value|evidence::migrate(namespace,key,value),
             compare: compare::<$k>,
             #[cfg(test)]
             key: pair::<$k,$k>,
@@ -170,26 +153,26 @@ pub(super) static TABLES: &[Table] = &[
         PrivateSettlementStagedLockKeyV1,
         crate::private_settlement::global_state::PrivateSettlementStagedLockRecordV1
     ),
-    table!("world.sccp_block_leaves", false, true, (u64, u32) => (u64, u32), old::SccpLeafRefV1 => sccp::control::SccpLeafRefV1),
-    table!("world.sccp_control_messages", true, false, (old::SccpNetworkV1, u32, u64) => (SccpNetworkV1, u32, u64), sccp::control::SccpControlRecordV1 => sccp::control::SccpControlRecordV1),
-    table!("world.sccp_destination_words", false, true, [u8; 32] => [u8; 32], (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32)),
-    table!("world.sccp_fast_pause_rounds", true, false, (old::SccpNetworkV1, sccp::fast_pause::SccpPanelRoleV1) => (SccpNetworkV1, sccp::fast_pause::SccpPanelRoleV1), sccp::fast_pause::SccpFastPauseRoundV1 => sccp::fast_pause::SccpFastPauseRoundV1),
-    table!("world.sccp_fast_pause_suspended_until_ms", true, false, old::SccpNetworkV1 => SccpNetworkV1, u64 => u64),
-    table!("world.sccp_fast_pauses", true, false, old::SccpNetworkV1 => SccpNetworkV1, sccp::fast_pause::SccpFastPauseV1 => sccp::fast_pause::SccpFastPauseV1),
-    table!("world.sccp_governance_revisions", true, false, old::SccpGovernanceSubjectV1 => sccp::governance::SccpGovernanceSubjectV1, u64 => u64),
-    table!("world.sccp_inbound_messages", false, true, [u8; 32] => [u8; 32], old::SccpInboundRecordV1 => sccp::inbound::SccpInboundRecordV1),
-    table!("world.sccp_light_client_checkpoints", true, false, (old::SccpNetworkV1, u64) => (SccpNetworkV1, u64), sccp::light_client::SccpLcCheckpointV1 => sccp::light_client::SccpLcCheckpointV1),
-    table!("world.sccp_light_client_profiles", true, false, (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), sccp::light_client::SccpLcProfileActivationV1 => sccp::light_client::SccpLcProfileActivationV1),
-    table!("world.sccp_light_client_sets", true, false, (old::SccpNetworkV1, u64) => (SccpNetworkV1, u64), sccp::light_client::SccpLcConsensusSetV1 => sccp::light_client::SccpLcConsensusSetV1),
-    table!("world.sccp_light_client_stride_index", true, false, (old::SccpNetworkV1, u64) => (SccpNetworkV1, u64), u64 => u64),
-    table!("world.sccp_light_clients", true, true, old::SccpNetworkV1 => SccpNetworkV1, old::SccpLightClientV1 => sccp::light_client::SccpLightClientV1, light_client),
-    table!("world.sccp_outbound_by_nonce", true, false, (old::SccpNetworkV1, u32, u64) => (SccpNetworkV1, u32, u64), [u8; 32] => [u8; 32]),
-    table!("world.sccp_outbound_messages", false, true, [u8; 32] => [u8; 32], old::SccpOutboundMessageRecordV1 => sccp::outbound::SccpOutboundMessageRecordV1),
-    table!("world.sccp_pending_counts", true, false, (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), (u64, u64) => (u64, u64)),
-    table!("world.sccp_pending_refund_amount", true, false, (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), u128 => u128),
-    table!("world.sccp_reconciliation_proven", true, false, (old::SccpNetworkV1, u32, [u8; 32]) => (SccpNetworkV1, u32, [u8; 32]), u128 => u128),
-    table!("world.sccp_reconciliations", true, false, (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), sccp::reconciliation::SccpReconciliationStateV1 => sccp::reconciliation::SccpReconciliationStateV1),
-    table!("world.sccp_routes", true, true, old::SccpNetworkV1 => SccpNetworkV1, old::SccpRouteV1 => sccp::registry::SccpRouteV1, route),
+    table!("world.sccp_block_leaves", false, true, (u64, u32) => (u64, u32), old::SccpLeafRefV1 => sccp::control::SccpLeafRefV1, project_sccp),
+    table!("world.sccp_control_messages", true, false, (old::SccpNetworkV1, u32, u64) => (SccpNetworkV1, u32, u64), sccp::control::SccpControlRecordV1 => sccp::control::SccpControlRecordV1, project_sccp),
+    table!("world.sccp_destination_words", false, true, [u8; 32] => [u8; 32], (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), project_sccp),
+    table!("world.sccp_fast_pause_rounds", true, false, (old::SccpNetworkV1, sccp::fast_pause::SccpPanelRoleV1) => (SccpNetworkV1, sccp::fast_pause::SccpPanelRoleV1), sccp::fast_pause::SccpFastPauseRoundV1 => sccp::fast_pause::SccpFastPauseRoundV1, project_sccp),
+    table!("world.sccp_fast_pause_suspended_until_ms", true, false, old::SccpNetworkV1 => SccpNetworkV1, u64 => u64, project_sccp),
+    table!("world.sccp_fast_pauses", true, false, old::SccpNetworkV1 => SccpNetworkV1, sccp::fast_pause::SccpFastPauseV1 => sccp::fast_pause::SccpFastPauseV1, project_sccp),
+    table!("world.sccp_governance_revisions", true, false, old::SccpGovernanceSubjectV1 => sccp::governance::SccpGovernanceSubjectV1, u64 => u64, project_sccp),
+    table!("world.sccp_inbound_messages", false, true, [u8; 32] => [u8; 32], old::SccpInboundRecordV1 => sccp::inbound::SccpInboundRecordV1, project_sccp),
+    table!("world.sccp_light_client_checkpoints", true, false, (old::SccpNetworkV1, u64) => (SccpNetworkV1, u64), sccp::light_client::SccpLcCheckpointV1 => sccp::light_client::SccpLcCheckpointV1, project_sccp),
+    table!("world.sccp_light_client_profiles", true, false, (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), sccp::light_client::SccpLcProfileActivationV1 => sccp::light_client::SccpLcProfileActivationV1, project_sccp),
+    table!("world.sccp_light_client_sets", true, false, (old::SccpNetworkV1, u64) => (SccpNetworkV1, u64), sccp::light_client::SccpLcConsensusSetV1 => sccp::light_client::SccpLcConsensusSetV1, project_sccp),
+    table!("world.sccp_light_client_stride_index", true, false, (old::SccpNetworkV1, u64) => (SccpNetworkV1, u64), u64 => u64, project_sccp),
+    table!("world.sccp_light_clients", true, true, old::SccpNetworkV1 => SccpNetworkV1, old::SccpLightClientV1 => sccp::light_client::SccpLightClientV1, project_sccp),
+    table!("world.sccp_outbound_by_nonce", true, false, (old::SccpNetworkV1, u32, u64) => (SccpNetworkV1, u32, u64), [u8; 32] => [u8; 32], project_sccp),
+    table!("world.sccp_outbound_messages", false, true, [u8; 32] => [u8; 32], old::SccpOutboundMessageRecordV1 => sccp::outbound::SccpOutboundMessageRecordV1, project_sccp),
+    table!("world.sccp_pending_counts", true, false, (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), (u64, u64) => (u64, u64), project_sccp),
+    table!("world.sccp_pending_refund_amount", true, false, (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), u128 => u128, project_sccp),
+    table!("world.sccp_reconciliation_proven", true, false, (old::SccpNetworkV1, u32, [u8; 32]) => (SccpNetworkV1, u32, [u8; 32]), u128 => u128, project_sccp),
+    table!("world.sccp_reconciliations", true, false, (old::SccpNetworkV1, u32) => (SccpNetworkV1, u32), sccp::reconciliation::SccpReconciliationStateV1 => sccp::reconciliation::SccpReconciliationStateV1, project_sccp),
+    table!("world.sccp_routes", true, true, old::SccpNetworkV1 => SccpNetworkV1, old::SccpRouteV1 => sccp::registry::SccpRouteV1, project_sccp),
     table!(
         "world.soracloud_inrou_replica_runtime",
         (String, String, String),
