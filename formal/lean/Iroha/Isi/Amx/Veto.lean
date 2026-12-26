@@ -44,7 +44,7 @@ theorem settle_solvent {ctx : PCtx A} {a : SettleArgs} {w v : World (PState A)} 
       cases p.entry d.tx <;> rfl
     rw [this]; exact hS.owner p hpart
   · rw [hnew]
-    rcases hr with ⟨hc, rfl⟩ | ⟨hc, s, hs', hmatch, ht⟩
+    rcases hr with ⟨hc, rfl⟩ | ⟨hc, s, hs', hmatch, t, ht, a, ledger, _, hf, rfl⟩
     · rw [if_neg (by simp [hc]), ← hold]
       exact hS.backed k hkc
     · rw [if_pos ⟨hcl hc, hc⟩]
@@ -60,28 +60,33 @@ theorem settle_solvent {ctx : PCtx A} {a : SettleArgs} {w v : World (PState A)} 
       have hsrc : (releaseMove s d.outcome).1.account = ctx.custody := l1
       have hne : (releaseMove s d.outcome).1 ≠ (releaseMove s d.outcome).2.1 :=
         fun e => hdst (by rw [← e]; exact hsrc)
-      obtain ⟨hle, ha⟩ := transferred_amount hk ht hne hkc
+      have ha := (transferred_amount hk ht hne hkc).2
       have hkd : k ≠ (releaseMove s d.outcome).2.1 := fun e => hdst (by rw [← e]; exact hkc)
       have hcl' := openTotal_close (k := k) (o := d.outcome)
         (by rw [← hold]; exact hS.books.distinct) hmem.1 hunset
       rw [hmem.2] at hcl'
       have hb := hS.backed k hkc
       rw [hold] at hb
-      show m.ledger.amount k = _
-      rw [ha, if_neg hkd]
-      rw [if_pos hsrc] at hle
+      show ledger.amount k = _
+      rw [fee_posted_amount hf, ha, if_neg hkd]
       by_cases hkk : k = (releaseMove s d.outcome).1
-      · rw [if_pos hkk]
+      · rw [if_pos hkk, if_pos hkk, Nat.sub_sub, release_sum]
         have e1 : custodyOf s.custody s.leg = k := hkk.symm
         rw [if_pos e1] at hcl'
-        rw [← hkk] at hle
-        show w.ledger.amount k - s.leg.amount = _
-        have : s.leg.amount ≤ w.ledger.amount k := by simpa [releaseMove] using hle
         omega
-      · rw [if_neg hkk]
+      · rw [if_neg hkk, if_neg hkk]
         have e1 : ¬ custodyOf s.custody s.leg = k := fun e => hkk e.symm
         rw [if_neg e1] at hcl'
-        omega
+        unfold FeePosted at hf
+        dsimp only at hf
+        split at hf
+        · rename_i hz
+          simp only [hz, Nat.add_zero, ite_self]
+          omega
+        · have hkt : k ≠ (feeMove s d.outcome).2.1 :=
+            fun e => hf.1 (by rw [← e, hkc, l1])
+          rw [if_neg hkt]
+          omega
 
 /-- Custody always covers the open escrows. -/
 theorem Solvent.covers {custody : AccountId} {base : AssetKey → Nat} {w : World (PState A)}
@@ -95,6 +100,7 @@ theorem settle_policy_independent (ctx : PCtx A) (policy : PKernel A) (a : Settl
     (w v : World (PState A)) :
     let next := { ctx with kernel := { ctx.kernel with
       supported := policy.supported
+      projected := policy.projected
       delivery := policy.delivery
       fundingAllowed := policy.fundingAllowed } }
     (settle next a).run w = .ok ((), v) ↔ (settle ctx a).run w = .ok ((), v) := by

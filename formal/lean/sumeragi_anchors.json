@@ -1127,7 +1127,7 @@
     "crates/iroha_data_model/src/block/prepared_signatures/payload_comparison.rs::pub(crate) fn matches_publication_proposal_wire(": "370f650f2cfa6ae4690ff909fa41151b2e05b7944e62656fec96250e63720b07",
     "crates/iroha_data_model/src/block/prepared_signatures/payload_comparison.rs::pub(in crate::block) fn closed_transfer(": "a4661b7caddd1a9b14795ced25fb19a1bf78649fe563c0dbd261490d4b78ba70",
     "crates/iroha_data_model/src/block/proposal.rs::fn from(section:": "69a20d1d1eeefa608f82df068e34af5aef1464aff2a57247b50756d6ce9d3c15",
-    "crates/iroha_data_model/src/block/proposal.rs::fn new(source: &'a BlockPayload)": "a816c50e0dc1743f8dbce1bcaaa9b31184fb33267e72b0df9652ad410a77a936",
+    "crates/iroha_data_model/src/block/proposal.rs::fn new(source: &'a BlockPayload)": "135a85b0e477ad6f4ea6b5f6cceb699367ff0215e8654b59e7433dc18a2e8ae8",
     "crates/iroha_data_model/src/block/proposal.rs::pub(super) fn checked_payload_len(": "aa2b1e627106cf17a29b17a627d1c370c8b4dcb14cb764ba2e10d65f61d35de0",
     "crates/iroha_data_model/src/block/proposal.rs::pub(super) fn new(block: &'a SignedBlock)": "fa34802a946bb6b2c9296016abfa94f140d47ca6828030644aea070b9ed42766",
     "crates/iroha_data_model/src/nexus/axt.rs::pub(crate) fn try_axt_transfer_digest(": "a2e64eddbbe98933a2c390e06ad56e250120d41cc9be96ad1a558c9a13655969",

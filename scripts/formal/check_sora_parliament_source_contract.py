@@ -1924,10 +1924,10 @@ def require_retired_parliament_release_exposure() -> None:
                 raise RuntimeError(f"{path}: current Parliament handler body changed: {name}")
     startup = rust_item(daemon, "async fn activate_with_runtime_deps(", daemon_path)
     builder = rust_item(startup, "let runtime_deps = (|| {", daemon_path)
-    # ML-DSA nodes omit the BLS-only sidecar signers. Neither branch installs
-    # a Parliament share provider.
+    # Every node sets both private-settlement signers from its own key, in the
+    # suite of that key. The builder installs no Parliament share provider.
     if (compact_rust(mask_rust(startup)).count("letruntime_deps=(||{") != 1
-            or rust_token_digest(builder) != "4e97c821e9369a81ff6644b8d7764eaa28d18363f5ec9da2cee6ccff21e83ff6"
+            or rust_token_digest(builder) != "4b2d9d93cab975f812570a11edf7485432adb219992a4f91b49f64d8f83cebd9"
             or not compact_rust(mask_rust(startup[startup.index(builder) + len(builder):])).startswith(")();letqueue_backpressure=")):
         raise RuntimeError(f"{daemon_path}: current Torii dependency construction changed")
 

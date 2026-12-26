@@ -512,6 +512,17 @@ fn should_stop_high_actor_drain(
 ) -> bool {
     drained >= drain_limit || service_pending || shutdown_requested
 }
+/// Allow up to four ready low-priority messages between explicit yields.
+/// Each one still passes through the full actor select and priority drains.
+fn should_yield_actor(low_turns: &mut usize, ready_low: bool, post_capacity: usize) -> bool {
+    if ready_low && *low_turns + 1 < post_capacity.min(4) {
+        *low_turns += 1;
+        false
+    } else {
+        *low_turns = 0;
+        true
+    }
+}
 #[derive(Clone, Debug, Encode, Decode)]
 pub(crate) enum RelayTarget {
     Broadcast,
@@ -1913,6 +1924,9 @@ struct ReliableReplyRouteTenure {
     /// Retains the exact PeerId-keyed source owner after transport teardown.
     _source_credits: crate::peer::message::AuthenticatedSourceCredits,
     delivery_peer: PeerId,
+    /// The authenticated source is immutable across all deliveries on this
+    /// tenure. Only the independent source key escapes with the delivery.
+    source_identity: std::sync::OnceLock<(Box<[u8]>, NetworkReplySourceKey)>,
     connection_id: ConnectionId,
     connection_ordinal: u128,
     source_capacity: usize,
@@ -2054,6 +2068,7 @@ impl NetworkReplyRouteTestFixture {
                 owner: Arc::clone(&self.owner),
                 _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
                 delivery_peer,
+                source_identity: Default::default(),
                 connection_id,
                 connection_ordinal,
                 source_capacity: self.source_capacity,
@@ -2117,6 +2132,7 @@ impl NetworkReplyRouteTestFixture {
             owner: Arc::clone(&self.owner),
             _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
             delivery_peer,
+            source_identity: Default::default(),
             connection_id,
             connection_ordinal,
             source_capacity: self.source_capacity,
@@ -2161,6 +2177,7 @@ impl NetworkReplyRouteTestFixture {
             owner: Arc::clone(&self.owner),
             _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
             delivery_peer,
+            source_identity: Default::default(),
             connection_id,
             connection_ordinal: prior.tenure.connection_ordinal,
             source_capacity: self.source_capacity,
@@ -2296,7 +2313,7 @@ impl NetworkReplyRoute {
         tenure: Arc<ReliableReplyRouteTenure>,
         delivery_ordinal: u128,
     ) -> Self {
-        let (process_local_identity, process_local_source_identity) =
+        let (process_local_identity, source_key) =
             Self::seal_process_local_identities(&semantic_target, &tenure, delivery_ordinal);
         let delivery_binding = Arc::new(ReliableReplyDeliveryBinding {
             owner: Arc::clone(&tenure.owner),
@@ -2304,13 +2321,6 @@ impl NetworkReplyRoute {
             semantic_target: semantic_target.clone(),
             delivery_ordinal,
         });
-        let source_key = NetworkReplySourceKey {
-            identity: Arc::new(NetworkReplySourceIdentity {
-                owner: Arc::clone(&tenure.owner),
-                authenticated_via: tenure.delivery_peer.clone(),
-                process_local_identity: process_local_source_identity,
-            }),
-        };
         Self {
             semantic_target,
             tenure,
@@ -2542,13 +2552,13 @@ impl NetworkReplyRoute {
     pub fn process_local_identity_hash(&self) -> Hash {
         self.process_local_identity
     }
-    /// Encode each immutable peer identity once when minting a delivery.
+    /// Reuse the source bytes and key while sealing each delivery separately.
     /// Liveness remains checked independently by the capability predicates.
     fn seal_process_local_identities(
         semantic_target: &PeerId,
         tenure: &Arc<ReliableReplyRouteTenure>,
         delivery_ordinal: u128,
-    ) -> (Hash, Hash) {
+    ) -> (Hash, NetworkReplySourceKey) {
         const ROUTE_DOMAIN: &[u8] = b"iroha:p2p:reply-route-process-local-identity:v1\n";
         const SOURCE_DOMAIN: &[u8] = b"iroha:p2p:reply-source-process-local-identity:v1\n";
         let actor = (Arc::as_ptr(&tenure.owner) as usize as u128).to_le_bytes();
@@ -2558,8 +2568,19 @@ impl NetworkReplyRoute {
         let source_capacity = u64::try_from(tenure.source_capacity)
             .expect("bounded reply-source capacity fits u64")
             .to_le_bytes();
-        let authenticated_source = tenure.delivery_peer.encode();
-        let semantic_target = semantic_target.encode();
+        let (source, source_key) = tenure.source_identity.get_or_init(|| {
+            let bytes = tenure.delivery_peer.encode().into_boxed_slice();
+            let key = NetworkReplySourceKey {
+                identity: Arc::new(NetworkReplySourceIdentity {
+                    owner: Arc::clone(&tenure.owner),
+                    authenticated_via: tenure.delivery_peer.clone(),
+                    process_local_identity: Hash::new_from_chunks(&[SOURCE_DOMAIN, &actor, &bytes]),
+                }),
+            };
+            (bytes, key)
+        });
+        let relayed_target =
+            (semantic_target != &tenure.delivery_peer).then(|| semantic_target.encode());
         let route = Hash::new_from_chunks(&[
             ROUTE_DOMAIN,
             &actor,
@@ -2567,11 +2588,10 @@ impl NetworkReplyRoute {
             &connection_ordinal,
             &delivery_ordinal,
             &source_capacity,
-            &authenticated_source,
-            &semantic_target,
+            source,
+            relayed_target.as_deref().unwrap_or(source),
         ]);
-        let source = Hash::new_from_chunks(&[SOURCE_DOMAIN, &actor, &authenticated_source]);
-        (route, source)
+        (route, source_key.clone())
     }
 }
 /// Valid update of one authenticated reply-source attempt.
@@ -4437,6 +4457,7 @@ impl NetworkReplyFlushAckTestFixture {
                 owner: route_owner,
                 _source_credits: crate::peer::message::AuthenticatedSourceCredits::new(1),
                 delivery_peer: authenticated_source.clone(),
+                source_identity: Default::default(),
                 connection_id: 0,
                 connection_ordinal: 0,
                 source_capacity: 1,
@@ -6195,59 +6216,17 @@ impl<T: Pload> Subscriber<T> {
     /// would have no caller to return the exact message to and would therefore
     /// turn ordinary subscriber pressure into protocol loss.
     fn enqueue_safety(&mut self, msg: PeerMessage<T>, admission_peer_id: PeerId) {
-        let entries = self
-            .safety_pending_by_peer
-            .entry(admission_peer_id.clone())
-            .or_default();
-        if entries.is_empty() {
-            self.safety_pending_order.push_back(admission_peer_id);
-        }
-        entries.push_back(msg);
+        self.safety_pending_by_peer
+            .entry(admission_peer_id)
+            .or_insert_with_key(|key| {
+                self.safety_pending_order.push_back(key.clone());
+                VecDeque::new()
+            })
+            .push_back(msg);
         self.safety_pending_len = self
             .safety_pending_len
             .checked_add(1)
             .expect("byte-bounded safety subscriber backlog count cannot overflow");
-    }
-    fn flush_safety(&mut self, budget: usize) -> Result<usize, ()> {
-        use tokio::sync::mpsc::error::TrySendError;
-        let mut sent = 0usize;
-        while sent < budget {
-            let Some(peer_id) = self.safety_pending_order.pop_front() else {
-                break;
-            };
-            let Some(mut entries) = self.safety_pending_by_peer.remove(&peer_id) else {
-                continue;
-            };
-            let Some(msg) = entries.pop_front() else {
-                continue;
-            };
-            match self.sender.try_send(msg) {
-                Ok(()) => {
-                    self.safety_pending_len = self
-                        .safety_pending_len
-                        .checked_sub(1)
-                        .expect("safety subscriber backlog count must match its queues");
-                    sent = sent.saturating_add(1);
-                    if !entries.is_empty() {
-                        self.safety_pending_by_peer.insert(peer_id.clone(), entries);
-                        self.safety_pending_order.push_back(peer_id);
-                    }
-                }
-                Err(TrySendError::Full(msg)) => {
-                    entries.push_front(msg);
-                    self.safety_pending_by_peer.insert(peer_id.clone(), entries);
-                    self.safety_pending_order.push_front(peer_id);
-                    break;
-                }
-                Err(TrySendError::Closed(msg)) => {
-                    entries.push_front(msg);
-                    self.safety_pending_by_peer.insert(peer_id.clone(), entries);
-                    self.safety_pending_order.push_front(peer_id);
-                    return Err(());
-                }
-            }
-        }
-        Ok(sent)
     }
     fn enqueue_progress(
         &mut self,
@@ -6255,96 +6234,128 @@ impl<T: Pload> Subscriber<T> {
         admission_peer_id: PeerId,
         class: SubscriberProgressClass,
     ) {
-        let key = (admission_peer_id, class);
-        let entries = self
-            .progress_pending_by_peer
-            .entry(key.clone())
-            .or_default();
-        if entries.is_empty() {
-            self.progress_pending_order.push_back(key);
-        }
-        entries.push_back(msg);
+        self.progress_pending_by_peer
+            .entry((admission_peer_id, class))
+            .or_insert_with_key(|key| {
+                self.progress_pending_order.push_back(key.clone());
+                VecDeque::new()
+            })
+            .push_back(msg);
         self.progress_pending_len = self
             .progress_pending_len
             .checked_add(1)
             .expect("byte-bounded progress subscriber backlog count cannot overflow");
     }
-    fn flush_progress(&mut self, budget: usize) -> Result<usize, ()> {
-        use tokio::sync::mpsc::error::TrySendError;
-        let mut sent = 0usize;
-        while sent < budget {
-            let Some(key) = self.progress_pending_order.pop_front() else {
-                break;
-            };
-            let Some(mut entries) = self.progress_pending_by_peer.remove(&key) else {
+    /// Rotate a source only when it has more work. The caller already holds
+    /// channel capacity, so a full channel never changes the ring.
+    fn pop_pending<K: Eq + std::hash::Hash>(
+        queues: &mut HashMap<K, VecDeque<PeerMessage<T>>>,
+        order: &mut VecDeque<K>,
+        len: &mut usize,
+    ) -> Option<PeerMessage<T>> {
+        while let Some(key) = order.pop_front() {
+            let Some(queue) = queues.get_mut(&key) else {
                 continue;
             };
-            let Some(msg) = entries.pop_front() else {
-                continue;
-            };
-            match self.sender.try_send(msg) {
-                Ok(()) => {
-                    self.progress_pending_len = self
-                        .progress_pending_len
-                        .checked_sub(1)
-                        .expect("progress subscriber backlog count must match its queues");
-                    sent = sent.saturating_add(1);
-                    if !entries.is_empty() {
-                        self.progress_pending_by_peer.insert(key.clone(), entries);
-                        self.progress_pending_order.push_back(key);
-                    }
-                }
-                Err(TrySendError::Full(msg)) => {
-                    entries.push_front(msg);
-                    self.progress_pending_by_peer.insert(key.clone(), entries);
-                    self.progress_pending_order.push_front(key);
-                    break;
-                }
-                Err(TrySendError::Closed(msg)) => {
-                    entries.push_front(msg);
-                    self.progress_pending_by_peer.insert(key.clone(), entries);
-                    self.progress_pending_order.push_front(key);
-                    return Err(());
-                }
+            let msg = queue.pop_front();
+            if queue.is_empty() {
+                queues.remove(&key);
+            } else {
+                order.push_back(key);
+            }
+            if let Some(msg) = msg {
+                *len = len
+                    .checked_sub(1)
+                    .expect("subscriber backlog count must match its queues");
+                return Some(msg);
             }
         }
-        Ok(sent)
+        None
     }
     /// Whether a reliable delivery still waits for channel capacity.
     fn has_reliable_pending(&self) -> bool {
         self.safety_pending_len > 0 || self.progress_pending_len > 0
     }
-    fn flush_reliable(&mut self, budget: usize) -> Result<usize, ()> {
-        let mut sent = 0usize;
-        while sent < budget {
+    fn flush_reliable(&mut self, budget: usize) -> Result<(), ()> {
+        use tokio::sync::mpsc::error::TrySendError;
+        for _ in 0..budget {
             let safety_ready = self.safety_pending_len > 0;
             let progress_ready = self.progress_pending_len > 0;
             if !safety_ready && !progress_ready {
                 break;
             }
-            let progress_first = progress_ready && (!safety_ready || self.prefer_progress);
-            let delivered = if progress_first {
-                self.flush_progress(1)?
-            } else {
-                self.flush_safety(1)?
+            let permit = match self.sender.try_reserve() {
+                Ok(permit) => permit,
+                Err(TrySendError::Full(())) => break,
+                Err(TrySendError::Closed(())) => return Err(()),
             };
-            if delivered == 0 {
+            let progress_first = progress_ready && (!safety_ready || self.prefer_progress);
+            let msg = if progress_first {
+                Self::pop_pending(
+                    &mut self.progress_pending_by_peer,
+                    &mut self.progress_pending_order,
+                    &mut self.progress_pending_len,
+                )
+            } else {
+                Self::pop_pending(
+                    &mut self.safety_pending_by_peer,
+                    &mut self.safety_pending_order,
+                    &mut self.safety_pending_len,
+                )
+            };
+            let Some(msg) = msg else {
                 break;
-            }
-            sent = sent.saturating_add(delivered);
+            };
+            permit.send(msg);
             if safety_ready && progress_ready {
                 self.prefer_progress = !progress_first;
             }
         }
-        Ok(sent)
+        Ok(())
+    }
+    /// Only an empty backlog may hand the original straight to the receiver.
+    /// Keep both service budgets so fresh arrivals cannot bypass a retained
+    /// delivery or consume another source's turn.
+    fn deliver_reliable(
+        &mut self,
+        msg: PeerMessage<T>,
+        admission_peer_id: PeerId,
+        class: ReliableProgressClass,
+    ) -> Result<(), ()> {
+        let budget = match class {
+            ReliableProgressClass::Safety => CONSENSUS_SAFETY_DRAIN_BUDGET,
+            ReliableProgressClass::Lane | ReliableProgressClass::Bulk => {
+                NETWORK_PROGRESS_ACTOR_DRAIN_BUDGET
+            }
+        };
+        let previous = self.flush_reliable(budget);
+        if !self.has_reliable_pending()
+            && let Ok(permit) = self.sender.try_reserve()
+        {
+            permit.send(msg);
+            return Ok(());
+        }
+        // Enqueue before reporting closure so recovery takes the fresh frame
+        // together with its predecessors, keyed by the authenticated hop.
+        match class {
+            ReliableProgressClass::Safety => self.enqueue_safety(msg, admission_peer_id),
+            ReliableProgressClass::Lane => {
+                self.enqueue_progress(msg, admission_peer_id, SubscriberProgressClass::Lane)
+            }
+            ReliableProgressClass::Bulk => {
+                self.enqueue_progress(msg, admission_peer_id, SubscriberProgressClass::Bulk)
+            }
+        }
+        previous?;
+        self.flush_reliable(budget)
     }
     /// Return every still-owned reliable delivery when this subscriber closes.
     ///
     /// Per-peer and per-class FIFO is preserved. Safety and progress are kept
     /// as independent fair lanes, so their relative order was never a protocol
     /// ordering guarantee and need not be reconstructed here.
-    fn drain_reliable_pending(&mut self) -> VecDeque<UnroutedReliableDelivery<T>> {
-        let mut pending = VecDeque::with_capacity(
+    fn drain_reliable_pending(&mut self, pending: &mut VecDeque<UnroutedReliableDelivery<T>>) {
+        pending.reserve(
             self.safety_pending_len
                 .saturating_add(self.progress_pending_len),
         );
@@ -6357,13 +6368,11 @@ impl<T: Pload> Subscriber<T> {
                 admission_peer_id: peer_id.clone(),
             }));
         }
-        while let Some((peer_id, class)) = self.progress_pending_order.pop_front() {
-            let Some(entries) = self
-                .progress_pending_by_peer
-                .remove(&(peer_id.clone(), class))
-            else {
+        while let Some(key) = self.progress_pending_order.pop_front() {
+            let Some(entries) = self.progress_pending_by_peer.remove(&key) else {
                 continue;
             };
+            let (peer_id, _) = key;
             pending.extend(entries.into_iter().map(|message| UnroutedReliableDelivery {
                 message,
                 admission_peer_id: peer_id.clone(),
@@ -6371,7 +6380,6 @@ impl<T: Pload> Subscriber<T> {
         }
         self.safety_pending_len = 0;
         self.progress_pending_len = 0;
-        pending
     }
 }
 #[derive(Debug, Default)]
@@ -13272,6 +13280,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         } else {
             None
         };
+        let mut low_turns = 0;
         loop {
             self.peer_tasks.retain(|task| !task.is_finished());
             if shutdown_signal.is_sent() {
@@ -13318,7 +13327,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             // Peer lifecycle and admission replies must stay ahead of bulk
             // outbound work, but the budget prevents a service producer from
             // monopolizing the actor.
-            self.drain_service_messages(SERVICE_MESSAGE_BUDGET);
+            let service_drained = self.drain_service_messages(SERVICE_MESSAGE_BUDGET);
             let mut progress_drained = 0usize;
             while progress_drained < NETWORK_PROGRESS_ACTOR_DRAIN_BUDGET
                 && !shutdown_signal.is_sent()
@@ -13356,6 +13365,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 iroha_logger::debug!("Shutting down due to signal");
                 break;
             }
+            let mut low_message = false;
             // The bounded pre-drains above give safety, service, and
             // high-priority peer traffic predictable budgets. Keep the main
             // selection fair so a continuously ready queue or retained
@@ -13586,13 +13596,17 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                         }
                     let (network_message, _actor_lease) = network_message.into_parts();
                     match network_message {
-                        NetworkMessage::Post(post) => self.post_low(post),
+                        NetworkMessage::Post(post) => {
+                            self.post_low(post);
+                            low_message = true;
+                        }
                         NetworkMessage::Broadcast(broadcast) => self.broadcast_low(broadcast),
                     }
                 }
                 // Low-priority inbound peer messages (gossip/sync)
                 Some(peer_message) = self.peer_message_low_receiver.recv() => {
                     self.peer_message(peer_message);
+                    low_message = true;
                 }
                 () = shutdown_signal.receive() => {
                     iroha_logger::debug!("Shutting down due to signal");
@@ -13623,7 +13637,20 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     "Cancelled exact reliable-progress ownership for removed topology memberships"
                 );
             }
-            tokio::task::yield_now().await;
+            // A forced yield between every ready post adds a scheduler
+            // round trip per destination. Never wait to form a batch, and
+            // end it after a broadcast or any higher-priority drain.
+            let ready_low = low_message
+                && outbound_safety_drained == 0
+                && inbound_safety_drained == 0
+                && service_drained == 0
+                && progress_drained == 0
+                && high_drained == 0
+                && (!self.network_message_low_receiver.is_empty()
+                    || !self.peer_message_low_receiver.is_empty());
+            if should_yield_actor(&mut low_turns, ready_low, self.post_queue_cap) {
+                tokio::task::yield_now().await;
+            }
         }
         let released_on_shutdown = safety_dispatch_pending
             .release_all_with_terminal_fence()
@@ -15787,6 +15814,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 owner: Arc::clone(&self.reply_route_owner),
                 _source_credits: route_source_credits,
                 delivery_peer: peer.id().clone(),
+                source_identity: Default::default(),
                 connection_id,
                 connection_ordinal,
                 source_capacity,
@@ -16356,9 +16384,9 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             self.reject_protocol_tenure(&peer_id, msg.connection_id(), "topic frame cap exceeded");
             return;
         }
-        let incoming_peer = msg.peer.clone();
-        let origin = msg.payload.origin.clone();
-        let target = msg.payload.target.clone();
+        let incoming_peer = &msg.peer;
+        let origin = &msg.payload.origin;
+        let target = &msg.payload.target;
         let ttl = msg.payload.ttl.min(self.relay_ttl);
         let priority = topic.scheduling_priority();
         // Most peers must send frames where `origin` matches their peer id. We only accept
@@ -16374,7 +16402,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             }
             iroha_config::parameters::actual::RelayMode::Disabled => false,
         };
-        if origin != *incoming_peer.id() && !allow_origin_mismatch {
+        if origin != incoming_peer.id() && !allow_origin_mismatch {
             iroha_logger::warn!(
                 peer = %incoming_peer,
                 origin = %origin,
@@ -16409,8 +16437,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 );
                 return;
             }
-        } else if origin != *incoming_peer.id()
-            || matches!(&target, RelayTarget::Direct(id) if id != &self.self_id)
+        } else if origin != incoming_peer.id()
+            || matches!(target, RelayTarget::Direct(id) if id != &self.self_id)
         {
             iroha_logger::warn!(
                 peer = %incoming_peer,
@@ -16453,7 +16481,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             );
         }
         if ttl == 0
-            && !matches!(&target, RelayTarget::Direct(id) if id == &self.self_id)
+            && !matches!(target, RelayTarget::Direct(id) if id == &self.self_id)
             && !matches!(target, RelayTarget::Broadcast)
         {
             iroha_logger::debug!(peer=%incoming_peer, "Dropping relay frame with expired ttl");
@@ -16461,8 +16489,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         }
         self.last_active
             .insert(peer_id.clone(), tokio::time::Instant::now());
-        let deliver_local = matches!(&target, RelayTarget::Broadcast)
-            || matches!(&target, RelayTarget::Direct(id) if id == &self.self_id);
+        let deliver_local = matches!(target, RelayTarget::Broadcast)
+            || matches!(target, RelayTarget::Direct(id) if id == &self.self_id);
         // Forward first (only borrows `payload`) so we can move it into the local-delivery
         // message without cloning when hub-mode relay is enabled. Only frames
         // carrying a verified origin signature can be forwarded: a third party
@@ -16471,14 +16499,14 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             && matches!(self.relay_role, RelayRole::Hub)
             && let Some(next_ttl) = ttl.checked_sub(1)
         {
-            match &target {
+            match target {
                 RelayTarget::Broadcast => {
-                    self.forward_broadcast(&incoming_peer, &msg.payload, next_ttl, topic);
+                    self.forward_broadcast(incoming_peer, &msg.payload, next_ttl, topic);
                 }
                 RelayTarget::Direct(target_id) => {
                     if target_id != &self.self_id {
                         self.forward_direct(
-                            &incoming_peer,
+                            incoming_peer,
                             &msg.payload,
                             target_id,
                             next_ttl,
@@ -16489,7 +16517,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             }
         }
         if deliver_local {
-            let origin_peer = self.resolve_origin_peer(&origin, &incoming_peer);
+            let origin_peer = self.resolve_origin_peer(origin, incoming_peer);
             let reply_tenure = msg
                 .connection_id()
                 .and_then(|connection_id| self.reply_route_tenures.get(&connection_id))
@@ -16529,26 +16557,21 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     "delivering consensus frame to subscribers"
                 );
             }
-            let admission_peer_id = incoming_peer.id().clone();
-            self.dispatch_to_subscribers_from(deliver, admission_peer_id);
+            self.dispatch_to_subscribers_from(deliver, peer_id);
         }
     }
     fn subscribe_to_peers_messages(&mut self, subscriber: Subscriber<T>) {
-        let mut registered_open = Vec::with_capacity(self.subscribers_to_peers_messages.len());
-        let mut recovered = VecDeque::new();
-        for mut registered in self.subscribers_to_peers_messages.drain(..) {
-            if registered.sender.is_closed() {
-                iroha_logger::debug!(
-                    filter = ?registered.filter,
-                    "Recovering a closed subscriber's reliable backlog before replacement"
-                );
-                recovered.extend(registered.drain_reliable_pending());
-            } else {
-                registered_open.push(registered);
+        self.subscribers_to_peers_messages.retain_mut(|registered| {
+            if !registered.sender.is_closed() {
+                return true;
             }
-        }
-        self.subscribers_to_peers_messages = registered_open;
-        self.unrouted_reliable_deliveries.extend(recovered);
+            iroha_logger::debug!(
+                filter = ?registered.filter,
+                "Recovering a closed subscriber's reliable backlog before replacement"
+            );
+            registered.drain_reliable_pending(&mut self.unrouted_reliable_deliveries);
+            false
+        });
         if self
             .subscribers_to_peers_messages
             .iter()
@@ -16575,37 +16598,19 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         }
     }
     fn flush_safety_subscribers(&mut self) {
-        // Every actor turn calls this; skip the rebuild when no subscriber
-        // retains a reliable backlog and none has closed.
-        if self
-            .subscribers_to_peers_messages
-            .iter()
-            .all(|subscriber| !subscriber.sender.is_closed() && !subscriber.has_reliable_pending())
-        {
-            return;
-        }
-        let mut next = Vec::with_capacity(self.subscribers_to_peers_messages.len());
-        let mut recovered = VecDeque::new();
-        for mut subscriber in self.subscribers_to_peers_messages.drain(..) {
-            if subscriber.sender.is_closed() {
-                iroha_logger::debug!("subscriber channel closed; recovering its reliable backlog");
-                recovered.extend(subscriber.drain_reliable_pending());
-                continue;
-            }
-            if subscriber
-                .flush_reliable(CONSENSUS_SAFETY_DRAIN_BUDGET)
-                .is_ok()
+        self.subscribers_to_peers_messages.retain_mut(|subscriber| {
+            if !subscriber.sender.is_closed()
+                && (!subscriber.has_reliable_pending()
+                    || subscriber
+                        .flush_reliable(CONSENSUS_SAFETY_DRAIN_BUDGET)
+                        .is_ok())
             {
-                next.push(subscriber);
-            } else {
-                iroha_logger::debug!(
-                    "subscriber channel closed during service; recovering its reliable backlog"
-                );
-                recovered.extend(subscriber.drain_reliable_pending());
+                return true;
             }
-        }
-        self.subscribers_to_peers_messages = next;
-        self.unrouted_reliable_deliveries.extend(recovered);
+            iroha_logger::debug!("subscriber channel closed; recovering its reliable backlog");
+            subscriber.drain_reliable_pending(&mut self.unrouted_reliable_deliveries);
+            false
+        });
     }
     #[cfg(test)]
     fn dispatch_to_subscribers(&mut self, msg: PeerMessage<T>) {
@@ -16617,22 +16622,20 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         let topic = msg.payload.topic();
         let route = msg.payload.subscriber_route();
         let admission_class = msg.payload.admission_class();
-        let progress_class = subscriber_progress_class(topic, route);
-        let reliable_single_consumer = is_reliable_progress_route(topic, route);
-        let logging_peer = msg.peer.clone();
+        let reliable_class = reliable_progress_class(topic, route);
         if self.subscribers_to_peers_messages.is_empty() {
-            if reliable_single_consumer {
+            if reliable_class.is_some() {
+                iroha_logger::debug!(
+                    peer = %msg.peer,
+                    ?topic,
+                    ?route,
+                    "Retained reliable delivery until its route subscriber registers"
+                );
                 self.unrouted_reliable_deliveries
                     .push_back(UnroutedReliableDelivery {
                         message: msg,
                         admission_peer_id,
                     });
-                iroha_logger::debug!(
-                    peer = %logging_peer,
-                    ?topic,
-                    ?route,
-                    "Retained reliable delivery until its route subscriber registers"
-                );
                 return;
             }
             if matches!(
@@ -16658,147 +16661,108 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 "dispatching block sync message to subscribers"
             );
         }
-        let matched_count = self
-            .subscribers_to_peers_messages
-            .iter()
-            .filter(|subscriber| subscriber.filter.matches(topic, route, admission_class))
-            .count();
-        let mut next = Vec::with_capacity(self.subscribers_to_peers_messages.len());
-        let mut recovered = VecDeque::new();
-        let mut matched_index = 0_usize;
-        let mut original = Some(msg);
-        for mut subscriber in self.subscribers_to_peers_messages.drain(..) {
+        // Only best-effort fan-out needs a count to give the last matching
+        // subscriber the original. Reliable routes always have a single owner.
+        let mut copies_left = if reliable_class.is_some() {
+            0
+        } else {
+            self.subscribers_to_peers_messages
+                .iter()
+                .filter(|subscriber| subscriber.filter.matches(topic, route, admission_class))
+                .count()
+                .saturating_sub(1)
+        };
+        let mut original = Some((msg, admission_peer_id));
+        self.subscribers_to_peers_messages.retain_mut(|subscriber| {
             if !subscriber.filter.matches(topic, route, admission_class) {
-                next.push(subscriber);
-                continue;
+                return true;
             }
-            if reliable_single_consumer && matched_index > 0 {
-                // Registration rejects this state. Keep dispatch fail-closed if
-                // an invalid subscriber was injected by a test or future API:
-                // the first stable owner receives the original, while the
-                // overlapping subscriber is removed before it can turn clone
-                // pressure into partial reliable fan-out.
+            let Some((message, source)) = original.take() else {
+                // Registration rejects overlapping reliable filters. If one
+                // slips through, only the first stable owner gets the frame.
                 iroha_logger::error!(
                     topic = ?topic,
                     route = ?route,
                     "Removing overlapping reliable subscriber to preserve the single-consumer invariant"
                 );
-                recovered.extend(subscriber.drain_reliable_pending());
-                continue;
-            }
-            matched_index += 1;
-            let delivery = if reliable_single_consumer || matched_index == matched_count {
-                original.take()
-            } else {
-                original.as_ref().and_then(PeerMessage::try_clone_retained)
+                subscriber.drain_reliable_pending(&mut self.unrouted_reliable_deliveries);
+                return false;
             };
-            let Some(delivery) = delivery else {
-                let drops = inc_subscriber_queue_full_for(topic);
-                if drops == 1 || drops.is_multiple_of(1024) {
-                    iroha_logger::warn!(
-                        peer = %logging_peer,
-                        topic = ?topic,
-                        drops,
-                        "subscriber fan-out byte budget is full; dropping duplicate delivery"
-                    );
+            if let Some(class) = reliable_class {
+                if subscriber.deliver_reliable(message, source, class).is_ok() {
+                    return true;
                 }
-                next.push(subscriber);
-                continue;
-            };
-            if matches!(topic, message::Topic::ConsensusSafety) {
-                if subscriber
-                    .flush_reliable(CONSENSUS_SAFETY_DRAIN_BUDGET)
-                    .is_err()
-                {
-                    subscriber.enqueue_safety(delivery, admission_peer_id.clone());
-                    recovered.extend(subscriber.drain_reliable_pending());
-                    iroha_logger::debug!("subscriber channel closed; recovering safety deliveries");
-                    continue;
-                }
-                subscriber.enqueue_safety(delivery, admission_peer_id.clone());
-                if subscriber
-                    .flush_reliable(CONSENSUS_SAFETY_DRAIN_BUDGET)
-                    .is_ok()
-                {
-                    next.push(subscriber);
-                } else {
-                    recovered.extend(subscriber.drain_reliable_pending());
-                    iroha_logger::debug!("subscriber channel closed; recovering safety deliveries");
-                }
-                continue;
+                iroha_logger::debug!("subscriber channel closed; recovering reliable deliveries");
+                subscriber.drain_reliable_pending(&mut self.unrouted_reliable_deliveries);
+                return false;
             }
-            if let Some(progress_class) = progress_class {
-                if subscriber
-                    .flush_reliable(NETWORK_PROGRESS_ACTOR_DRAIN_BUDGET)
-                    .is_err()
-                {
-                    subscriber.enqueue_progress(
-                        delivery,
-                        admission_peer_id.clone(),
-                        progress_class,
-                    );
-                    recovered.extend(subscriber.drain_reliable_pending());
-                    iroha_logger::debug!(
-                        "subscriber channel closed; recovering progress deliveries"
-                    );
-                    continue;
+
+            // Do not charge or copy a fan-out payload for a busy receiver.
+            let keep = match subscriber.sender.try_reserve() {
+                Ok(permit) if copies_left == 0 => {
+                    permit.send(message);
+                    return true;
                 }
-                subscriber.enqueue_progress(delivery, admission_peer_id.clone(), progress_class);
-                if subscriber
-                    .flush_reliable(NETWORK_PROGRESS_ACTOR_DRAIN_BUDGET)
-                    .is_ok()
-                {
-                    next.push(subscriber);
-                } else {
-                    recovered.extend(subscriber.drain_reliable_pending());
-                    iroha_logger::debug!(
-                        "subscriber channel closed; recovering progress deliveries"
-                    );
+                Ok(permit) => {
+                    if let Some(copy) = message.try_clone_retained() {
+                        permit.send(copy);
+                    } else {
+                        let drops = inc_subscriber_queue_full_for(topic);
+                        if drops == 1 || drops.is_multiple_of(1024) {
+                            iroha_logger::warn!(
+                                peer = %message.peer,
+                                topic = ?topic,
+                                drops,
+                                "subscriber fan-out byte budget is full; dropping duplicate delivery"
+                            );
+                        }
+                    }
+                    true
                 }
-                continue;
-            }
-            match subscriber.sender.try_send(delivery) {
-                Ok(()) => next.push(subscriber),
-                Err(TrySendError::Full(_)) => {
+                Err(TrySendError::Full(())) => {
                     let drops = inc_subscriber_queue_full_for(topic);
                     if drops == 1 || drops.is_multiple_of(1024) {
                         iroha_logger::warn!(
-                            peer = %logging_peer,
+                            peer = %message.peer,
                             topic = ?topic,
                             drops,
                             "subscriber queue full; dropping inbound message"
                         );
                     }
-                    next.push(subscriber);
+                    true
                 }
-                Err(TrySendError::Closed(_)) => {
+                Err(TrySendError::Closed(())) => {
                     iroha_logger::debug!("subscriber channel closed; dropping subscriber");
+                    false
                 }
+            };
+            if copies_left > 0 {
+                copies_left -= 1;
+                original = Some((message, source));
             }
-        }
-        let unrouted_reliable = if matched_count == 0 && reliable_single_consumer {
-            original.take().map(|message| UnroutedReliableDelivery {
-                message,
-                admission_peer_id,
-            })
-        } else {
-            None
-        };
-        if matched_count == 0 {
+            if !keep {
+                // A mixed filter may also own reliable frames.
+                subscriber.drain_reliable_pending(&mut self.unrouted_reliable_deliveries);
+            }
+            keep
+        });
+        if let Some((message, admission_peer_id)) = original {
             let misses = inc_subscriber_unrouted_for(topic);
             if misses == 1 || misses.is_multiple_of(1024) {
                 iroha_logger::warn!(
-                    peer = %logging_peer,
+                    peer = %message.peer,
                     topic = ?topic,
                     misses,
                     "no subscribers registered for topic"
                 );
             }
-        }
-        self.subscribers_to_peers_messages = next;
-        self.unrouted_reliable_deliveries.extend(recovered);
-        if let Some(unrouted) = unrouted_reliable {
-            self.unrouted_reliable_deliveries.push_back(unrouted);
+            if reliable_class.is_some() {
+                self.unrouted_reliable_deliveries
+                    .push_back(UnroutedReliableDelivery {
+                        message,
+                        admission_peer_id,
+                    });
+            }
         }
     }
     fn forward_broadcast(
@@ -17519,9 +17483,6 @@ impl PeerReputationBook {
         self.inner.clone()
     }
 }
-// Low-priority helpers were accidentally emitted outside of the impl, which
-// causes free functions with a `self` parameter (invalid) and missing generics.
-// Wrap them into the NetworkBase impl where they belong.
 impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
     fn low_allow(&mut self, id: &PeerId) -> bool {
         let Some(rate) = self.low_rate_per_sec else {
@@ -17549,45 +17510,59 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         let topic = data.topic();
         let relay_ttl = self.relay_ttl;
         let origin = self.self_id.clone();
-        // Link-local frames; a forwarding hub hop is signed at hand-off.
-        let frame_for = |target: RelayTarget| {
-            RelayMessage::new_link(origin.clone(), target, relay_ttl, data.clone())
-        };
         let send_with_throttle = |this: &mut Self, target_id: &PeerId, frame: RelayMessage<T>| {
             if !this.low_allow(target_id) {
                 iroha_logger::debug!(peer=%target_id, "Low-priority post throttled by token bucket");
                 LOW_THROTTLED_POSTS.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            let Ok(size_bytes) = crate::peer::checked_data_message_wire_len(&frame) else {
-                iroha_logger::warn!(peer=%target_id, "Low-priority post frame size is not representable");
-                return false;
-            };
-            if !this.low_allow_bytes(target_id, size_bytes) {
-                iroha_logger::debug!(peer=%target_id, size=size_bytes, "Low-priority post throttled by bytes token bucket");
-                LOW_THROTTLED_POSTS.fetch_add(1, Ordering::Relaxed);
-                return false;
+            // Peer and deferred admission count their actual frame separately.
+            // Only the optional byte bucket needs the pre-handoff size here.
+            if this.low_bytes_per_sec.is_some() {
+                let Ok(size_bytes) = crate::peer::checked_data_message_wire_len(&frame) else {
+                    iroha_logger::warn!(peer=%target_id, "Low-priority post frame size is not representable");
+                    return false;
+                };
+                if !this.low_allow_bytes(target_id, size_bytes) {
+                    iroha_logger::debug!(peer=%target_id, size=size_bytes, "Low-priority post throttled by bytes token bucket");
+                    LOW_THROTTLED_POSTS.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
             }
             this.send_frame_to_peer(target_id, frame, topic)
         };
         if let Some(hub_id) = self.relay_route_for_unconnected_post_target(&peer_id) {
-            let _ = send_with_throttle(self, &hub_id, frame_for(RelayTarget::Direct(peer_id)));
+            let frame =
+                RelayMessage::new_link(origin, RelayTarget::Direct(peer_id), relay_ttl, data);
+            send_with_throttle(self, &hub_id, frame);
             return;
         }
-        if send_with_throttle(
-            self,
-            &peer_id,
-            frame_for(RelayTarget::Direct(peer_id.clone())),
-        ) {
-            return;
-        }
-        if matches!(
+        // Only a spoke or assist peer can need the payload again after a
+        // failed direct send. Keep hub selection after that attempt.
+        let fallback = matches!(
             self.relay_mode,
             iroha_config::parameters::actual::RelayMode::Spoke
                 | iroha_config::parameters::actual::RelayMode::Assist
-        ) {
+        )
+        .then(|| data.clone());
+        let frame = RelayMessage::new_link(
+            origin,
+            RelayTarget::Direct(peer_id.clone()),
+            relay_ttl,
+            data,
+        );
+        if send_with_throttle(self, &peer_id, frame) {
+            return;
+        }
+        if let Some(data) = fallback {
             if let Some(hub_id) = self.hub_handle().map(|(id, _)| id.clone()) {
-                let _ = send_with_throttle(self, &hub_id, frame_for(RelayTarget::Direct(peer_id)));
+                let frame = RelayMessage::new_link(
+                    self.self_id.clone(),
+                    RelayTarget::Direct(peer_id),
+                    relay_ttl,
+                    data,
+                );
+                send_with_throttle(self, &hub_id, frame);
             } else {
                 iroha_logger::warn!(
                     peer=%peer_id,
@@ -17598,6 +17573,9 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
     }
     fn broadcast_low(&mut self, Broadcast { data, .. }: Broadcast<T>) {
         iroha_logger::trace!("Broadcast message (low)");
+        if self.peers.is_empty() {
+            return;
+        }
         let topic = data.topic();
         let peers: Vec<PeerId> = self.peers.keys().cloned().collect();
         // One frame serves every target. Only relay hubs forward broadcasts,
@@ -17615,14 +17593,26 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         {
             frame.sign_in_place(&self.key_pair);
         }
-        let Ok(size_bytes) = crate::peer::checked_data_message_wire_len(&frame) else {
-            iroha_logger::warn!("Low-priority broadcast frame size is not representable");
-            return;
+        let size_bytes = if self.low_bytes_per_sec.is_some() {
+            let Ok(bytes) = crate::peer::checked_data_message_wire_len(&frame) else {
+                iroha_logger::warn!("Low-priority broadcast frame size is not representable");
+                return;
+            };
+            Some(bytes)
+        } else {
+            None
         };
-        for pid in peers {
-            if !self.low_allow(&pid) || !self.low_allow_bytes(&pid, size_bytes) {
+        let mut peers = peers.into_iter();
+        while let Some(pid) = peers.next() {
+            if !self.low_allow(&pid)
+                || size_bytes.is_some_and(|size| !self.low_allow_bytes(&pid, size))
+            {
                 LOW_THROTTLED_BROADCASTS.fetch_add(1, Ordering::Relaxed);
                 continue;
+            }
+            if peers.len() == 0 {
+                self.send_frame_to_peer(&pid, frame, topic);
+                break;
             }
             self.send_frame_to_peer(&pid, frame.clone(), topic);
         }

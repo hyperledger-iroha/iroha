@@ -441,11 +441,13 @@ fn a_chain_of_windows_refuses_every_broken_boundary_and_a_substituted_anchor() {
     assert_ne!(other.blocks[2].header(), proof.blocks[2].header());
     let others = fixture::split(&other, &[2, 4]);
     let foreign = {
-        let prefix = fixture::network_prefix("foreign-reward-evidence", 13);
+        let prefix = fixture::foreign_prefix(13);
         let binding = fixture::binding(&prefix.network_id());
         funded_window_for(prefix, binding, Revenue::Maintenance, Fees::All)
     };
+    assert_ne!(anchor.network_id, foreign.1.network_id);
     let foreign_windows = fixture::split(&foreign.0, &[2, 4]);
+    verify(&foreign_windows, &foreign.1).unwrap();
     let mut tampered = windows.clone();
     tampered[1].blocks[0].evidence.records.clear();
     for (name, broken, expected) in [

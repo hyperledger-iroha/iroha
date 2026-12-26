@@ -82,12 +82,25 @@ def test_done_entries_hold_evidence_and_f4_open_entries_say_why() -> None:
             assert item["owner"] is None and item.get("note"), item["id"]
 
 
+def test_axt_allocation_deferral_is_separate_from_unsupported_coverage(tree_scan) -> None:
+    """AXT defers an allocation failure. The quantity journal withholds unsupported rows."""
+    for identifier, path, token, expected in (
+        ("fastpq.local_resource", "axt_source_transfer.rs", "local_resource", 2),
+        ("fastpq.unavailable", "fastpq_quantity_capture/commitment_journal.rs", "unsupported", 12),
+    ):
+        key = (f"crates/iroha_core/src/state/{path}", "unavailable", token)
+        assert tree_scan.rows[key] == expected
+        record = entry(CENSUS, identifier)
+        assert record["status"] == token
+        assert [*key, expected] in record["sites"]
+
+
 def test_backend_switch_census_tracks_canonical_pipa_r_readers(tree_scan) -> None:
     """A backend rename cannot hide retained switches or revive retired readers."""
     expected = {
         key: count for key, count in tree_scan.rows.items()
         if key[1:] == ("config_switch", "enabled")
-        and key[0] != "crates/irohad/src/main.rs"
+        and key[0] not in {"crates/irohad/src/main.rs", "crates/iroha_cli/src/taira_join.rs"}
     }
     recorded = {
         tuple(row[:3]): row[3]
@@ -632,6 +645,13 @@ def test_the_handshake_switches_are_detected_in_the_p2p_crate(tmp_path: Path) ->
     assert found[(path, "handshake_switch", "assume_valid")] == 3
     assert found[(path, "handshake_switch", "verifier_backend")] == 3
     switches = entry(CENSUS, "cfg.confidential.node_switches")
+    # The join CLI checks the same mandatory verifier settings as the daemon.
+    assert {(detector, token, count) for source, detector, token, count in switches["sites"]
+            if source == "crates/iroha_cli/src/taira_join.rs"} == {
+        ("config_switch", "assume_valid", 1),
+        ("config_switch", "enabled", 1),
+        ("node_config_read", "confidential", 2),
+    }
     assert {row[0] for row in switches["sites"] if row[1] == "handshake_switch"} >= {
         "crates/iroha_p2p/src/peer.rs", "crates/irohad/src/main.rs",
     }

@@ -439,8 +439,8 @@ impl Drop for ReleaseNotify {
 }
 /// Registration of one stream that waits for released receive capacity.
 ///
-/// Create it, then enable the `changed` notification, then retry the
-/// reservation; drop it once the stream stops waiting.
+/// Register and create the `changed` notification before retrying the
+/// reservation. Drop the registration once the stream stops waiting.
 pub(super) struct BlockedOnRelease<'a>(&'a Pool);
 impl<'a> BlockedOnRelease<'a> {
     pub(super) fn register(pool: &'a Pool) -> Self {

@@ -31,7 +31,10 @@ Each verifier derives its complete expected statement from independently
 authenticated context. Ordinary roots cover the touched-balance tree, not the
 complete persisted ledger. AXT artifact consistency additionally binds its
 outer context, but does not authenticate source finality or authorize remote
-spending. Core rejects unanchored remote spending and standalone non-null
+spending. The [Core source diagnostic](amx.md#remote-spend-availability)
+compares both complete World roots and the exact transfer with committed
+execution before verifying the proof against the claimed receipt.
+Core rejects unanchored remote spending and standalone non-null
 `AXT_VERIFY_DS_PROOF` promotion. Finalized relay and fee-vault paths retain
 separate authorization and source-state checks. Opaque metadata carriers cannot
 acquire transfer authority; catalogued mint, burn and other operations need their

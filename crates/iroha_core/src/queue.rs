@@ -4840,6 +4840,11 @@ impl Queue {
     }
     /// Whether the exact input remains locally pending at this applied State.
     pub fn contains_pending_hash(&self, hash: EntrypointHash, state: &State) -> bool {
+        // A miss needs no State or mutation fence. Drop the shard before waiting
+        // for State and recheck a hit under the fence in case it was removed.
+        if !self.contains_entrypoint_hash(hash) {
+            return false;
+        }
         #[cfg(test)]
         if let Some(reached) = self.pending_hash_state_view_handoff.lock().take() {
             let _ = reached.try_send(());

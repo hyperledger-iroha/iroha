@@ -572,9 +572,12 @@ where
             clippy::cast_possible_truncation,
             reason = "The fixed HTTP read chunk constant fits every supported target address space and must remain an inline array."
         )]
-        let mut scratch = [0_u8; defaults::torii::HTTP_READ_CHUNK_BYTES_V1 as usize];
+        let mut scratch = [std::mem::MaybeUninit::<u8>::uninit();
+            defaults::torii::HTTP_READ_CHUNK_BYTES_V1 as usize];
         let read_len = scratch.len().min(buf.remaining());
-        let mut tokio_buf = ReadBuf::new(&mut scratch[..read_len]);
+        // Pending and short reads need no full-chunk initialization. Only
+        // Tokio's initialized, filled prefix is copied into Hyper's cursor.
+        let mut tokio_buf = ReadBuf::uninit(&mut scratch[..read_len]);
         match AsyncRead::poll_read(std::pin::Pin::new(&mut self.0), cx, &mut tokio_buf) {
             std::task::Poll::Ready(Ok(())) => buf.put_slice(tokio_buf.filled()),
             other => return other,
@@ -935,6 +938,19 @@ fn observe_torii_connection_completion(
         ))),
     }
 }
+// A failed peer or interrupted syscall must not stall either public listener.
+// Keep the existing backoff for persistent errors such as descriptor exhaustion.
+fn accept_error_backoff(kind: std::io::ErrorKind) -> Option<Duration> {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::Interrupted
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionRefused => None,
+        _ => Some(Duration::from_secs(1)),
+    }
+}
+
 async fn serve_torii_public_inner(
     listener: TcpListener,
     https: Option<public_tls::BoundHttpsListener>,
@@ -1032,10 +1048,17 @@ async fn serve_torii_public_inner(
                 }));
             }
             ServerEvent::Accepted(Err(error), _) => {
+                let Some(backoff) = accept_error_backoff(error.kind()) else {
+                    iroha_logger::debug!(
+                        ?error,
+                        "Torii TCP accept interrupted or peer disconnected"
+                    );
+                    continue;
+                };
                 iroha_logger::warn!(?error, "Torii TCP accept failed; retrying");
                 tokio::select! {
                     () = shutdown_signal.receive() => break,
-                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    () = tokio::time::sleep(backoff) => {}
                 }
             }
         }
@@ -1316,6 +1339,8 @@ mod iso20022_bridge;
 pub use iso20022_bridge::verify_iso_native_payment;
 mod limits;
 mod mcp;
+#[cfg(feature = "telemetry")]
+mod metrics_scrape;
 #[cfg(feature = "app_api")]
 mod musubi;
 #[cfg(feature = "app_api")]
@@ -2590,6 +2615,8 @@ impl McpDispatchRouterSlot {
 
 #[allow(clippy::struct_excessive_bools)]
 struct AppState {
+    #[cfg(feature = "telemetry")]
+    metrics_scrapes: metrics_scrape::MetricsScrapes,
     build_status: iroha_torii_shared::status::BuildStatus,
     shutdown_signal: ShutdownSignal,
     events: EventsSender,
@@ -3317,8 +3344,8 @@ impl PipelineStatusCache {
                 self.record_network_result(height, kind, observed_at, entrypoint, result);
             })
             .map_err(|error| crate::canonical_history::query_attempt_error(error.into()))?;
-        pending.remove();
         Self::decrement_live_count(&self.pending_count);
+        pending.remove();
         // Do not prune while holding the pending-map entry: pruning acquires that same map.
         Ok(())
     }
@@ -3374,125 +3401,78 @@ impl PipelineStatusCache {
         self.prune(now);
     }
     fn prune(&self, now: Instant) {
-        self.rebuild_order_indexes_if_needed();
-        if !self.ttl.is_zero() {
-            self.prune_stale_entries(now);
-            self.prune_stale_pending_blocks(now);
+        self.prune_index(
+            now,
+            &self.entries,
+            &self.entry_count,
+            &mut self.entry_order.lock(),
+            &self.entry_order_unsorted,
+            |entry| entry.observed_at,
+        );
+        self.prune_index(
+            now,
+            &self.pending_blocks,
+            &self.pending_count,
+            &mut self.pending_order.lock(),
+            &self.pending_order_unsorted,
+            |entry| entry.observed_at,
+        );
+    }
+    // Writers release the map shard before appending an age marker. Work on the locked
+    // index itself so a concurrent append cannot be lost to a snapshot replacement.
+    fn prune_index<K: Copy + Eq + std::hash::Hash, V>(
+        &self,
+        now: Instant,
+        entries: &DashMap<K, V>,
+        count: &AtomicUsize,
+        order: &mut VecDeque<(Instant, K)>,
+        unsorted: &AtomicBool,
+        observed_at: impl Fn(&V) -> Instant,
+    ) {
+        if unsorted.swap(false, AtomicOrdering::Relaxed) {
+            order.make_contiguous().sort_by_key(|(at, _)| *at);
         }
-        self.evict_over_capacity();
-        self.compact_order_indexes_if_needed();
-    }
-    fn evict_over_capacity(&self) {
-        self.evict_entries_over_capacity();
-        self.evict_pending_over_capacity();
-    }
-    fn prune_stale_entries(&self, now: Instant) {
-        let ttl = self.ttl;
-        let mut order = self.entry_order.lock();
-        while let Some((observed_at, hash)) = order.front().copied() {
-            if now.saturating_duration_since(observed_at) <= ttl {
+        // DashMap::len locks every shard. The live count includes insertions whose
+        // markers may still be in flight. Only process markers already published.
+        while let Some((at, key)) = order.front().copied() {
+            let expired = !self.ttl.is_zero() && now.saturating_duration_since(at) > self.ttl;
+            if !expired && count.load(AtomicOrdering::Relaxed) <= self.capacity {
+                break;
+            }
+            let mut keep_marker = false;
+            entries.remove_if(&key, |_, entry| {
+                if observed_at(entry) != at {
+                    return false;
+                }
+                if expired {
+                    Self::decrement_live_count(count);
+                    return true;
+                }
+                // A concurrent removal may already have restored capacity. Claim an
+                // excess row under the shard lock or leave the matching marker intact.
+                keep_marker = count
+                    .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |live| {
+                        (live > self.capacity).then(|| live - 1)
+                    })
+                    .is_err();
+                !keep_marker
+            });
+            if keep_marker {
                 break;
             }
             order.pop_front();
-            let should_remove = self.entries.get(&hash).is_some_and(|entry| {
-                entry.observed_at == observed_at
-                    && now.saturating_duration_since(entry.observed_at) > ttl
+        }
+        if Self::order_index_needs_rebuild(order.len(), count.load(AtomicOrdering::Relaxed)) {
+            // Reinsertions may share the exact same observation time. Keep only
+            // one matching marker per key even when timestamps cannot distinguish them.
+            let mut seen = HashSet::new();
+            order.retain(|(at, key)| {
+                entries
+                    .get(key)
+                    .is_some_and(|entry| observed_at(&entry) == *at)
+                    && seen.insert(*key)
             });
-            if should_remove {
-                self.remove_entry_by_hash(&hash);
-            }
-        }
-    }
-    fn prune_stale_pending_blocks(&self, now: Instant) {
-        let ttl = self.ttl;
-        let mut order = self.pending_order.lock();
-        while let Some((observed_at, height)) = order.front().copied() {
-            if now.saturating_duration_since(observed_at) <= ttl {
-                break;
-            }
-            order.pop_front();
-            let should_remove = self.pending_blocks.get(&height).is_some_and(|entry| {
-                entry.observed_at == observed_at
-                    && now.saturating_duration_since(entry.observed_at) > ttl
-            });
-            if should_remove {
-                self.remove_pending_by_height(height);
-            }
-        }
-    }
-    fn evict_entries_over_capacity(&self) {
-        while self.entries.len() > self.capacity {
-            if self.remove_oldest_entry() {
-                continue;
-            }
-            self.rebuild_entry_order_index();
-            if self.entry_order.lock().is_empty() {
-                break;
-            }
-        }
-    }
-    fn evict_pending_over_capacity(&self) {
-        while self.pending_blocks.len() > self.capacity {
-            if self.remove_oldest_pending_block() {
-                continue;
-            }
-            self.rebuild_pending_order_index();
-            if self.pending_order.lock().is_empty() {
-                break;
-            }
-        }
-    }
-    fn remove_oldest_entry(&self) -> bool {
-        let mut order = self.entry_order.lock();
-        while let Some((observed_at, hash)) = order.pop_front() {
-            let should_remove = self
-                .entries
-                .get(&hash)
-                .is_some_and(|entry| entry.observed_at == observed_at);
-            if should_remove {
-                self.remove_entry_by_hash(&hash);
-                return true;
-            }
-        }
-        false
-    }
-    fn remove_oldest_pending_block(&self) -> bool {
-        let mut order = self.pending_order.lock();
-        while let Some((observed_at, height)) = order.pop_front() {
-            let should_remove = self
-                .pending_blocks
-                .get(&height)
-                .is_some_and(|entry| entry.observed_at == observed_at);
-            if should_remove {
-                self.remove_pending_by_height(height);
-                return true;
-            }
-        }
-        false
-    }
-    fn rebuild_order_indexes_if_needed(&self) {
-        if self
-            .entry_order_unsorted
-            .swap(false, AtomicOrdering::Relaxed)
-        {
-            self.rebuild_entry_order_index();
-        }
-        if self
-            .pending_order_unsorted
-            .swap(false, AtomicOrdering::Relaxed)
-        {
-            self.rebuild_pending_order_index();
-        }
-    }
-    fn compact_order_indexes_if_needed(&self) {
-        if Self::order_index_needs_rebuild(self.entry_order.lock().len(), self.entries.len()) {
-            self.rebuild_entry_order_index();
-        }
-        if Self::order_index_needs_rebuild(
-            self.pending_order.lock().len(),
-            self.pending_blocks.len(),
-        ) {
-            self.rebuild_pending_order_index();
+            order.shrink_to_fit();
         }
     }
     fn order_index_needs_rebuild(index_len: usize, live_len: usize) -> bool {
@@ -3501,39 +3481,21 @@ impl PipelineStatusCache {
             .saturating_add(PIPELINE_STATUS_CACHE_INDEX_REBUILD_SLOP);
         index_len > live_bound
     }
-    fn rebuild_entry_order_index(&self) {
-        let mut ordered: Vec<_> = self
-            .entries
-            .iter()
-            .map(|entry| (entry.observed_at, *entry.key()))
-            .collect();
-        ordered.sort_by_key(|(observed_at, _)| *observed_at);
-        *self.entry_order.lock() = ordered.into_iter().collect();
-    }
-    fn rebuild_pending_order_index(&self) {
-        let mut ordered: Vec<_> = self
-            .pending_blocks
-            .iter()
-            .map(|entry| (entry.observed_at, *entry.key()))
-            .collect();
-        ordered.sort_by_key(|(observed_at, _)| *observed_at);
-        *self.pending_order.lock() = ordered.into_iter().collect();
-    }
     fn remove_entry_by_hash(&self, hash: &HashOf<SignedTransaction>) -> bool {
-        if self.entries.remove(hash).is_some() {
-            Self::decrement_live_count(&self.entry_count);
-            true
-        } else {
-            false
-        }
+        self.entries
+            .remove_if(hash, |_, _| {
+                Self::decrement_live_count(&self.entry_count);
+                true
+            })
+            .is_some()
     }
     fn remove_pending_by_height(&self, height: NonZeroU64) -> bool {
-        if self.pending_blocks.remove(&height).is_some() {
-            Self::decrement_live_count(&self.pending_count);
-            true
-        } else {
-            false
-        }
+        self.pending_blocks
+            .remove_if(&height, |_, _| {
+                Self::decrement_live_count(&self.pending_count);
+                true
+            })
+            .is_some()
     }
     fn decrement_live_count(count: &AtomicUsize) {
         let _ = count.try_update(
@@ -5373,8 +5335,12 @@ fn is_json_content_type(raw: &str) -> bool {
     if base.eq_ignore_ascii_case("application/json") {
         return true;
     }
-    let lower = base.to_ascii_lowercase();
-    lower.starts_with("application/") && lower.ends_with("+json")
+    base.split_once('/').is_some_and(|(kind, subtype)| {
+        kind.eq_ignore_ascii_case("application")
+            && subtype
+                .rsplit_once('+')
+                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json"))
+    })
 }
 fn normalize_json_content_type(raw: &str) -> Option<String> {
     if !is_json_content_type(raw) {
@@ -5410,6 +5376,17 @@ fn normalize_json_response_content_type(headers: &mut HeaderMap) {
     let Some(raw_content_type) = raw else {
         return;
     };
+    // Still replace the whole field, including any extra Content-Type values.
+    if matches!(
+        raw_content_type,
+        "application/json" | "application/json; charset=utf-8"
+    ) {
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        return;
+    }
     let Some(normalized) = normalize_json_content_type(raw_content_type) else {
         return;
     };
@@ -5473,7 +5450,7 @@ fn early_rejection_response_format(headers: &HeaderMap) -> ResponseFormat {
     let accept = combined
         .as_ref()
         .or_else(|| headers.get(axum::http::header::ACCEPT));
-    utils::negotiate_response_format(accept).unwrap_or(ResponseFormat::Json)
+    utils::select_response_format(accept).unwrap_or(ResponseFormat::Json)
 }
 fn emergency_fast_route_is_available(route: &MatchedRouteMetadata) -> bool {
     let route_id = route.stable_route_id();
@@ -5744,14 +5721,15 @@ async fn capture_response_format(
             | &axum::http::Method::TRACE
     );
     let (format, deferred_native_negotiation) =
-        match utils::negotiate_response_format(accept.as_ref()) {
+        match utils::select_response_format(accept.as_ref()) {
             Ok(format) => (format, false),
             // The vendor representation has its own exact preference even when the
             // client explicitly excludes the baseline JSON representation.
             Err(_) if safe_method && req.extensions().get::<MatchedRouteMetadata>().is_some_and(|route|
                 route.stable_route_id() == route_catalog::contracts_and_verification_keys::CONTRACTS_ARTIFACTS_BY_DATASPACE_ID_BY_CODE_HASH_GET.stable_route_id()
             ) && utils::prefers_c10_manifest(accept.as_ref()) => (ResponseFormat::Json, true),
-            Err(mut response) if !safe_method || !allows_native_response => {
+            Err(message) if !safe_method || !allows_native_response => {
+                let mut response = utils::not_acceptable(message);
                 append_vary_accept(response.headers_mut());
                 return Ok(response);
             }
@@ -5766,11 +5744,9 @@ async fn capture_response_format(
     let response_content_type = response
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let typed_format = response_content_type
-        .as_deref()
-        .and_then(utils::typed_response_format_for_content_type);
+        .and_then(|value| value.to_str().ok());
+    let typed_format =
+        response_content_type.and_then(utils::typed_response_format_for_content_type);
     if deferred_native_negotiation && !response.status().is_success() {
         append_vary_accept(response.headers_mut());
         return Ok(response);
@@ -5785,14 +5761,17 @@ async fn capture_response_format(
             append_vary_accept(response.headers_mut());
             return Ok(response);
         }
-        if let Err(mut rejection) =
-            utils::ensure_typed_response_format_acceptable(accept.as_ref(), typed_format)
+        // A successful negotiation already established that the chosen type is
+        // acceptable. A deferred native handler only received a placeholder.
+        if (deferred_native_negotiation || typed_format != format)
+            && let Err(mut rejection) =
+                utils::ensure_typed_response_format_acceptable(accept.as_ref(), typed_format)
         {
             append_vary_accept(rejection.headers_mut());
             return Ok(rejection);
         }
         append_vary_accept(response.headers_mut());
-    } else if let Some(content_type) = response_content_type.as_deref() {
+    } else if let Some(content_type) = response_content_type {
         if let Err(mut rejection) =
             utils::ensure_response_media_type_acceptable(accept.as_ref(), content_type)
         {
@@ -6547,7 +6526,7 @@ async fn enforce_typed_error_contract_with_body_timeout(
     let negotiated_format = accept
         .as_ref()
         .ok()
-        .and_then(|accept| utils::negotiate_response_format(accept.as_ref()).ok())
+        .and_then(|accept| utils::select_response_format(accept.as_ref()).ok())
         .unwrap_or(ResponseFormat::Json);
     let (parts, body) = response.into_parts();
     let bytes = tokio::time::timeout(
@@ -6755,13 +6734,13 @@ async fn catch_handler_panics(
     req: axum::http::Request<Body>,
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
-    let error_format =
-        utils::negotiate_response_format(req.headers().get(axum::http::header::ACCEPT))
-            .unwrap_or(ResponseFormat::Json);
+    let accept = req.headers().get(axum::http::header::ACCEPT).cloned();
     let handler = iroha_panic_hook::with_hook_suppressed_async(next.run(req));
     match std::panic::AssertUnwindSafe(handler).catch_unwind().await {
         Ok(response) => Ok(response),
         Err(payload) => {
+            let error_format =
+                utils::select_response_format(accept.as_ref()).unwrap_or(ResponseFormat::Json);
             let message = payload
                 .downcast_ref::<&str>()
                 .copied()
@@ -6793,8 +6772,8 @@ async fn attach_matched_route_metadata(
     let matched_path = req
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .map(|path| path.as_str().to_owned());
-    let mut metadata = index.resolve(req.method(), matched_path.as_deref());
+        .map(axum::extract::MatchedPath::as_str);
+    let mut metadata = index.resolve(req.method(), matched_path);
     if metadata.stable_route_id() == "http.route_not_found"
         && let Some(host_route) = req.extensions().get::<HostSelectedSorafsRoute>().copied()
     {
@@ -14434,25 +14413,37 @@ async fn handler_metrics(
     State(app): State<SharedAppState>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-) -> Result<String, Error> {
-    if limits::is_allowed_by_cidr(&headers, Some(remote.ip()), &app.api_rate_limit_bypass_nets) {
-        return routing::handle_metrics(&app.telemetry);
+) -> Result<AxResponse, Error> {
+    if !limits::is_allowed_by_cidr(&headers, Some(remote.ip()), &app.api_rate_limit_bypass_nets) {
+        validate_api_token(app.as_ref(), &headers)?;
+        let key = rate_limit_key(
+            &headers,
+            Some(remote.ip()),
+            "metrics",
+            app.authenticated_api_token_principal(&headers),
+        );
+        let enforce =
+            app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
+        if !limits::allow_conditionally(&app.rate_limiter, &key, enforce).await {
+            return Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
+            )));
+        }
     }
-    validate_api_token(app.as_ref(), &headers)?;
-    let key = rate_limit_key(
-        &headers,
-        Some(remote.ip()),
-        "metrics",
-        app.authenticated_api_token_principal(&headers),
-    );
-    let enforce =
-        app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
-    if !limits::allow_conditionally(&app.rate_limiter, &key, enforce).await {
-        return Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
-        )));
-    }
-    routing::handle_metrics(&app.telemetry)
+    routing::ensure_metrics_visible(&app.telemetry)?;
+    let telemetry = app.telemetry.clone();
+    let body = app
+        .metrics_scrapes
+        .render(move || telemetry.metrics().try_to_string())
+        .await?;
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response())
 }
 fn soracloud_runtime_status_sections(
     app: &SharedAppState,
@@ -38850,6 +38841,13 @@ impl Torii {
             RELEASE_DIGEST_ASSERT => limited_canonical_account_post(musubi::handler_build_release_digest_assert, app_state, body_limit, body_limit);
         );
     }
+    /// Native relay approval reads are required even without the application API.
+    fn add_amx_routes(builder: &mut RouterBuilder) {
+        mount_catalog_route_rows!(
+            builder, contracts_and_verification_keys;
+            AMX_DEBIT_APPROVAL_PROOF_POST => limited_canonical_signature_post(amx_approval_proof::handler, iroha_data_model::sumeragi_amx::approval_proof::MAX_AMX_DEBIT_APPROVAL_PERMISSION_BYTES_V1);
+        );
+    }
     /// Contracts and VK registry routes
     #[allow(clippy::unused_self)]
     #[cfg(not(feature = "app_api"))]
@@ -38927,7 +38925,6 @@ impl Torii {
             SORAFS_ORDERBOOK_EVENTS_WS_GET => limited_canonical_account_get(sorafs::api::handle_get_sorafs_orderbook_events_ws, app_state, 0, 0);
             SORAFS_RESERVE_POLICY_GET => canonical_signature_get(sorafs::reserve_api::handle_get_sorafs_reserve_policy);
             SORAFS_RESERVE_POLICY_PROOF_GET => canonical_signature_get(reserve_policy_proof::handler);
-            AMX_DEBIT_APPROVAL_PROOF_POST => limited_canonical_signature_post(amx_approval_proof::handler, iroha_data_model::sumeragi_amx::approval_proof::MAX_AMX_DEBIT_APPROVAL_PERMISSION_BYTES_V1);
             SORAFS_RESERVE_ACCOUNT_PROOF_GET => canonical_signature_get(reserve_account_proof::handler);
             KAGEMUSHA_LOAD_ISSUANCE_GET => limited_canonical_account_get(kagemusha_wallet::handler, app_state, 0, 0);
             KAGEMUSHA_ENROLLMENT_POST => limited_canonical_signature_post(kagemusha_enrollment::handler, iroha_torii_shared::kagemusha_enrollment::ENROLLMENT_SERVICE_REQUEST_MAX_BYTES_V1);
@@ -42641,6 +42638,8 @@ ingress,
             shutdown_signal.clone(),
         )?;
         let app_state: SharedAppState = Arc::new(AppState {
+            #[cfg(feature = "telemetry")]
+            metrics_scrapes: Default::default(),
             build_status: self.build_identity.status(),
             shutdown_signal,
             events: self.events.clone(),
@@ -43028,6 +43027,7 @@ ingress,
         self.add_transaction_routes(&mut builder);
         self.add_da_routes(&mut builder);
         self.add_sccp_routes(&mut builder);
+        Self::add_amx_routes(&mut builder);
         self.add_contracts_and_vk_routes(&mut builder);
         // Signed Norito query and proof endpoints
         self.add_query_routes(&mut builder);

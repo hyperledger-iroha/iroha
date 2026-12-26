@@ -29,7 +29,7 @@ use iroha::{
             FinalityValidator, SumeragiFinalityCheckpoint, SumeragiFinalityVerifier,
             VerifiedSumeragiBlock,
         },
-        transaction::executable::ContractInvocation,
+        transaction::{error::TransactionRejectionReason, executable::ContractInvocation},
         validation_fee::{
             RETAIL_FEE_ASSESSMENT_METADATA_KEY, RetailFeeAssessmentV1, RetailFeeScheduleV1,
             VALIDATION_FEE_DS_SCALE, VALIDATION_FEE_POLICY_SCHEMA_VERSION,
@@ -98,13 +98,14 @@ struct History {
     prices: Vec<ValidationFeePolicyV1>,
     /// Number of Parliament attempts started for each proposal content.
     attempts: BTreeMap<[u8; 32], u32>,
-    /// Applied and rejected reward claims in ledger order.
+    /// Direct reward payments and eligible replay refusals in ledger order.
     claims: Vec<ClaimRecord>,
 }
 
 /// One certified reward claim transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ClaimRecord {
+    height: u64,
     recipient: AccountId,
     plan: PublicLaneRewardClaimPlanV1,
     applied: bool,
@@ -128,7 +129,7 @@ impl History {
                 .block()
                 .network_output_at(u32::try_from(index)?)
                 .ok_or_else(|| eyre!("a certified transaction has no outcome"))?;
-            self.record_transaction(block.height(), transaction, output.result.0.is_ok())?;
+            self.record_transaction(block.height(), transaction, output.result.0.as_ref().err())?;
         }
         Ok(())
     }
@@ -137,15 +138,23 @@ impl History {
         &mut self,
         height: u64,
         transaction: &SignedTransaction,
-        applied: bool,
+        rejection: Option<&TransactionRejectionReason>,
     ) -> Result<()> {
+        let applied = rejection.is_none();
         let Executable::Instructions(instructions) = transaction.instructions() else {
             return Ok(());
         };
         for instruction in instructions {
             let instruction = instruction.as_any();
-            if let Some(claim) = instruction.downcast_ref::<ClaimPublicLaneRewards>() {
+            if let Some(claim) = instruction.downcast_ref::<ClaimPublicLaneRewards>()
+                && instructions.len() == 1
+                && transaction.authority() == &claim.account
+                && claim.lane_id == LaneId::SINGLE
+                && claim.claim_plan.valid_until_height >= height
+                && rejection.is_none_or(rewards::is_replay_refusal)
+            {
                 self.claims.push(ClaimRecord {
+                    height,
                     recipient: claim.account.clone(),
                     plan: claim.claim_plan.clone(),
                     applied,

@@ -854,6 +854,73 @@ fn populated_selected_cell_alone_does_not_establish_original_foundation() {
 }
 
 #[test]
+fn native_amx_draft_on_signed_child_keeps_admin_authority_and_requires_approval() {
+    use super::super::{catalog::additions::NATIVE_AMX_CAPTURE, native_amx_capture};
+
+    let (state, keys) = fixture();
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    bind_scope(&mut tx);
+    let root = tx
+        .world
+        .runtime_child_admin_state
+        .get()
+        .as_ref()
+        .unwrap()
+        .root;
+    let change = super::super::draft_addition(
+        &*tx.world,
+        root.network,
+        NATIVE_AMX_CAPTURE.module,
+        7,
+        [9; 32],
+    )
+    .unwrap();
+    assert_eq!(change.network, root.network);
+    assert_eq!(change.root, RootScopeV1::DataSpace(root.dataspace));
+    let current = tx.world.runtime_selection.canonical();
+    let applied = change
+        .apply(
+            current,
+            &PublishedDefinitions(&tx.world.runtime_definitions),
+        )
+        .unwrap();
+    let catalog = super::super::release_catalog().unwrap();
+    assert_eq!(catalog.unsupported(&applied.selection), None);
+    assert!(enabled(&applied.selection).unwrap());
+    assert!(native_amx_capture::enabled(&applied.selection).unwrap());
+    native_amx_capture::check_transition(&*tx.world, current, &applied.selection).unwrap();
+    for wire in NATIVE_AMX_CAPTURE.rebinds {
+        let binding = applied
+            .selection
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == *wire)
+            .unwrap();
+        assert_eq!(
+            catalog.native_module(&binding.implementation),
+            Some(NATIVE_AMX_CAPTURE.module)
+        );
+    }
+
+    let id = change.id().unwrap();
+    let schedule = ChildRuntimeAdminActionV1::Schedule {
+        change_set: change,
+        provenance: vec![],
+    };
+    let insufficient = action(&tx, &keys[..1], schedule.clone());
+    assert!(execute(&mut tx, insufficient.into()).is_err());
+    assert!(tx.world.runtime_change_sets.get(&id).is_none());
+    let approved = action(&tx, &keys[..2], schedule);
+    execute(&mut tx, approved.into()).unwrap();
+    assert_eq!(
+        tx.world.runtime_change_sets.get(&id).unwrap().status,
+        ChangeSetStatusV1::Scheduled
+    );
+    assert!(!native_amx_capture::enabled(tx.world.runtime_selection.canonical()).unwrap());
+}
+
+#[test]
 fn child_lifecycle_draft_uses_original_foundation_and_keeps_supported_composition() {
     let (state, _) = fixture();
     let mut block = state.block(header());

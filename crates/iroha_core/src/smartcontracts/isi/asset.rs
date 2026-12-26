@@ -583,7 +583,7 @@ pub mod isi {
             let (resolved_id, candidate) = self.precheck_numeric_asset_credit(id, amount)?;
             self.apply_prechecked_numeric_asset_credit_exact(&resolved_id, candidate)
         }
-        fn ensure_numeric_asset_holding_limit(
+        pub(crate) fn ensure_numeric_asset_holding_limit(
             &self,
             asset_id: &AssetId,
             candidate: &Quantity,
@@ -594,9 +594,22 @@ pub mod isi {
                 account.metadata(),
                 Some(self),
             )?;
+            let fees =
+                crate::retail_fee::pending_native_amx_fees(self, asset_id).map_err(|error| {
+                    self.attempt_error_to_instruction_error(
+                        error.map_rejection(InstructionExecutionError::Conversion),
+                    )
+                })?;
+            let monetary_limit = fees
+                .as_ref()
+                .map(|_| crate::validation_fee_rewards::quantity(u128::from(u64::MAX), 2))
+                .transpose()?;
             let Some(limit) = store
                 .find(asset_id.definition())
                 .and_then(|record| record.holding_limit.as_ref())
+                .into_iter()
+                .chain(monetary_limit.as_ref())
+                .min()
             else {
                 return Ok(());
             };
@@ -620,6 +633,9 @@ pub mod isi {
                             .try_add(&leg.amount)
                             .map_err(|_| MathError::Overflow)?;
                     }
+                }
+                if let Some(fees) = &fees {
+                    committed.try_add(fees).map_err(|_| MathError::Overflow)?;
                 }
             }
             if committed.cmp_quantity(limit).is_gt() {
@@ -1394,6 +1410,15 @@ pub mod isi {
         amount: &Quantity,
         source_policy: NumericAssetTransferSourcePolicy,
     ) -> Result<Option<PreparedRetailDailyUsageUpdate>, Error> {
+        // The original payer and beneficiary are checked together by the
+        // verified AMX movement. Custody is neither a customer nor a merchant.
+        if matches!(
+            source_policy,
+            NumericAssetTransferSourcePolicy::NativeAmxFunding
+                | NumericAssetTransferSourcePolicy::NativeAmxSettlement
+        ) {
+            return Ok(None);
+        }
         let Some(policy) = installed_retail_policy_for_source(state_transaction, source)? else {
             return Ok(None);
         };
@@ -1470,10 +1495,12 @@ pub mod isi {
         record: AssetTransferControlRecord,
     ) -> Result<(), Error> {
         // Freeze/unfreeze must not change availability retroactively at an unmaterialized boundary.
-        crate::retail_fee::settle_balance(
-            &mut state_transaction.world,
-            &AssetId::new(record.asset_definition_id.clone(), account_id.clone()),
-        )?;
+        let held_asset = crate::retail_fee::payment_asset(
+            &state_transaction.world,
+            &record.asset_definition_id,
+            account_id,
+        );
+        crate::retail_fee::settle_balance(&mut state_transaction.world, &held_asset)?;
         let mut store = load_asset_transfer_control_store(state_transaction, account_id)?;
         if record.is_empty() {
             store.remove(&record.asset_definition_id);
@@ -2073,6 +2100,8 @@ pub mod isi {
         GameSessionFunding,
         FxEscrowDeposit,
         NativeEscrowCustody,
+        /// Owner-approved AMX debit carrying the original payer's checked DAY usage.
+        NativeAmxFunding,
         /// Consume a certified original participant Yes, with a fixed sink for each outcome.
         NativeAmxSettlement,
         /// Exact new escrow address authenticated by its funding capability.
@@ -2647,6 +2676,8 @@ pub mod isi {
                 &purpose,
                 EmbeddedNumericAssetMovementPurpose::GameSession(_)
             );
+            let is_amx_funding =
+                matches!(&purpose, EmbeddedNumericAssetMovementPurpose::NativeAmx(_));
             let is_sccp_lock = matches!(
                 &purpose,
                 EmbeddedNumericAssetMovementPurpose::SccpEscrowLock(_)
@@ -2772,6 +2803,8 @@ pub mod isi {
                     NumericAssetTransferSourcePolicy::FxEscrowDeposit
                 } else if is_game_funding {
                     NumericAssetTransferSourcePolicy::GameSessionFunding
+                } else if is_amx_funding {
+                    NumericAssetTransferSourcePolicy::NativeAmxFunding
                 } else if is_sccp_lock {
                     NumericAssetTransferSourcePolicy::SccpEscrowLock
                 } else if is_bond_funding {
@@ -3129,6 +3162,9 @@ pub mod isi {
                 NumericAssetTransferSourcePolicy::NativeEscrowCustody => {
                     ("NativeEscrowCustody", SourceDetail::Empty)
                 }
+                NumericAssetTransferSourcePolicy::NativeAmxFunding => {
+                    ("NativeAmxFunding", SourceDetail::Empty)
+                }
                 NumericAssetTransferSourcePolicy::NativeAmxSettlement => {
                     ("NativeAmxSettlement", SourceDetail::Empty)
                 }
@@ -3303,6 +3339,9 @@ pub mod isi {
                 }
                 NumericAssetTransferSourcePolicy::NativeEscrowCustody => {
                     ("NativeEscrowCustody", Vec::new())
+                }
+                NumericAssetTransferSourcePolicy::NativeAmxFunding => {
+                    ("NativeAmxFunding", Vec::new())
                 }
                 NumericAssetTransferSourcePolicy::NativeAmxSettlement => {
                     ("NativeAmxSettlement", Vec::new())
@@ -6719,14 +6758,6 @@ pub mod isi {
         state: &mut StateTransaction<'_, '_>,
         leg: &iroha_data_model::sumeragi_amx::AmxTransferLegV1,
     ) -> Result<bool, Error> {
-        // The native host admits ordinary transfers only. A retail DAY debit
-        // cannot be made a second time under the custody account's identity.
-        if retail_state::has_policy_for_definition_in_transaction(
-            &state.world,
-            leg.source.definition(),
-        )? {
-            return Ok(false);
-        }
         let receiver = AssetId::with_scope(
             leg.source.definition().clone(),
             leg.destination.clone(),
@@ -6744,6 +6775,22 @@ pub mod isi {
             return Err(InstructionExecutionError::InvariantViolation(
                 "native AMX delivery must preserve the signed balance scope".into(),
             ));
+        }
+        if !crate::retail_fee::admit_native_amx_fee(&state.world, leg)? {
+            return Ok(false);
+        }
+        match prepare_retail_daily_usage_update(
+            state,
+            &source,
+            &destination,
+            &leg.amount,
+            NumericAssetTransferSourcePolicy::User,
+        ) {
+            Err(InstructionExecutionError::AssetTransferAdmission(
+                AssetTransferAdmissionError::PolicyRejected(_),
+            )) => return Ok(false),
+            Err(error) => return Err(error),
+            Ok(_) => {}
         }
         match state
             .world
@@ -6772,6 +6819,18 @@ pub mod isi {
         )?;
         Ok(true)
     }
+    /// A verified Commit whose matching principal was just delivered. Only this
+    /// module can construct the value that authorizes collection from custody.
+    pub(crate) struct DeliveredAmxPayment<'a>(
+        &'a iroha_data_model::sumeragi_amx::AmxTransferEscrowV1,
+    );
+
+    impl<'a> DeliveredAmxPayment<'a> {
+        pub(crate) fn into_record(self) -> &'a iroha_data_model::sumeragi_amx::AmxTransferEscrowV1 {
+            self.0
+        }
+    }
+
     /// Consume one native AMX movement after independently rejoining exact canonical custody.
     /// The producer is the signed-root participant owner; generic escrow has no constructor.
     pub(crate) fn execute_verified_amx_movement(
@@ -6901,15 +6960,49 @@ pub mod isi {
                 tx,
             )?;
         }
-        PreparedNumericAssetMovement::prepare_with_scope(
+        let amount = if outcome == Some(AmxOutcomeV1::Commit) {
+            record.leg.amount.clone()
+        } else {
+            crate::retail_fee::native_amx_funding_amount(&record.leg)?.into_owned()
+        };
+        let movement = PreparedNumericAssetMovement::prepare_with_scope(
             state_transaction,
             source_id,
             destination_id,
-            record.leg.amount.clone(),
+            amount,
             authorization,
             NumericAssetTransferScopePolicy::ExplicitBilateral,
-        )?
-        .apply(state_transaction)
+        )?;
+        // Check the exact original pair again immediately before consuming
+        // the funding debit. This is the only DAY debit across either outcome.
+        let usage = if outcome.is_none() {
+            let beneficiary = AssetId::with_scope(
+                record.leg.source.definition().clone(),
+                record.leg.destination.clone(),
+                *record.leg.source.scope(),
+            );
+            prepare_retail_daily_usage_update(
+                state_transaction,
+                &record.leg.source,
+                &beneficiary,
+                &record.leg.amount,
+                NumericAssetTransferSourcePolicy::User,
+            )?
+        } else {
+            None
+        };
+        movement.apply(state_transaction)?;
+        if let Some(update) = usage {
+            retail_state::put_usage(&mut state_transaction.world, &update.after)
+                .map_err(|reason| InstructionExecutionError::InvariantViolation(reason.into()))?;
+        }
+        if outcome == Some(AmxOutcomeV1::Commit) {
+            crate::retail_fee::commit_native_amx_payment(
+                state_transaction,
+                DeliveredAmxPayment(record),
+            )?;
+        }
+        Ok(())
     }
     /// Consume one exact native-escrow movement capability.
     pub(in crate::smartcontracts::isi) fn execute_verified_native_escrow_movement(
@@ -9799,6 +9892,7 @@ pub mod isi {
             }
             NumericAssetTransferSourcePolicy::User
             | NumericAssetTransferSourcePolicy::LinkedFi
+            | NumericAssetTransferSourcePolicy::NativeAmxFunding
             | NumericAssetTransferSourcePolicy::NativeEscrowFunding
             | NumericAssetTransferSourcePolicy::RetailMonetary(_)
             | NumericAssetTransferSourcePolicy::PrivacyPoolDeposit(_)

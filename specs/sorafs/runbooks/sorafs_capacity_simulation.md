@@ -84,5 +84,5 @@ copy it into the configured `--collector.textfile.directory`).
 - `sorafs_simulation_slash_requested` reports `0.15` (15% slash) for the `alpha`
   provider identifier.
 
-Run `cargo test -p sorafs_car --features cli --test sorafs_car_integration capacity_simulation_toolkit`
+Run `cargo test -p sorafs_car --features cli,dev-tools,da_harness --test sorafs_car_integration capacity_simulation_toolkit`
 to confirm the fixtures still validate with the CLI schema.

@@ -9,10 +9,11 @@ public integration guidance.
 
 The pure `iroha-python` wheel depends on the separate `iroha-native` wheel,
 whose `iroha_native._crypto` extension owns all cryptographic identity admission.
-Account constructors and exact I105 parsers require ABI 34 and preserve all eleven
-key algorithms and complete weighted multisig policies. `AccountId` is always
-domainless. Missing native validation fails explicitly, and canonical parsers
-reject surrounding whitespace.
+Building an `AccountAddress` from a key or a weighted multisig policy requires
+ABI 34 for key admission. The domainless `AccountId` is a 50-byte commitment
+and carries no key or policy. `AccountAddress.from_i105` uses the native codec
+and rejects surrounding whitespace. `from_canonical_bytes` checks the ID
+structure in Python.
 
 ## Native identifier policies and claims
 
@@ -1528,7 +1529,7 @@ info = client.create_connect_session_info({
 })
 print(info.app_uri)
 print(info.wallet_token)
-```
+
 # Connect URI helpers
 from iroha_python.connect import ConnectUri, build_connect_uri, parse_connect_uri
 
@@ -1541,7 +1542,7 @@ uri = build_connect_uri(ConnectUri(
 ))
 parsed = parse_connect_uri(uri)
 assert parsed.sid == preview.sid_base64url
-
+```
 
 ## Sora VPN native lease flow
 
@@ -1819,7 +1820,7 @@ transaction bytes for the same accounts and terms. Constructor failures restore
 the prior ambient account context.
 
 `Instruction.from_norito_bytes` and `Instruction.to_json` operate on canonical
-prefix-neutral controller bytes. The latter returns a framed-base64 JSON string,
+instructions containing prefix-neutral account IDs. The latter returns a framed-base64 JSON string,
 not a textual account projection. `Instruction.from_json(..., chain_discriminant=...)`
 also admits structured account-bearing JSON under the selected context. Binary
 instructions retain no historical display prefix; adding them to another builder
@@ -2186,7 +2187,8 @@ print(json.dumps(manifest, indent=2))
 manifest_json = draft.to_manifest_json(indent=2)
 Path("transaction_manifest.json").write_text(manifest_json, encoding="utf-8")
 ```
-# Connect frames
+
+### Connect frames
 
 ```python
 from iroha_python import (
@@ -2293,7 +2295,6 @@ client.send_connect_control_frame(
 
 # Node operators may inspect the exact-network signed aggregate separately via
 # `operator_client.get_connect_status()`. Do not give its signing key to apps.
-```
 ```
 
 ```python
@@ -2580,11 +2581,11 @@ the audit trail.
 ## Kaigi instruction identities
 
 The typed builders in `iroha_python.kaigi` obtain canonical `AccountId`,
-`DomainId`, and `Name` frames from the required native extension. Account inputs
-retain their full controller, including multisig member keys, weights, and
-threshold. Domain normalization and exact NFC name validation use the same
-pinned profiles as the node. Identity comparisons use the domainless controller
-bytes, so different I105 display prefixes cannot disguise duplicate accounts.
+`DomainId`, and `Name` frames from the required native extension. The account
+payload is a counted 50-byte commitment. Domain normalization and exact NFC
+name validation use the same pinned profiles as the node. Identity comparisons
+use the domainless ID bytes, so changing the I105 display prefix cannot hide
+a duplicate account.
 Use the SDK and extension from the same source revision; a missing canonical
 identity encoder is an error. The resulting instruction archive is decoded and
 checked again by the native transaction builder.

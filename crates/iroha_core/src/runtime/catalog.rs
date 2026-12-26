@@ -209,7 +209,7 @@ pub struct ReleaseCatalog {
     deferred_consent_compositions: BTreeMap<DefinitionId, deferred_consent::Composition>,
     contract_lifecycle_compositions: BTreeMap<DefinitionId, contract_lifecycle::Composition>,
     native_escrow_capture_compositions: BTreeMap<DefinitionId, native_escrow_capture::Composition>,
-    native_amx_capture_compositions: BTreeMap<DefinitionId, native_amx_capture::Composition>,
+    native_amx_capture_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     native_game_capture_compositions: BTreeMap<DefinitionId, native_game_capture::Composition>,
     retirement_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     c10_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
@@ -1015,7 +1015,10 @@ impl ReleaseCatalog {
         catalog.compile_deferred_consent()?;
         catalog.compile_runtime_lifecycle_after_native_escrow()?;
         catalog.compile_native_amx_capture()?;
-        catalog.compile_runtime_lifecycle_after_native_amx()?;
+        // AMX is independent of consent and escrow. Compile their reverse
+        // transitions too, before the game and contract profiles inherit them.
+        catalog.compile_deferred_consent()?;
+        catalog.compile_native_escrow_capture()?;
         catalog.compile_native_game_capture()?;
         catalog.compile_runtime_lifecycle_after_native_game()?;
         catalog.compile_contract_lifecycle()?;
@@ -1037,6 +1040,10 @@ impl ReleaseCatalog {
         catalog.compile_sccp_risk()?;
         catalog.compile_kaigi_sessions()?;
         catalog.compile_private_settlement_padding()?;
+        // A signed child starts with its own administrator service. Index AMX
+        // over those and all other compiled owners before Stock projects them
+        // onto migrated storage. This does not change either founding recipe.
+        catalog.compile_native_amx_capture()?;
         catalog.compile_stock_replay()?;
         catalog.publish_migrations(migrations)?;
         catalog.publish_sccp_profiles(

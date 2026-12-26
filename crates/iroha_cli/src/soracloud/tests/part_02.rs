@@ -1558,12 +1558,40 @@ fn mock_request_signatures(request: &CapturedHttpRequest) -> Option<Vec<Manifest
         .map(|service| service.get("provenance"));
     let own = ["provenance", "bundle_provenance", "finalize_provenance"]
         .into_iter()
-        .map(|name| request.get(name))
-        .filter(Option::is_some);
+        .filter_map(|name| request.get(name));
+    // Every listed service must have provenance. The request itself may omit a field.
     services
-        .chain(own)
+        .chain(own.map(Some))
         .map(|signature| json::from_value(signature?.clone()).ok())
         .collect()
+}
+#[test]
+fn mock_request_signatures_preserves_service_order_and_requires_each_service_signature() {
+    let key = soracloud_fixture_key_pair(0x32);
+    let sign =
+        |payload: &[u8]| signed_manifest_provenance(&key, payload).expect("sign mock change");
+    let web = sign(b"web");
+    let api = sign(b"api");
+    let bundle = sign(b"bundle");
+    let signatures = |body: Value| {
+        mock_request_signatures(&CapturedHttpRequest {
+            method: "POST".to_owned(),
+            path: "/v1/soracloud/apps/upgrade".to_owned(),
+            api_token: None,
+            body: json::to_vec(&body).expect("encode mock request"),
+        })
+    };
+    let request = norito::json!({
+        "upgrade_services": [{"provenance": web}, {"provenance": api}],
+        "bundle_provenance": bundle,
+    });
+    let incomplete = norito::json!({
+        "deploy_services": [{"provenance": web}, {"name": "api"}],
+        "bundle_provenance": bundle,
+    });
+    assert_eq!(signatures(request), Some(vec![web, api, bundle]));
+    assert_eq!(signatures(incomplete), None);
+    assert_eq!(signatures(norito::json!({"provenance": null})), None);
 }
 /// Add the instructions that Torii drafts for `request` to a draft that has none.
 fn mock_complete_draft(
@@ -1871,7 +1899,10 @@ fn a_draft_holds_exactly_the_changes_that_the_request_signed() {
     }
     let mut repeated = draft(&[web, api, app]);
     repeated.push(repeated[2].clone());
-    decode(&repeated).expect_err("a second app mutation");
+    let error = decode(&repeated)
+        .expect_err("a second app mutation")
+        .to_string();
+    assert!(error.contains("other changes"), "{error}");
 }
 #[test]
 fn decode_soracloud_tx_instructions_accepts_framed_payloads() {

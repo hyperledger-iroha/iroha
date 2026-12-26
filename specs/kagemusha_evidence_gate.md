@@ -562,7 +562,12 @@ old head under a still-usable payment key through the retained authority/key
 boundary described above. These are implementation requirements, not an
 additional approval or deployment process.
 
+<a id="captured-component-checks-2026-10-1823"></a>
 ### Captured component checks (2026-10-18–24)
+
+The [deferred archive](../crates/iroha_core_zk/src/kagemusha_wallet_state_v1/deferred_archive/README.md)
+cites this section through October 23. The October 24 entries extend
+the reporting window.
 
 Source inventories, executable captures where available, and raw logs for these
 checks are retained under `target/qualification/`. They do not constitute the frozen shared
@@ -2061,7 +2066,8 @@ answers on publication or replay. The independently agreeing source reviews are
 `c12-endpoint-outer-first-quotient-review-1` and
 `c12-endpoint-only-rom-boundary-1` under `target/qualification`.
 
-The [local memo's equal-opening translation](kagemusha_local_zk_v1.md#appendix-b-equal-opening-translation-under-a-fixed-transcript-function)
+The historical equal-opening translation from the former Appendix B
+(omitted from the [current local memo](kagemusha_local_zk_v1.md))
 also couples the complete IPA response under fixed RP57 when the commitment,
 actual evaluation and full entry prefix agree and xi is nonzero. This algebraic
 result neither supplies an efficient public sampler nor erases private Direct

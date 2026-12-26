@@ -7,8 +7,8 @@ registered ``(wire_id, framed_payload)`` pair directly and wraps it in the exact
 ``InstructionBox`` archive before asking the native bridge to decode it again.
 
 Identity fields use the required native Rust validators and canonical Norito
-frames. This preserves full single-key and multisig controllers, the pinned
-Unicode NFC profile for Names, and the pinned UTS-46 profile for domains.
+frames. An account field carries its 50-byte ID commitment. Names use the
+pinned Unicode NFC profile and domains use the pinned UTS-46 profile.
 """
 
 from __future__ import annotations

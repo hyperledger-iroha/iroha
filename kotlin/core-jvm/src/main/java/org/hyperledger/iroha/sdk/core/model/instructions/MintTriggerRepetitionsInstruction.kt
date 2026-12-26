@@ -38,17 +38,9 @@ class MintTriggerRepetitionsInstruction(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): MintTriggerRepetitionsInstruction {
-            val triggerId = requireArg(arguments, "trigger")
-            val repetitions = parseUnsignedInt(requireArg(arguments, "repetitions"))
+            val triggerId = arguments.requiredArgument("trigger")
+            val repetitions = parseUnsignedInt(arguments.requiredArgument("repetitions"))
             return MintTriggerRepetitionsInstruction(triggerId = triggerId, repetitions = repetitions)
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            if (value.isNullOrBlank()) {
-                throw IllegalArgumentException("Instruction argument '$key' is required")
-            }
-            return value
         }
 
         private fun parseUnsignedInt(value: String): Int {

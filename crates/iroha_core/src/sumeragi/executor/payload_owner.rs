@@ -920,7 +920,7 @@ mod tests {
             .try_reserve_bytes(limit - budget.reserved_bytes() - wire_len)
             .unwrap();
         assert!(matches!(
-            worker.finish_payload_build(),
+            worker.finish_payload_build(None),
             Err(PublicationError::Retryable(_))
         ));
         let encoded = worker
@@ -1881,7 +1881,7 @@ mod tests {
             assert_eq!(queue.queued_len(), 1);
             assert!(queue.contains_entrypoint_hash(hash));
             assert!(queue.contains_pending_hash(hash, worker.state));
-            let Some(payload) = worker.finish_payload_build().unwrap() else {
+            let Some(payload) = worker.finish_payload_build(None).unwrap() else {
                 panic!("original funded completion");
             };
             assert!(
@@ -2058,7 +2058,7 @@ mod tests {
                     let mut pending =
                         std::pin::pin!(release.clone().wait_for_release(&mut registration));
                     assert_eq!(pending.as_mut().poll(context), Poll::Pending);
-                    let Some(original) = worker.finish_payload_build().unwrap() else {
+                    let Some(original) = worker.finish_payload_build(None).unwrap() else {
                         panic!(
                             "the real original funded builder completes while publication is busy"
                         );

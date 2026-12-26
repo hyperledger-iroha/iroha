@@ -728,12 +728,13 @@ fn execute_prepare_with_transfer(
         .assets
         .get(&transfer.source)
         .is_some_and(|balance| **balance >= transfer.amount);
-    // This host supports ordinary non-retail transfers. Unsupported enrolled-wallet or
-    // protected retail monetary legs record No before any maintenance or payment hook.
+    // The permission above commits to the whole leg, including the owner's exact
+    // customer quote. Missing, stale or overdrawn assessments cannot fund a Yes.
     let supported = crate::retail_fee::native_amx_leg_supported(
         &state.world,
-        &transfer.source,
-        &transfer.destination,
+        transfer,
+        state.block_height(),
+        state.block_unix_timestamp_ms(),
     )
     .map_err(|error| state.attempt_error_to_instruction_error(error.map_rejection(invalid)))?;
     let effects = iroha_data_model::sumeragi_amx::native_transfer_effects_hash(transfer)

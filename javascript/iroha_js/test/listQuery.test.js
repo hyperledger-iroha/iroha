@@ -195,6 +195,37 @@ test("and/or flatten chains like the Rust builder", () => {
   assert.throws(() => a.and("b = 2"), TypeError);
 });
 
+test("variadic filters flatten one level, keep operand order and report the first bad index", () => {
+  const a = field("a").eq(1);
+  const b = field("b").eq(2);
+  const c = field("c").eq(3);
+  for (const op of ["and", "or"]) {
+    const group = Filter.parse(`(a=1 ${op} b=2) ${op} c=3`);
+    const opposite = op === "and" ? a.or(b) : a.and(b);
+    assert.equal(group[op](), group);
+    const joined = group[op](opposite, b[op](a, c), group);
+    assert.deepEqual(joined.args, [...group.args, opposite, b, a, c, ...group.args]);
+    assert(Object.isFrozen(joined.args));
+    assert.throws(() => a[op](b, c, null, false), new RegExp(`${op}\\(\\) operand 2`, "u"));
+    const repeated = Filter[op](...Array(1023).fill(a));
+    assert.equal(repeated.validate().args.length, 1023);
+    assert.throws(() => repeated[op](a).validate(), ListQueryError);
+  }
+});
+
+test("the text parser takes the longest comparison and checks matching list delimiters", () => {
+  for (const [symbol, op] of Object.entries({
+    "=": "eq", "==": "eq", "!=": "ne", "<>": "ne", "<": "lt", "<=": "lte", ">": "gt", ">=": "gte",
+  })) {
+    assert.deepEqual(Filter.parse(`x${symbol}-1`).toJSON(), { op, args: ["x", -1] });
+  }
+  assert.equal(Filter.parse("a=1 OR b in (2,3,) and c in [4,]").toString(), "a = 1 or b in [2, 3] and c in [4]");
+  assert.throws(() => Filter.parse("x in (1, 2]"), (error) => {
+    assert.equal(error.reason, "expected `)` to close the `(` at column 6, found `]`");
+    return true;
+  });
+});
+
 test("literals follow the text rules and reject inexact numbers", () => {
   assert.deepEqual(field("a").eq(7).toJSON(), { op: "eq", args: ["a", 7] });
   assert.deepEqual(field("a").eq(-7n).toJSON(), { op: "eq", args: ["a", -7] });
@@ -455,6 +486,24 @@ test("Filter instances are immutable and cannot be forged", () => {
   assert(Object.isFrozen(filter.args));
   assert.throws(() => new Filter(Symbol("x"), "eq", ["a", 1]), TypeError);
   assert.throws(() => new ListQuery(Symbol("x"), {}), TypeError);
+});
+
+test("query builders and wire inputs keep distinct omission rules and immutable projections", () => {
+  assert.equal(ListQuery.from({ select: undefined }).select, undefined);
+  assert.equal(ListQuery.fromJSON({ select: null }).select, undefined);
+  assert.throws(() => ListQuery.fromJSON({ select: undefined }), /must be an array of field names/u);
+  const select = ["id", "name"];
+  const first = ListQuery.from({ select });
+  const second = ListQuery.fromJSON(Object.assign(Object.create(null), { select }));
+  select.push("id");
+  for (const query of [first, second, ListQuery.fromQueryPairs([["select", "id,name"]])]) {
+    assert.deepEqual(query.select, ["id", "name"]);
+    assert(Object.isFrozen(query.select));
+    assert.throws(() => query.withCursor("bad!"), ListQueryError);
+  }
+  assert.throws(() => ListQuery.from({ select }), /selected more than once/u);
+  assert.throws(() => ListQuery.fromJSON({ sort: ["id", "-id"] }), /appears more than once/u);
+  assert.throws(() => ListQuery.fromJSON({ "𐀀": 1, "\ue000": 2 }), /unknown member `\ue000`/u);
 });
 
 test("ListQuery.from validates every control client-side", () => {

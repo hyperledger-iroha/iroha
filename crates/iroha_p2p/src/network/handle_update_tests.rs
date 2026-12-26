@@ -1820,6 +1820,28 @@ mod handle_update_tests {
         );
     }
     #[test]
+    fn low_actor_turns_are_bounded_by_fairness_and_post_capacity() {
+        for (capacity, turns) in [(1, 1), (2, 2), (4, 4), (128, 4)] {
+            let mut streak = 0;
+            for i in 1..=turns * 3 {
+                assert_eq!(
+                    should_yield_actor(&mut streak, true, capacity),
+                    i % turns == 0
+                );
+            }
+            assert_eq!(streak, 0);
+        }
+
+        let mut streak = 0;
+        assert!(!should_yield_actor(&mut streak, true, 4));
+        assert!(!should_yield_actor(&mut streak, true, 4));
+        // An empty queue, a broadcast or higher-priority work ends the run.
+        assert!(should_yield_actor(&mut streak, false, 4));
+        assert_eq!(streak, 0);
+        assert!(!should_yield_actor(&mut streak, true, 4));
+        assert_eq!(streak, 1);
+    }
+    #[test]
     fn saturated_high_actor_drain_yields_to_service_and_shutdown() {
         assert!(!should_stop_high_actor_drain(
             1,

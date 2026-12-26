@@ -1,8 +1,10 @@
 # Compact FASTPQ V1 protocol contract
 
-Predecessor source contract: 2026-09-08. The 375-query shared-opening engine,
-its decoder and transcript constructors are now test-only. The normal-library
-Quantity facade selects the [DEEP offline contract](fastpq_deep_protocol_contract.md).
+This archive describes the predecessor as of 2026-09-08. Its 375-query
+shared-opening engine, decoder and transcript constructors have been removed.
+The [remaining module](../crates/fastpq_prover/src/backend/compact_protocol.rs)
+defines shared interfaces and checks. The current engine is described in the
+[DEEP offline contract](fastpq_deep_protocol_contract.md).
 The geometry, equations, size figures and conditional obligations below describe
 that predecessor; they are not the current offline wire contract. Production
 admission still uses replay and remains subject to the
@@ -14,7 +16,7 @@ cryptographic qualification or a zero-knowledge claim.
 [`FixedAir`](../crates/fastpq_prover/src/backend/compact_protocol.rs) supplies the
 ordered columns, ordered numerator slots, relation identity, complete public
 statement and evaluation function. Proof bytes cannot choose these inputs.
-[`profile::check_geometry`](../crates/fastpq_prover/src/backend/compact_protocol/profile.rs)
+`profile::check_geometry`
 accepts exactly 65,536 trace rows, 524,288 LDE rows, 342 base-field columns,
 923 numerator slots, blowup eight, binary FRI with 17 folds, four terminal values
 and exclusive terminal degree bound one. There are exactly 375 query positions.
@@ -40,7 +42,7 @@ and post-proof commitment checks remain caller obligations.
 
 ## One complete context and hash owner
 
-[`compact_v1::Context`](../crates/fastpq_prover/src/backend/compact_v1.rs) uses
+`compact_v1::Context` uses
 `fastpq_isi`'s canonical six-lane Digest384 owner for every leaf, parent,
 transcript-chain commitment and field-tape block. Its typed catalog is
 `iroha-privacy-exact12-v1`; its protocol is `FASTPQ_FINAL_V1.name`,
@@ -150,7 +152,7 @@ the degree of the whole authenticated four-value terminal vector.
 
 ## Resources, evidence and remaining obligations
 
-The [codec](../crates/fastpq_prover/src/backend/compact_protocol/shared_openings/codec.rs)
+The predecessor codec
 checks the frame-byte ceiling before header/CRC work. Canonical header, schema,
 layout, checksum, exact consumption, geometry-derived sequence/element ceilings,
 depth and cumulative allocation charges are checked before the transcript.

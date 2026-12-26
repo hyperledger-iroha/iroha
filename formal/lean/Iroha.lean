@@ -80,6 +80,7 @@ import Iroha.Isi.Account.Reopen
 import Iroha.Isi.Account.SigningKey
 import Iroha.Isi.Amx.Atomic
 import Iroha.Isi.Amx.Backing
+import Iroha.Isi.Amx.Balances
 import Iroha.Isi.Amx.Coordinator
 import Iroha.Isi.Amx.CoordinatorSteps
 import Iroha.Isi.Amx.Custody

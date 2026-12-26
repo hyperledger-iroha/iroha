@@ -88,11 +88,9 @@ clear.
 **Protocol**: header `0x14`, `curve_id` `0x00`. A protocol account is a
 deterministic identity owned by protocol logic (custody, vaults, escrow, keyless
 roles). It has no controller, and no witness can match it, so it can never
-authorize a signed object. It replaces today's
-`AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`
-(`crates/iroha_crypto/src/protocol_key.rs`; every non-test use wraps the
-derived point in `AccountId::new`). Reasons for a class
-rather than keeping derived-key commitments:
+authorize a signed object. The former representation wrapped a derived Ed25519
+public key in `AccountId::new`. The protocol class removes that key from
+the identity for the following reasons.
 
 - The derived Ed25519 point's safety rests on the discrete-log assumption. A
   quantum adversary can compute a private key for it and sign as a custody

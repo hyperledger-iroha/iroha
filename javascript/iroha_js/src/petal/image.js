@@ -9,6 +9,21 @@ function isByteArray(value) {
   return value instanceof Uint8Array || value instanceof Uint8ClampedArray;
 }
 
+/** Check the plane's representation. Readers handle empty or incomplete buffers separately. */
+export function requireLumaShape(image) {
+  if (
+    image === null ||
+    typeof image !== "object" ||
+    !Number.isInteger(image.width) ||
+    !Number.isInteger(image.height) ||
+    image.width < 0 ||
+    image.height < 0 ||
+    !isByteArray(image.data)
+  ) {
+    throw new TypeError("image must be a PetalLuma or {width, height, data: Uint8Array}");
+  }
+}
+
 function requirePositive(value, name) {
   if (!Number.isInteger(value) || value <= 0) {
     throw new TypeError(`${name} must be a positive integer`);

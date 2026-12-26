@@ -46065,6 +46065,7 @@ mod hot_path_load_profile_tests {
     const QUERY_SAMPLES: usize = 2_048;
     const TX_WARMUP_SAMPLES: usize = 32;
     const TX_SAMPLES: usize = 1_024;
+    const TX_TTL: Duration = Duration::from_secs(60);
     const LIMITER_WARMUP_SAMPLES: usize = 128;
     const LIMITER_WORKERS: usize = 16;
     const LIMITER_OPS_PER_WORKER: usize = 1_024;
@@ -46089,10 +46090,27 @@ mod hot_path_load_profile_tests {
         )
         .sign(key_pair)
     }
-    fn hot_profile_admission() -> Arc<SignedQueryAdmission> {
+    fn hot_profile_state(authority: &AccountId) -> Arc<State> {
+        // Both singular queries require a registered account. Transaction ingress
+        // also needs an authored signing policy and an explicit routing root.
+        let mut world = World::with([], [Account::new(authority.clone()).build(authority)], []);
+        crate::test_utils::author_ready_fixture_crypto_policy(&mut world);
+        crate::test_utils::bind_fixture_root(
+            &mut world,
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        );
+        Arc::new(State::new_with_chain_and_network_id_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+            "torii-hot-profile".parse().expect("profile chain name"),
+            crate::signed_query_test_network_id(),
+        ))
+    }
+    fn hot_profile_admission(state: &State) -> Arc<SignedQueryAdmission> {
         Arc::new(
             SignedQueryAdmission::new(
-                crate::signed_query_test_network_id(),
+                *state.network_id_ref(),
                 Duration::from_secs(1),
                 Duration::from_secs(120),
                 NonZeroUsize::new(16_384).expect("nonzero hot-profile replay capacity"),
@@ -46124,19 +46142,21 @@ mod hot_path_load_profile_tests {
             iroha_crypto::Algorithm::Ed25519,
             "derive hot-path query profile fixture key",
         );
-        let verify_admission = hot_profile_admission();
+        let query_state = hot_profile_state(&AccountId::new(key_pair.public_key().clone()));
+        let verify_admission = hot_profile_admission(&query_state);
         for _ in 0..VERIFY_WARMUP_SAMPLES {
             let signed_query = signed_find_abi_version(&key_pair);
             let verified = verify_signed_query_request(signed_query, verify_admission.as_ref())
                 .expect("query verifies");
             std::hint::black_box(verified);
         }
-        let signed_queries = (0..VERIFY_SAMPLES)
-            .map(|_| signed_find_abi_version(&key_pair))
-            .collect::<Vec<_>>();
+        // Sign immediately before each sample so earlier requests cannot expire
+        // while building a batch. Wall time includes request preparation, whereas
+        // each latency measures only verification or handler work.
         let mut verify_samples = Vec::with_capacity(VERIFY_SAMPLES);
         let wall_start = Instant::now();
-        for signed_query in signed_queries {
+        for _ in 0..VERIFY_SAMPLES {
+            let signed_query = signed_find_abi_version(&key_pair);
             let start = Instant::now();
             let verified = verify_signed_query_request(signed_query, verify_admission.as_ref())
                 .expect("query verifies");
@@ -46150,14 +46170,9 @@ mod hot_path_load_profile_tests {
             1,
             wall_start.elapsed(),
         );
-        let query_store = LiveQueryStore::start_test();
-        let query_state = Arc::new(State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            query_store.clone(),
-        ));
+        let query_store = query_state.query_handle.clone();
         let query_telemetry = direct_metrics_telemetry();
-        let query_admission = hot_profile_admission();
+        let query_admission = hot_profile_admission(&query_state);
         for _ in 0..QUERY_WARMUP_SAMPLES {
             let response = handle_queries_with_opts(
                 query_store.clone(),
@@ -46172,12 +46187,10 @@ mod hot_path_load_profile_tests {
             .expect("warmup query should complete");
             std::hint::black_box(response);
         }
-        let signed_queries = (0..QUERY_SAMPLES)
-            .map(|_| signed_find_abi_version(&key_pair))
-            .collect::<Vec<_>>();
         let mut query_samples = Vec::with_capacity(QUERY_SAMPLES);
         let wall_start = Instant::now();
-        for signed_query in signed_queries {
+        for _ in 0..QUERY_SAMPLES {
+            let signed_query = signed_find_abi_version(&key_pair);
             let start = Instant::now();
             let response = handle_queries_with_opts(
                 query_store.clone(),
@@ -46214,12 +46227,10 @@ mod hot_path_load_profile_tests {
             .expect("parameter warmup query should complete");
             std::hint::black_box(response);
         }
-        let signed_queries = (0..QUERY_SAMPLES)
-            .map(|_| signed_find_parameters(&key_pair))
-            .collect::<Vec<_>>();
         let mut parameter_query_samples = Vec::with_capacity(QUERY_SAMPLES);
         let wall_start = Instant::now();
-        for signed_query in signed_queries {
+        for _ in 0..QUERY_SAMPLES {
+            let signed_query = signed_find_parameters(&key_pair);
             let start = Instant::now();
             let response = handle_queries_with_opts(
                 query_store.clone(),
@@ -46242,18 +46253,13 @@ mod hot_path_load_profile_tests {
             1,
             wall_start.elapsed(),
         );
-        let tx_state = Arc::new(State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
         let tx_capacity = (TX_SAMPLES + TX_WARMUP_SAMPLES) * 2;
         let events: iroha_core::EventsSender = tokio::sync::broadcast::channel(tx_capacity).0;
         let queue_cfg = iroha_config::parameters::actual::Queue {
             capacity: NonZeroUsize::new(tx_capacity).expect("non-zero queue capacity"),
             capacity_per_user: NonZeroUsize::new(tx_capacity)
                 .expect("non-zero user queue capacity"),
-            transaction_time_to_live: Duration::from_secs(60),
+            transaction_time_to_live: TX_TTL,
             ..Default::default()
         };
         let tx_queue = Arc::new(Queue::from_config(queue_cfg, events));
@@ -46263,16 +46269,20 @@ mod hot_path_load_profile_tests {
             "derive hot-path transaction profile fixture key",
         );
         let tx_authority = AccountId::new(tx_key_pair.public_key().clone());
+        let tx_state = hot_profile_state(&tx_authority);
         let tx_telemetry = direct_metrics_telemetry();
-        for index in 0..TX_WARMUP_SAMPLES {
-            let instruction = Log::new(Level::INFO, format!("torii-load-profile-warmup-{index}"));
-            let tx = TransactionBuilder::new(
+        let sign_log = |message: String| {
+            let mut builder = TransactionBuilder::new(
                 *tx_state.network_id_ref(),
                 tx_authority.clone(),
                 iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
             )
-            .with_instructions([InstructionBox::from(instruction)])
-            .sign(tx_key_pair.private_key());
+            .with_instructions([InstructionBox::from(Log::new(Level::INFO, message))]);
+            builder.set_ttl(TX_TTL);
+            builder.sign(tx_key_pair.private_key())
+        };
+        for index in 0..TX_WARMUP_SAMPLES {
+            let tx = sign_log(format!("torii-load-profile-warmup-{index}"));
             let decision = handle_transaction_with_metrics(
                 Arc::clone(&tx_queue),
                 Arc::clone(&tx_state),
@@ -46284,21 +46294,10 @@ mod hot_path_load_profile_tests {
             .expect("warmup transaction should be admitted");
             std::hint::black_box(decision);
         }
-        let transactions = (0..TX_SAMPLES)
-            .map(|index| {
-                let instruction = Log::new(Level::INFO, format!("torii-load-profile-{index}"));
-                TransactionBuilder::new(
-                    *tx_state.network_id_ref(),
-                    tx_authority.clone(),
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([InstructionBox::from(instruction)])
-                .sign(tx_key_pair.private_key())
-            })
-            .collect::<Vec<_>>();
         let mut tx_samples = Vec::with_capacity(TX_SAMPLES);
         let wall_start = Instant::now();
-        for tx in transactions {
+        for index in 0..TX_SAMPLES {
+            let tx = sign_log(format!("torii-load-profile-{index}"));
             let start = Instant::now();
             let decision = handle_transaction_with_metrics(
                 Arc::clone(&tx_queue),
@@ -63487,16 +63486,21 @@ pub async fn handle_post_soranet_privacy_share(
 #[cfg(feature = "telemetry")]
 /// Render the Prometheus metrics exposition when enabled by the active telemetry profile.
 pub fn handle_metrics(telemetry: &MaybeTelemetry) -> Result<String> {
+    ensure_metrics_visible(telemetry)?;
+    telemetry
+        .metrics()
+        .try_to_string()
+        .map_err(Error::Prometheus)
+}
+#[cfg(feature = "telemetry")]
+pub(super) fn ensure_metrics_visible(telemetry: &MaybeTelemetry) -> Result<()> {
     if !telemetry.allows_expensive_metrics() {
         return Err(Error::telemetry_profile_forbidden(
             "metrics",
             telemetry.profile(),
         ));
     }
-    telemetry
-        .metrics()
-        .try_to_string()
-        .map_err(Error::Prometheus)
+    Ok(())
 }
 /// Build a compact response with online peers.
 pub fn handle_peers(
@@ -63548,7 +63552,7 @@ pub fn handle_status_peers(telemetry: &MaybeTelemetry, online_peer_count: u64) -
     status_scalar_response(online_peer_count)
 }
 #[cfg(feature = "telemetry")]
-/// Render the complete status document with content negotiation.
+/// Render the complete status document as compact JSON or binary Norito.
 pub async fn handle_status(
     build: &iroha_torii_shared::status::BuildStatus,
     telemetry: &MaybeTelemetry,
@@ -63589,16 +63593,9 @@ pub async fn handle_status(
             );
             Ok(resp)
         }
-        crate::utils::ResponseFormat::Json => {
-            let s = norito::json::to_json_pretty(&status)
-                .map_err(|e| Error::StatusFailure(eyre!(e)))?;
-            let mut resp = axum::response::Response::new(axum::body::Body::from(s));
-            resp.headers_mut().insert(
-                axum::http::header::CONTENT_TYPE,
-                axum::http::HeaderValue::from_static("application/json"),
-            );
-            Ok(resp)
-        }
+        crate::utils::ResponseFormat::Json => norito::json::to_json(&status)
+            .map(application_json_response)
+            .map_err(|e| Error::StatusFailure(eyre!(e))),
     }
 }
 // Textual inclusion keeps every routing test at its original module path.

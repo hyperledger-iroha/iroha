@@ -229,9 +229,9 @@ impl Source {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ByteEntry {
+struct CounterEntry<K> {
     node: u32,
-    kind: ByteKind,
+    kind: K,
     label: &'static str,
     count: u64,
     total: u64,
@@ -239,38 +239,22 @@ struct ByteEntry {
     max: u64,
 }
 
-impl ByteEntry {
-    const EMPTY: Self = Self {
-        node: 0,
-        kind: ByteKind::Other,
-        label: "",
-        count: 0,
-        total: 0,
-        min: 0,
-        max: 0,
-    };
+impl<K> CounterEntry<K> {
+    const fn empty(kind: K) -> Self {
+        Self {
+            node: 0,
+            kind,
+            label: "",
+            count: 0,
+            total: 0,
+            min: 0,
+            max: 0,
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WorkEntry {
-    node: u32,
-    label: &'static str,
-    count: u64,
-    total: u64,
-    min: u64,
-    max: u64,
-}
-
-impl WorkEntry {
-    const EMPTY: Self = Self {
-        node: 0,
-        label: "",
-        count: 0,
-        total: 0,
-        min: 0,
-        max: 0,
-    };
-}
+const EMPTY_BYTES: CounterEntry<ByteKind> = CounterEntry::empty(ByteKind::Other);
+const EMPTY_WORK: CounterEntry<()> = CounterEntry::empty(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Declared {
@@ -316,8 +300,8 @@ struct State {
     nodes: Vec<Node>,
     spans: Vec<Span>,
     sources: Vec<Source>,
-    bytes: Vec<ByteEntry>,
-    work: Vec<WorkEntry>,
+    bytes: Vec<CounterEntry<ByteKind>>,
+    work: Vec<CounterEntry<()>>,
     declared: Vec<Declared>,
     failures: Vec<Failure>,
     phase_workers: Vec<PhaseWorkers>,
@@ -927,8 +911,8 @@ impl State {
         for source in &mut self.sources {
             *source = Source::empty();
         }
-        self.bytes.fill(ByteEntry::EMPTY);
-        self.work.fill(WorkEntry::EMPTY);
+        self.bytes.fill(EMPTY_BYTES);
+        self.work.fill(EMPTY_WORK);
         self.declared.fill(Declared::EMPTY);
         self.failures.fill(Failure::default());
         self.phase_workers.fill(PhaseWorkers {
@@ -958,8 +942,8 @@ impl State {
         self.nodes.iter().all(|node| *node == Node::default())
             && self.spans.iter().all(|span| *span == Span::default())
             && self.sources.iter().all(Source::is_empty)
-            && self.bytes.iter().all(|entry| *entry == ByteEntry::EMPTY)
-            && self.work.iter().all(|entry| *entry == WorkEntry::EMPTY)
+            && self.bytes.iter().all(|entry| *entry == EMPTY_BYTES)
+            && self.work.iter().all(|entry| *entry == EMPTY_WORK)
             && self.declared.iter().all(|entry| *entry == Declared::EMPTY)
             && self
                 .failures
@@ -1336,41 +1320,9 @@ impl SessionHandle {
     /// session.record_bytes(ByteKind::Key, "secret_key", &key[..]);
     /// ```
     pub fn record_bytes(&self, kind: ByteKind, label: &'static str, bytes: u64) {
-        let thread = std::thread::current().id();
-        let mut state = self.shared.lock();
-        if state.stage != Stage::Live {
-            return;
-        }
-        let (label, valid) = text::public_or_invalid(label);
-        if !valid {
-            state.health.invalid_label_events += 1;
-        }
-        let slot = state.attribution_slot(thread);
-        let Some(node) = state.spans.get(index(slot)).map(|span| span.node) else {
-            return;
-        };
-        if let Some(entry) = state
-            .bytes
-            .iter_mut()
-            .find(|entry| entry.node == node && entry.kind == kind && entry.label == label)
-        {
-            entry.count += 1;
-            entry.total = entry.total.saturating_add(bytes);
-            entry.min = entry.min.min(bytes);
-            entry.max = entry.max.max(bytes);
-        } else if state.bytes.len() < MAX_BYTE_COUNTERS {
-            state.bytes.push(ByteEntry {
-                node,
-                kind,
-                label,
-                count: 1,
-                total: bytes,
-                min: bytes,
-                max: bytes,
-            });
-        } else {
-            state.health.counter_overflow_events += 1;
-        }
+        self.record_counter(kind, label, bytes, |state| {
+            (&mut state.bytes, MAX_BYTE_COUNTERS)
+        });
     }
 
     /// Report a count of completed public work inside the current phase:
@@ -1380,6 +1332,18 @@ impl SessionHandle {
     /// of the statement or the profile, never a witness-dependent position
     /// or value.
     pub fn record_work(&self, label: &'static str, units: u64) {
+        self.record_counter((), label, units, |state| {
+            (&mut state.work, MAX_WORK_COUNTERS)
+        });
+    }
+
+    fn record_counter<K: Eq>(
+        &self,
+        kind: K,
+        label: &'static str,
+        value: u64,
+        table: impl FnOnce(&mut State) -> (&mut Vec<CounterEntry<K>>, usize),
+    ) {
         let thread = std::thread::current().id();
         let mut state = self.shared.lock();
         if state.stage != Stage::Live {
@@ -1393,23 +1357,24 @@ impl SessionHandle {
         let Some(node) = state.spans.get(index(slot)).map(|span| span.node) else {
             return;
         };
-        if let Some(entry) = state
-            .work
+        let (entries, limit) = table(&mut state);
+        if let Some(entry) = entries
             .iter_mut()
-            .find(|entry| entry.node == node && entry.label == label)
+            .find(|entry| entry.node == node && entry.kind == kind && entry.label == label)
         {
             entry.count += 1;
-            entry.total = entry.total.saturating_add(units);
-            entry.min = entry.min.min(units);
-            entry.max = entry.max.max(units);
-        } else if state.work.len() < MAX_WORK_COUNTERS {
-            state.work.push(WorkEntry {
+            entry.total = entry.total.saturating_add(value);
+            entry.min = entry.min.min(value);
+            entry.max = entry.max.max(value);
+        } else if entries.len() < limit {
+            entries.push(CounterEntry {
                 node,
+                kind,
                 label,
                 count: 1,
-                total: units,
-                min: units,
-                max: units,
+                total: value,
+                min: value,
+                max: value,
             });
         } else {
             state.health.counter_overflow_events += 1;
@@ -2981,6 +2946,8 @@ mod tests {
     fn bounded_tables_refuse_excess_entries_and_report_the_overflow() {
         let sink = CollectingSink::new();
         let session = begin(&sink);
+        session.record_bytes(ByteKind::Other, "existing", u64::MAX);
+        session.record_work("existing", 5);
         {
             let mut state = session.handle.shared.lock();
             while state.nodes.len() < MAX_NODES {
@@ -2991,16 +2958,16 @@ mod tests {
                 });
             }
             while state.bytes.len() < MAX_BYTE_COUNTERS {
-                state.bytes.push(ByteEntry {
+                state.bytes.push(CounterEntry {
                     node: 0,
                     count: 1,
-                    ..ByteEntry::EMPTY
+                    ..EMPTY_BYTES
                 });
             }
             while state.work.len() < MAX_WORK_COUNTERS {
-                state.work.push(WorkEntry {
+                state.work.push(CounterEntry {
                     count: 1,
-                    ..WorkEntry::EMPTY
+                    ..EMPTY_WORK
                 });
             }
             while state.declared.len() < MAX_DECLARED {
@@ -3014,6 +2981,9 @@ mod tests {
                 state.sources.push(Source::empty());
             }
         }
+        // Existing counters still aggregate at capacity and saturate independently.
+        session.record_bytes(ByteKind::Other, "existing", 1);
+        session.record_work("existing", 10);
         session.enter("one_too_many").complete();
         session.record_bytes(ByteKind::Proof, "one_too_many", 1);
         session.record_work("one_too_many", 1);
@@ -3042,6 +3012,13 @@ mod tests {
         session.finish();
         let record = only(&sink);
         assert_eq!(record.recorder.node_overflow_events, 1);
+        let bytes = &record.byte_counters.entries[0];
+        let work = &record.work_counters.entries[0];
+        assert_eq!(
+            (bytes.count, bytes.total_bytes, bytes.min_bytes),
+            (2, u64::MAX, 1)
+        );
+        assert_eq!((work.count, work.total_units, work.max_units), (2, 15, 10));
         assert!(record.findings().contains(&Finding::RecorderOverflow));
     }
 

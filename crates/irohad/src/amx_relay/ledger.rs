@@ -168,7 +168,9 @@ impl Source for OnlineSource {
         })
     }
     fn applied_height(&self) -> WorkflowFuture<'_, Result<u64>> {
-        Box::pin(async move { Ok(self.client.status().get().await?.blocks) })
+        // A destination may withhold diagnostic telemetry. The header only
+        // bounds the scan, and each effect still needs its original proof.
+        Box::pin(async move { Ok(self.client.status().latest_ledger_height().await?) })
     }
     fn locate(&self, hash: HashOf<SignedTransaction>) -> WorkflowFuture<'_, Result<Location>> {
         Box::pin(async move {
@@ -1619,9 +1621,16 @@ impl WorkflowAccount for RelayAccount {
     }
 }
 
-// A transport response cannot prove the transaction was never admitted anywhere.
+// Only the SDK's closed, validated backpressure classification proves that
+// this particular send could not have been admitted. The workflow keeps the
+// signed bytes and releases its ordinal only without an earlier possible send.
+// No transport refusal may close a carrier or authorize a replacement.
 fn conservative_dispatch(outcome: DispatchOutcome) -> DispatchOutcome {
     match outcome {
+        deferred @ DispatchOutcome::NotAdmitted {
+            code: WorkflowErrorCode::LocalResourceUnavailable,
+            ..
+        } if !cfg!(all(test, sumeragi_daemon_mutation = "DAMX110")) => deferred,
         DispatchOutcome::Refused { detail } | DispatchOutcome::NotAdmitted { detail, .. } => {
             DispatchOutcome::Ambiguous { detail }
         }
@@ -1831,8 +1840,8 @@ mod tests {
                 detail: "rejected".into(),
             },
             DispatchOutcome::NotAdmitted {
-                code: WorkflowErrorCode::LocalResourceUnavailable,
-                detail: "busy".into(),
+                code: WorkflowErrorCode::InvalidInput,
+                detail: "not authenticated queue backpressure".into(),
             },
         ] {
             assert!(matches!(
@@ -1848,6 +1857,11 @@ mod tests {
             conservative_dispatch(DispatchOutcome::AlreadyKnown),
             DispatchOutcome::AlreadyKnown
         );
+        let deferred = DispatchOutcome::NotAdmitted {
+            code: WorkflowErrorCode::LocalResourceUnavailable,
+            detail: "busy".into(),
+        };
+        assert_eq!(conservative_dispatch(deferred.clone()), deferred);
     }
 }
 

@@ -850,7 +850,7 @@ pub enum Instr {
     },
     /// ZK verify syscalls with NoritoBytes TLV pointer in r10.
     ZkVerify {
-        /// Syscall number (0x60..0x63)
+        /// Ballot (`0x60`), tally (`0x61`) or batch (`0x64`) verification syscall.
         number: u32,
         /// Temp holding pointer to NoritoBytes TLV (INPUT)
         payload: Temp,

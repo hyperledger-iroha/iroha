@@ -19,9 +19,11 @@
 //! genuine Parliament pulse consumes current credentials while the next committee remains pending.
 //! A four-voter network charges a self-bond in both XOR and a separate pipeline gas
 //! asset. It checks an unfunded attempt, the paid transfer, and every restarted peer.
-//! No staking reward can exist on these fresh networks, and the scenarios assert that none can be
-//! claimed: funded conversion needs an enacted retail policy, thirty days of notice from its
-//! enactment block and a closed Honiara earning month, which is an aged-network gate.
+//! The four-peer governance scenario enacts payouts and pricing in separate Parliament votes.
+//! It checks payments before activation, restarts all peers and requires another finalized block.
+//! The resumable ledger repeats the votes on its own stores. Its price proposal allows two days
+//! for voting in addition to the thirty days of notice required from the enactment block.
+//! Funded conversion requires an active price and a closed Honiara earning month.
 //!
 //! The live ceremony and broker scenarios require the existing Unix external software
 //! signer transport and inherited credential descriptors. Portable history, quorum,

@@ -58,14 +58,8 @@ class SetParameterInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): SetParameterInstruction {
-            val json = require(arguments, "parameter")
+            val json = arguments.requiredArgument("parameter")
             return SetParameterInstruction(json, LinkedHashMap(arguments))
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

@@ -81,6 +81,11 @@ proof. The `_with_readers` variant uses explicitly selected readers with one
 finite deadline and retries only unavailable transports; refusals, malformed
 responses and exact absence stop immediately.
 
+`Client::status().latest_ledger_height()` reads one header from
+`/v1/ledger/headers?limit=1` even when telemetry is disabled. The blocking
+client exposes the same method. Use the height to bound a scan. Settlement
+still requires independently authenticated finality and execution evidence.
+
 `Client::get_explorer_transaction_proof(entrypoint_hash)` reads selective Explorer
 evidence with the configured native account signature. Every response status has a 16 MiB body ceiling. Typed native decoding checks the network,
 selected input/output and header bindings. The returned `ExplorerTransactionProof`

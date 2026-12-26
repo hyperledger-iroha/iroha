@@ -70,13 +70,16 @@ def require_clean_source(root: Path, commit: str, env: dict[str, str]) -> None:
 
 
 def build(root: Path, target: Path, kind: str, name: str, *features: str,
-          commit_env: dict[str, str] | None = None, package: str = "irohad") -> str:
+          commit_env: dict[str, str] | None = None, package: str = "irohad",
+          local_release: bool = False, jobs: int = 1) -> str:
     """Use only the executable Cargo emitted for this invocation and target."""
     if kind == "test":
         args = ["test", "--no-run", "-p", "integration_tests", "--test", name]
+        if local_release:
+            args.extend(["--profile", "local-release"])
     else:
         args = ["build", "--profile", "local-release", "-p", package, "--bin", name, *features]
-    command = [str(root / "scripts/cargo_fast.sh"), "--target-dir", str(target), "--jobs", "1", "--",
+    command = [str(root / "scripts/cargo_fast.sh"), "--target-dir", str(target), "--jobs", str(jobs), "--",
                *args, "--locked", "--message-format=json-render-diagnostics"]
     result = subprocess.run(command, cwd=root, env=commit_env, stdout=subprocess.PIPE, text=True, check=True)
     matches = []

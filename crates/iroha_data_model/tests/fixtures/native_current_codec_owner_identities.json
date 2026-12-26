@@ -2198,12 +2198,6 @@
           "serialize_hash": "1e8671159f897477ee1531f19ce92c12"
         },
         {
-          "deserialize_hash": "ff5702bdb922cb5202bfcc6580d54b4c",
-          "nominal": "iroha_data_model::isi::soracloud::SetSoracloudRuntimeState",
-          "root": "iroha_data_model::isi::soracloud::SetSoracloudRuntimeState",
-          "serialize_hash": "ff5702bdb922cb5202bfcc6580d54b4c"
-        },
-        {
           "deserialize_hash": "b966ce22b7a6aa1185e495ce6156b16b",
           "nominal": "iroha_data_model::isi::soracloud::SetSoracloudInrouReplicaRuntimeState",
           "root": "iroha_data_model::isi::soracloud::SetSoracloudInrouReplicaRuntimeState",

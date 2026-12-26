@@ -213,6 +213,47 @@ async fn prepared_workflow_dispatch_sends_only_after_the_journal_can_commit() {
 }
 
 #[tokio::test]
+async fn workflow_recovery_and_preflight_check_the_original_account_and_signature_before_http() {
+    use iroha_crypto::{Hash, HashOf, Signature};
+    use iroha_data_model::{NetworkId, transaction::TransactionBuilder};
+    use iroha_payment::client::workflow_ledger::identity_of;
+
+    let (account, snapshots) = scripted(Vec::new(), false);
+    let (tx, _, identity) = signed(&account);
+    let context = context_of(account.clone());
+    let key = &account.client().key_pair;
+    let forged = TransactionBuilder::from_payload(tx.payload().clone())
+        .unwrap()
+        .try_build_with_signature(Signature::try_from_bytes(&[0x31; 64]).unwrap(), key.public_key())
+        .unwrap();
+    assert_eq!(identity_of(&forged), identity);
+    let (stranger, _) = scripted(Vec::new(), false);
+    let (foreign_authority, _, _) = signed(&stranger);
+    let foreign_network = TransactionBuilder::new(
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"foreign"))),
+        account.authority().clone(),
+        tx.fee_payment_intent().clone(),
+    )
+    .try_sign(key.private_key())
+    .unwrap();
+    for transaction in [forged, foreign_authority, foreign_network] {
+        let wire = transaction.encode_wire_v1().unwrap();
+        assert_eq!(
+            context.identify(&wire).unwrap_err().code,
+            WorkflowErrorCode::BindingMismatch
+        );
+        assert!(matches!(
+            context.prepare_dispatch(&wire, &identity_of(&transaction)).await,
+            Err(StepFailure {
+                code: WorkflowErrorCode::BindingMismatch,
+                ..
+            })
+        ));
+    }
+    assert!(snapshots.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn malformed_proof_on_success_cannot_acknowledge_or_retry_a_post() {
     let response = Response::builder()
         .status(StatusCode::OK)

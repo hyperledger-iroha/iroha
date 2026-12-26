@@ -10,9 +10,9 @@ use iroha_torii_shared::route_catalog;
 use super::{MobileAccount, http::Incompatible};
 use crate::{
     client::{
-        sign::{check_transaction_binding, sign_transaction},
+        sign::sign_transaction,
         workflow_ledger::{
-            decode_signed, decode_unsigned, signed_step, signing_failure, verified_identity_of,
+            decode_unsigned, signed_step, signing_failure, verified_account_identity,
         },
     },
     media::{ACCEPT_NORITO_PREFERRED, APPLICATION_NORITO},
@@ -57,22 +57,15 @@ impl MobileAccount {
         bytes: &[u8],
         identity: &TransactionIdentityV1,
     ) -> Result<DispatchIdentity, StepFailure> {
-        let transaction = decode_signed(bytes)?;
-        check_transaction_binding(
-            self.network_id,
-            &self.authority,
-            &self.key_pair,
-            transaction.payload(),
-        )
-        .map_err(|error| signing_failure(&error))?;
-        if &verified_identity_of(&transaction)? != identity {
+        // PaymentConfig::bind_account already binds the local key to this authority.
+        let expected = verified_account_identity(bytes, &self.network_id, &self.authority)?;
+        if TransactionIdentityV1::from(expected) != *identity {
             return Err(StepFailure::new(
                 WorkflowErrorCode::BindingMismatch,
                 "payment dispatch identity differs from its signed bytes",
             ));
         }
-        // The fallible identity check above has filled this transaction's hash memo.
-        Ok(DispatchIdentity::for_transaction(&transaction))
+        Ok(expected)
     }
 }
 
@@ -95,8 +88,7 @@ impl WorkflowAccount for MobileAccount {
     }
 
     fn identify(&self, bytes: &[u8]) -> Result<TransactionIdentityV1, StepFailure> {
-        let transaction = decode_signed(bytes)?;
-        verified_identity_of(&transaction)
+        verified_account_identity(bytes, &self.network_id, &self.authority).map(Into::into)
     }
 }
 

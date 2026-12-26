@@ -416,6 +416,12 @@ automatic deadline expiry. Activation drains prior undecided global transactions
 participant Yes custody; it never infers their original authority from current bindings. The
 frozen baseline and original AMX record layouts remain unchanged.
 
+The catalog can draft this addition from a signed child foundation under the
+data space's own administrator policy. Selecting AMX preserves the other services,
+including restricted ledger reads and their paired grant and revoke bindings.
+Consent, native escrow and AMX capture can be selected in any order. Each root
+still needs its own approved change and must satisfy the activation drain.
+
 Before a Begin witness or a verified Yes witness and debit, the native owner captures its
 original completion graph and immutable opening identity. Global captures bind the original
 Begin, timing and participant tracker identities; participant captures bind the authenticated

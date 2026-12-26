@@ -1290,14 +1290,19 @@ async fn telemetry_handlers_ok() {
         .into_response();
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
     // Metrics
-    let text = super::handler_metrics(
+    let response = super::handler_metrics(
         State(app.clone()),
         headers.clone(),
         axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
     )
     .await
     .expect("ok");
-    assert!(!text.is_empty());
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert!(!torii_body_bytes(response, "metrics").await.is_empty());
     app.state.metrics().set_axt_proof_cache_state(
         iroha_model_base::topology::DataSpaceId::new(1),
         "miss",

@@ -46,13 +46,15 @@ pub fn binding_for(
 /// when computing the identifier under local resource limits.
 #[must_use]
 pub fn identity_of(transaction: &SignedTransaction) -> TransactionIdentityV1 {
-    workflow_identity(DispatchIdentity::for_transaction(transaction))
+    DispatchIdentity::for_transaction(transaction).into()
 }
 
-fn workflow_identity(identity: DispatchIdentity) -> TransactionIdentityV1 {
-    TransactionIdentityV1 {
-        signed_transaction_hash: *Hash::from(identity.signed_transaction_hash).as_ref(),
-        entrypoint_hash: *Hash::from(identity.entrypoint_hash).as_ref(),
+impl From<DispatchIdentity> for TransactionIdentityV1 {
+    fn from(identity: DispatchIdentity) -> Self {
+        Self {
+            signed_transaction_hash: *Hash::from(identity.signed_transaction_hash).as_ref(),
+            entrypoint_hash: *Hash::from(identity.entrypoint_hash).as_ref(),
+        }
     }
 }
 
@@ -64,8 +66,11 @@ fn workflow_identity(identity: DispatchIdentity) -> TransactionIdentityV1 {
 pub fn try_identity_of(
     transaction: &SignedTransaction,
 ) -> Result<TransactionIdentityV1, StepFailure> {
+    try_dispatch_identity(transaction).map(Into::into)
+}
+
+fn try_dispatch_identity(transaction: &SignedTransaction) -> Result<DispatchIdentity, StepFailure> {
     DispatchIdentity::try_for_transaction(transaction)
-        .map(workflow_identity)
         .map_err(|error| {
             let code = if error.is_local() {
                 WorkflowErrorCode::LocalResourceUnavailable
@@ -87,6 +92,35 @@ pub fn try_identity_of(
 pub fn verified_identity_of(
     transaction: &SignedTransaction,
 ) -> Result<TransactionIdentityV1, StepFailure> {
+    verify_authorization(transaction)?;
+    try_identity_of(transaction)
+}
+
+/// Verify canonical workflow bytes against the account bound to this adapter.
+///
+/// Both journal recovery and dispatch preflight must authenticate the witness.
+/// The intent hashes alone cannot distinguish a substituted signature.
+///
+/// # Errors
+/// Rejects a foreign network or authority, malformed bytes, or a bad signature.
+/// Local decoder and writer refusals remain retryable.
+pub fn verified_account_identity(
+    bytes: &[u8],
+    network: &NetworkId,
+    authority: &AccountId,
+) -> Result<DispatchIdentity, StepFailure> {
+    let transaction = decode_signed(bytes)?;
+    if transaction.network_id() != Some(network) || transaction.authority() != authority {
+        return Err(StepFailure::new(
+            WorkflowErrorCode::BindingMismatch,
+            "signed workflow transaction differs from the bound network or authority",
+        ));
+    }
+    verify_authorization(&transaction)?;
+    try_dispatch_identity(&transaction)
+}
+
+fn verify_authorization(transaction: &SignedTransaction) -> Result<(), StepFailure> {
     transaction.verify_signature().map_err(|error| {
         let code = match error {
             TransactionSignatureError::MessageUnencoded(refusal) if refusal.is_local() => {
@@ -95,8 +129,7 @@ pub fn verified_identity_of(
             _ => WorkflowErrorCode::BindingMismatch,
         };
         StepFailure::new(code, "transaction authorization could not be verified")
-    })?;
-    try_identity_of(transaction)
+    })
 }
 
 /// Recover the signed hash for dispatch and global lookup.
@@ -257,6 +290,9 @@ mod tests {
         let signed = signed_step(&tx).unwrap();
         assert_eq!(signed.identity, identity);
         assert_eq!(signed.signed_transaction, tx.encode_wire_v1().unwrap());
+        let bound = || verified_account_identity(&signed.signed_transaction, tx.network_id().unwrap(), &ALICE_ID);
+        assert_local_refusal(bound);
+        assert_eq!(TransactionIdentityV1::from(bound().unwrap()), identity);
         // A warm intent hash must never bypass signature verification.
         assert_local_refusal(|| verified_identity_of(&tx));
     }

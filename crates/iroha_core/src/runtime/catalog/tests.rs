@@ -592,11 +592,6 @@ mod addition_tests {
             expected.extend(composition.replacements.values().copied());
             expected.extend(composition.addition.definitions());
         }
-        for composition in catalog.native_amx_capture_compositions.values() {
-            expected.insert(composition.services);
-            expected.extend(composition.replacements.values().copied());
-            expected.extend(composition.addition.definitions());
-        }
         for composition in catalog.native_game_capture_compositions.values() {
             expected.insert(composition.services);
             expected.extend(composition.replacements.values().copied());
@@ -608,6 +603,7 @@ mod addition_tests {
         for composition in catalog
             .retirement_compositions
             .values()
+            .chain(catalog.native_amx_capture_compositions.values())
             .chain(catalog.c10_compositions.values())
             .chain(catalog.parliament_anonymous_compositions.values())
             .chain(catalog.child_admin_compositions.values())

@@ -309,6 +309,7 @@ mod tests {
             additions::IVM_C10.module,
             additions::PARLIAMENT_ANONYMOUS.module,
             additions::RUNTIME_RETIREMENT.module,
+            additions::NATIVE_AMX_CAPTURE.module,
         ] {
             let before = migrate(activate(&lifecycle, module, 5));
             let after = activate(&migrate(lifecycle.clone()), module, 5);

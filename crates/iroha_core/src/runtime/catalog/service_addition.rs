@@ -306,6 +306,7 @@ impl ReleaseCatalog {
             // lifecycle tables first. This publishes no extra descriptor and installs
             // neither the registry nor its independently governed contract bridge.
             if (module == additions::IVM_C10.module
+                || module == additions::NATIVE_AMX_CAPTURE.module
                 || module == additions::RUNTIME_RETIREMENT.module
                 || module == additions::PARLIAMENT_ANONYMOUS.module)
                 && let Some(mut lifecycle) =

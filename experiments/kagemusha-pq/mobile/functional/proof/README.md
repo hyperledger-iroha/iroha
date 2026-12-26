@@ -1,6 +1,6 @@
 # Four-lane scalar residue identity
 
-Run `bash recheck.sh` using Lean 4.30.0 and its matching `leanchecker`. It imports only `Std`, compiles with two workers and warnings as errors, replays the Residue module and audits the dependencies of 13 theorems. [The completed replay](recheck.log) used only Lean's standard axioms. The earlier ten-theorem replay and intermediate diagnostics predate the additional interleaving proof.
+Run [`bash recheck.sh`](recheck.sh) using Lean 4.30.0 and its matching `leanchecker`. It imports only `Std`, compiles with two workers and warnings as errors, replays the Residue module and audits the dependencies of 13 theorems. The original `recheck.log` is outside the tracked checkout. The recorded replay used only Lean's standard axioms. The earlier ten-theorem replay and intermediate diagnostics predate the additional interleaving proof.
 
 [Residue.lean](Residue.lean) works over any commutative ring with coefficients in ascending order.
 

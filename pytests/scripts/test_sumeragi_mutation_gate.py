@@ -2461,6 +2461,7 @@ def test_nightly_core_mutations_keep_dependency_instrumentation_and_full_invento
 
 SUMERAGI_CI_JOBS = (
     ("nightly_sumeragi.yml", "simulator"),
+    ("nightly_sumeragi.yml", "native_amx_network"),
     ("nightly_sumeragi.yml", "mutation_gate"),
     ("nightly_sumeragi.yml", "core_mutation_gate"),
     ("nightly_sumeragi.yml", "daemon_mutation_gate"),

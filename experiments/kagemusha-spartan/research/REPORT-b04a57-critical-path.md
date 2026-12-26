@@ -1,3 +1,5 @@
+> The [historical output index](../LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 **The strongest next experiment is shorter IPAs plus a joint opening for inherited claims. Safe precomputation helps Send substantially, but cannot remove Receive’s payment-dependent restructuring. Three seconds remains unproven.**
 
 Historical research record. See [the experiment README](../README.md) for current implementation status and production gaps.
@@ -43,7 +45,7 @@ Third, current claim code is fixed at **k16 on both curves**. One measured restr
 17.9\text{ ms}+1.495\text{ s}=1.513\text{ s}\quad\textbf{D}.
 \]
 
-Two unchanged-code restructurings are therefore approximately **3.026 s A**, assuming Pallas matches Vesta. REPORT4’s approximately 1.82-second pair assumes a generalized k16/k13 implementation. Shortening current proof IPAs alone does not shorten these inherited openings. [claims.rs:44](../../../crates/iroha_fold/src/claims.rs), [restructure.rs:107](../../../crates/iroha_plonk_recursion/src/restructure.rs), [Pixel results:49](../../../output/kagemusha-100x-20261108/pixel-pasta/RESULTS.md)
+Two unchanged-code restructurings are therefore approximately **3.026 s A**, assuming Pallas matches Vesta. REPORT4’s approximately 1.82-second pair assumes a generalized k16/k13 implementation. Shortening current proof IPAs alone does not shorten these inherited openings. [claims.rs:44](../../../crates/iroha_fold/src/claims.rs), [restructure.rs:107](../../../crates/iroha_plonk_recursion/src/restructure.rs), [Pixel results:49](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-pixel-pasta-results-md)
 
 For every idle artifact, the security contract should be:
 
@@ -54,7 +56,7 @@ For every idle artifact, the security contract should be:
 
 This moves computation without moving authorization. Existing acceptance memoization binds exact proof/context inputs, while durable session continuation requires unchanged authenticated originals and exact checkpoint prefixes. Neither is a persistent unqualified “verified” flag. [soundness:156](../../../specs/kagemusha_recursion_soundness_v1.md), [soundness:1206](../../../specs/kagemusha_recursion_soundness_v1.md), [completion/recovery:1029](../../../specs/kagemusha_wallet_wire_v1.md)
 
-One-time setup comprises authenticated generator derivation/loading, structural compiler/VK data and optional fixed-base tables. Vesta derivation costs **0.988 s M at k13**, **7.3 s M at k16**, and **31.8 s M at k18**. Two k13 fields would be approximately **1.98 s A** if Pallas matches. Ship authenticated public parameters or cache them; fresh installation cannot silently exclude this work from its latency claim. Fixed-base tables cost **0.441 s M at k13**, where they did not help, versus **3.4 s M at k16**, where they did. [Pixel results:9](../../../output/kagemusha-100x-20261108/pixel-pasta/RESULTS.md), [Pixel results:41](../../../output/kagemusha-100x-20261108/pixel-pasta/RESULTS.md)
+One-time setup comprises authenticated generator derivation/loading, structural compiler/VK data and optional fixed-base tables. Vesta derivation costs **0.988 s M at k13**, **7.3 s M at k16**, and **31.8 s M at k18**. Two k13 fields would be approximately **1.98 s A** if Pallas matches. Ship authenticated public parameters or cache them; fresh installation cannot silently exclude this work from its latency claim. Fixed-base tables cost **0.441 s M at k13**, where they did not help, versus **3.4 s M at k16**, where they did. [Pixel results:9](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-pixel-pasta-results-md), [Pixel results:41](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-pixel-pasta-results-md)
 
 **2. A priced critical-path schedule**
 
@@ -86,7 +88,7 @@ The scaling assumptions are explicit:
 
 1. **Own IPA:** k13 hiding opening is **0.304 s M**. Removing its full-length masking commitment subtracts approximately **0.036 s D**, giving roughly **0.268 s A**, or **0.54 s A for two**. The generic combined public vector and Schnorr final still need measurement. Current code exploits a geometric evaluation vector; the proposed vector is more general. [prover.rs:127](../../../crates/iroha_plonk/src/pcs/ipa/prover.rs), [prover.rs:154](../../../crates/iroha_plonk/src/pcs/ipa/prover.rs)
 2. **Restructuring:** approximately 0.30 seconds per k13 opening is an assumption about new generalized code, not a measurement of current restructuring.
-3. **Native decisions:** the historical k16 decision measurement is 4.15 G instructions. Using REPORT4’s 15.5 G instructions/s and linear dimension scaling gives \(4(4.15/15.5)/8≈0.134\) seconds for four k13 decisions, plus approximately 0.05 seconds for remaining checks: approximately **0.18 s A per pair**. [decision measurement:286](../../../output/kagemusha-nova-folding-20261106/RESULTS.md)
+3. **Native decisions:** the historical k16 decision measurement is 4.15 G instructions. Using REPORT4’s 15.5 G instructions/s and linear dimension scaling gives \(4(4.15/15.5)/8≈0.134\) seconds for four k13 decisions, plus approximately 0.05 seconds for remaining checks: approximately **0.18 s A per pair**. [decision measurement:286](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md)
 4. Pallas/Vesta equality, unchanged witness census and unchanged remaining arithmetic are assumptions.
 
 Using REPORT4’s preparation allocations, \(P_S=0.4\), \(P_R=0.6\) seconds, produces **4.32 + \(Z_S\)** and **6.24 + \(Z_R\)** seconds. These are conditional allocations, not demonstrated bounds.
@@ -279,7 +281,7 @@ Other cuts are smaller or compiler-dependent:
 
 The sumcheck publications support useful kernel improvements, not multiplying all of REPORT4’s 1–1.8-second arithmetic allocation by three. [Dao–Thaler](https://eprint.iacr.org/2024/1210), [Bagad–Dao–Domb–Thaler](https://eprint.iacr.org/2025/1117)
 
-Also, the measured **0.28 s M** implementation uses one-variable cubic rounds with four evaluations. It does not measure grouped committed-grid generation. Naive four-variable quadratic groups have approximately **1.35× D** as many evaluation sites as that cubic benchmark; approximately **0.38 s A** is a more cautious initial kernel allocation before optimizations. [benchmark implementation:244](../../../output/kagemusha-100x-20261108/pixel-pasta/src/main.rs)
+Also, the measured **0.28 s M** implementation uses one-variable cubic rounds with four evaluations. It does not measure grouped committed-grid generation. Naive four-variable quadratic groups have approximately **1.35× D** as many evaluation sites as that cubic benchmark; approximately **0.38 s A** is a more cautious initial kernel allocation before optimizations. [benchmark implementation:244](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-pixel-pasta-src-main-rs)
 
 The proposed ZK construction itself needs these gates:
 

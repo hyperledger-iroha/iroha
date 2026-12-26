@@ -40,13 +40,13 @@ legal/export guidance in `specs/crypto/sm_compliance_brief.md`.
    Use `--snippet-out -` (and optionally `--json-out -`) to stream the outputs to stdout when you just need to inspect them.
    If you prefer to drive the lower-level CLI commands manually, the equivalent flow is:
    ```bash
-   cargo run -p iroha_cli --features sm -- \
-     crypto sm2 keygen \
+   cargo run -p iroha_cli --bin iroha -- \
+     tools crypto sm2 keygen \
      --distid CN12345678901234 \
      --output sm2-key.json
 
-   cargo run -p iroha_cli --features sm -- \
-     crypto sm2 export \
+   cargo run -p iroha_cli --bin iroha -- \
+     tools crypto sm2 export \
      --private-key-hex "$(jq -r .private_key_hex sm2-key.json)" \
      --distid CN12345678901234 \
      --snippet-output client-sm2.toml \

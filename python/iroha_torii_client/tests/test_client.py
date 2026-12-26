@@ -633,14 +633,70 @@ def test_sorafs_orderbook_native_parsers_reject_noncanonical_wire_values() -> No
     with pytest.raises(ValueError, match="missing value"):
         ToriiClient._parse_sorafs_orderbook_order_record(order, context="order")
 
+
+@pytest.mark.parametrize(
+    ("read", "items", "cursor", "sample"),
+    [
+        (ToriiClient.get_sorafs_orderbook, "orders", "next_after_order_id", "order"),
+        (ToriiClient.list_sorafs_orderbook_trades, "trades", "next_after_trade_id", "trade"),
+        (ToriiClient.list_sorafs_orderbook_channels, "channels", "next_after_channel_id", "channel"),
+        (ToriiClient.list_sorafs_orderbook_receipts, "receipts", "next_after_receipt_id", "receipt"),
+        (ToriiClient.list_sorafs_orderbook_events, "events", "next_after", "finalized_event"),
+    ],
+)
+def test_sorafs_orderbook_page_contract(
+    read: Callable[..., Any], items: str, cursor: str, sample: str
+) -> None:
+    payloads = _sample_sorafs_orderbook_payloads()
     page = {
         "finalized_cursor": payloads["cursor"],
-        "orders": [payloads["order"]],
+        items: [payloads[sample]],
         "has_more": True,
-        "next_after_order_id": None,
+        cursor: None,
     }
+    payload = {"source": "finalized_chain", items: page}
+    if items == "orders":
+        payload["status"] = payloads["status"]
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+
+    resource = "book" if items == "orders" else items
+    session.queue(StubResponse())
+    with pytest.raises(RuntimeError, match=f"sorafs orderbook {resource} endpoint returned no payload"):
+        read(client, limit=3, headers={"X-Trace": resource})
+    call = session.calls[-1]
+    assert call["url"].endswith(f"/v1/sorafs/orderbook/{resource}")
+    assert call["params"] == {"limit": 3}
+    assert call["headers"]["X-Trace"] == resource
+
+    session.queue(StubResponse(payload=payload))
+    with pytest.raises(ValueError, match=rf"{items}\.{cursor} presence must match has_more"):
+        read(client)
+
+    event_cursor = dict(payloads["finalized_event"])
+    del event_cursor["event"]
+    page[cursor] = event_cursor if items == "events" else payloads["fixed"](0x11)
+    session.queue(StubResponse(payload=payload))
+    assert read(client) == payload
+
+    wrong_status = dict(payload)
+    if items == "orders":
+        del wrong_status["status"]
+    else:
+        wrong_status["status"] = payloads["status"]
+    session.queue(StubResponse(payload=wrong_status))
+    with pytest.raises(ValueError, match="missing status|unknown or retired status"):
+        read(client)
+
+    page["has_more"] = False
+    session.queue(StubResponse(payload=payload))
     with pytest.raises(ValueError, match="presence must match has_more"):
-        ToriiClient._parse_sorafs_orderbook_order_page(page, context="orders")
+        read(client)
+
+    page["next_after_id"] = page.pop(cursor)
+    session.queue(StubResponse(payload=payload))
+    with pytest.raises(ValueError, match=f"missing {cursor}; unknown or retired next_after_id"):
+        read(client)
 
 
 def test_expect_status_surfaces_error_envelope_details() -> None:

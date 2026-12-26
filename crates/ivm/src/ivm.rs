@@ -1,9 +1,8 @@
-//! Core IVM struct implementing the complete Iroha VM v1.1 specification.
+//! Interpreter for IVM program version 1.1 and ABI V1.
 //!
-//! The VM handles instruction decoding, gas accounting, memory safety and
-//! optional zero-knowledge padding exactly as defined by the spec. Every admitted
-//! opcode is a scalar, memory, control-flow or syscall instruction, and `MAXCYCLES`
-//! is enforced when a cycle limit is set.
+//! The VM decodes instructions, meters gas and checks memory accesses.
+//! The caller supplies gas in all modes. In ZK mode, the program header's
+//! `max_cycles` also bounds the trace and sets its padding target.
 //!
 //! The machine has 32 tagged registers. Hardware feature detection selects only
 //! throughput implementations of host-side helpers, behind byte-identical fallbacks.
@@ -1623,7 +1622,7 @@ impl IVM {
     pub fn set_max_cycles(&mut self, max: u64) {
         self.max_cycles = max;
     }
-    /// Load raw code bytes under the default non-ZK, non-vector execution profile.
+    /// Load raw code bytes under the default non-ZK execution profile.
     ///
     /// Any profile and per-program execution state from a previously loaded artifact is discarded.
     /// Guest registers and the INPUT/STACK memory regions remain available to preload arguments.
@@ -1635,6 +1634,7 @@ impl IVM {
         }
         self.program_image_valid = false;
         self.scrub_private_state()?;
+        self.clear_invocation_metering();
         self.metadata = ProgramMetadata::default();
         self.profile = IvmProfileId::C10_ABI_V1;
         self.max_cycles = 0;
@@ -1667,10 +1667,7 @@ impl IVM {
         self.clear_zk_trace_logs();
         self.reset_trace_storage()?;
         self.cycles = 0;
-        self.memory.commit();
-        self.memory.mark_template_clean();
-        self.program_image_valid = true;
-        Ok(())
+        self.finish_program_load()
     }
     /// Validate the canonical program and its complete static execution policy.
     ///
@@ -1825,7 +1822,7 @@ impl IVM {
         self.program_image_valid = false;
         self.scrub_private_state()?;
         self.memory.call_frames.clear();
-        self.captured_root_tables = None;
+        self.clear_invocation_metering();
         self.call_layouts = call_layouts;
         self.metadata = image.metadata.clone();
         self.profile = image.profile;
@@ -1868,8 +1865,11 @@ impl IVM {
         self.reset_trace_storage()?;
         self.step_log.reset();
         self.cycles = 0;
-        // Recompute the INPUT bump allocator based on any preloaded TLVs so that
-        // host allocations append instead of overwriting existing entries.
+        self.finish_program_load()
+    }
+    /// Every loader preserves preloaded INPUT. Publish the new baseline only after
+    /// host allocations can safely append to the complete aligned TLV prefix.
+    fn finish_program_load(&mut self) -> Result<(), VMError> {
         self.recompute_input_bump_from_memory()?;
         self.memory.commit();
         self.memory.mark_template_clean();
@@ -1887,6 +1887,11 @@ impl IVM {
     pub fn set_gas_limit(&mut self, limit: u64) {
         self.gas_limit = limit;
         self.gas_remaining = limit;
+        self.clear_invocation_metering();
+    }
+    /// Retire one-shot call authorization and syscall accounting without refunding
+    /// the previous invocation's argument preparation or other completed work.
+    fn clear_invocation_metering(&mut self) {
         self.syscall_gas_reserve = 0;
         self.staged_syscall = None;
         self.last_staged_syscall = None;
@@ -2525,7 +2530,7 @@ impl IVM {
         }
         self.validate_tlv(ptr)
     }
-    /// Clone a validated TLV from any readable region into an owned buffer.
+    /// Clone a validated TLV from an owned public pointer region into an owned buffer.
     pub fn clone_tlv(&self, ptr: u64) -> Result<Vec<u8>, VMError> {
         let tlv = self.validate_tlv(ptr)?;
         let mut out = Vec::with_capacity(7 + tlv.payload.len() + iroha_crypto::Hash::LENGTH);
@@ -2608,11 +2613,7 @@ impl IVM {
         self.memory.call_frames.clear();
         // Gas remaining is not reset here; set_gas_limit should be called if needed.
         self.gas_remaining = self.remaining_gas();
-        self.syscall_gas_reserve = 0;
-        self.staged_syscall = None;
-        self.last_staged_syscall = None;
-        self.argument_decode_prepaid_gas = None;
-        self.captured_root_tables = None;
+        self.clear_invocation_metering();
         Ok(())
     }
     /// Capture the current post-load state as a reusable execution baseline.
@@ -3811,9 +3812,8 @@ impl IVM {
                 if O::ENABLED {
                     self.publish_trace_cycles(&invocation_trace, &mut last_logged_cycle)?;
                 }
-                // Stop the loop if HALT was executed. When a cycle limit is set we
-                // continue executing even after a failed assertion so the trace
-                // length is independent of witness values.
+                // HALT always ends instruction execution. A failed assertion stops
+                // ordinary execution here. ZK mode continues to preserve trace length.
                 if unlikely(self.halted || (!self.zk_mode && self.constraint_failed)) {
                     break;
                 }
@@ -5628,6 +5628,16 @@ mod tests {
         }
     }
     #[test]
+    fn query_name_keys_and_results_use_only_r10() {
+        for number in [
+            crate::syscalls::SYSCALL_QUERY_GET_PARAMETER,
+            crate::syscalls::SYSCALL_QUERY_GET_CONTRACT_INSTANCE,
+        ] {
+            assert_eq!(syscall_public_input_registers(number), &[10]);
+            assert_eq!(syscall_public_output_registers(number), &[10]);
+        }
+    }
+    #[test]
     fn transfer_availability_syscall_stays_inside_the_abi_v1_public_window() {
         let inputs = syscall_public_input_registers(
             crate::syscalls::SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY,
@@ -6605,6 +6615,40 @@ mod tests {
             vm.validate_input_tlv(Memory::OUTPUT_START),
             Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
+    }
+    #[test]
+    fn program_replacement_retires_invocation_credit_without_refunding_spent_gas() {
+        let program = program_with_imm(1);
+        for raw in [false, true] {
+            let replace = |vm: &mut IVM| {
+                if raw {
+                    vm.load_code(&program[crate::HEADER_SIZE..])
+                } else {
+                    vm.load_program(&program)
+                }
+            };
+            let mut vm = quiet_vm(100);
+            vm.load_program(&program).unwrap();
+            vm.prepay_argument_decode(40).unwrap();
+            vm.staged_syscall = Some(StagedSyscallContext::new(
+                crate::syscalls::SYSCALL_GET_PUBLIC_INPUT,
+            ));
+            vm.finish_staged_syscall(SyscallCompletion::Success);
+            assert!(vm.last_staged_syscall_context().is_some());
+            replace(&mut vm).unwrap();
+            assert!(vm.last_staged_syscall_context().is_none());
+            assert!(!vm.has_prepaid_argument_decode());
+            assert_eq!(vm.remaining_gas(), 60);
+            vm.prepay_argument_decode(40).unwrap();
+            vm.consume_prepaid_argument_decode(40).unwrap();
+            assert_eq!(vm.remaining_gas(), 20);
+
+            vm.retain_captured_root_tables(0, 0, Memory::STACK_START, 1)
+                .unwrap();
+            replace(&mut vm).unwrap();
+            assert!(vm.captured_root_tables.is_none());
+            assert_eq!(vm.remaining_gas(), 20);
+        }
     }
     #[test]
     fn argument_decode_escrow_requires_the_exact_prepaid_cost() {

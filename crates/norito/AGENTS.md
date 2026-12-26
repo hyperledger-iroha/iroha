@@ -32,21 +32,9 @@ These guidelines apply to the `crates/norito` crate (Iroha serialization codec).
   parity check against the reference.
 - Determinism: Parity tests ensure consistent outputs across platforms.
 
-### Parity tests
-- Files: `crates/norito/tests/crc64.rs`, `crates/norito/tests/crc64_prop.rs`.
-- Run: `cargo test -p norito`
-
-### Benchmarks
-- File: `crates/norito/benches/crc64.rs`
-- Run: `cargo bench -p norito -- benches::bench_crc64`
-- Run (portable): `cargo test -p norito`
-- x86_64 CLMUL: `RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo test -p norito`
-- aarch64 PMULL: `RUSTFLAGS='-C target-feature=+neon,+aes' cargo test -p norito`
-
-### Benchmarks
-- File: `crates/norito/benches/crc64.rs`
-  - x86_64: `RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo bench -p norito -- benches::bench_crc64`
-  - aarch64: `RUSTFLAGS='-C target-feature=+neon,+aes' cargo bench -p norito -- benches::bench_crc64`
+### Parity tests and benchmarks
+- Run `cargo test -p norito` for the grouped tests including `tests/crc64.rs` and `tests/crc64_prop.rs`.
+- Run `cargo bench -p norito --bench crc64` for `benches/crc64.rs`. It compares the portable reference, automatic dispatch and the target-specific variants. The default `node-codec` feature enables `simd-accel`, and the CPU paths check support at runtime.
 
 ## Performance Notes
 

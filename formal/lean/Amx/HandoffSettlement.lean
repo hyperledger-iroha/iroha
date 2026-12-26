@@ -2,7 +2,8 @@ import Amx.Settlement
 import Amx.DecisionContext
 
 /-! Settlement of the original transparent Yes escrow after the participant observes
-Global heights and epoch handoffs. All amounts below use the ledger after fee collection. -/
+Global heights and epoch handoffs. Amounts use the ledger after maintenance charges
+and before the principal and any reserved payment fee are released. -/
 
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn retained(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(
@@ -12,6 +13,8 @@ Global heights and epoch handoffs. All amounts below use the ledger after fee co
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn observe(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_settle_original(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn commit_native_amx_payment(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(
 
 namespace Amx.HandoffSettlement
 open Iroha Iroha.Isi.Amx Amx.DecisionContext
@@ -98,8 +101,19 @@ structure ReleaseReady (ctx : PCtx A) (w : World (PState A)) (m : Move) (charged
   transcript : ctx.kernel.transcript false (ctx.kernel.charges w.fam.asset w.ledger m).2 m = true
   funds : Funded charged m
 
-/-- The authenticated Decision transfers the amount from original custody once, after
-fees. Commit credits the approved destination; Abort credits the original source.
+/-- A reviewed Commit needs the frozen billing record and enough remaining custody
+to post a nonzero fee after principal. Abort and ordinary legs require neither. -/
+structure CollectionReady (ctx : PCtx A) (w : World (PState A)) (s : Escrow) (o : Outcome)
+    (charged : Ledger) : Prop where
+  receipt : let m := releaseMove s o
+            ∃ a, collectPayment ctx s o
+              (ctx.kernel.apply false (ctx.kernel.charges w.fam.asset w.ledger m).2 m) = some a
+  funds : let m := releaseMove s o
+          ∀ posted, charged.move m.1 m.2.1 m.2.2 = .ok posted → (feeMove s o).2.2 ≠ 0 →
+            (feeMove s o).2.1.account ≠ s.custody ∧ Funded posted (feeMove s o)
+
+/-- The authenticated Decision consumes original custody once. Commit pays the
+approved principal and any reserved fee. Abort returns the full debit to the source.
 The closed record below belongs to logical history even if publication reclaims it.
 Post-handoff entry, original escrow lookup, receipt checks and all five protocol guards
 are consequences of the opening, history, root identity and certified block. -/
@@ -122,13 +136,15 @@ theorem certified_release {ctx : PCtx A} {p q : Participant} {x : PEntry} {s : E
     (space : p.dataspace = a.dataspace) (controller : p.custody = ctx.custody)
     (owned : ctx.owned = true) (captures : CapturesValid ctx w.fam q)
     (graph : ctx.graphOk (settledNext q d a.proof.block.height) = true)
-    (charged : Ledger) (ready : ReleaseReady ctx w (releaseMove s d.outcome) charged) :
+    (charged : Ledger) (ready : ReleaseReady ctx w (releaseMove s d.outcome) charged)
+    (collection : CollectionReady ctx w s d.outcome charged) :
     let m := releaseMove s d.outcome
     ∃ v, (settle ctx a).run w = .ok ((), v) ∧
       v.fam.participant = some (settledNext q d a.proof.block.height) ∧
       (settledNext q d a.proof.block.height).escrow d.tx = some {s with settled := some d.outcome} ∧
-      v.ledger.amount m.1 = charged.amount m.1 - s.leg.amount ∧
-      v.ledger.amount m.2.1 = charged.amount m.2.1 + s.leg.amount ∧
+      v.ledger.amount m.1 = charged.amount m.1 - s.leg.funded ∧
+      v.ledger.amount m.2.1 = charged.amount m.2.1 + m.2.2 +
+        (if m.2.1 = (feeMove s d.outcome).2.1 then (feeMove s d.outcome).2.2 else 0) ∧
       v.ledger.supply = w.ledger.supply := by
   dsimp only
   obtain ⟨fees, nonzero, transcript, funds⟩ := ready
@@ -152,18 +168,26 @@ theorem certified_release {ctx : PCtx A} {p q : Participant} {x : PEntry} {s : E
       by simp [settleGuards, passed_cons, passed_nil, hx, verified, interval, cr, unresolved], graph⟩
   have closing : closes q d.tx = true := by simp [closes, hx, yes]
   obtain ⟨posted, posting⟩ := post funds
-  have rel : ∃ mid, Released ctx q d w mid ∧ mid.ledger = posted := by
-    exact ⟨_, .inr ⟨closing, s, escrow, matched, charged, posted, fees, nonzero,
-      rfl, transcript, posting, rfl⟩, rfl⟩
+  obtain ⟨asset, receipt⟩ := collection.receipt
+  obtain ⟨l, hl⟩ := fee_posted_of_ready (s := s) (o := d.outcome) (w := posted) (fun h => by
+    obtain ⟨treasury, funded⟩ := collection.funds posted posting h
+    exact ⟨treasury, post funded⟩)
+  have rel : ∃ mid, Released ctx q d w mid ∧ mid.ledger = l := by
+    exact ⟨_, .inr ⟨closing, s, escrow, matched, _, ⟨charged, posted, fees, nonzero,
+      rfl, transcript, posting, rfl⟩, asset, l, receipt, hl, rfl⟩, rfl⟩
   obtain ⟨mid, released, resultLedger⟩ := rel
   have ok := (settle_ok (u := ())).2 ⟨q, d, mid, checks, released, rfl⟩
   have quantities := (Ledger.move_ok posting).2.2.2.2.2.2.2.2
   refine ⟨_, ok, rfl, ?_, ?_, ?_, settle_conserves ok⟩
   · simpa only [Participant.escrow, settledNext, Participant.observe, settledRaw, hx, closing, if_true]
       using find_closed (o := d.outcome) q.escrows escrow
-  · simpa [resultLedger, funds.distinct] using quantities (releaseMove s d.outcome).1
-  · simpa [resultLedger, funds.distinct, Ne.symm funds.distinct] using quantities (releaseMove s d.outcome).2.1
-
+  · show mid.ledger.amount _ = _
+    rw [resultLedger, fee_posted_amount hl, if_pos rfl, quantities, if_neg funds.distinct,
+      if_pos rfl, Nat.sub_sub, release_sum]
+  · show mid.ledger.amount _ = _
+    rw [resultLedger, fee_posted_amount hl, if_neg (Ne.symm funds.distinct), quantities,
+      if_neg funds.distinct, if_neg (Ne.symm funds.distinct), if_pos rfl]
+    split <;> simp
 
 /-- A later retry about the same transaction cannot debit the closed escrow, even
 if the row has already been pruned and the native handler accepts a held decision.

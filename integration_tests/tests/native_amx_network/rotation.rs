@@ -251,6 +251,14 @@ fn deliver_boundary(
                 && decided.authorization.decision == ValidatorEpochDecisionV1::Retain
         );
     }
+    eprintln!(
+        "verified AMX Global handoff height={height} epoch={epoch} voters={current}->{next} generation={generation} successor={:?}",
+        decided
+            .committee
+            .iter()
+            .map(|seat| &seat.validator)
+            .collect::<Vec<_>>()
+    );
     let budget = iroha_allocation::AllocationBudget::new(32 * 1024 * 1024);
     let action = boundary::boundary_delivery(
         &original,
@@ -399,6 +407,11 @@ struct FrozenRotationPayment {
     prepare_fee: Quantity,
     original_pending: evidence::PendingCarrier,
     old_decision: iroha_data_model::sumeragi_amx::AmxCertifiedBlockV1,
+}
+
+struct RotationReceipts {
+    settled: Box<amx::ExchangeReceipt>,
+    rejected_replay: amx::CarrierReceipt,
 }
 
 #[cfg(unix)]
@@ -758,7 +771,7 @@ fn perform_second_rotation_handoff(
 fn release_original_rotation_payment(
     exchange: &mut amx::Exchange,
     pending: &FrozenRotationPayment,
-) -> Result<Box<amx::ExchangeReceipt>> {
+) -> Result<RotationReceipts> {
     let FrozenRotationPayment {
         transaction,
         approvals,
@@ -782,7 +795,7 @@ fn release_original_rotation_payment(
         original_pending,
     )?;
     let settle_fee = evidence::native_carrier_fee(&exchange.roots[2], original_pending)?;
-    amx::submit(
+    let funding = amx::submit(
         &exchange.roots[2],
         &amx::genesis_key(2),
         vec![
@@ -800,7 +813,8 @@ fn release_original_rotation_payment(
             .into(),
         ],
         &exchange.runtime,
-    )?;
+    )?
+    .height();
     evidence::assert_preserved(
         exchange,
         transaction.id()?,
@@ -810,7 +824,39 @@ fn release_original_rotation_payment(
     exchange
         .runtime
         .block_on(exchange.roots[0].restart_service())?;
-    let recovered = exchange.observe(transaction, approvals, AmxOutcomeV1::Commit, [true; 2])?;
+    let tx = transaction.id()?;
+    eprintln!(
+        "AMX bank 1 funding height={funding} fee={settle_fee} original Settle={} wire={} prior_dispatches={}",
+        original_pending.hash(),
+        Hash::new(&original_pending.bytes),
+        original_pending.dispatches
+    );
+    let recovered = exchange
+        .observe(transaction, approvals, AmxOutcomeV1::Commit, [true; 2])
+        .inspect_err(|_| {
+            // A workflow slot cannot prove a debit or delivery. Report the local
+            // dispatch counter separately from both banks' certified executions.
+            match evidence::pending_carrier(exchange, tx, PendingKind::Settle) {
+                Ok(Some(current)) => eprintln!(
+                    "AMX bank 1 pending Settle same_wire={} dispatches={}",
+                    current.bytes == original_pending.bytes,
+                    current.dispatches
+                ),
+                Ok(None) => eprintln!("AMX bank 1 has no pending Settle bytes"),
+                Err(_) => eprintln!("AMX bank 1 pending Settle journal unavailable"),
+            }
+            for bank in &exchange.roots[1..] {
+                if amx::progress::report_epoch_zero(
+                    bank,
+                    tx,
+                    fee_audit::MAX_BANK_HISTORY_HEIGHT + 1,
+                )
+                .is_err()
+                {
+                    eprintln!("verified AMX bank history unavailable root={}", bank.index);
+                }
+            }
+        })?;
     ensure!(
         recovered.preparations[1].is_some_and(|receipt| receipt.hash == original_prepare.hash()
             && receipt.wire == iroha_crypto::Hash::new(&original_prepare.bytes))
@@ -823,13 +869,20 @@ fn release_original_rotation_payment(
         recovered.decisions[1].as_ref() == Some(old_decision),
         "delayed settlement must retain the exact old certified decision"
     );
-    evidence::rejected_replay(exchange, original_pending)?;
+    let rejected_replay = evidence::rejected_replay(exchange, original_pending)?;
     let replayed = exchange.observe(transaction, approvals, AmxOutcomeV1::Commit, [true; 2])?;
     assert_same_original_receipts(&recovered, &replayed)?;
     exchange.runtime.block_on(exchange.roots[2].restart_all())?;
     let restarted = exchange.observe(transaction, approvals, AmxOutcomeV1::Commit, [true; 2])?;
     assert_same_original_receipts(&recovered, &restarted)?;
-    Ok(Box::new(recovered))
+    eprintln!(
+        "verified AMX rotation after cold restart Prepare={:?} Settle={:?} rejected_replay={rejected_replay:?}",
+        recovered.preparations, recovered.deliveries
+    );
+    Ok(RotationReceipts {
+        settled: Box::new(recovered),
+        rejected_replay,
+    })
 }
 
 #[inline(never)]
@@ -837,7 +890,7 @@ fn verify_final_rotation_effects(
     exchange: &amx::Exchange,
     workload: &rotation_payments::CustomerWorkload,
     pending: &FrozenRotationPayment,
-    receipts: &amx::ExchangeReceipt,
+    receipts: &RotationReceipts,
     handoffs: &evidence::BankHandoffs,
     boundaries: &[evidence::BoundaryId; 3],
 ) -> Result<()> {

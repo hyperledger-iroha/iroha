@@ -81,7 +81,7 @@ fn assert_same_witnesses(actual: &[SignatureWitness], expected: &[SignatureWitne
     }
 }
 
-// Existing tests/q_signature.rs::witness recipe, parameterized only by the
+// The witness recipe in src/q_signature_owner_tests.rs, parameterized by the
 // digest/secret/nonce so Q2's ordered variable and fixed slots are distinct.
 fn signature(digest: u64, secret: u64, nonce: u64) -> SignatureWitness {
     let digest = Fp::from(digest);

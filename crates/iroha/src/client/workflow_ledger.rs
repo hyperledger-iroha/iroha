@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use iroha_payment::client::workflow_ledger::{
-    binding_for, signed_hash, signed_step, verified_identity_of,
+    binding_for, signed_hash, signed_step, verified_account_identity,
 };
 pub(super) use iroha_payment::client::workflow_ledger::{
     decode_signed, decode_unsigned, signing_failure,
@@ -122,7 +122,12 @@ impl WorkflowAccount for AccountWorkflowContext {
     }
 
     fn identify(&self, signed_transaction: &[u8]) -> Result<TransactionIdentityV1, StepFailure> {
-        decode_signed(signed_transaction).and_then(|transaction| verified_identity_of(&transaction))
+        verified_account_identity(
+            signed_transaction,
+            self.account.network_id(),
+            self.account.authority(),
+        )
+        .map(Into::into)
     }
 }
 
@@ -146,26 +151,35 @@ impl WorkflowLedger for AccountWorkflowContext {
         identity: &'a TransactionIdentityV1,
     ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
         Box::pin(async move {
+            let expected = verified_account_identity(
+                signed_transaction,
+                self.account.network_id(),
+                self.account.authority(),
+            )?;
+            // Compare both raw digests. Constructing a typed hash from journal
+            // bytes first would normalize its marker bit and hide substitution.
+            if TransactionIdentityV1::from(expected) != *identity {
+                return Err(StepFailure::new(
+                    WorkflowErrorCode::NonCanonicalEncoding,
+                    "workflow identity differs from the signed transaction",
+                ));
+            }
             let payload = PreparedTransactionPayload {
                 bytes: Bytes::copy_from_slice(signed_transaction),
-                hash: signed_hash(identity),
+                hash: expected.signed_transaction_hash,
             };
             let request = self
                 .account
-                .dispatch_prepared_transaction_payload(&payload, Some(identity))
+                .dispatch_prepared_transaction_payload(&payload, expected)
                 .await
                 .map_err(|(cause, report)| {
                     StepFailure::new(
                         match cause {
-                            PreflightFailure::CompatibilityProbe
-                            | PreflightFailure::LocalResourceRefusal => {
+                            PreflightFailure::CompatibilityProbe => {
                                 WorkflowErrorCode::LocalResourceUnavailable
                             }
                             PreflightFailure::IncompatibleNode => {
                                 WorkflowErrorCode::UnsupportedOperation
-                            }
-                            PreflightFailure::NonCanonicalPayload => {
-                                WorkflowErrorCode::NonCanonicalEncoding
                             }
                             PreflightFailure::RequestBuild => WorkflowErrorCode::InvalidInput,
                         },

@@ -4,11 +4,15 @@ The theorems concern the models in `Iroha/Isi/SorafsPin`. The original findings 
 
 ## 1. Renewing a capacity declaration can permanently refuse telemetry (high)
 
-**Source review** on 2026-12-01. The example proves refusal while the commitment stays at 100 GiB. A subsequent declaration that meets the owner and bond checks can replace that commitment. The executor result below covers expansion after renewal. [Declaration admission and ledger update](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs#L3331)
+**Source review** on 2026-12-01. The example proves refusal while the commitment stays at 100 GiB. A subsequent declaration that meets the owner and bond checks can replace that commitment. The executor result below covers expansion after renewal. The review cited `sorafs.rs:3331` for declaration admission.
 
-**Not reproduced** for permanent refusal after the stated renewal when the owner has sufficient bonded capacity. On 2026-12-02, `isi_findings::owner_can_expand_bonded_capacity_and_continue_telemetry_with_carried_usage` observed declared 100 and utilised 300 immediately after a same-size renewal. The owner then expanded its commitment to 512 and the fourth report succeeded, taking utilisation to 400. The Lean result for an unchanged commitment still applies. The test did not submit a report between renewal and expansion. The test ran in the shared checkout at `46bf38daa8`. [Run](../../../artifacts/isi-findings-20261201/current-test.log)
+**Not reproduced** for permanent refusal after the stated renewal when the owner has sufficient bonded capacity. On 2026-12-02, `isi_findings::owner_can_expand_bonded_capacity_and_continue_telemetry_with_carried_usage` observed declared 100 and utilised 300 immediately after a same-size renewal. The owner then expanded its commitment to 512 and the fourth report succeeded, taking utilisation to 400. The Lean result for an unchanged commitment still applies. The test did not submit a report between renewal and expansion. The test ran in the shared checkout at `46bf38daa8`.
 
-`RegisterCapacityDeclaration` assigns the accumulated declared total to the new commitment and keeps
+The historical log `../../../artifacts/isi-findings-20261201/current-test.log` is outside the tracked checkout.
+See the [capacity expansion test](../../../crates/iroha_core/tests/isi_findings.rs#L991)
+and current [declaration handler](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs#L3441).
+
+Under the baseline rules, `RegisterCapacityDeclaration` sets the declared total to the new commitment and keeps
 the accumulated utilised total (`crates/iroha_core/src/smartcontracts/isi/sorafs.rs:3409`).
 `CapacityFeeLedgerEntry::accrue` then requires utilised ≤ declared over the accumulated totals
 (`crates/iroha_data_model/src/sorafs/capacity.rs:360`), and one report adds at most the commitment.
@@ -23,7 +27,7 @@ Proved: `Capacity.Declare.bricks_telemetry_counterexample`, `Capacity.Declare.ra
 Fix: add the commitment to the accumulated total on first registration only, or keep the committed
 capacity in its own field and leave both accumulated totals to `accrue`.
 
-Reliability selection: a renewal after the first metered window keeps both totals, and a report first
+With the [reliability rules](../../../crates/iroha_core/src/smartcontracts/isi/sorafs.rs#L3578), a renewal after the first metered window keeps both totals, and a report first
 raises a declared total that an earlier renewal left below the used one. `Reliability.healed_admits`
 and `Witness.SorafsPinCapacity.metered_after_renewal` cover the model.
 

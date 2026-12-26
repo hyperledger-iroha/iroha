@@ -1,11 +1,9 @@
 //! Program metadata parser used when loading bytecode.
 //!
-//! Each compiled program begins with a small header describing the VM version,
-//! enabled features and optional cycle limit.  This module defines a
-//! [`ProgramMetadata`] structure and helpers for encoding and decoding this header.
-//!
-//! The 48-byte metadata header encodes the VM version, the ABI-v1 `ZK` mode flag,
-//! the execution budget, the ABI version and the authenticated ABI descriptor hash.
+//! [`ProgramMetadata`] encodes and parses the 48-byte header. It carries the
+//! program version, ABI V1 `ZK` mode bit, ZK trace bound, ABI version and
+//! authenticated ABI descriptor hash. The caller supplies gas separately.
+//! The trace bound must be nonzero in ZK mode and zero otherwise.
 use crate::error::VmTrap;
 mod literal_table;
 mod manifest_projection;
@@ -35,7 +33,7 @@ pub const MAGIC: &[u8; 4] = b"IVM\0";
 /// Fixed IVM V1 header size: 16 bytes of execution metadata followed by the
 /// authenticated 32-byte ABI descriptor hash.
 pub const HEADER_SIZE: usize = 48;
-/// Header offset of the little-endian `u64` execution budget.
+/// Header offset of the little-endian `u64` ZK trace bound (`max_cycles`).
 pub const HEADER_BUDGET_OFFSET: usize = 7;
 /// Header offset of the ABI version byte.
 pub const HEADER_ABI_VERSION_OFFSET: usize = 15;

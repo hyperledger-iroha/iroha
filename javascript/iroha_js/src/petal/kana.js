@@ -45,9 +45,9 @@
 // symbols), so the two load in either order.
 
 import { crc32c } from "./crc.js";
-import { PetalPose } from "./geometry.js";
+import { PetalPose, applyPoseInto } from "./geometry.js";
 import { GLYPH_COUNT } from "./glyphs.js";
-import { sampleLuma } from "./image.js";
+import { requireLumaShape, sampleLuma } from "./image.js";
 import { solveGlyphWord } from "./kanaBinary.js";
 import {
   KANA_EXPECTED,
@@ -80,7 +80,7 @@ import {
 } from "./layout.js";
 import { PetalXorshift32 } from "./prng.js";
 import { PetalReedSolomon, RS_INVALID_SHAPE, RS_UNCORRECTABLE, rsCorrect } from "./rs.js";
-import { PetalError, fmax, fmin, requireIndex, toBytes, totalCmp, twoMeans } from "./support.js";
+import { PetalError, fmax, fmin, frameNumber, requireHeader, requireIndex, toBytes, totalCmp, twoMeans } from "./support.js";
 
 /** Bytes of a fountain atom (`ATOM_LEN` of `lanes.js`). */
 const ATOM_LEN = 16;
@@ -168,32 +168,6 @@ export function kanaLane(band, glyph) {
     throw new RangeError("band out of range");
   }
   return KANA_LANES[2 * band + (glyph ? 1 : 0)];
-}
-
-function isByte(value) {
-  return Number.isInteger(value) && value >= 0 && value <= 255;
-}
-
-/** Validates a lane header `{tag, frame}`. */
-function requireHeader(header) {
-  if (
-    header === null ||
-    typeof header !== "object" ||
-    !isByte(header.tag) ||
-    !Number.isInteger(header.frame) ||
-    header.frame < 0 ||
-    header.frame > 0xffff
-  ) {
-    throw new TypeError("lane header must be {tag: 0..=255, frame: 0..=65535}");
-  }
-  return header;
-}
-
-function frameNumber(frame) {
-  if (!Number.isInteger(frame)) {
-    throw new TypeError("frame must be an integer");
-  }
-  return ((frame % 65536) + 65536) % 65536;
 }
 
 /** The whitening sequence of a kana lane: one byte per codeword byte from an xorshift32 seeded "POL0", "POL1", "KAN0" or "KAN1" (a copy). */
@@ -706,24 +680,6 @@ const DARK_SCORES = new Float64Array(KANA_DATA_TILES * GLYPH_COUNT);
 let bandBlur = 0;
 let bandPilots = 0;
 
-/** Maps canvas `(x, y)` through `pose` (exactly as `PetalPose.apply`) into `POINT`. */
-function applyPose(pose, x, y) {
-  const m = pose._m;
-  const w = m[6] * x + m[7] * y + m[8];
-  let px = (m[0] * x + m[1] * y + m[2]) / w;
-  let py = (m[3] * x + m[4] * y + m[5]) / w;
-  const k = pose.distortion;
-  if (k !== 0) {
-    const dx = px - pose._cx;
-    const dy = py - pose._cy;
-    const factor = 1 + (k * (dx * dx + dy * dy)) / pose.scale2;
-    px = pose._cx + dx * factor;
-    py = pose._cy + dy * factor;
-  }
-  POINT[0] = px;
-  POINT[1] = py;
-}
-
 /**
  * Samples the tile whose top-left corner is `(x, y)` (square coordinates), moved by
  * `(shiftX, shiftY)`, at the grid points `offsets` into `out`: the pose maps the tile's centre `o`
@@ -733,13 +689,13 @@ function applyPose(pose, x, y) {
 function sampleGrid(image, pose, x, y, shiftX, shiftY, offsets, out) {
   const cx = x + HALF_TILE + shiftX;
   const cy = y + HALF_TILE + shiftY;
-  applyPose(pose, cx, cy);
+  applyPoseInto(pose, cx, cy, POINT);
   const ox = POINT[0];
   const oy = POINT[1];
-  applyPose(pose, cx + 1, cy);
+  applyPoseInto(pose, cx + 1, cy, POINT);
   const ux = POINT[0] - ox;
   const uy = POINT[1] - oy;
-  applyPose(pose, cx, cy + 1);
+  applyPoseInto(pose, cx, cy + 1, POINT);
   const vx = POINT[0] - ox;
   const vy = POINT[1] - oy;
   const { data, width, height } = image;
@@ -798,7 +754,7 @@ function tileInImage(image, pose, tile) {
   const y = TILE_Y[tile];
   for (let corner = 0; corner < 4; corner += 1) {
     // (0, 0), (25, 0), (0, 25), (25, 25)
-    applyPose(pose, x + ((corner & 1) === 1 ? KANA_TILE : 0), y + (corner >= 2 ? KANA_TILE : 0));
+    applyPoseInto(pose, x + ((corner & 1) === 1 ? KANA_TILE : 0), y + (corner >= 2 ? KANA_TILE : 0), POINT);
     const px = POINT[0];
     const py = POINT[1];
     if (!(px >= 0 && py >= 0 && px < image.width && py < image.height)) {
@@ -1489,26 +1445,12 @@ function softGlyphWord(band, header, signs, classify, retry, predictionLimit = 4
   return !result && retry ? retry() : result;
 }
 
-function isByteArray(value) {
-  return value instanceof Uint8Array || value instanceof Uint8ClampedArray;
-}
-
 /**
  * Validates a luma plane and a frame with a pose; returns whether the plane can be sampled (a plane
  * whose buffer does not match its size is read as nothing).
  */
 function readable(image, frame) {
-  if (
-    image === null ||
-    typeof image !== "object" ||
-    !Number.isInteger(image.width) ||
-    !Number.isInteger(image.height) ||
-    image.width < 0 ||
-    image.height < 0 ||
-    !isByteArray(image.data)
-  ) {
-    throw new TypeError("image must be a PetalLuma or {width, height, data: Uint8Array}");
-  }
+  requireLumaShape(image);
   if (frame === null || typeof frame !== "object" || !(frame.pose instanceof PetalPose)) {
     throw new TypeError("frame must be a decoded frame ({pose: PetalPose})");
   }

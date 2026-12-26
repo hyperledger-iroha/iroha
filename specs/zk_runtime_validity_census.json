@@ -812,11 +812,16 @@
    "owner": "F.4",
    "path": "crates/irohad/src/main.rs",
    "symbol": "assume_valid",
-   "gates": "`confidential.enabled`, `confidential.assume_valid` and `confidential.verifier_backend` of the node configuration: a validator refuses to start without confidential verification, an observer may accept confidential blocks without verifying them, and the three values are advertised and compared in the P2P handshake (ConfidentialHandshakeCaps; a mismatch is HandshakeConfidentialMismatch).",
+   "gates": "`confidential.enabled`, `confidential.assume_valid` and `confidential.verifier_backend` of the node configuration: a validator refuses to start without confidential verification, an observer may accept confidential blocks without verifying them, and the three values are advertised and compared in the P2P handshake (ConfidentialHandshakeCaps; a mismatch is HandshakeConfidentialMismatch). Taira join checks the generated node configuration after applying the SORA profile and requires verification enabled with `assume_valid` false.",
    "decided_by": "Delete (plan-author decision of this task): verification implementations ship unconditionally and supported proofs are always verified; an observer that does not verify is not a mode of this release. The handshake keeps the release-bound confidential feature digest only (the rules version and the protocol-default policy hash; it reads no State since this change).",
    "attribution": "read",
    "open_reason": "Deleting them changes the P2P handshake record, its comparison and its tests in iroha_p2p, the validator start checks of irohad and the localnet, test-network, profile and Taira configurations that write the keys. The handshake record is pinned field by field as protocol carrier `peer_handshake` in crates/iroha_core/src/state/state_table_inventory_tests.rs and specs/state_table_inventory.json (`ConfidentialHandshakeCaps.assume_valid`, `.verifier_backend`, `HandshakeConfidentialMeta.assume_valid`, `.verifier_backend`), files of G.1/BH.3 that are being edited in this wave and that F.4 may not change; the deletion is filed as a shared-file request for the integration pass. It is not a validity change of a validator (which must already run with enabled=true, assume_valid=false). TODO(F.4) at the handshake caps in irohad and at the schema fields in iroha_config.",
    "anchors": [
+    {
+     "path": "crates/iroha_cli/src/taira_join.rs",
+     "function": "write_configs",
+     "contains": "config.confidential.enabled && !config.confidential.assume_valid"
+    },
     {
      "path": "crates/irohad/src/main.rs",
      "contains": "enabled: config.confidential.enabled,"
@@ -854,6 +859,9 @@
     }
    ],
    "sites": [
+    ["crates/iroha_cli/src/taira_join.rs", "config_switch", "assume_valid", 1],
+    ["crates/iroha_cli/src/taira_join.rs", "config_switch", "enabled", 1],
+    ["crates/iroha_cli/src/taira_join.rs", "node_config_read", "confidential", 2],
     ["crates/iroha_config/src/parameters/actual.rs", "handshake_switch", "assume_valid", 1],
     ["crates/iroha_config/src/parameters/actual.rs", "handshake_switch", "verifier_backend", 1],
     ["crates/iroha_config/src/parameters/user.rs", "handshake_switch", "assume_valid", 4],
@@ -1520,13 +1528,14 @@
    "owner": null,
    "path": "crates/iroha_test_network/src/lib.rs",
    "symbol": "IROHA_TEST_SKIP_BUILD_ENV",
-   "gates": "Environment variables read by tools that are not a validator: the command line locating its client configuration (HOME, USERPROFILE), the deployment tool locating its workspace and build directory (XDG_STATE_HOME, LOCALAPPDATA, CARGO_TARGET_DIR) and the test network harness (which binary to build and with which Cargo features, the release bundle anchors it admits, the developer tools it resolves on PATH, where to keep temporary directories, how many networks run in parallel, whether bind checks are skipped).",
+   "gates": "Environment variables read by tools that are not a validator: the command line locating its client configuration (HOME, USERPROFILE), the SoraCloud CLI locating Git Bash for local workspace scripts on Windows (PATH), the deployment tool locating its workspace and build directory (XDG_STATE_HOME, LOCALAPPDATA, CARGO_TARGET_DIR) and the test network harness (which binary to build and with which Cargo features, the release bundle anchors it admits, the developer tools it resolves on PATH, where to keep temporary directories, how many networks run in parallel, whether bind checks are skipped).",
    "decided_by": "Stays local to the tool. None of these values reaches a node's validation: the harness passes its choices to the daemons it starts through their configuration files and command lines.",
    "attribution": "read",
    "note": "AGENTS.md keeps environment toggles for developer convenience in tests only. PROGRAM_IROHAD_FEATURES_ENV selects the Cargo features of the daemon binary the harness builds; the feature gates themselves are the feature.* entries. Native harness helpers also resolve development tools through PATH and admit inherited release-bundle inputs; these choices control harness execution, not validator proof validity.",
    "sites": [
     ["crates/iroha_cli/src/client_config.rs", "env_read", "HOME", 1],
     ["crates/iroha_cli/src/client_config.rs", "env_read", "USERPROFILE", 1],
+    ["crates/iroha_cli/src/soracloud.rs", "env_read", "PATH", 1],
     ["crates/iroha_deploy/src/localnet/bundle.rs", "env_read", "CARGO_TARGET_DIR", 1],
     ["crates/iroha_deploy/src/sora_network.rs", "env_read", "CARGO_TARGET_DIR", 1],
     ["crates/iroha_deploy/src/managed/workspace.rs", "env_read", "LOCALAPPDATA", 1],
@@ -3071,7 +3080,7 @@
     ["crates/fastpq_prover/src/error.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_core/src/fastpq/source_prefix_lengths.rs", "unavailable", "unsupported", 2],
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "unsupported", 13],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "unsupported", 11],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "unsupported", 12],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "unsupported", 4],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs", "unavailable", "unsupported", 4],
     ["crates/iroha_data_model/src/fastpq/execution_effect/admitted/fixed.rs", "unavailable", "unsupported", 1],
@@ -3102,6 +3111,7 @@
     ["crates/iroha_core/src/fastpq/lane/producer.rs", "unavailable", "local_resource", 2],
     ["crates/iroha_core/src/fastpq/source_reservation/admission.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/kura/fastpq_artifact_store.rs", "unavailable", "unsupported", 1],
+    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "local_resource", 2],
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "local_resource", 3],
@@ -7873,7 +7883,7 @@
  },
  "summary": {
   "entries": 254,
-  "sites": 1679,
+  "sites": 1684,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 39, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
