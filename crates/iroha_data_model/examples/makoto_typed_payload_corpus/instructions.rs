@@ -210,6 +210,7 @@ macro_rules! makoto_typed_payload_instructions {
     $cb!(iroha_data_model::isi::soracloud::RegisterSoracloudUploadedModelBundle, "soracloud::RegisterSoracloudUploadedModelBundle", false, "soracloud::RegisterSoracloudUploadedModelBundle");
     $cb!(iroha_data_model::isi::soracloud::FinalizeSoracloudUploadedModelBundle, "soracloud::FinalizeSoracloudUploadedModelBundle", false, "soracloud::FinalizeSoracloudUploadedModelBundle");
     $cb!(iroha_data_model::isi::soracloud::AdvanceSoracloudRollout, "soracloud::AdvanceSoracloudRollout", false, "soracloud::AdvanceSoracloudRollout");
+    $cb!(iroha_data_model::isi::soracloud::SetSoracloudRuntimeState, "soracloud::SetSoracloudRuntimeState", false, "soracloud::SetSoracloudRuntimeState");
     $cb!(iroha_data_model::isi::soracloud::SetSoracloudInrouReplicaRuntimeState, "soracloud::SetSoracloudInrouReplicaRuntimeState", false, "soracloud::SetSoracloudInrouReplicaRuntimeState");
     $cb!(iroha_data_model::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState, "soracloud::ClearSoracloudInrouReplicaRuntimeState", false, "soracloud::ClearSoracloudInrouReplicaRuntimeState");
     $cb!(iroha_data_model::isi::soracloud::ReportSoracloudServiceLeaseUsage, "soracloud::ReportSoracloudServiceLeaseUsage", false, "soracloud::ReportSoracloudServiceLeaseUsage");

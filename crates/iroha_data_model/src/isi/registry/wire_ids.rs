@@ -338,6 +338,7 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(soracloud::RegisterSoracloudUploadedModelBundle => "soracloud::RegisterSoracloudUploadedModelBundle"),
     built_in_wire_id!(soracloud::FinalizeSoracloudUploadedModelBundle => "soracloud::FinalizeSoracloudUploadedModelBundle"),
     built_in_wire_id!(soracloud::AdvanceSoracloudRollout => "soracloud::AdvanceSoracloudRollout"),
+    built_in_wire_id!(soracloud::SetSoracloudRuntimeState => "soracloud::SetSoracloudRuntimeState"),
     built_in_wire_id!(soracloud::SetSoracloudInrouReplicaRuntimeState => "soracloud::SetSoracloudInrouReplicaRuntimeState"),
     built_in_wire_id!(soracloud::ClearSoracloudInrouReplicaRuntimeState => "soracloud::ClearSoracloudInrouReplicaRuntimeState"),
     built_in_wire_id!(soracloud::ReportSoracloudServiceLeaseUsage => "soracloud::ReportSoracloudServiceLeaseUsage"),

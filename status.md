@@ -40,15 +40,18 @@ qualification and four-validator delivery remain open.
 ## Immediate blockers
 
 The compiled runtime baseline differs from the [frozen catalog](specs/runtime_baseline_catalog.json).
-The instruction registry omits `soracloud::SetSoracloudRuntimeState` and
-19 instruction layouts differ, including Parliament attempt creation and
+The registry contains all 410 frozen instruction IDs, including
+`soracloud::SetSoracloudRuntimeState`. Payload layouts still differ for
+19 of them, including Parliament attempt creation and
 the private settlement instructions `iroha.private_settlement.register_atomic_prepare.v1`
 and `iroha.private_settlement.finalize_atomic_bundle.v1`. The latter two now
 carry suite-tagged committee signatures. Their installed wire IDs remain
 frozen on any root that selected the original encodings.
-The baseline and Parliament candidate selection checks fail. Another
-27 storage positions differ beyond the reviewed
+The baseline and Parliament candidate selection checks fail. Of the 460 frozen
+storage positions, 36 differ. Seven match the reviewed
 [fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv).
+The other 16 keys and 13 values include the receipts and staged locks in
+`world.private_settlement_receipts` and `world.private_settlement_staged_locks`.
 Preserve installed definitions and publish replacements through
 [governed additions](specs/runtime_upgrades.md#release-additions).
 Disposable Parliament activation establishes no retained-network compatibility.
@@ -539,10 +542,8 @@ keeps replay bytes in a distinct instruction and session table. Its governed
 cutover and retained-store recovery still need qualification on this candidate.
 The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
 records seven changed World values for staking and validator epochs.
-All seven matched on `c0b26a3652`. The release guards also found 16 key and
-nine value changes across the 460 pinned storage positions, plus 12 changed
-instruction layouts under unchanged wire IDs out of 410. Each additional
-change reaches `SccpNetworkV1`, which gained `TonTestnetKusd` in `8adbe634ed`.
+The [remaining differences](#immediate-blockers) include changes that
+reach `SccpNetworkV1`, which gained `TonTestnetKusd` in `8adbe634ed`.
 These changes require [protocol review](specs/runtime_upgrades.md#release-additions).
 The inventory provides no migration authority for retained State. The
 [account ID cutover](specs/account_id_commitment.md) does not authorize

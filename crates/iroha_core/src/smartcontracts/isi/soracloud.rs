@@ -16162,6 +16162,21 @@ impl Execute for isi::AdvanceSoracloudRollout {
         )
     }
 }
+impl Execute for isi::SetSoracloudRuntimeState {
+    fn execute(
+        self,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), InstructionExecutionError> {
+        require_soracloud_service_runtime_authority(
+            authority,
+            &self.state.service_name,
+            &self.state.active_service_version,
+            state_transaction,
+        )?;
+        write_soracloud_runtime_state(state_transaction, self.state)
+    }
+}
 impl Execute for isi::SetSoracloudInrouReplicaRuntimeState {
     fn execute(
         self,

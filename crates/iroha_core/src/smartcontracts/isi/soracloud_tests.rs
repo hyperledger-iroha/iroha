@@ -18811,6 +18811,63 @@ fn soracloud_audit_sequence_exhaustion_fails_service_and_app_mutations_atomicall
     Ok(())
 }
 #[test]
+fn service_runtime_write_requires_authority_and_an_exact_active_bundle() -> Result<(), eyre::Report>
+{
+    permissioned_soracloud_transaction!(kura, state, state_block, stx);
+    let bundle = sample_bundle("runtime_authority", "1.0.0", 0);
+    let service = &bundle.service.service_name;
+    isi::DeploySoracloudService {
+        bundle: bundle.clone(),
+        initial_service_configs: BTreeMap::new(),
+        initial_service_secrets: BTreeMap::new(),
+        precondition: SoraServiceMutationPreconditionV1::ServiceAbsent,
+        provenance: bundle_provenance(&bundle),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    let admitted = SoraServiceRuntimeStateV1 {
+        schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
+        service_name: service.clone(),
+        active_service_version: bundle.service.service_version.clone(),
+        health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
+        load_factor_bps: 100,
+        materialized_bundle_hash: bundle.container.bundle_hash,
+    };
+    let write = |state| isi::SetSoracloudRuntimeState { state };
+    write(admitted.clone()).execute(&ALICE_ID, &mut stx)?;
+    Register::account(Account::new(BOB_ID.clone()))
+        .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 1_000);
+    let mut observation = admitted.clone();
+    observation.load_factor_bps = 200;
+    write(observation.clone())
+        .execute(&BOB_ID, &mut stx)
+        .expect_err("a validator with no assignment cannot write service state");
+    for invalid in [
+        SoraServiceRuntimeStateV1 {
+            active_service_version: "2.0.0".to_owned(),
+            ..observation.clone()
+        },
+        SoraServiceRuntimeStateV1 {
+            materialized_bundle_hash: Hash::new(b"unadmitted"),
+            ..observation.clone()
+        },
+        SoraServiceRuntimeStateV1 {
+            load_factor_bps: 10_001,
+            ..observation
+        },
+    ] {
+        write(invalid)
+            .execute(&ALICE_ID, &mut stx)
+            .expect_err("a manager cannot override the active revision, bundle or bounds");
+        assert_eq!(
+            stx.world.soracloud_service_runtime.get(service),
+            Some(&admitted)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn runtime_receipt_sequence_is_ledger_owned_and_cannot_be_poisoned() -> Result<(), eyre::Report> {
     permissioned_soracloud_transaction!(kura, state, state_block, stx);
     let bundle = sample_bundle("receipt_sequence", "1.0.0", 0);

@@ -749,6 +749,7 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::soracloud::RegisterSoracloudUploadedModelBundle> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::FinalizeSoracloudUploadedModelBundle> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::AdvanceSoracloudRollout> => CoreAuthorized,
+    dispatch_instruction::<iroha_data_model::isi::soracloud::SetSoracloudRuntimeState> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::SetSoracloudInrouReplicaRuntimeState> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::ReportSoracloudServiceLeaseUsage> => CoreAuthorized,

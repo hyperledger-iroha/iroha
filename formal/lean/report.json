@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 472,
-  "covered": 472
+  "registered": 473,
+  "covered": 473
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3921,
+  "proved": 3926,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -52916,6 +52916,83 @@
      "location": null,
      "axioms": [
       "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "soracloud::SetSoracloudRuntimeState",
+   "kind": "Soracloud",
+   "model": "Iroha.Isi.Soracloud.Receipts.SetRuntime.exec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudRuntimeState {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_runtime_state(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_service_runtime_authority(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn resolve_inrou_assignments_with_reservations("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Soracloud.Receipts.Authorized a x.state.service x.state.version w ∧\n      x.fmtOk = true ∧\n        x.state.loadBps ≤ 10000 ∧\n          ∃ d,\n            w.fam.deployment x.state.service = some d ∧\n              d.version = x.state.version ∧\n                ∃ b,\n                  w.fam.svc.revisions x.state.service x.state.version = some b ∧\n                    x.state.bundleHash = b.bundleHash ∧\n                      w' =\n                        { ledger := w.ledger, authz := w.authz,\n                          fam := Iroha.Isi.Soracloud.Receipts.SetRuntime.after w.fam x.state }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.Receipts.Authorized a x.state.service x.state.version w",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.current",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.RuntimeCurrent w.fam → Iroha.Isi.Soracloud.RuntimeCurrent w'.fam ∧ w'.fam.seq = w.fam.seq",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.Soracloud.setRuntime_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Soracloud.Receipts.SetRuntime.exec Iroha.Isi.Soracloud.Witness.alice\n        { state := { service := 7, version := 1, health := 0, loadBps := 100, bundleHash := 1 },\n          fmtOk := true }).succeeds\n    Iroha.Isi.Witness.Soracloud.richWorld =\n  true",
+     "location": null,
+     "axioms": [
       "propext"
      ],
      "counterexample": null,
