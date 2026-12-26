@@ -2942,8 +2942,10 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    The core checks ID equality, interval membership, exact epoch continuity and retained-generation
    committee equality. Context IDs never depend on which exact quorum produced a local receipt.
    Ordinary candidate admission, activation, rebinding and election use the incumbent voting
-   algorithm. Each election filters by one algorithm before sizing the largest eligible
-   `3f+1` prefix. Fewer than four eligible seats yield no preparation.
+   algorithm. Each election filters by one algorithm before selecting the largest allowed
+   `3f+1` committee with [nomination-weighted sequential Phragmén](npos_election.md).
+   Stake affects the selection only. Each seat has one vote. Fewer than four eligible
+   seats yield no preparation.
 
    **Governed voting upgrade.** An authorized `SetParameter` may publish
    `validator_voting_upgrade_v1` on an existing NPoS network. Its closed fields are

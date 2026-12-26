@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Review one operator's exposure in a uniform draw without replacement.
 
+This model applies to a uniform tie such as equal self-bonds without nominations.
+Weighted elections require the actual approval graph.
 The pool includes the operator's identities after eligibility checks and deferrals.
 Ownership is an input assumption. The capital estimate covers new self bonds only,
 excluding fees and any previously locked stake. This tool reads no network state.
