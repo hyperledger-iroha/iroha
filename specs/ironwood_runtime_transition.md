@@ -200,9 +200,12 @@ C10 identity `f06b6d0e…` with the DA proof scheme's corrected label (tag 0 `So
 formerly `MerkleSha256`) and the exact BLAKE3 commitment `chunk_root`; the stored pin-intent
 types keep the frozen baseline layout. The new closure includes
 the tag-7 C10 result with its original rejection, receipts, emissions and source. The current build computes
-`21b0c1b5921fdf7fa5aaca01690538e7ada01885ef2f539623407688ee5e747d`
+`acd9edb4a5017516544a177ba95515d09ff288e1ef4fc095c01a58838b00c80b`
 with the single IVM ABI, the certified result's projected validator rosters
-and the `PqV1` beacon binding. Core's release, snapshot and trigger tests pin
+and the `PqV1` beacon binding. The signed block now carries both finalized
+AXT spend anchor roots as `KeyedStateRoot`. Each still occupies 32 bytes,
+but a decoder expecting a marked `Hash` can reject a valid root with a clear
+marker bit. Core's release, snapshot and trigger tests pin
 this compiled identity. The result peer projects as `PeerId` in the schema,
 so decoders must also verify the tagged ML-DSA representation against the
 result codec. Deployment still requires coordinated decoder qualification.

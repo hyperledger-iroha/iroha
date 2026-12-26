@@ -331,7 +331,7 @@ pub fn genesis_identity(
 /// qualify deployed decoders or authorize a network activation.
 #[cfg(test)]
 pub(crate) fn assert_compiled_wire_and_abi() {
-    const WIRE: &str = "21b0c1b5921fdf7fa5aaca01690538e7ada01885ef2f539623407688ee5e747d";
+    const WIRE: &str = "acd9edb4a5017516544a177ba95515d09ff288e1ef4fc095c01a58838b00c80b";
     const ABI: &str = "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5";
 
     let wire = hex::encode(wire_schema_hash());
@@ -767,6 +767,42 @@ mod tests {
             hash_with_certified_result_framing(&[&block, &changed, &execution], abi),
             original
         );
+    }
+
+    /// The block schema must distinguish full State roots from marked hashes
+    /// even though both occupy exactly 32 bytes in a finalized spend anchor.
+    #[test]
+    fn wire_schema_hash_covers_both_finalized_spend_state_roots() {
+        use core::any::TypeId;
+
+        use iroha_data_model::{
+            nexus::AxtFinalizedSpendAnchorV1, sumeragi_finality::KeyedStateRoot,
+        };
+        use iroha_schema::Metadata;
+
+        let [block, consensus, execution] = covered_wire_roots();
+        let abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+        let Some(Metadata::Struct(anchor)) = block.get::<AxtFinalizedSpendAnchorV1>() else {
+            panic!("the signed block must cover finalized spend anchors");
+        };
+        for name in ["pre_state_root", "post_state_root"] {
+            let mut altered = anchor.clone();
+            let root = altered
+                .declarations
+                .iter_mut()
+                .find(|field| field.name == name)
+                .expect("the anchor binds both State roots");
+            assert_eq!(root.ty, TypeId::of::<KeyedStateRoot>());
+            root.ty = TypeId::of::<Hash>();
+            let mut changed = block.clone();
+            changed.insert::<AxtFinalizedSpendAnchorV1>(Metadata::Struct(altered));
+            assert!(wire_root_defects(&changed).is_empty());
+            assert_ne!(
+                hash_with_certified_result_framing(&[&changed, &consensus, &execution], abi),
+                wire_schema_hash(),
+                "{name} must bind the complete State root type"
+            );
+        }
     }
 
     /// The canonical result payload remains covered inside opaque consensus witnesses.
