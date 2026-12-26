@@ -91,6 +91,31 @@ fn finalized_proof_fixture() -> &'static (
     })
 }
 
+// The small membership fixtures use the same synthetic values for both pairs
+// of roots. Derive the expected statement from the fixed original fixture, never
+// from the envelope being tested. Claimed receipt tests use distinct roots.
+fn verify_axt_proof_envelope_against_anchor_v1(
+    envelope: &AxtProofEnvelope,
+    expiry: Option<u64>,
+    anchor: &AxtFinalizedSpendAnchorV1,
+    transactions: &[TransactionEntrypoint],
+) -> Result<AxtVerifiedProof> {
+    let mut expected = compact::decode(&finalized_proof_fixture().0.proof)
+        .unwrap()
+        .statement;
+    expected.public_inputs.old_root = *anchor.pre_state_root.as_ref();
+    expected.public_inputs.new_root = *anchor.post_state_root.as_ref();
+    expected.public_inputs.tx_set_hash = anchor.transaction_set_digest.into();
+    verify_axt_proof_envelope_against_anchor_inner_v1(
+        envelope,
+        expiry,
+        anchor,
+        transactions,
+        None,
+        &expected,
+    )
+}
+
 #[test]
 fn anchored_axt_verifier_checks_exact_public_roots_and_ordered_wires_before_child_proof() {
     let (envelope, anchor, transactions) = finalized_proof_fixture();
@@ -277,18 +302,21 @@ fn anchored_axt_verifier_enforces_its_witness_count_cap_before_hashing() {
 
 #[test]
 fn anchored_axt_public_inputs_compare_every_dataspace_and_digest_byte() {
-    let (_, anchor, _) = finalized_proof_fixture();
-    let inputs = PublicInputs {
-        dsid: dsid_bytes(anchor.dataspace_id.as_u64()),
-        old_root: *anchor.pre_state_root.payload(),
-        new_root: *anchor.post_state_root.payload(),
-        tx_set_hash: anchor.transaction_set_digest.into(),
-        ..PublicInputs::default()
-    };
-    assert!(require_finalized_public_inputs_v1(&inputs, anchor).is_ok());
+    let (envelope, anchor, _) = finalized_proof_fixture();
+    let inputs = compact::decode(&envelope.proof)
+        .unwrap()
+        .statement
+        .public_inputs;
+    assert!(require_finalized_public_inputs_v1(&inputs, anchor, &inputs).is_ok());
+    let mut changed = inputs;
+    changed.slot ^= 1;
+    assert!(require_finalized_public_inputs_v1(&changed, anchor, &inputs).is_err());
+    changed = inputs;
+    changed.perm_root[31] ^= 1;
+    assert!(require_finalized_public_inputs_v1(&changed, anchor, &inputs).is_err());
     let mut changed = inputs;
     changed.dsid[15] = 1;
-    assert!(require_finalized_public_inputs_v1(&changed, anchor).is_err());
+    assert!(require_finalized_public_inputs_v1(&changed, anchor, &inputs).is_err());
     for index in 0..32 {
         for field in [0, 1, 2] {
             let mut changed = inputs;
@@ -297,7 +325,7 @@ fn anchored_axt_public_inputs_compare_every_dataspace_and_digest_byte() {
                 1 => changed.new_root[index] ^= 1,
                 _ => changed.tx_set_hash[index] ^= 1,
             }
-            assert!(require_finalized_public_inputs_v1(&changed, anchor).is_err());
+            assert!(require_finalized_public_inputs_v1(&changed, anchor, &inputs).is_err());
         }
     }
 }

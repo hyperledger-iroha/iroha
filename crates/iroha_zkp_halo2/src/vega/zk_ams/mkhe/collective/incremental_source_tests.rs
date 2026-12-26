@@ -867,7 +867,7 @@ fn incremental_source_has_sealed_limb_streaming_surface_and_private_native_refer
         "encrypt_zk_ams_mkhe_collective_packed_streaming_borrowed_with_prepublication_v1"
     ));
     assert!(borrowed_core.contains("&mut P,"));
-    assert!(public_path.contains("|_: &mut P"));
+    assert!(public_path.contains("|_: &[[u8; 32]],"));
     assert!(!public_path.contains("plaintext_lift"));
     assert!(!public_path.contains("ZkAmsMkheCollectiveCiphertextV1"));
     assert!(!public_path.contains("impl FnOnce"));
@@ -892,7 +892,8 @@ fn incremental_source_has_sealed_limb_streaming_surface_and_private_native_refer
     assert!(callback < output);
     assert!(entropy < output);
     let callback_call = &borrowed_core[callback..output];
-    assert!(callback_call.contains("ciphertext_publisher,"));
+    assert!(!callback_call.contains("ciphertext_publisher,"));
+    assert!(callback_call.contains("active.kernel.canonical_plaintext"));
     assert!(callback_call.contains(")?;"));
     let second_pass = source
         .split("fn publish_next_limb_v1")

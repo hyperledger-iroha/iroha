@@ -184,7 +184,8 @@ fn ballots_never_move_ordinary_pressure_and_ordinary_residents_still_saturate_it
             capacity: nonzero!(1_usize),
         }
     );
-    let snapshot = queue.pressure_snapshot();
+    let snapshot = pressure_while_pending_order_is_locked(&queue);
+    assert_eq!(snapshot.oldest_queued_tx_age_ms, 0);
     assert_eq!(
         (
             snapshot.tracked_tx_count,

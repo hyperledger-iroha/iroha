@@ -65,3 +65,22 @@ def test_axiom_uses_exact_name_components(tmp_path, name):
     )
     assert result.returncode != 0
     assert "unexpected axiom" in result.stderr
+
+
+def test_supplementary_exports_cover_audit():
+    """All supplementary modules must be replayed with all audited roots."""
+    script = CHECK.with_name("check.sh").read_text(encoding="utf-8")
+    commands = script.replace("\\\n", " ").splitlines()
+    calls = [line.split() for line in commands if line.startswith("replay_roots ")]
+    assert calls[0] == ["replay_roots", "Verified", '"${roots[@]}"']
+    assert [call[1] for call in calls[1:]] == [
+        "Fastpq.Security.TraceAcceptance",
+        "Fastpq.Security.RawProjector",
+        "Fastpq.Security.CompiledVerifier",
+        "Fastpq.Security.ObserverRouting",
+    ]
+    audit = (CHECK.parents[1] / "lean/tools/FastpqSecurityAudit.lean").read_text(encoding="utf-8")
+    extra = audit.split("-- Acceptance for all allowed callback orders", 1)[1]
+    expected = ["Fastpq.Security." + n for n in re.findall(r"^#print axioms ([\w.]+)$", extra, re.M)]
+    assert len(expected) == len(set(expected)) == 32
+    assert [name for call in calls[1:] for name in call[2:]] == expected

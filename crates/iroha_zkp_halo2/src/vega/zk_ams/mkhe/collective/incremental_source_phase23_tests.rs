@@ -1659,8 +1659,16 @@ fn structural_gate_preserves_validation_entropy_source_and_output_order() {
     assert!(entropy < source_callback);
     assert!(source_callback < output);
     assert!(core.contains("F: FnOnce("));
-    assert!(core.contains("F: FnOnce(\n        &mut P,"));
-    assert!(source.contains("move |_ciphertext_publisher: &mut P,"));
+    let witness_callback = core
+        .split_once("F: FnOnce(")
+        .unwrap()
+        .1
+        .split_once(") -> Result")
+        .unwrap()
+        .0;
+    assert!(!witness_callback.contains("&mut P"));
+    assert!(witness_callback.contains("&[[u8; 32]]"));
+    assert!(source.contains("move |canonical_plaintext: &[[u8; 32]],"));
     assert!(!core.contains("dyn Fn"));
     assert!(source.contains("try_reserve_exact(PHASE23_MAIN_BLOCKS_PER_RECORD_V1)"));
     assert!(source.contains("main.capacity() != PHASE23_MAIN_BLOCKS_PER_RECORD_V1"));

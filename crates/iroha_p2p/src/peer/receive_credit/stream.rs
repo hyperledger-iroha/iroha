@@ -109,6 +109,7 @@ struct Queued<T> {
 /// One Data record or a bounded write of independently sealed controls.
 struct Writing {
     record: Vec<u8>,
+    spare_raw: Vec<u8>,
     offset: usize,
     class: Option<Class>,
     tail: Option<Tail>,
@@ -130,6 +131,7 @@ impl Writing {
     ) -> Result<Self, Error> {
         Ok(Self {
             record: record::seal_controls(crypto, headers)?,
+            spare_raw: Vec::new(),
             offset: 0,
             class: None,
             tail: None,
@@ -143,12 +145,14 @@ impl Writing {
         queued: Queued<T>,
         class: Class,
     ) -> Result<Self, Error> {
-        let Body::Prepared(prepared, bytes) = queued.body else {
+        let Body::Prepared(mut prepared, bytes) = queued.body else {
             return Err(Error::Format);
         };
+        let spare_raw = std::mem::take(&mut prepared.spare_raw);
         let record = prepared.seal(crypto)?;
         Ok(Self {
             record,
+            spare_raw,
             offset: 0,
             class: Some(class),
             tail: (queued.phase == Phase::GrantedRun
@@ -193,13 +197,16 @@ impl Writing {
     }
 }
 
-/// Largest receive buffer kept between records. It is part of the fixed
-/// per-tenure parser cells charged by `CONTROL_BYTES`. A larger allocation is
-/// released after decoding.
+/// Largest receive buffer kept in the parser's fixed control cells.
+/// A larger allocation must belong to a specific funded Data record.
 const RETAINED_RECEIVE_BYTES: usize = 16 * 1024;
 /// Amortize the outer peer select across buffered TLS fragments while
 /// keeping the writer and other classes eligible between bounded reads.
 const BODY_READ_BUDGET: usize = 4;
+/// A 128 KiB body can span eight ready 16 KiB TLS fragments. Limit the
+/// longer turn to bulk Low records when there is no scheduled writer.
+/// Never wait to fill the turn or delay a grant or heartbeat for it.
+const BULK_READ_BUDGET: usize = 8;
 
 /// Incremental reader of one record. Every completed offset is committed
 /// before another await, so a cancelled read resumes exactly.
@@ -252,6 +259,7 @@ impl Reading {
         read: &mut (dyn AsyncRead + Send + Unpin),
         ledger: &mut Ledger,
         binding: &Binding,
+        writer_pending: bool,
     ) -> Result<bool, Error> {
         if self.parsed.is_none() {
             // Every valid header has the same width. Read the prefix and
@@ -296,11 +304,23 @@ impl Reading {
             let needed = encrypted
                 .checked_add(align - 1)
                 .ok_or(Error::FrameTooLarge)?;
+            if let Some(grant) = self.reservation.as_mut() {
+                // A different compression ratio can change the wire extent
+                // even for identical grants. Drop undersized storage before
+                // allocating a replacement under this grant.
+                let buffer = std::mem::take(&mut grant.wire_buffer);
+                if needed > RETAINED_RECEIVE_BYTES && buffer.capacity() >= needed {
+                    self.body = buffer;
+                }
+            }
             if needed > self.body.capacity() {
-                // Small buffers grow in buckets within the tenure's fixed
-                // allowance. A larger grant funds exactly its own allocation.
                 let capacity = if needed <= RETAINED_RECEIVE_BYTES {
                     needed.next_power_of_two()
+                } else if header.zstd_len != 0 {
+                    // Equal grants can compress to slightly different sizes.
+                    // The checked 1/8 saving above 16 KiB covers this slack
+                    // within the grant. The read limit stays exact.
+                    needed.next_multiple_of(1024)
                 } else {
                     needed
                 };
@@ -314,7 +334,17 @@ impl Reading {
             self.body_end = self.body_start + encrypted;
             self.parsed = Some(header);
         }
-        for attempt in 0..BODY_READ_BUDGET {
+        let budget = if !writer_pending
+            && self
+                .reservation
+                .as_ref()
+                .is_some_and(|grant| grant.class == Class::Low && grant.plaintext >= 128 * 1024)
+        {
+            BULK_READ_BUDGET
+        } else {
+            BODY_READ_BUDGET
+        };
+        for attempt in 0..budget {
             let remaining = self.body_end - self.body.len();
             if remaining == 0 {
                 break;
@@ -345,11 +375,13 @@ impl Reading {
         self.parsed = None;
         self.body_start = 0;
         self.body_end = 0;
-        self.reservation = None;
         self.body.clear();
         if self.body.capacity() > RETAINED_RECEIVE_BYTES {
             self.body = Vec::new();
         }
+        // On authentication or decode failure, free the body before its
+        // reservation wakes another reader waiting for those bytes.
+        self.reservation = None;
     }
 }
 
@@ -524,13 +556,22 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             old.class == Some(class) && old.bytes.as_ref().is_some_and(|b| b.bytes == charge)
         });
         let (recycled, bytes) = if let Some(old) = reuse {
-            (old.record, old.bytes.expect("checked writer lease"))
+            (
+                (old.record, old.spare_raw),
+                old.bytes.expect("checked writer lease"),
+            )
         } else {
             let bytes = self.send_bytes[class.index()]
                 .try_reserve(charge, false)
                 .ok_or(Error::Format)?;
-            (Vec::new(), bytes)
+            ((Vec::new(), Vec::new()), bytes)
         };
+        // During promotion the new head is still in slot zero. Immediate
+        // preparation happens on an empty queue and keeps no spare storage.
+        let keep_raw = class == Class::Low
+            && self.queued[class.index()]
+                .get(1)
+                .is_some_and(|next| next.header.plaintext == header.plaintext);
         let record = record::PreparedRecord::data::<E>(
             header,
             length,
@@ -538,6 +579,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             payload.topic(),
             self.path_delay.path(),
             recycled,
+            keep_raw,
         )?;
         Ok(Body::Prepared(record, bytes))
     }
@@ -732,15 +774,12 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
     /// Authenticate and apply the record completed by `self.reading`.
     fn receive(&mut self) -> Result<Option<PeerMessage<T>>, Error> {
         let header = self.reading.parsed.take().ok_or(Error::Format)?;
-        let reservation = self.reading.reservation.take();
         let prefixed_header = self.reading.prefixed_header;
-        let start = self.reading.body_start;
         let mut body = core::mem::take(&mut self.reading.body);
         let outcome = self.receive_sealed(
             header,
-            reservation,
             &prefixed_header[4..self.reading.header_read],
-            &mut body[start..],
+            &mut body,
         );
         self.reading.body = body;
         self.reading.reset();
@@ -749,10 +788,10 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
     fn receive_sealed(
         &mut self,
         header: Header,
-        mut reservation: Option<Reservation>,
         header_bytes: &[u8],
-        sealed: &mut [u8],
+        body: &mut Vec<u8>,
     ) -> Result<Option<PeerMessage<T>>, Error> {
+        let sealed = &mut body[self.reading.body_start..];
         let plaintext = record::open(&self.crypto, header_bytes, sealed)?;
         let expected_tail = self.expected_tail.take();
         let outcome = match header.kind()? {
@@ -856,7 +895,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 None
             }
             Kind::Data => {
-                let mut reservation = reservation.take().ok_or(Error::Format)?;
+                let reservation = self.reading.reservation.as_mut().ok_or(Error::Format)?;
                 if plaintext.len() != header.body_len()? {
                     return Err(Error::Format);
                 }
@@ -882,31 +921,39 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         self.reading.payload_align,
                         &mut reservation.decode_buffer,
                     )?;
-                    let decoded = run::receive_credit_decode::<T>(
+                    run::receive_credit_decode::<T>(
                         frame,
                         reservation.class,
                         self.caps,
                         Some(topic),
-                    )?;
-                    // A real, already granted successor has its own budget.
-                    // Never keep storage for a speculative advance or an
-                    // unfunded request, or carry it across a size change.
-                    if let Some(next) = self.ledger.requests[Class::Low.index()].front_mut()
-                        && !next.advance
-                        && let Some(grant) = next.reservation.as_mut()
-                        && grant.plaintext == reservation.plaintext
-                    {
+                    )?
+                };
+                // Transfer cleared buffers only after authentication and
+                // decoding, and only to a matching, independently funded
+                // successor. Controls and speculative advances never get one.
+                if reservation.class == Class::Low
+                    && (header.zstd_len != 0 || body.capacity() > RETAINED_RECEIVE_BYTES)
+                    && let Some(next) = self.ledger.requests[Class::Low.index()].front_mut()
+                    && !next.advance
+                    && let Some(grant) = next.reservation.as_mut()
+                    && grant.plaintext == reservation.plaintext
+                {
+                    if body.capacity() > RETAINED_RECEIVE_BYTES {
+                        body.clear();
+                        grant.wire_buffer = std::mem::take(body);
+                    }
+                    if header.zstd_len != 0 {
                         reservation.decode_buffer.clear();
                         grant.decode_buffer = std::mem::take(&mut reservation.decode_buffer);
                     }
-                    decoded
-                };
+                }
                 if reservation.scope == GrantScope::Run
                     && header.plaintext >= u64::from(record::GOSSIP_TAIL_MIN)
                 {
                     self.expected_tail = Some(Tail::from(header));
                 }
-                Some(reservation.delivered(self.peer.clone(), decoded, self.connection))
+                let grant = self.reading.reservation.take().ok_or(Error::Format)?;
+                Some(grant.delivered(self.peer.clone(), decoded, self.connection))
             }
         };
         self.authenticated_records = self
@@ -946,9 +993,12 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             Released,
         }
         let progress = {
-            let read = self
-                .reading
-                .advance::<E>(&mut *self.read, &mut self.ledger, &self.binding);
+            let read = self.reading.advance::<E>(
+                &mut *self.read,
+                &mut self.ledger,
+                &self.binding,
+                self.writing.is_some(),
+            );
             let write = async {
                 if self.writing.is_none() {
                     let Some((timer, key)) = &mut self.pending_tail else {
@@ -1113,6 +1163,8 @@ async fn malformed_tag_fences_reader_without_delivery_or_unspent_grant_reuse() {
     .await
     .unwrap();
     assert!(stream.failed);
+    assert!(stream.reading.reservation.is_none());
+    assert!(stream.reading.body.is_empty());
     assert_eq!(
         stream.authenticated_records(),
         0,

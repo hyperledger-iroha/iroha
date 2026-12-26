@@ -1407,8 +1407,21 @@ fn parse_identifier_receipt_value(value: JsonValue) -> BridgeResult<IdentifierRe
             .get("attestation")
             .ok_or(BridgeError::IdentifierReceipt)?,
     )?;
+    if !matches!(
+        (payload.execution.verification_mode, &attestation),
+        (
+            RamLfeVerificationMode::Signed,
+            RamLfeReceiptAttestation::Signed(_)
+        ) | (
+            RamLfeVerificationMode::Proof,
+            RamLfeReceiptAttestation::Proof(_)
+        )
+    ) || object.len() != 2 + usize::from(object.contains_key("phone_retail_canonicality"))
+    {
+        return Err(BridgeError::IdentifierReceipt);
+    }
     let phone_retail_canonicality = match object.get("phone_retail_canonicality") {
-        None | Some(JsonValue::Null) => None,
+        None => None,
         Some(value) => Some(
             norito::json::from_value(value.clone()).map_err(|_| BridgeError::IdentifierReceipt)?,
         ),
@@ -1419,11 +1432,36 @@ fn parse_identifier_receipt_value(value: JsonValue) -> BridgeResult<IdentifierRe
         phone_retail_canonicality,
     })
 }
-fn validate_identifier_claim_account(
+/// Bind the transaction to its original opening and selected deployment before signing.
+/// Core independently checks the signatures, current policy, block clock and replay state.
+fn validate_identifier_claim(
+    network_id: &NetworkId,
     account: &AccountId,
     receipt: &IdentifierResolutionReceipt,
 ) -> BridgeResult<()> {
-    if &receipt.payload.account_id != account {
+    let payload = &receipt.payload;
+    let execution = &payload.execution;
+    let opening = &payload.opening.payload;
+    let expires = opening
+        .expires_at_ms
+        .ok_or(BridgeError::IdentifierReceipt)?;
+    if &payload.network_id != network_id
+        || &payload.account_id != account
+        || execution.backend.require_production_support().is_err()
+        || execution.verification_mode != RamLfeVerificationMode::Signed
+        || receipt.attestation.signature().is_none()
+        || execution.program_id != opening.program_id
+        || execution.input_ciphertext_hash != opening.input_ciphertext_hash
+        || execution.output_ciphertext_hash != opening.output_ciphertext_hash
+        || execution.parameter_digest != opening.parameter_digest
+        || execution.evaluation_key_digest != opening.evaluation_key_digest
+        || execution.output_hash != opening.opened_output_hash
+        || execution.executed_at_ms != opening.opened_at_ms
+        || execution.expires_at_ms != Some(expires)
+        || opening.opened_at_ms == 0
+        || expires <= opening.opened_at_ms
+        || expires - opening.opened_at_ms > 120_000
+    {
         return Err(BridgeError::IdentifierReceipt);
     }
     Ok(())
@@ -1567,6 +1605,11 @@ fn parse_identifier_output_opening_value(
     let payload_object = payload_value
         .as_object()
         .ok_or(BridgeError::IdentifierReceipt)?;
+    if object.len() != 2
+        || payload_object.len() != 7 + usize::from(payload_object.contains_key("expires_at_ms"))
+    {
+        return Err(BridgeError::IdentifierReceipt);
+    }
     let program_id = parse_identifier_program_id_value(
         payload_object
             .get("program_id")
@@ -1603,7 +1646,8 @@ fn parse_identifier_output_opening_value(
         .ok_or(BridgeError::IdentifierReceipt)?;
     let expires_at_ms = payload_object
         .get("expires_at_ms")
-        .and_then(JsonValue::as_u64);
+        .map(|value| value.as_u64().ok_or(BridgeError::IdentifierReceipt))
+        .transpose()?;
     let signature = parse_identifier_receipt_signature(object.get("signature"), false)?;
     Ok(iroha_data_model::ram_lfe::RamLfeOutputOpening {
         payload: iroha_data_model::ram_lfe::RamLfeOutputOpeningPayload {
@@ -1690,6 +1734,9 @@ fn parse_identifier_execution_payload_value(
     value: &JsonValue,
 ) -> BridgeResult<RamLfeExecutionReceiptPayload> {
     let object = value.as_object().ok_or(BridgeError::IdentifierReceipt)?;
+    if object.len() != 11 + usize::from(object.contains_key("expires_at_ms")) {
+        return Err(BridgeError::IdentifierReceipt);
+    }
     let program_id = parse_identifier_program_id_value(
         object
             .get("program_id")
@@ -1744,7 +1791,10 @@ fn parse_identifier_execution_payload_value(
         .get("executed_at_ms")
         .and_then(JsonValue::as_u64)
         .ok_or(BridgeError::IdentifierReceipt)?;
-    let expires_at_ms = object.get("expires_at_ms").and_then(JsonValue::as_u64);
+    let expires_at_ms = object
+        .get("expires_at_ms")
+        .map(|value| value.as_u64().ok_or(BridgeError::IdentifierReceipt))
+        .transpose()?;
     Ok(RamLfeExecutionReceiptPayload {
         program_id,
         program_digest,
@@ -10838,7 +10888,7 @@ define_ed25519_signed_transaction_wrapper! {
         let key_slice = unsafe { slice::from_raw_parts(private_key_ptr, private_key_len as usize) };
         let private_key = parse_private_key_with_algorithm(key_slice, algorithm)?;
         let receipt = parse_identifier_receipt_bytes(receipt_ptr, receipt_len)?;
-        validate_identifier_claim_account(&account, &receipt)?;
+        validate_identifier_claim(&network_id, &account, &receipt)?;
         let fee_payment =
             unsafe { parse_fee_payment_intent_bridge(fee_payment_json_ptr, fee_payment_json_len)? };
         let (signed_bytes, hash_bytes) = encode_instruction_transaction(
@@ -13823,8 +13873,17 @@ mod tests {
                                 "program_digest",
                                 JsonValue::from(hex_hash(payload.execution.program_digest)),
                             ),
-                            ("backend", JsonValue::from("bfv-programmed-v1")),
-                            ("verification_mode", JsonValue::from("signed")),
+                            (
+                                "backend",
+                                JsonValue::from(payload.execution.backend.as_str()),
+                            ),
+                            (
+                                "verification_mode",
+                                JsonValue::from(match payload.execution.verification_mode {
+                                    RamLfeVerificationMode::Signed => "signed",
+                                    RamLfeVerificationMode::Proof => "proof",
+                                }),
+                            ),
                             (
                                 "input_ciphertext_hash",
                                 JsonValue::from(hex_hash(payload.execution.input_ciphertext_hash)),
@@ -14198,21 +14257,45 @@ mod tests {
         assert!(matches!(err, BridgeError::IdentifierReceipt));
     }
     #[test]
-    fn validate_identifier_claim_account_rejects_mismatched_receipt_account() {
-        let payload = sample_identifier_receipt_payload();
-        let receipt =
+    fn validate_identifier_claim_binds_network_account_and_original_opening() {
+        let mut payload = sample_identifier_receipt_payload();
+        payload.execution.backend = RamLfeBackend::HkdfSha3_512PrfV1;
+        payload.execution.executed_at_ms = payload.opening.payload.opened_at_ms;
+        payload.execution.output_hash = payload.opening.payload.opened_output_hash;
+        let mut receipt =
             parse_identifier_receipt_value(sample_identifier_signed_receipt_json(&payload))
                 .expect("parse structured torii receipt");
-        validate_identifier_claim_account(&payload.account_id, &receipt)
-            .expect("matching claim account must pass");
+        let check = |value: &IdentifierResolutionReceipt| {
+            validate_identifier_claim(&payload.network_id, &payload.account_id, value)
+        };
+        check(&receipt).expect("matching scope must pass");
         let other_account = AccountId::new(
             checked_identifier_receipt_ed25519_key_fixture()
                 .public_key()
                 .clone(),
         );
-        let err = validate_identifier_claim_account(&other_account, &receipt)
-            .expect_err("mismatched claim account must fail before transaction encoding");
-        assert!(matches!(err, BridgeError::IdentifierReceipt));
+        assert!(validate_identifier_claim(&payload.network_id, &other_account, &receipt).is_err());
+        let other_network = NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"other-network")),
+        );
+        assert!(validate_identifier_claim(&other_network, &payload.account_id, &receipt).is_err());
+        receipt.payload.execution.backend = RamLfeBackend::BfvProgrammedV1;
+        assert!(check(&receipt).is_err());
+        receipt.payload.execution = payload.execution.clone();
+        receipt.payload.execution.verification_mode = RamLfeVerificationMode::Proof;
+        receipt.attestation =
+            RamLfeReceiptAttestation::Proof(ProofBox::new("opaque".into(), vec![1]));
+        assert!(check(&receipt).is_err());
+        receipt = parse_identifier_receipt_value(sample_identifier_signed_receipt_json(&payload))
+            .unwrap();
+        receipt.payload.execution.input_ciphertext_hash = Hash::new(b"other-input");
+        assert!(check(&receipt).is_err());
+        receipt.payload.execution = payload.execution.clone();
+        for expiry in [None, Some(8), Some(120_009)] {
+            receipt.payload.opening.payload.expires_at_ms = expiry;
+            receipt.payload.execution.expires_at_ms = expiry;
+            assert!(check(&receipt).is_err());
+        }
     }
     #[test]
     fn parse_identifier_receipt_rejects_padded_payload_fields() {
@@ -14309,8 +14392,36 @@ mod tests {
         }
     }
     #[test]
-    fn parse_identifier_receipt_rejects_padded_proof_attestation_fields() {
+    fn parse_identifier_receipt_rejects_mismatched_attestations_and_ignored_fields() {
         let payload = sample_identifier_receipt_payload();
+        let signed = sample_identifier_signed_receipt_json(&payload);
+        for path in [
+            &["payload", "execution", "verification_mode"][..],
+            &["payload", "execution", "expires_at_ms"],
+            &["payload", "opening", "payload", "expires_at_ms"],
+            &["payload", "execution", "proof_backend"],
+            &["payload", "opening", "proof_backend"],
+            &["payload", "opening", "payload", "proof_backend"],
+            &["proof_backend"],
+        ] {
+            let mut value = signed.clone();
+            set_json_string_at_path(&mut value, path, "proof".into());
+            assert!(parse_identifier_receipt_value(value).is_err(), "{path:?}");
+        }
+        let mixed = sample_identifier_receipt_json(
+            &payload,
+            json_object([
+                ("kind", JsonValue::from("proof")),
+                ("proof_backend", JsonValue::from("pipa-r/pasta")),
+                ("proof_b64", JsonValue::from("AQID")),
+            ]),
+        );
+        assert!(parse_identifier_receipt_value(mixed).is_err());
+    }
+    #[test]
+    fn parse_identifier_receipt_rejects_padded_proof_attestation_fields() {
+        let mut payload = sample_identifier_receipt_payload();
+        payload.execution.verification_mode = RamLfeVerificationMode::Proof;
         let canonical = sample_identifier_receipt_json(
             &payload,
             json_object([

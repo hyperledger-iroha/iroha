@@ -4947,9 +4947,7 @@ public sealed record class ToriiIdentifierResolveResponse
     [JsonPropertyName("signature")]
     public string Signature { get; init; } = string.Empty;
 
-    [JsonPropertyName("signature_payload_hex")]
-    public string SignaturePayloadHex { get; init; } = string.Empty;
-
+    /// <summary>The structured payload and attestation. Decoding does not verify their authority.</summary>
     [JsonPropertyName("signature_payload")]
     public JsonNode? SignaturePayload
     {

@@ -15,6 +15,14 @@ use std::num::NonZeroUsize;
 #[cfg(feature = "telemetry")]
 #[derive(Debug)]
 pub struct OwnedStatus {
+    pub(super) sample: std::sync::Arc<StatusSample>,
+    pub(super) build: iroha_torii_shared::status::BuildStatus,
+}
+
+/// One immutable observation shared only by adjacent, already admitted callers.
+#[cfg(feature = "telemetry")]
+#[derive(Debug, Clone)]
+pub(super) struct StatusSample {
     status: iroha_torii_shared::status::Status,
     classified_height: u64,
 }
@@ -24,7 +32,12 @@ impl OwnedStatus {
     /// Consume the immutable response together with its classified State height.
     /// Runtime gauges are sampled observables; block counters and Nexus share the target.
     pub fn into_parts(self) -> (iroha_torii_shared::status::Status, u64) {
-        (self.status, self.classified_height)
+        let StatusSample {
+            mut status,
+            classified_height,
+        } = std::sync::Arc::unwrap_or_clone(self.sample);
+        status.build = self.build;
+        (status, classified_height)
     }
 }
 
@@ -357,14 +370,15 @@ impl Actor {
     }
 
     #[cfg(feature = "telemetry")]
-    pub(super) fn owned_status(
+    pub(super) fn sample_status(
         &self,
         target: &TelemetryStatusTarget,
-        build: &iroha_torii_shared::status::BuildStatus,
-    ) -> Result<OwnedStatus, StatusSnapshotError> {
+    ) -> Result<std::sync::Arc<StatusSample>, StatusSnapshotError> {
         let height =
             u64::try_from(target.height).map_err(|_| StatusSnapshotError::CounterOverflow)?;
-        let mut status = self.metrics.status_snapshot(build);
+        let mut status = self
+            .metrics
+            .status_snapshot(&iroha_torii_shared::status::BuildStatus::default());
         if self.last_sync_block != target.height
             || self.last_sync_hash != target.tip
             || status.blocks != height
@@ -374,10 +388,10 @@ impl Actor {
         status.nexus = Some(iroha_torii_shared::status::NexusStatus::from(
             &target.routing_policy,
         ));
-        Ok(OwnedStatus {
+        Ok(std::sync::Arc::new(StatusSample {
             status,
             classified_height: height,
-        })
+        }))
     }
 }
 

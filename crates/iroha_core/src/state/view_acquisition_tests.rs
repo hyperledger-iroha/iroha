@@ -18,11 +18,45 @@ fn state() -> Arc<State> {
 }
 
 fn busy(state: &State) -> ReleaseWait {
+    let sample = state.try_status_world_once(|_, _| ());
     match state.try_view_once() {
-        Err(StateViewError::Busy(wait)) => wait,
+        Err(StateViewError::Busy(wait)) => {
+            assert!(matches!(sample, Err(StateViewError::Busy(original)) if original == wait));
+            wait
+        }
         Err(error) => panic!("unexpected original reader failure: {error}"),
         Ok(_) => panic!("held physical reader owner must refuse immediately"),
     }
+}
+
+#[test]
+fn status_world_sample_matches_full_view_and_releases_readers() {
+    let state = state();
+    let sample = state
+        .try_status_world_once(|height, world| {
+            (
+                height,
+                world.domains().len(),
+                world.peers().len(),
+                world.abi_version(),
+            )
+        })
+        .unwrap();
+    let view = state.try_view_once().unwrap();
+    assert_eq!(
+        sample,
+        (
+            view.height(),
+            view.world().domains().len(),
+            view.world().peers().len(),
+            view.world().abi_version()
+        )
+    );
+    drop(view);
+    let _writer = state
+        .latest_block_header
+        .try_write()
+        .expect("sample has released the header");
 }
 
 #[test]

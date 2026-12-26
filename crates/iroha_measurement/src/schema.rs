@@ -265,6 +265,11 @@ impl core::fmt::Display for SchemaError {
 
 impl std::error::Error for SchemaError {}
 
+/// Sorted JSON field names and their descriptor types. `u32` and `u64` are
+/// exact unsigned integers. A trailing `?` admits null. The `enum:`, `object:`
+/// and `list:` prefixes refer to named schema entries.
+type Fields = &'static [(&'static str, &'static str)];
+
 /// Reader over one JSON object with an exact key set.
 struct Reader<'a> {
     map: &'a Map,
@@ -272,24 +277,23 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn open(
-        value: &'a Value,
-        path: &'a str,
-        keys: &'static [&'static str],
-    ) -> Result<Self, SchemaError> {
+    fn open(value: &'a Value, path: &'a str, fields: Fields) -> Result<Self, SchemaError> {
         let Value::Object(map) = value else {
             return Err(SchemaError::Shape {
                 path: path.to_owned(),
                 expected: "object",
             });
         };
-        if let Some(key) = map.keys().find(|key| !keys.contains(&key.as_str())) {
+        if let Some(key) = map
+            .keys()
+            .find(|key| !fields.iter().any(|&(name, _)| name == key.as_str()))
+        {
             return Err(SchemaError::UnknownKey {
                 path: path.to_owned(),
                 key: key.clone(),
             });
         }
-        if let Some(key) = keys.iter().find(|key| !map.contains_key(**key)) {
+        if let Some(&(key, _)) = fields.iter().find(|(name, _)| !map.contains_key(*name)) {
             return Err(SchemaError::MissingKey {
                 path: path.to_owned(),
                 key,
@@ -310,7 +314,7 @@ impl<'a> Reader<'a> {
     }
 
     fn u64(&self, key: &'static str) -> Result<u64, SchemaError> {
-        unsigned(self.value(key)?, &self.at(key))
+        unsigned(self.value(key)?, || self.at(key))
     }
 
     fn u32(&self, key: &'static str) -> Result<u32, SchemaError> {
@@ -323,7 +327,7 @@ impl<'a> Reader<'a> {
     fn optional_u64(&self, key: &'static str) -> Result<Option<u64>, SchemaError> {
         match self.value(key)? {
             Value::Null => Ok(None),
-            value => unsigned(value, &self.at(key)).map(Some),
+            value => unsigned(value, || self.at(key)).map(Some),
         }
     }
 
@@ -339,8 +343,12 @@ impl<'a> Reader<'a> {
     }
 
     fn text(&self, key: &'static str) -> Result<String, SchemaError> {
+        self.text_ref(key).map(str::to_owned)
+    }
+
+    fn text_ref(&self, key: &'static str) -> Result<&'a str, SchemaError> {
         match self.value(key)? {
-            Value::String(text) => Ok(text.clone()),
+            Value::String(text) => Ok(text),
             _ => Err(SchemaError::Shape {
                 path: self.at(key),
                 expected: "string",
@@ -374,12 +382,15 @@ impl<'a> Reader<'a> {
         key: &'static str,
         parse: impl Fn(&str) -> Option<T>,
     ) -> Result<T, SchemaError> {
-        let text = self.text(key)?;
-        let parsed = parse(&text);
-        parsed.ok_or_else(|| SchemaError::UnknownText {
+        let text = self.text_ref(key)?;
+        parse(text).ok_or_else(|| SchemaError::UnknownText {
             path: self.at(key),
-            text,
+            text: text.to_owned(),
         })
+    }
+
+    fn classification(&self) -> Result<Classification, SchemaError> {
+        self.word("classification", Classification::parse)
     }
 
     fn list<T>(
@@ -402,29 +413,29 @@ impl<'a> Reader<'a> {
 }
 
 /// Decode an exact unsigned integer; floats and negative numbers are rejected.
-fn unsigned(value: &Value, path: &str) -> Result<u64, SchemaError> {
+fn unsigned(value: &Value, path: impl FnOnce() -> String) -> Result<u64, SchemaError> {
     match value {
-        Value::Number(json::Number::U64(number)) => Ok(*number),
-        Value::Number(json::Number::I64(number)) => {
-            u64::try_from(*number).map_err(|_| SchemaError::Shape {
-                path: path.to_owned(),
-                expected: "unsigned 64-bit integer",
-            })
-        }
-        _ => Err(SchemaError::Shape {
-            path: path.to_owned(),
-            expected: "unsigned 64-bit integer",
-        }),
+        Value::Number(json::Number::U64(number)) => Some(*number),
+        Value::Number(json::Number::I64(number)) => u64::try_from(*number).ok(),
+        _ => None,
     }
+    .ok_or_else(|| SchemaError::Shape {
+        path: path(),
+        expected: "unsigned 64-bit integer",
+    })
 }
 
-fn object<const N: usize>(pairs: [(&'static str, Value); N]) -> Value {
+fn object(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     Value::Object(
         pairs
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value))
             .collect(),
     )
+}
+
+fn array<T>(items: &[T], encode: impl Fn(&T) -> Value) -> Value {
+    Value::Array(items.iter().map(encode).collect())
 }
 
 fn optional_number(value: Option<u64>) -> Value {
@@ -466,16 +477,16 @@ pub struct RunContext {
     pub cache_policy: CachePolicy,
 }
 
-const CONTEXT_KEYS: &[&str] = &[
-    "artifact",
-    "cache_policy",
-    "config",
-    "hardware",
-    "profile",
-    "schema",
-    "source_commit",
-    "source_dirty",
-    "source_dirty_digest",
+const CONTEXT_FIELDS: Fields = &[
+    ("artifact", "text"),
+    ("cache_policy", "enum:cache_policy"),
+    ("config", "text"),
+    ("hardware", "text"),
+    ("profile", "text"),
+    ("schema", "text"),
+    ("source_commit", "text"),
+    ("source_dirty", "bool"),
+    ("source_dirty_digest", "text?"),
 ];
 
 impl RunContext {
@@ -497,20 +508,24 @@ impl RunContext {
 
     /// JSON view written by the harness.
     pub fn to_json_value(&self) -> Value {
-        object([
+        object(self.fields().chain([("schema", word(CONTEXT_SCHEMA_V1))]))
+    }
+
+    fn fields(&self) -> impl Iterator<Item = (&'static str, Value)> {
+        [
             ("artifact", Value::String(self.artifact.clone())),
             ("cache_policy", word(self.cache_policy.as_str())),
             ("config", Value::String(self.config.clone())),
             ("hardware", Value::String(self.hardware.clone())),
             ("profile", Value::String(self.profile.clone())),
-            ("schema", word(CONTEXT_SCHEMA_V1)),
             ("source_commit", Value::String(self.source_commit.clone())),
             ("source_dirty", Value::Bool(self.source_dirty)),
             (
                 "source_dirty_digest",
                 optional_string(self.source_dirty_digest.as_ref()),
             ),
-        ])
+        ]
+        .into_iter()
     }
 
     /// Decode the JSON view written by the harness.
@@ -518,14 +533,18 @@ impl RunContext {
     /// # Errors
     /// Returns the first shape, key or word that differs from the schema.
     pub fn from_json_value(value: &Value) -> Result<Self, SchemaError> {
-        let reader = Reader::open(value, "context", CONTEXT_KEYS)?;
-        let schema = reader.text("schema")?;
+        let reader = Reader::open(value, "context", CONTEXT_FIELDS)?;
+        let schema = reader.text_ref("schema")?;
         if schema != CONTEXT_SCHEMA_V1 {
             return Err(SchemaError::UnknownText {
                 path: reader.at("schema"),
-                text: schema,
+                text: schema.to_owned(),
             });
         }
+        Self::read_fields(&reader)
+    }
+
+    fn read_fields(reader: &Reader<'_>) -> Result<Self, SchemaError> {
         Ok(Self {
             source_commit: reader.text("source_commit")?,
             source_dirty: reader.boolean("source_dirty")?,
@@ -567,18 +586,18 @@ pub struct RunIdentity {
     pub context: RunContext,
 }
 
-const IDENTITY_KEYS: &[&str] = &[
-    "artifact",
-    "cache_policy",
-    "config",
-    "emitter",
-    "flow",
-    "hardware",
-    "profile",
-    "source_commit",
-    "source_dirty",
-    "source_dirty_digest",
-    "workload",
+const IDENTITY_FIELDS: Fields = &[
+    ("artifact", "text"),
+    ("cache_policy", "enum:cache_policy"),
+    ("config", "text"),
+    ("emitter", "text"),
+    ("flow", "enum:flow"),
+    ("hardware", "text"),
+    ("profile", "text"),
+    ("source_commit", "text"),
+    ("source_dirty", "bool"),
+    ("source_dirty_digest", "text?"),
+    ("workload", "text"),
 ];
 
 impl RunIdentity {
@@ -598,43 +617,20 @@ impl RunIdentity {
     }
 
     fn to_json_value(&self) -> Value {
-        object([
-            ("artifact", Value::String(self.context.artifact.clone())),
-            ("cache_policy", word(self.context.cache_policy.as_str())),
-            ("config", Value::String(self.context.config.clone())),
+        object(self.context.fields().chain([
             ("emitter", Value::String(self.emitter.clone())),
             ("flow", word(self.flow.as_str())),
-            ("hardware", Value::String(self.context.hardware.clone())),
-            ("profile", Value::String(self.context.profile.clone())),
-            (
-                "source_commit",
-                Value::String(self.context.source_commit.clone()),
-            ),
-            ("source_dirty", Value::Bool(self.context.source_dirty)),
-            (
-                "source_dirty_digest",
-                optional_string(self.context.source_dirty_digest.as_ref()),
-            ),
             ("workload", Value::String(self.workload.clone())),
-        ])
+        ]))
     }
 
     fn from_json_value(value: &Value, path: &str) -> Result<Self, SchemaError> {
-        let reader = Reader::open(value, path, IDENTITY_KEYS)?;
+        let reader = Reader::open(value, path, IDENTITY_FIELDS)?;
         Ok(Self {
             workload: reader.text("workload")?,
             flow: reader.word("flow", FlowKind::parse)?,
             emitter: reader.text("emitter")?,
-            context: RunContext {
-                source_commit: reader.text("source_commit")?,
-                source_dirty: reader.boolean("source_dirty")?,
-                source_dirty_digest: reader.optional_text("source_dirty_digest")?,
-                artifact: reader.text("artifact")?,
-                profile: reader.text("profile")?,
-                config: reader.text("config")?,
-                hardware: reader.text("hardware")?,
-                cache_policy: reader.word("cache_policy", CachePolicy::parse)?,
-            },
+            context: RunContext::read_fields(&reader)?,
         })
     }
 }
@@ -699,37 +695,34 @@ pub struct PhaseNode {
     pub live_bytes_high_water: u64,
 }
 
-const PHASE_NODE_KEYS: &[&str] = &[
-    "active_threads_max",
-    "allocated_bytes",
-    "allocations",
-    "calls",
-    "completed",
-    "interrupted",
-    "label",
-    "live_bytes_high_water",
-    "load_milli_first_enter",
-    "load_milli_last_exit",
-    "load_milli_max",
-    "parent",
-    "peak_concurrent_children",
-    "process_cpu_window_exclusive_ns",
-    "process_cpu_window_inclusive_ns",
-    "thread_cpu_exclusive_ns",
-    "thread_cpu_inclusive_ns",
-    "truncated",
-    "unwound",
-    "wall_exclusive_ns",
-    "wall_inclusive_ns",
+const PHASE_NODE_FIELDS: Fields = &[
+    ("active_threads_max", "u32"),
+    ("allocated_bytes", "u64"),
+    ("allocations", "u64"),
+    ("calls", "u64"),
+    ("completed", "u64"),
+    ("interrupted", "u64"),
+    ("label", "text"),
+    ("live_bytes_high_water", "u64"),
+    ("load_milli_first_enter", "u64"),
+    ("load_milli_last_exit", "u64"),
+    ("load_milli_max", "u64"),
+    ("parent", "u32?"),
+    ("peak_concurrent_children", "u32"),
+    ("process_cpu_window_exclusive_ns", "u64"),
+    ("process_cpu_window_inclusive_ns", "u64"),
+    ("thread_cpu_exclusive_ns", "u64"),
+    ("thread_cpu_inclusive_ns", "u64"),
+    ("truncated", "u64"),
+    ("unwound", "u64"),
+    ("wall_exclusive_ns", "u64"),
+    ("wall_inclusive_ns", "u64"),
 ];
 
 impl PhaseNode {
     fn to_json_value(&self) -> Value {
         object([
-            (
-                "active_threads_max",
-                Value::from(u64::from(self.active_threads_max)),
-            ),
+            ("active_threads_max", Value::from(self.active_threads_max)),
             ("allocated_bytes", Value::from(self.allocated_bytes)),
             ("allocations", Value::from(self.allocations)),
             ("calls", Value::from(self.calls)),
@@ -752,7 +745,7 @@ impl PhaseNode {
             ("parent", optional_number(self.parent.map(u64::from))),
             (
                 "peak_concurrent_children",
-                Value::from(u64::from(self.peak_concurrent_children)),
+                Value::from(self.peak_concurrent_children),
             ),
             (
                 "process_cpu_window_exclusive_ns",
@@ -778,7 +771,7 @@ impl PhaseNode {
     }
 
     fn from_json_value(value: &Value, path: &str) -> Result<Self, SchemaError> {
-        let reader = Reader::open(value, path, PHASE_NODE_KEYS)?;
+        let reader = Reader::open(value, path, PHASE_NODE_FIELDS)?;
         Ok(Self {
             parent: reader.optional_u32("parent")?,
             label: reader.text("label")?,
@@ -814,7 +807,10 @@ pub struct PhaseTree {
     pub nodes: Vec<PhaseNode>,
 }
 
-const PHASE_TREE_KEYS: &[&str] = &["classification", "nodes"];
+const PHASE_TREE_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("nodes", "list:phase_node"),
+];
 
 /// One raw failure, retained exactly as the instrumented code reported it.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -827,7 +823,7 @@ pub struct RawFailure {
     pub code: String,
 }
 
-const RAW_FAILURE_KEYS: &[&str] = &["code", "phase", "stage"];
+const RAW_FAILURE_FIELDS: Fields = &[("code", "text"), ("phase", "u32"), ("stage", "text")];
 
 /// Every failure reported during the run, in report order.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -840,7 +836,11 @@ pub struct FailureLog {
     pub dropped: u64,
 }
 
-const FAILURE_LOG_KEYS: &[&str] = &["classification", "dropped", "entries"];
+const FAILURE_LOG_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("dropped", "u64"),
+    ("entries", "list:failure"),
+];
 
 /// A named public size observed inside one phase.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -861,14 +861,14 @@ pub struct ByteCounter {
     pub max_bytes: u64,
 }
 
-const BYTE_COUNTER_KEYS: &[&str] = &[
-    "count",
-    "kind",
-    "label",
-    "max_bytes",
-    "min_bytes",
-    "phase",
-    "total_bytes",
+const BYTE_COUNTER_FIELDS: Fields = &[
+    ("count", "u64"),
+    ("kind", "enum:byte_kind"),
+    ("label", "text"),
+    ("max_bytes", "u64"),
+    ("min_bytes", "u64"),
+    ("phase", "u32"),
+    ("total_bytes", "u64"),
 ];
 
 /// All named byte counters.
@@ -880,7 +880,10 @@ pub struct ByteCounters {
     pub entries: Vec<ByteCounter>,
 }
 
-const BYTE_COUNTERS_KEYS: &[&str] = &["classification", "entries"];
+const BYTE_COUNTERS_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("entries", "list:byte_counter"),
+];
 
 /// A named public count of completed work observed inside one phase.
 ///
@@ -903,13 +906,13 @@ pub struct WorkCounter {
     pub max_units: u64,
 }
 
-const WORK_COUNTER_KEYS: &[&str] = &[
-    "count",
-    "label",
-    "max_units",
-    "min_units",
-    "phase",
-    "total_units",
+const WORK_COUNTER_FIELDS: Fields = &[
+    ("count", "u64"),
+    ("label", "text"),
+    ("max_units", "u64"),
+    ("min_units", "u64"),
+    ("phase", "u32"),
+    ("total_units", "u64"),
 ];
 
 /// All named work counters.
@@ -921,7 +924,10 @@ pub struct WorkCounters {
     pub entries: Vec<WorkCounter>,
 }
 
-const WORK_COUNTERS_KEYS: &[&str] = &["classification", "entries"];
+const WORK_COUNTERS_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("entries", "list:work_counter"),
+];
 
 /// Allocation accounting from one scoped counter or one allocation budget.
 ///
@@ -952,17 +958,17 @@ pub struct AllocationSource {
     pub live_buffers_high_water: u64,
 }
 
-const ALLOCATION_SOURCE_KEYS: &[&str] = &[
-    "allocated_bytes",
-    "allocations",
-    "freed_bytes",
-    "frees",
-    "kind",
-    "label",
-    "live_buffers",
-    "live_buffers_high_water",
-    "live_bytes",
-    "live_bytes_high_water",
+const ALLOCATION_SOURCE_FIELDS: Fields = &[
+    ("allocated_bytes", "u64"),
+    ("allocations", "u64"),
+    ("freed_bytes", "u64"),
+    ("frees", "u64"),
+    ("kind", "enum:allocation_source_kind"),
+    ("label", "text"),
+    ("live_buffers", "u64"),
+    ("live_buffers_high_water", "u64"),
+    ("live_bytes", "u64"),
+    ("live_bytes_high_water", "u64"),
 ];
 
 /// Allocation and live-buffer observations.
@@ -974,7 +980,10 @@ pub struct AllocationObservation {
     pub sources: Vec<AllocationSource>,
 }
 
-const ALLOCATION_OBSERVATION_KEYS: &[&str] = &["classification", "sources"];
+const ALLOCATION_OBSERVATION_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("sources", "list:allocation_source"),
+];
 
 /// Process-level observations taken by the emitting process itself.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -1007,20 +1016,20 @@ pub struct ProcessObservation {
     pub thermal_source: String,
 }
 
-const PROCESS_OBSERVATION_KEYS: &[&str] = &[
-    "classification",
-    "cpu_system_ns",
-    "cpu_user_ns",
-    "load_milli_begin",
-    "load_milli_finish",
-    "logical_cpus",
-    "peak_rss_bytes",
-    "peak_rss_bytes_at_begin",
-    "peak_rss_source",
-    "pid",
-    "thermal_begin",
-    "thermal_finish",
-    "thermal_source",
+const PROCESS_OBSERVATION_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("cpu_system_ns", "u64"),
+    ("cpu_user_ns", "u64"),
+    ("load_milli_begin", "u64"),
+    ("load_milli_finish", "u64"),
+    ("logical_cpus", "u32"),
+    ("peak_rss_bytes", "u64"),
+    ("peak_rss_bytes_at_begin", "u64"),
+    ("peak_rss_source", "enum:peak_rss_source"),
+    ("pid", "u32"),
+    ("thermal_begin", "enum:thermal_state"),
+    ("thermal_finish", "enum:thermal_state"),
+    ("thermal_source", "text"),
 ];
 
 /// A worker count declared for one phase.
@@ -1032,7 +1041,7 @@ pub struct PhaseWorkers {
     pub workers: u32,
 }
 
-const PHASE_WORKERS_KEYS: &[&str] = &["phase", "workers"];
+const PHASE_WORKERS_FIELDS: Fields = &[("phase", "u32"), ("workers", "u32")];
 
 /// Caller-declared worker counts: node-local scheduling, never validity.
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
@@ -1047,11 +1056,11 @@ pub struct Scheduling {
     pub phase_workers: Vec<PhaseWorkers>,
 }
 
-const SCHEDULING_KEYS: &[&str] = &[
-    "classification",
-    "phase_workers",
-    "workers",
-    "workers_provenance",
+const SCHEDULING_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("phase_workers", "list:phase_workers"),
+    ("workers", "u32"),
+    ("workers_provenance", "text"),
 ];
 
 /// The address-space limit actually in force for the emitting process.
@@ -1069,12 +1078,12 @@ pub struct AddressSpaceObservation {
     pub enforced: bool,
 }
 
-const ADDRESS_SPACE_KEYS: &[&str] = &[
-    "classification",
-    "enforced",
-    "hard_limit_bytes",
-    "soft_limit_bytes",
-    "source",
+const ADDRESS_SPACE_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("enforced", "bool"),
+    ("hard_limit_bytes", "u64?"),
+    ("soft_limit_bytes", "u64?"),
+    ("source", "text"),
 ];
 
 /// A value the caller declared instead of measuring.
@@ -1094,13 +1103,13 @@ pub struct DeclaredQuantity {
     pub provenance: String,
 }
 
-const DECLARED_QUANTITY_KEYS: &[&str] = &[
-    "classification",
-    "label",
-    "provenance",
-    "provenance_kind",
-    "unit",
-    "value",
+const DECLARED_QUANTITY_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("label", "text"),
+    ("provenance", "text"),
+    ("provenance_kind", "enum:provenance_kind"),
+    ("unit", "enum:unit"),
+    ("value", "u64"),
 ];
 
 /// Events the recorder could not attribute; nonzero overflow rejects the report.
@@ -1124,16 +1133,16 @@ pub struct RecorderHealth {
     pub forced_closes: u64,
 }
 
-const RECORDER_HEALTH_KEYS: &[&str] = &[
-    "classification",
-    "clock_anomaly_events",
-    "counter_overflow_events",
-    "forced_closes",
-    "invalid_label_events",
-    "node_overflow_events",
-    "span_overflow_events",
-    "stale_guard_events",
-    "stale_parent_events",
+const RECORDER_HEALTH_FIELDS: Fields = &[
+    ("classification", "enum:classification"),
+    ("clock_anomaly_events", "u64"),
+    ("counter_overflow_events", "u64"),
+    ("forced_closes", "u64"),
+    ("invalid_label_events", "u64"),
+    ("node_overflow_events", "u64"),
+    ("span_overflow_events", "u64"),
+    ("stale_guard_events", "u64"),
+    ("stale_parent_events", "u64"),
 ];
 
 /// One complete public-only record of a measured run.
@@ -1171,197 +1180,43 @@ pub struct MeasurementRecord {
     pub recorder: RecorderHealth,
 }
 
-const RECORD_KEYS: &[&str] = &[
-    "address_space",
-    "allocations",
-    "byte_counters",
-    "declared",
-    "failures",
-    "identity",
-    "outcome",
-    "phase_tree",
-    "process",
-    "recorder",
-    "scheduling",
-    "schema",
-    "work_counters",
+const RECORD_FIELDS: Fields = &[
+    ("address_space", "object:address_space"),
+    ("allocations", "object:allocations"),
+    ("byte_counters", "object:byte_counters"),
+    ("declared", "list:declared_quantity"),
+    ("failures", "object:failures"),
+    ("identity", "object:identity"),
+    ("outcome", "enum:outcome"),
+    ("phase_tree", "object:phase_tree"),
+    ("process", "object:process"),
+    ("recorder", "object:recorder"),
+    ("scheduling", "object:scheduling"),
+    ("schema", "text"),
+    ("work_counters", "object:work_counters"),
 ];
 
-/// JSON type of every key of every object kind, in the order of its key set.
-///
-/// `u64` and `u32` are exact unsigned integers, `?` admits `null`,
-/// `enum:<name>` is one of the listed words, `object:<kind>` and
-/// `list:<kind>` nest another object kind. Emitters and validators in other
-/// languages decode the JSON view from this table.
-const FIELD_TYPES: &[(&str, &[&str], &[&str])] = &[
-    (
-        "address_space",
-        ADDRESS_SPACE_KEYS,
-        &["enum:classification", "bool", "u64?", "u64?", "text"],
-    ),
-    (
-        "allocation_source",
-        ALLOCATION_SOURCE_KEYS,
-        &[
-            "u64",
-            "u64",
-            "u64",
-            "u64",
-            "enum:allocation_source_kind",
-            "text",
-            "u64",
-            "u64",
-            "u64",
-            "u64",
-        ],
-    ),
-    (
-        "allocations",
-        ALLOCATION_OBSERVATION_KEYS,
-        &["enum:classification", "list:allocation_source"],
-    ),
-    (
-        "byte_counter",
-        BYTE_COUNTER_KEYS,
-        &["u64", "enum:byte_kind", "text", "u64", "u64", "u32", "u64"],
-    ),
-    (
-        "byte_counters",
-        BYTE_COUNTERS_KEYS,
-        &["enum:classification", "list:byte_counter"],
-    ),
-    (
-        "context",
-        CONTEXT_KEYS,
-        &[
-            "text",
-            "enum:cache_policy",
-            "text",
-            "text",
-            "text",
-            "text",
-            "text",
-            "bool",
-            "text?",
-        ],
-    ),
-    (
-        "declared_quantity",
-        DECLARED_QUANTITY_KEYS,
-        &[
-            "enum:classification",
-            "text",
-            "text",
-            "enum:provenance_kind",
-            "enum:unit",
-            "u64",
-        ],
-    ),
-    ("failure", RAW_FAILURE_KEYS, &["text", "u32", "text"]),
-    (
-        "failures",
-        FAILURE_LOG_KEYS,
-        &["enum:classification", "u64", "list:failure"],
-    ),
-    (
-        "identity",
-        IDENTITY_KEYS,
-        &[
-            "text",
-            "enum:cache_policy",
-            "text",
-            "text",
-            "enum:flow",
-            "text",
-            "text",
-            "text",
-            "bool",
-            "text?",
-            "text",
-        ],
-    ),
-    (
-        "phase_node",
-        PHASE_NODE_KEYS,
-        &[
-            "u32", "u64", "u64", "u64", "u64", "u64", "text", "u64", "u64", "u64", "u64", "u32?",
-            "u32", "u64", "u64", "u64", "u64", "u64", "u64", "u64", "u64",
-        ],
-    ),
-    (
-        "phase_tree",
-        PHASE_TREE_KEYS,
-        &["enum:classification", "list:phase_node"],
-    ),
-    ("phase_workers", PHASE_WORKERS_KEYS, &["u32", "u32"]),
-    (
-        "process",
-        PROCESS_OBSERVATION_KEYS,
-        &[
-            "enum:classification",
-            "u64",
-            "u64",
-            "u64",
-            "u64",
-            "u32",
-            "u64",
-            "u64",
-            "enum:peak_rss_source",
-            "u32",
-            "enum:thermal_state",
-            "enum:thermal_state",
-            "text",
-        ],
-    ),
-    (
-        "record",
-        RECORD_KEYS,
-        &[
-            "object:address_space",
-            "object:allocations",
-            "object:byte_counters",
-            "list:declared_quantity",
-            "object:failures",
-            "object:identity",
-            "enum:outcome",
-            "object:phase_tree",
-            "object:process",
-            "object:recorder",
-            "object:scheduling",
-            "text",
-            "object:work_counters",
-        ],
-    ),
-    (
-        "recorder",
-        RECORDER_HEALTH_KEYS,
-        &[
-            "enum:classification",
-            "u64",
-            "u64",
-            "u64",
-            "u64",
-            "u64",
-            "u64",
-            "u64",
-            "u64",
-        ],
-    ),
-    (
-        "scheduling",
-        SCHEDULING_KEYS,
-        &["enum:classification", "list:phase_workers", "u32", "text"],
-    ),
-    (
-        "work_counter",
-        WORK_COUNTER_KEYS,
-        &["u64", "text", "u64", "u64", "u32", "u64"],
-    ),
-    (
-        "work_counters",
-        WORK_COUNTERS_KEYS,
-        &["enum:classification", "list:work_counter"],
-    ),
+/// Object kinds exposed by the JSON schema descriptor.
+const FIELD_TYPES: &[(&str, Fields)] = &[
+    ("address_space", ADDRESS_SPACE_FIELDS),
+    ("allocation_source", ALLOCATION_SOURCE_FIELDS),
+    ("allocations", ALLOCATION_OBSERVATION_FIELDS),
+    ("byte_counter", BYTE_COUNTER_FIELDS),
+    ("byte_counters", BYTE_COUNTERS_FIELDS),
+    ("context", CONTEXT_FIELDS),
+    ("declared_quantity", DECLARED_QUANTITY_FIELDS),
+    ("failure", RAW_FAILURE_FIELDS),
+    ("failures", FAILURE_LOG_FIELDS),
+    ("identity", IDENTITY_FIELDS),
+    ("phase_node", PHASE_NODE_FIELDS),
+    ("phase_tree", PHASE_TREE_FIELDS),
+    ("phase_workers", PHASE_WORKERS_FIELDS),
+    ("process", PROCESS_OBSERVATION_FIELDS),
+    ("record", RECORD_FIELDS),
+    ("recorder", RECORDER_HEALTH_FIELDS),
+    ("scheduling", SCHEDULING_FIELDS),
+    ("work_counter", WORK_COUNTER_FIELDS),
+    ("work_counters", WORK_COUNTERS_FIELDS),
 ];
 
 /// Emitter-label prefixes of adapters that write the Norito form of a record
@@ -1373,8 +1228,8 @@ pub const NORITO_SIBLING_EMITTER_PREFIXES: &[&str] = &["rust."];
 /// JSON keys whose numbers identify something and carry no classification.
 pub const STRUCTURAL_NUMBER_KEYS: &[&str] = &["parent", "phase", "pid"];
 
-fn classification_word(value: Classification) -> Value {
-    word(value.as_str())
+fn classification_field(value: Classification) -> (&'static str, Value) {
+    ("classification", word(value.as_str()))
 }
 
 fn render(value: &Value) -> String {
@@ -1388,135 +1243,87 @@ impl MeasurementRecord {
     /// The JSON view as a value with alphabetically ordered keys.
     pub fn to_json_value(&self) -> Value {
         let failures = object([
-            (
-                "classification",
-                classification_word(self.failures.classification),
-            ),
+            classification_field(self.failures.classification),
             ("dropped", Value::from(self.failures.dropped)),
             (
                 "entries",
-                Value::Array(
-                    self.failures
-                        .entries
-                        .iter()
-                        .map(|failure| {
-                            object([
-                                ("code", Value::String(failure.code.clone())),
-                                ("phase", Value::from(u64::from(failure.phase))),
-                                ("stage", Value::String(failure.stage.clone())),
-                            ])
-                        })
-                        .collect(),
-                ),
+                array(&self.failures.entries, |failure| {
+                    object([
+                        ("code", Value::String(failure.code.clone())),
+                        ("phase", Value::from(failure.phase)),
+                        ("stage", Value::String(failure.stage.clone())),
+                    ])
+                }),
             ),
         ]);
         let phase_tree = object([
-            (
-                "classification",
-                classification_word(self.phase_tree.classification),
-            ),
+            classification_field(self.phase_tree.classification),
             (
                 "nodes",
-                Value::Array(
-                    self.phase_tree
-                        .nodes
-                        .iter()
-                        .map(PhaseNode::to_json_value)
-                        .collect(),
-                ),
+                array(&self.phase_tree.nodes, PhaseNode::to_json_value),
             ),
         ]);
         let byte_counters = object([
-            (
-                "classification",
-                classification_word(self.byte_counters.classification),
-            ),
+            classification_field(self.byte_counters.classification),
             (
                 "entries",
-                Value::Array(
-                    self.byte_counters
-                        .entries
-                        .iter()
-                        .map(|counter| {
-                            object([
-                                ("count", Value::from(counter.count)),
-                                ("kind", word(counter.kind.as_str())),
-                                ("label", Value::String(counter.label.clone())),
-                                ("max_bytes", Value::from(counter.max_bytes)),
-                                ("min_bytes", Value::from(counter.min_bytes)),
-                                ("phase", Value::from(u64::from(counter.phase))),
-                                ("total_bytes", Value::from(counter.total_bytes)),
-                            ])
-                        })
-                        .collect(),
-                ),
+                array(&self.byte_counters.entries, |counter| {
+                    object([
+                        ("count", Value::from(counter.count)),
+                        ("kind", word(counter.kind.as_str())),
+                        ("label", Value::String(counter.label.clone())),
+                        ("max_bytes", Value::from(counter.max_bytes)),
+                        ("min_bytes", Value::from(counter.min_bytes)),
+                        ("phase", Value::from(counter.phase)),
+                        ("total_bytes", Value::from(counter.total_bytes)),
+                    ])
+                }),
             ),
         ]);
         let work_counters = object([
-            (
-                "classification",
-                classification_word(self.work_counters.classification),
-            ),
+            classification_field(self.work_counters.classification),
             (
                 "entries",
-                Value::Array(
-                    self.work_counters
-                        .entries
-                        .iter()
-                        .map(|counter| {
-                            object([
-                                ("count", Value::from(counter.count)),
-                                ("label", Value::String(counter.label.clone())),
-                                ("max_units", Value::from(counter.max_units)),
-                                ("min_units", Value::from(counter.min_units)),
-                                ("phase", Value::from(u64::from(counter.phase))),
-                                ("total_units", Value::from(counter.total_units)),
-                            ])
-                        })
-                        .collect(),
-                ),
+                array(&self.work_counters.entries, |counter| {
+                    object([
+                        ("count", Value::from(counter.count)),
+                        ("label", Value::String(counter.label.clone())),
+                        ("max_units", Value::from(counter.max_units)),
+                        ("min_units", Value::from(counter.min_units)),
+                        ("phase", Value::from(counter.phase)),
+                        ("total_units", Value::from(counter.total_units)),
+                    ])
+                }),
             ),
         ]);
         let allocations = object([
-            (
-                "classification",
-                classification_word(self.allocations.classification),
-            ),
+            classification_field(self.allocations.classification),
             (
                 "sources",
-                Value::Array(
-                    self.allocations
-                        .sources
-                        .iter()
-                        .map(|source| {
-                            object([
-                                ("allocated_bytes", Value::from(source.allocated_bytes)),
-                                ("allocations", Value::from(source.allocations)),
-                                ("freed_bytes", Value::from(source.freed_bytes)),
-                                ("frees", Value::from(source.frees)),
-                                ("kind", word(source.kind.as_str())),
-                                ("label", Value::String(source.label.clone())),
-                                ("live_buffers", Value::from(source.live_buffers)),
-                                (
-                                    "live_buffers_high_water",
-                                    Value::from(source.live_buffers_high_water),
-                                ),
-                                ("live_bytes", Value::from(source.live_bytes)),
-                                (
-                                    "live_bytes_high_water",
-                                    Value::from(source.live_bytes_high_water),
-                                ),
-                            ])
-                        })
-                        .collect(),
-                ),
+                array(&self.allocations.sources, |source| {
+                    object([
+                        ("allocated_bytes", Value::from(source.allocated_bytes)),
+                        ("allocations", Value::from(source.allocations)),
+                        ("freed_bytes", Value::from(source.freed_bytes)),
+                        ("frees", Value::from(source.frees)),
+                        ("kind", word(source.kind.as_str())),
+                        ("label", Value::String(source.label.clone())),
+                        ("live_buffers", Value::from(source.live_buffers)),
+                        (
+                            "live_buffers_high_water",
+                            Value::from(source.live_buffers_high_water),
+                        ),
+                        ("live_bytes", Value::from(source.live_bytes)),
+                        (
+                            "live_bytes_high_water",
+                            Value::from(source.live_bytes_high_water),
+                        ),
+                    ])
+                }),
             ),
         ]);
         let process = object([
-            (
-                "classification",
-                classification_word(self.process.classification),
-            ),
+            classification_field(self.process.classification),
             ("cpu_system_ns", Value::from(self.process.cpu_system_ns)),
             ("cpu_user_ns", Value::from(self.process.cpu_user_ns)),
             (
@@ -1527,10 +1334,7 @@ impl MeasurementRecord {
                 "load_milli_finish",
                 Value::from(self.process.load_milli_finish),
             ),
-            (
-                "logical_cpus",
-                Value::from(u64::from(self.process.logical_cpus)),
-            ),
+            ("logical_cpus", Value::from(self.process.logical_cpus)),
             ("peak_rss_bytes", Value::from(self.process.peak_rss_bytes)),
             (
                 "peak_rss_bytes_at_begin",
@@ -1540,7 +1344,7 @@ impl MeasurementRecord {
                 "peak_rss_source",
                 word(self.process.peak_rss_source.as_str()),
             ),
-            ("pid", Value::from(u64::from(self.process.pid))),
+            ("pid", Value::from(self.process.pid)),
             ("thermal_begin", word(self.process.thermal_begin.as_str())),
             ("thermal_finish", word(self.process.thermal_finish.as_str())),
             (
@@ -1549,36 +1353,24 @@ impl MeasurementRecord {
             ),
         ]);
         let scheduling = object([
-            (
-                "classification",
-                classification_word(self.scheduling.classification),
-            ),
+            classification_field(self.scheduling.classification),
             (
                 "phase_workers",
-                Value::Array(
-                    self.scheduling
-                        .phase_workers
-                        .iter()
-                        .map(|entry| {
-                            object([
-                                ("phase", Value::from(u64::from(entry.phase))),
-                                ("workers", Value::from(u64::from(entry.workers))),
-                            ])
-                        })
-                        .collect(),
-                ),
+                array(&self.scheduling.phase_workers, |entry| {
+                    object([
+                        ("phase", Value::from(entry.phase)),
+                        ("workers", Value::from(entry.workers)),
+                    ])
+                }),
             ),
-            ("workers", Value::from(u64::from(self.scheduling.workers))),
+            ("workers", Value::from(self.scheduling.workers)),
             (
                 "workers_provenance",
                 Value::String(self.scheduling.workers_provenance.clone()),
             ),
         ]);
         let address_space = object([
-            (
-                "classification",
-                classification_word(self.address_space.classification),
-            ),
+            classification_field(self.address_space.classification),
             ("enforced", Value::Bool(self.address_space.enforced)),
             (
                 "hard_limit_bytes",
@@ -1590,29 +1382,18 @@ impl MeasurementRecord {
             ),
             ("source", Value::String(self.address_space.source.clone())),
         ]);
-        let declared = Value::Array(
-            self.declared
-                .iter()
-                .map(|quantity| {
-                    object([
-                        (
-                            "classification",
-                            classification_word(quantity.classification),
-                        ),
-                        ("label", Value::String(quantity.label.clone())),
-                        ("provenance", Value::String(quantity.provenance.clone())),
-                        ("provenance_kind", word(quantity.provenance_kind.as_str())),
-                        ("unit", word(quantity.unit.as_str())),
-                        ("value", Value::from(quantity.value)),
-                    ])
-                })
-                .collect(),
-        );
+        let declared = array(&self.declared, |quantity| {
+            object([
+                classification_field(quantity.classification),
+                ("label", Value::String(quantity.label.clone())),
+                ("provenance", Value::String(quantity.provenance.clone())),
+                ("provenance_kind", word(quantity.provenance_kind.as_str())),
+                ("unit", word(quantity.unit.as_str())),
+                ("value", Value::from(quantity.value)),
+            ])
+        });
         let recorder = object([
-            (
-                "classification",
-                classification_word(Classification::Measured),
-            ),
+            classification_field(Classification::Measured),
             (
                 "clock_anomaly_events",
                 Value::from(self.recorder.clock_anomaly_events),
@@ -1668,17 +1449,17 @@ impl MeasurementRecord {
     /// # Errors
     /// Returns the first difference from the schema.
     pub fn from_json_value(value: &Value) -> Result<Self, SchemaError> {
-        let reader = Reader::open(value, "record", RECORD_KEYS)?;
+        let reader = Reader::open(value, "record", RECORD_FIELDS)?;
 
         let failures = Reader::open(
             reader.value("failures")?,
             "record.failures",
-            FAILURE_LOG_KEYS,
+            FAILURE_LOG_FIELDS,
         )?;
         let failures = FailureLog {
-            classification: failures.word("classification", Classification::parse)?,
+            classification: failures.classification()?,
             entries: failures.list("entries", |value, path| {
-                let entry = Reader::open(value, path, RAW_FAILURE_KEYS)?;
+                let entry = Reader::open(value, path, RAW_FAILURE_FIELDS)?;
                 Ok(RawFailure {
                     phase: entry.u32("phase")?,
                     stage: entry.text("stage")?,
@@ -1691,22 +1472,22 @@ impl MeasurementRecord {
         let tree = Reader::open(
             reader.value("phase_tree")?,
             "record.phase_tree",
-            PHASE_TREE_KEYS,
+            PHASE_TREE_FIELDS,
         )?;
         let phase_tree = PhaseTree {
-            classification: tree.word("classification", Classification::parse)?,
+            classification: tree.classification()?,
             nodes: tree.list("nodes", PhaseNode::from_json_value)?,
         };
 
         let counters = Reader::open(
             reader.value("byte_counters")?,
             "record.byte_counters",
-            BYTE_COUNTERS_KEYS,
+            BYTE_COUNTERS_FIELDS,
         )?;
         let byte_counters = ByteCounters {
-            classification: counters.word("classification", Classification::parse)?,
+            classification: counters.classification()?,
             entries: counters.list("entries", |value, path| {
-                let entry = Reader::open(value, path, BYTE_COUNTER_KEYS)?;
+                let entry = Reader::open(value, path, BYTE_COUNTER_FIELDS)?;
                 Ok(ByteCounter {
                     phase: entry.u32("phase")?,
                     kind: entry.word("kind", ByteKind::parse)?,
@@ -1722,12 +1503,12 @@ impl MeasurementRecord {
         let work = Reader::open(
             reader.value("work_counters")?,
             "record.work_counters",
-            WORK_COUNTERS_KEYS,
+            WORK_COUNTERS_FIELDS,
         )?;
         let work_counters = WorkCounters {
-            classification: work.word("classification", Classification::parse)?,
+            classification: work.classification()?,
             entries: work.list("entries", |value, path| {
-                let entry = Reader::open(value, path, WORK_COUNTER_KEYS)?;
+                let entry = Reader::open(value, path, WORK_COUNTER_FIELDS)?;
                 Ok(WorkCounter {
                     phase: entry.u32("phase")?,
                     label: entry.text("label")?,
@@ -1742,12 +1523,12 @@ impl MeasurementRecord {
         let allocation = Reader::open(
             reader.value("allocations")?,
             "record.allocations",
-            ALLOCATION_OBSERVATION_KEYS,
+            ALLOCATION_OBSERVATION_FIELDS,
         )?;
         let allocations = AllocationObservation {
-            classification: allocation.word("classification", Classification::parse)?,
+            classification: allocation.classification()?,
             sources: allocation.list("sources", |value, path| {
-                let entry = Reader::open(value, path, ALLOCATION_SOURCE_KEYS)?;
+                let entry = Reader::open(value, path, ALLOCATION_SOURCE_FIELDS)?;
                 Ok(AllocationSource {
                     label: entry.text("label")?,
                     kind: entry.word("kind", AllocationSourceKind::parse)?,
@@ -1766,10 +1547,10 @@ impl MeasurementRecord {
         let process = Reader::open(
             reader.value("process")?,
             "record.process",
-            PROCESS_OBSERVATION_KEYS,
+            PROCESS_OBSERVATION_FIELDS,
         )?;
         let process = ProcessObservation {
-            classification: process.word("classification", Classification::parse)?,
+            classification: process.classification()?,
             pid: process.u32("pid")?,
             logical_cpus: process.u32("logical_cpus")?,
             cpu_user_ns: process.u64("cpu_user_ns")?,
@@ -1787,14 +1568,14 @@ impl MeasurementRecord {
         let scheduling = Reader::open(
             reader.value("scheduling")?,
             "record.scheduling",
-            SCHEDULING_KEYS,
+            SCHEDULING_FIELDS,
         )?;
         let scheduling = Scheduling {
-            classification: scheduling.word("classification", Classification::parse)?,
+            classification: scheduling.classification()?,
             workers: scheduling.u32("workers")?,
             workers_provenance: scheduling.text("workers_provenance")?,
             phase_workers: scheduling.list("phase_workers", |value, path| {
-                let entry = Reader::open(value, path, PHASE_WORKERS_KEYS)?;
+                let entry = Reader::open(value, path, PHASE_WORKERS_FIELDS)?;
                 Ok(PhaseWorkers {
                     phase: entry.u32("phase")?,
                     workers: entry.u32("workers")?,
@@ -1805,10 +1586,10 @@ impl MeasurementRecord {
         let address = Reader::open(
             reader.value("address_space")?,
             "record.address_space",
-            ADDRESS_SPACE_KEYS,
+            ADDRESS_SPACE_FIELDS,
         )?;
         let address_space = AddressSpaceObservation {
-            classification: address.word("classification", Classification::parse)?,
+            classification: address.classification()?,
             source: address.text("source")?,
             soft_limit_bytes: address.optional_u64("soft_limit_bytes")?,
             hard_limit_bytes: address.optional_u64("hard_limit_bytes")?,
@@ -1816,9 +1597,9 @@ impl MeasurementRecord {
         };
 
         let declared = reader.list("declared", |value, path| {
-            let entry = Reader::open(value, path, DECLARED_QUANTITY_KEYS)?;
+            let entry = Reader::open(value, path, DECLARED_QUANTITY_FIELDS)?;
             Ok(DeclaredQuantity {
-                classification: entry.word("classification", Classification::parse)?,
+                classification: entry.classification()?,
                 label: entry.text("label")?,
                 unit: entry.word("unit", Unit::parse)?,
                 value: entry.u64("value")?,
@@ -1830,9 +1611,9 @@ impl MeasurementRecord {
         let health = Reader::open(
             reader.value("recorder")?,
             "record.recorder",
-            RECORDER_HEALTH_KEYS,
+            RECORDER_HEALTH_FIELDS,
         )?;
-        let health_classification = health.word("classification", Classification::parse)?;
+        let health_classification = health.classification()?;
         if health_classification != Classification::Measured {
             return Err(SchemaError::UnknownText {
                 path: health.at("classification"),
@@ -1913,11 +1694,11 @@ impl json::JsonDeserialize for MeasurementRecord {
 }
 
 fn words<T: Copy>(all: &[T], spell: impl Fn(T) -> &'static str) -> Value {
-    Value::Array(all.iter().map(|value| word(spell(*value))).collect())
+    array(all, |value| word(spell(*value)))
 }
 
 fn keys(list: &[&'static str]) -> Value {
-    Value::Array(list.iter().map(|key| word(key)).collect())
+    array(list, |key| word(key))
 }
 
 /// Machine-readable description of the JSON view, generated from this module.
@@ -2008,23 +1789,12 @@ pub fn schema_descriptor() -> Value {
         ("decode_fixed_classification", keys(&["recorder"])),
         (
             "fields",
-            Value::Object(
-                FIELD_TYPES
-                    .iter()
-                    .map(|(kind, names, types)| {
-                        (
-                            (*kind).to_owned(),
-                            Value::Object(
-                                names
-                                    .iter()
-                                    .zip(types.iter())
-                                    .map(|(name, kind)| ((*name).to_owned(), word(kind)))
-                                    .collect(),
-                            ),
-                        )
-                    })
-                    .collect(),
-            ),
+            object(FIELD_TYPES.iter().map(|&(kind, fields)| {
+                (
+                    kind,
+                    object(fields.iter().map(|&(name, ty)| (name, word(ty)))),
+                )
+            })),
         ),
         (
             "limits",
@@ -2213,6 +1983,10 @@ mod tests {
         assert_eq!(from_norito.to_json_view(), record.to_json_view());
     }
 
+    fn field_names(fields: Fields) -> Vec<&'static str> {
+        fields.iter().map(|&(name, _)| name).collect()
+    }
+
     fn keys_of(value: &Value) -> Vec<&str> {
         value
             .as_object()
@@ -2239,35 +2013,37 @@ mod tests {
             })
         };
         for (path, expected) in [
-            (&[][..], RECORD_KEYS),
-            (&["identity"][..], IDENTITY_KEYS),
-            (&["failures"][..], FAILURE_LOG_KEYS),
-            (&["failures", "entries", "0"][..], RAW_FAILURE_KEYS),
-            (&["phase_tree"][..], PHASE_TREE_KEYS),
-            (&["phase_tree", "nodes", "0"][..], PHASE_NODE_KEYS),
-            (&["byte_counters"][..], BYTE_COUNTERS_KEYS),
-            (&["byte_counters", "entries", "0"][..], BYTE_COUNTER_KEYS),
-            (&["work_counters"][..], WORK_COUNTERS_KEYS),
-            (&["work_counters", "entries", "0"][..], WORK_COUNTER_KEYS),
-            (&["allocations"][..], ALLOCATION_OBSERVATION_KEYS),
-            (&["allocations", "sources", "0"][..], ALLOCATION_SOURCE_KEYS),
-            (&["process"][..], PROCESS_OBSERVATION_KEYS),
-            (&["scheduling"][..], SCHEDULING_KEYS),
+            (&[][..], RECORD_FIELDS),
+            (&["identity"][..], IDENTITY_FIELDS),
+            (&["failures"][..], FAILURE_LOG_FIELDS),
+            (&["failures", "entries", "0"][..], RAW_FAILURE_FIELDS),
+            (&["phase_tree"][..], PHASE_TREE_FIELDS),
+            (&["phase_tree", "nodes", "0"][..], PHASE_NODE_FIELDS),
+            (&["byte_counters"][..], BYTE_COUNTERS_FIELDS),
+            (&["byte_counters", "entries", "0"][..], BYTE_COUNTER_FIELDS),
+            (&["work_counters"][..], WORK_COUNTERS_FIELDS),
+            (&["work_counters", "entries", "0"][..], WORK_COUNTER_FIELDS),
+            (&["allocations"][..], ALLOCATION_OBSERVATION_FIELDS),
+            (
+                &["allocations", "sources", "0"][..],
+                ALLOCATION_SOURCE_FIELDS,
+            ),
+            (&["process"][..], PROCESS_OBSERVATION_FIELDS),
+            (&["scheduling"][..], SCHEDULING_FIELDS),
             (
                 &["scheduling", "phase_workers", "0"][..],
-                PHASE_WORKERS_KEYS,
+                PHASE_WORKERS_FIELDS,
             ),
-            (&["address_space"][..], ADDRESS_SPACE_KEYS),
-            (&["declared", "0"][..], DECLARED_QUANTITY_KEYS),
-            (&["recorder"][..], RECORDER_HEALTH_KEYS),
+            (&["address_space"][..], ADDRESS_SPACE_FIELDS),
+            (&["declared", "0"][..], DECLARED_QUANTITY_FIELDS),
+            (&["recorder"][..], RECORDER_HEALTH_FIELDS),
         ] {
-            assert_eq!(keys_of(member(path)), expected, "{path:?}");
-            let mut sorted = expected.to_vec();
-            sorted.sort_unstable();
-            sorted.dedup();
-            assert_eq!(sorted, expected, "{path:?} keys are sorted and unique");
+            assert_eq!(keys_of(member(path)), field_names(expected), "{path:?}");
         }
-        assert_eq!(keys_of(&bound_context().to_json_value()), CONTEXT_KEYS);
+        assert_eq!(
+            keys_of(&bound_context().to_json_value()),
+            field_names(CONTEXT_FIELDS)
+        );
         assert_eq!(MeasurementRecord::from_json_value(&view).unwrap(), record);
     }
 
@@ -2459,10 +2235,51 @@ mod tests {
         assert_eq!(identity.flow, FlowKind::Sdk);
         assert_eq!(identity.context, bound_context());
         let view = identity.to_json_value();
-        assert_eq!(keys_of(&view), IDENTITY_KEYS);
+        assert_eq!(keys_of(&view), field_names(IDENTITY_FIELDS));
         assert_eq!(
             RunIdentity::from_json_value(&view, "identity").unwrap(),
             identity
+        );
+    }
+
+    #[test]
+    fn standalone_and_embedded_context_share_fields_and_diagnostics() {
+        let mut identity = sample_record().identity;
+        for digest in [None, Some("a".repeat(64))] {
+            identity.context.source_dirty_digest = digest;
+            let context = identity.context.to_json_value();
+            let embedded = identity.to_json_value();
+            for &(name, _) in CONTEXT_FIELDS {
+                if name != "schema" {
+                    assert_eq!(context[name], embedded[name], "{name}");
+                }
+            }
+            assert_eq!(
+                RunContext::from_json_value(&context).unwrap(),
+                identity.context
+            );
+            assert_eq!(
+                RunIdentity::from_json_value(&embedded, "identity").unwrap(),
+                identity
+            );
+        }
+        let mut view = identity.to_json_value();
+        let fields = view.as_object_mut().unwrap();
+        fields.remove("hardware");
+        fields.remove("artifact");
+        fields.insert("unknown".into(), Value::Null);
+        assert_eq!(
+            RunIdentity::from_json_value(&view, "identity")
+                .unwrap_err()
+                .to_string(),
+            "identity: unknown key unknown"
+        );
+        view.as_object_mut().unwrap().remove("unknown");
+        assert_eq!(
+            RunIdentity::from_json_value(&view, "identity")
+                .unwrap_err()
+                .to_string(),
+            "identity: missing key artifact"
         );
     }
 
@@ -2513,10 +2330,13 @@ mod tests {
 
     #[test]
     fn low_level_json_helpers_are_exact() {
-        assert_eq!(unsigned(&Value::from(7_u64), "p").unwrap(), 7);
-        assert_eq!(unsigned(&json::parse_value("7").unwrap(), "p").unwrap(), 7);
-        assert!(unsigned(&json::parse_value("7.0").unwrap(), "p").is_err());
-        assert!(unsigned(&Value::Null, "p").is_err());
+        assert_eq!(unsigned(&Value::from(7_u64), || unreachable!()).unwrap(), 7);
+        assert_eq!(
+            unsigned(&json::parse_value("7").unwrap(), || unreachable!()).unwrap(),
+            7
+        );
+        assert!(unsigned(&json::parse_value("7.0").unwrap(), || "p".to_owned()).is_err());
+        assert!(unsigned(&Value::Null, || "p".to_owned()).is_err());
         assert_eq!(optional_number(None), Value::Null);
         assert_eq!(optional_number(Some(3)), Value::from(3_u64));
         assert_eq!(optional_string(None), Value::Null);
@@ -2526,8 +2346,17 @@ mod tests {
         );
         assert_eq!(word("measured"), Value::String("measured".into()));
         assert_eq!(
-            classification_word(Classification::Projection),
-            Value::String("projection".into())
+            object([
+                classification_field(Classification::Projection),
+                ("entries", array(&[1_u32, 2], |&n| Value::from(n)))
+            ]),
+            object([
+                ("classification", word("projection")),
+                (
+                    "entries",
+                    Value::Array(vec![Value::from(1_u64), Value::from(2_u64)])
+                ),
+            ])
         );
         assert_eq!(
             render(&object([("b", Value::from(1_u64)), ("a", Value::Null)])),
@@ -2562,8 +2391,14 @@ mod tests {
         );
         let fields = map["fields"].as_object().unwrap();
         assert_eq!(fields.len(), 19);
-        assert_eq!(keys_of(&fields["phase_node"]), PHASE_NODE_KEYS);
-        assert_eq!(keys_of(&fields["work_counter"]), WORK_COUNTER_KEYS);
+        assert_eq!(
+            keys_of(&fields["phase_node"]),
+            field_names(PHASE_NODE_FIELDS)
+        );
+        assert_eq!(
+            keys_of(&fields["work_counter"]),
+            field_names(WORK_COUNTER_FIELDS)
+        );
         assert_eq!(
             fields["work_counter"].as_object().unwrap()["total_units"],
             word("u64")
@@ -2572,7 +2407,7 @@ mod tests {
             map["norito_sibling_emitter_prefixes"],
             Value::Array(vec![word("rust.")])
         );
-        assert_eq!(keys_of(&fields["record"]), RECORD_KEYS);
+        assert_eq!(keys_of(&fields["record"]), field_names(RECORD_FIELDS));
         assert_eq!(
             fields["phase_node"].as_object().unwrap()["parent"],
             word("u32?")
@@ -2620,8 +2455,10 @@ mod tests {
             }
             let accepted = match base.split_once(':') {
                 None => match base {
-                    "u64" => unsigned(value, &path).is_ok(),
-                    "u32" => unsigned(value, &path).is_ok_and(|n| u32::try_from(n).is_ok()),
+                    "u64" => unsigned(value, || path.clone()).is_ok(),
+                    "u32" => {
+                        unsigned(value, || path.clone()).is_ok_and(|n| u32::try_from(n).is_ok())
+                    }
                     "bool" => matches!(value, Value::Bool(_)),
                     "text" => matches!(value, Value::String(_)),
                     other => return Err(format!("{path}: unknown type {other}")),
@@ -2656,14 +2493,14 @@ mod tests {
 
     #[test]
     fn declared_field_types_describe_exactly_what_is_written_and_read() {
-        for (kind, names, types) in FIELD_TYPES {
-            assert_eq!(names.len(), types.len(), "{kind}");
+        assert!(FIELD_TYPES.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for &(kind, fields) in FIELD_TYPES {
+            assert!(!fields.is_empty(), "{kind}");
+            assert!(
+                fields.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                "{kind} keys are sorted and unique"
+            );
         }
-        let kinds: Vec<_> = FIELD_TYPES.iter().map(|(kind, _, _)| *kind).collect();
-        let mut sorted = kinds.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(kinds, sorted);
         let descriptor = schema_descriptor();
         let descriptor = descriptor.as_object().unwrap();
         let mut record = sample_record();

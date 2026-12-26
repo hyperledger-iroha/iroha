@@ -123,8 +123,12 @@ when testing this trade-off. See
 
 In the queued phase, already waiting Low requests above 16 KiB can share
 a write when no other rank is ready. The writer groups at most four
-requests. Count authenticated requests separately from transport writes
-when comparing queued and single-batch results.
+requests. Consecutive equal-length posts can reuse both encoding buffers
+after flush and an already granted Low successor can reuse receive storage.
+When no writer is scheduled, Low Data at or above 128 KiB can consume up
+to eight ready body fragments per turn. Count authenticated requests,
+transport writes and body read turns separately when comparing queued
+and single-batch results.
 
 The default `--workload transactions` fills each message with distinct
 canonical signed asset transfers up to the gossip batch ceiling. Each has a

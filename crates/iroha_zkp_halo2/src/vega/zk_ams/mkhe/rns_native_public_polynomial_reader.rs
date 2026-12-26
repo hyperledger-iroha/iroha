@@ -1,10 +1,10 @@
 //! Bounded authenticated reader for the RNS-native public RLWE polynomials.
 //!
-//! This private module settles the first source tranche:
-//! the exact pointer manifest, coefficient encoding, authenticated traversal,
-//! and five-point evaluation algorithm. Declaring it does not by itself provide
-//! the missing 40-limb publisher, source-preflight owner transition, sealed
-//! direct numeric source, aggregate resource evidence, or release authority.
+//! The native40 publisher transfers the validated manifest, provider and
+//! publication receipts into a single reader handoff. The reader checks
+//! coefficient encoding, authenticates the traversal and evaluates each
+//! polynomial at five points. Production proof correspondence and aggregate
+//! resource qualification remain separate requirements.
 //!
 //! A manifest contains exactly `A[40]`, `B[40]`, `C0[43][40]`, and
 //! `C1[43][40]`. Each limb object has the sole encoding
@@ -24,7 +24,7 @@
 
 #![allow(
     dead_code,
-    reason = "the private reader remains fail-closed until the remaining production integration delta below is implemented"
+    reason = "private native40 reader awaits production source qualification"
 )]
 
 #[cfg(test)]
@@ -130,11 +130,8 @@ const MANIFEST_LANGUAGE_V1: &[u8] = b"A[40]-then-B[40]-then-C0[record-major-43][
 #[cfg(test)]
 const READ_LANGUAGE_V1: &[u8] = b"capture-one-provider-and-snapshot;limb-major-runtime-read-A-B-then-record-major-C0-C1;five-qpcs-points-per-limb-from-one-retained-schedule;bind-all-200-points-in-read-receipt;authenticate-all-88-objects-before-serving-five-repetitions;strict-limb-then-repetition-order;poison-on-any-failure;8192-byte-maximum-read;3520-byte-evaluation-cache";
 
-/// Exact remaining changes required before this private tranche can enter a
-/// production path. No item in this file performs those changes.
-#[cfg(test)]
-pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_READER_REMAINING_INTEGRATION_DELTA_V1: &[u8] = b"construct-manifest-from-a-40-limb-phase23-publication-owner-and-move-its-immutable-provider;replace-the-detached-RnsNativePublicArtifactViewV1-preflight-input-with-this-owned-reader;derive-every-source-statement-limb-identity-from-descriptor-artifact_digest_v1;thread-provider-P-through-RnsNativeRlweSourceStatementStageV1-and-RnsNativeSourceTerminalCrossFieldPrerequisiteV1;bind-qpcs_schedule_digest-and-read_set_digest-into-the-source-terminal-token;consume-the-retained-qpcs-schedule-and-authenticated-evaluation-bytes-through-a-purpose-specific-sealed-direct-source-transition;remove-production-caller-supplied-a-A-B-C0-C1-qpcs-numeric-values;charge-aggregate-io-work-and-measured-rss;keep-composite-readiness-and-release-false-until-upstream-40-limb-KATs-and-resource-evidence-pass";
-
+// The private CAS handoff exercises the complete shape. These flags track
+// integration with a live governed source and production proof admission.
 pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_READER_SOURCE_SETTLED_V1: bool = true;
 pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_READER_DECLARED_V1: bool = true;
 pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_UPSTREAM_40_LIMB_MANIFEST_INTEGRATED_V1: bool = false;

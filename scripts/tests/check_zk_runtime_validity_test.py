@@ -83,16 +83,20 @@ def test_done_entries_hold_evidence_and_f4_open_entries_say_why() -> None:
 
 
 def test_axt_allocation_deferral_is_separate_from_unsupported_coverage(tree_scan) -> None:
-    """AXT defers an allocation failure. The quantity journal withholds unsupported rows."""
-    for identifier, path, token, expected in (
-        ("fastpq.local_resource", "axt_source_transfer.rs", "local_resource", 2),
-        ("fastpq.unavailable", "fastpq_quantity_capture/commitment_journal.rs", "unsupported", 12),
+    """Keep local AXT allocation and history deferrals separate from unsupported rows."""
+    for identifier, path, token, expected, status in (
+        ("axt.local_resource", "state/axt_source_transfer.rs", "local_resource", 3, "local_resource"),
+        ("axt.local_resource", "state/axt_source_transfer.rs", "unavailable", 1, "local_resource"),
+        ("axt.local_resource", "state/axt_spend_issuer.rs", "local_resource", 1, "local_resource"),
+        ("axt.local_resource", "block/valid/axt_spend.rs", "local_resource", 1, "local_resource"),
+        ("fastpq.unavailable", "state/fastpq_quantity_capture/commitment_journal.rs", "unsupported", 12, "unsupported"),
     ):
-        key = (f"crates/iroha_core/src/state/{path}", "unavailable", token)
+        key = (f"crates/iroha_core/src/{path}", "unavailable", token)
         assert tree_scan.rows[key] == expected
         record = entry(CENSUS, identifier)
-        assert record["status"] == token
+        assert record["status"] == status
         assert [*key, expected] in record["sites"]
+    assert entry(CENSUS, "axt.local_resource")["owner"] == "A.3"
 
 
 def test_backend_switch_census_tracks_canonical_pipa_r_readers(tree_scan) -> None:
@@ -983,9 +987,18 @@ def test_the_census_lists_the_source_derived_classes(tree_scan) -> None:
         edited(lambda census: census["scan"]["revocation_enums"].append("PrivacyProtocolLifecycleV1")),
         "scan.revocation_enums must be",
     )
+    # Only names matched by an identifier detector belong to the published census.
+    relevant = sorted(
+        name for name in tree_scan.true_constants
+        if any(detector.identifier_token(name) for detector in CHECKER["IDENTIFIER_DETECTORS"])
+    )
+    assert CENSUS["scan"]["true_constants"] == relevant
+    # Removing the last unconditional flag must still leave a failing mutation.
+    retired = "RNS_NATIVE_TAIL_LIFECYCLE_CONTRACT_IMPLEMENTED_V2"
+    assert retired not in tree_scan.true_constants
     assert_fails(
         tree_scan,
-        edited(lambda census: census["scan"]["true_constants"].clear()),
+        edited(lambda census: census["scan"]["true_constants"].append(retired)),
         "scan.true_constants must be",
     )
 
@@ -1004,9 +1017,9 @@ def test_every_gate_or_unfinished_entry_was_read_site_by_site() -> None:
     assert by_id["privacy.profile_validation"]["status"] == "not_a_gate"
     assert by_id["gate.privacy.activation_registry"]["status"] == "done"
     assert by_id["gate.privacy.exact12_qualification"]["status"] == "done"
-    # A constant that is `true` gates nothing; one that is `false` is unfinished work.
+    # The unconditional lifecycle flag was retired. The unfinished sites still have owners.
     assert "zk_ams.activation" not in by_id
-    assert by_id["zk_ams.constant_true"]["status"] == "not_a_gate"
+    assert "zk_ams.constant_true" not in by_id
     assert by_id["zk_ams.unfinished_constant"]["status"] == "unsupported"
     assert by_id["zk_ace.unfinished_constant"]["owner"] == "P.15"
     # Trace-recorder deferrals of the IVM are a local resource; trap names are not a gate.

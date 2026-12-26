@@ -142,6 +142,56 @@ def test_sorafs_orderbook_xor_quantity_parser_rejects_adversarial_values(
         ToriiClient._normalize_sorafs_orderbook_xor_quantity(value, "amount")
 
 
+def test_identifier_receipt_rejects_aliases_and_extra_fields() -> None:
+    fixture = json.loads(
+        (PACKAGE_ROOT.parent / "fixtures/soracloud/identifier_receipt_vectors_v1.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    receipt = fixture["receipt"]
+    payload = receipt["payload"]
+    digest = payload["execution"]["associated_data_hash"]
+    for alias in (
+        "hash:" + digest, "0x" + digest, digest + "#0000", digest.upper(),
+        digest[:-1] + "0", digest[:2] + "  " + digest[4:],
+    ):
+        execution = {**payload["execution"], "associated_data_hash": alias}
+        with pytest.raises(ValueError, match="associated_data_hash"):
+            encode_identifier_resolution_receipt_payload({**payload, "execution": execution})
+    for opaque in (payload["opaque_id"][7:], payload["opaque_id"].upper()):
+        with pytest.raises(ValueError, match="opaque_id"):
+            encode_identifier_resolution_receipt_payload({**payload, "opaque_id": opaque})
+    for fields in ({"executed_at_ms": "42"}, {"expires_at_ms": None}, {"proof_b64": "AQID"}):
+        execution = {**payload["execution"], **fields}
+        with pytest.raises((TypeError, ValueError), match="payload.execution"):
+            encode_identifier_resolution_receipt_payload({**payload, "execution": execution})
+    for fields in ({"signature": "AA"}, {"signature": "0xaa"}, {"signature_hex": "aa"}):
+        opening = {**payload["opening"], **fields}
+        with pytest.raises(ValueError, match="payload.opening"):
+            encode_identifier_resolution_receipt_payload({**payload, "opening": opening})
+    with pytest.raises(ValueError, match="receipt fields"):
+        encode_identifier_resolution_receipt_payload({**payload, "proof_b64": "AQID"})
+    with pytest.raises(ValueError, match="receipt fields"):
+        verify_identifier_resolution_receipt({**receipt, "signature": "AA"}, fixture["policy"])
+
+
+def test_identifier_attestation_requires_one_exact_variant() -> None:
+    signed = {"kind": "signed", "signature": "ABCD"}
+    proof = {"kind": "proof", "proof_backend": "pipa-r/pasta", "proof_b64": "AQID"}
+    for malformed in (
+        {**signed, "signature": "abcd"},
+        {**signed, "signature": "0xABCD"},
+        {**signed, "signature": "AB  CD"},
+        {**signed, "proof_b64": None},
+        {**signed, "algorithm": "other"},
+        {**proof, "signature": None},
+        {**proof, "proof_b64": "AB=="},
+        {**proof, "proof_b64": "AQID="},
+    ):
+        with pytest.raises(ValueError, match="attestation"):
+            encode_identifier_resolution_receipt_attestation(malformed)
+
+
 def test_identifier_resolution_receipt_matches_shared_vectors() -> None:
     fixture = json.loads(
         (PACKAGE_ROOT.parent / "fixtures/soracloud/identifier_receipt_vectors_v1.json").read_text(
@@ -420,7 +470,7 @@ def test_identifier_resolver_requires_the_full_mldsa87_transcript() -> None:
     # Multicodec 0x1212 and length 2592, each encoded as a minimal varint.
     policy["resolver_public_key"] = "ml-dsa-87:9224a014" + public
     signature = key.sign(message)
-    receipt["attestation"]["signature"] = signature.hex()
+    receipt["attestation"]["signature"] = signature.hex().upper()
     assert verify_identifier_resolution_receipt(receipt, policy)
     # An opening re-signed under a replacement key changes the outer statement.
     original = opening["signature"]
@@ -452,16 +502,16 @@ def test_identifier_resolver_requires_the_full_mldsa87_transcript() -> None:
         key.sign(hashlib.blake2b(encoded, digest_size=32).digest()),
         MLDSA87PrivateKey.generate().sign(message),
     ):
-        receipt["attestation"]["signature"] = invalid.hex()
+        receipt["attestation"]["signature"] = invalid.hex().upper()
         assert not verify_identifier_resolution_receipt(receipt, policy)
-    receipt["attestation"]["signature"] = signature.hex()
+    receipt["attestation"]["signature"] = signature.hex().upper()
     for malformed in ("92a400a014", "9224a09400", "9224 a014", ":9224a014"):
         policy["resolver_public_key"] = malformed + public
         with pytest.raises(ValueError):
             verify_identifier_resolution_receipt(receipt, policy)
     weaker = MLDSA65PrivateKey.generate()
     policy["resolver_public_key"] = "ee01a00f" + weaker.public_key().public_bytes_raw().hex()
-    receipt["attestation"]["signature"] = weaker.sign(message).hex()
+    receipt["attestation"]["signature"] = weaker.sign(message).hex().upper()
     assert not verify_identifier_resolution_receipt(receipt, policy)
 
 

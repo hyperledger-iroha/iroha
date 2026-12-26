@@ -13,6 +13,8 @@ use iroha_data_model::{
 };
 use std::mem::ManuallyDrop;
 
+mod bundle_staging;
+
 /// One original captured canonical witness with inseparable new allocation custody.
 ///
 /// The retained ledger covers the exact new write-vector backing, D7 key/value
@@ -513,7 +515,8 @@ impl StateBlock<'_> {
                 .unwrap_or(QuantityCaptureIssue::InvalidFacts)),
         };
         let wire = assembly.finish(pool)?;
-        let hash = captured_witness_hash(wire.get());
+        let workers = self.state_ref.pipeline_parallelism().pool();
+        let hash = captured_witness_hash(wire.get(), workers.as_deref());
         let retained = CapturedExecWitness {
             wire,
             hash,
@@ -532,17 +535,25 @@ impl StateBlock<'_> {
 }
 
 /// Hash the same bare V1 payload as `HashOf::new`. The original owned graph
-/// cannot change between length measurement and emission. This lets wide
-/// transcript vectors reuse the immutable stream's bounded field scratch.
-fn captured_witness_hash(wire: &ExecWitness) -> iroha_crypto::HashOf<ExecWitness> {
-    struct Original<'a>(&'a ExecWitness);
+/// cannot change between length measurement and emission. Workers can
+/// stage the actual transcript bundles once for both passes. On any miss
+/// let the original immutable stream determine the outcome in field order.
+fn captured_witness_hash(
+    wire: &ExecWitness,
+    workers: Option<&rayon::ThreadPool>,
+) -> iroha_crypto::HashOf<ExecWitness> {
+    use iroha_crypto::{Hash, HashOf};
+    struct Original<'a>(&'a dyn norito::core::SerializePayload);
     impl norito::core::SerializePayload for Original<'_> {
         fn serialize(&self, encoder: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
             encoder.write_immutable_payload(self.0)
         }
     }
-    let digest = iroha_crypto::HashOf::new(&Original(wire));
-    iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::from(digest))
+    let digest = workers
+        .and_then(|pool| bundle_staging::Staged::prepare(wire, pool, &bundle_staging::BUDGET))
+        .and_then(|staged| HashOf::try_new(&Original(&staged)).ok().map(Hash::from))
+        .unwrap_or_else(|| Hash::from(HashOf::new(&Original(wire))));
+    HashOf::from_untyped_unchecked(digest)
 }
 
 /// Opaque complete-archive admission over original immutable charged owners.

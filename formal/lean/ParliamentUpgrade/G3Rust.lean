@@ -1,7 +1,9 @@
 import ParliamentUpgrade.G3RustProgram
 
 /-! Forward simulation of the source-derived G3 handler. The public observation retains the
-World and this invocation's addition to receipt custody on both success and refusal. -/
+three Parliament World rows and this invocation's addition to receipt custody on both success
+and refusal. The Rust lowering matches the block-local AXT next-counter update before World
+publication. That update is outside these rows. This proof makes no claim about AXT admission. -/
 
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::pub(super) fn apply(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<

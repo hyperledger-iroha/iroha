@@ -291,14 +291,6 @@ struct CachedProofEntry {
     valid: bool,
     status: &'static str,
 }
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum AxtProofAdmission {
-    // TODO: Admit this path only after the exact source roots and transaction
-    // set are authenticated by an authoritative finalized/QC-backed source-state anchor.
-    StandaloneUnanchored,
-    #[cfg(test)]
-    AuthenticatedHandle,
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AxtIssuerKeyBinding {
     manifest_root: [u8; 32],
@@ -1748,6 +1740,12 @@ pub struct SubscriptionContext {
 }
 /// Helpers for accessing subscription data through a query-state reference.
 pub trait QueryStateRefOps {
+    /// Check the exact carried finality, native receipts and transfer proof.
+    /// This query does not consume an issuer nonce or authorize an invocation.
+    ///
+    /// # Errors
+    /// Returns a trap for inconsistent proofs or the original resource deferral.
+    fn check_axt_source_proof(&self, spend: &AxtAnchoredSpendV1) -> Result<(), ivm::VMError>;
     /// Borrow the committed selection that fixes the grammar of opaque native payloads.
     fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1;
     /// Return the committed current privacy bounds for original attachment materialization.
@@ -2487,6 +2485,19 @@ fn visit_storage_positions(
     Ok(std::ops::ControlFlow::Continue(()))
 }
 impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
+    fn check_axt_source_proof(&self, spend: &AxtAnchoredSpendV1) -> Result<(), ivm::VMError> {
+        use crate::state::{FinalizedAxtSourceTransferErrorV1, State};
+        match *self {
+            Self::View(state) => State::check_axt_source_proof_v1(state, spend),
+            Self::QueryView(state) => State::check_axt_source_proof_v1(state, spend),
+            Self::Block(state) => State::check_axt_source_proof_v1(state, spend),
+            Self::Transaction(state) => State::check_axt_source_proof_v1(state, spend),
+        }
+        .map_err(|error| match error {
+            FinalizedAxtSourceTransferErrorV1::Deferred(original) => original.into_vm_error(),
+            _ => ivm::VMError::Trap(VmTrap::PermissionDenied),
+        })
+    }
     fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1 {
         match *self {
             Self::View(state) => state.world().runtime_selection(),
@@ -3136,6 +3147,59 @@ pub(crate) struct CompletedAxt {
     pub(crate) authorization: Option<Arc<ContractEntrypointAuthorizationSnapshot>>,
 }
 
+#[cfg(test)]
+impl CompletedAxt {
+    /// Exercise proof lookup on a live transaction snapshot, including a
+    /// second lookup after the exact same claim has entered the cache.
+    pub(crate) fn check_inline_proof_for_test(&self, tx: &StateTransaction<'_, '_>) {
+        let leaf = self.authorization.as_deref().unwrap();
+        let mut host: CoreHostImpl<'_, '_, QueryStateSlot<_>> =
+            CoreHostImpl::new(leaf.authority.clone());
+        host.set_query_state(tx);
+        host.bind_contract_runtime_context(leaf.contract_address.subject_id(), leaf.clone());
+        host.hydrate_axt_state(tx).unwrap();
+        host.axt_state = Some(Arc::new(self.state.clone()));
+        host.axt_spend_authorization = self.authorization.clone();
+        let spend = &self.state.spends()[0];
+        let dsid = spend.draft.intent.asset_dsid;
+        let policy = host.policy_entry_for(dsid).unwrap();
+        let model = spend.draft.proof.as_ref().unwrap();
+        let proof = ProofBlob {
+            payload: model.payload.clone(),
+            expiry_slot: model.expiry_slot,
+        };
+        for _ in 0..2 {
+            host.check_staged_axt_proof(dsid, &proof).unwrap();
+            host.validate_axt_proof(dsid, &proof, policy).unwrap();
+            assert!(host.axt_state.as_ref().unwrap().proofs().is_empty());
+        }
+        let mut mismatched = proof;
+        mismatched.expiry_slot = None;
+        assert!(host.check_staged_axt_proof(dsid, &mismatched).is_err());
+    }
+
+    /// Materialize the same staged state as a successful signed-spend syscall sequence.
+    pub(crate) fn from_signed_spends_for_test(
+        spends: &[AxtAnchoredSpendV1],
+        authorization: &ContractEntrypointAuthorizationSnapshot,
+    ) -> Self {
+        let descriptor = axt::AxtDescriptor {
+            dsids: vec![spends[0].draft.intent.asset_dsid],
+            touches: Vec::new(),
+        };
+        let binding = axt::compute_binding(&descriptor).unwrap();
+        let mut state = axt::HostAxtState::new(descriptor, binding);
+        for spend in spends {
+            state.record_spend(spend.clone()).unwrap();
+        }
+        state.validate_commit().unwrap();
+        Self {
+            state,
+            authorization: Some(Arc::new(authorization.clone())),
+        }
+    }
+}
+
 /// Execution artifacts extracted from a host run that can be applied to state later.
 pub(crate) struct HostExecutionArtifacts {
     queued: Vec<QueuedEffect>,
@@ -3533,11 +3597,18 @@ impl HostExecutionArtifacts {
         }
         let lane = tx.current_lane_id.unwrap_or_else(|| LaneId::new(0));
         let commit_height = tx.block_height();
-        let records = completed_axt.into_iter().map(|CompletedAxt { state, .. }| {
-            CoreHostImpl::<NoQueryState>::materialize_axt_record(&state, lane, commit_height)
-        });
-        tx.record_axt_envelopes(records)
-            .map_err(ValidationFail::InstructionFailed)
+        let records = completed_axt
+            .iter()
+            .map(|envelope| {
+                CoreHostImpl::<NoQueryState>::materialize_axt_record(
+                    &envelope.state,
+                    lane,
+                    commit_height,
+                )
+            })
+            .collect();
+        tx.record_axt_invocation_v1(records, projected)
+            .map_err(|error| tx.attempt_error_to_validation_fail(error))
     }
     pub(crate) fn apply_to_transaction(
         self,
@@ -7588,19 +7659,16 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         dsid: DataSpaceId,
         proof: &ProofBlob,
         policy: AxtPolicyEntry,
-        admission: AxtProofAdmission,
     ) -> Result<(), ivm::VMError> {
         self.clear_axt_reject();
-        if admission == AxtProofAdmission::StandaloneUnanchored {
-            self.note_axt_proof_cache_event(AXT_PROOF_CACHE_REJECT);
-            self.record_axt_reject(
-                AxtRejectReason::Proof,
-                Some(dsid),
-                Some(policy.target_lane),
-                "standalone FASTPQ proof admission is unavailable until AXT_VERIFY_DS_PROOF binds the source roots and transaction set to an authoritative finalized source-state anchor",
-            );
-            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
-        }
+        // Inline sources have already been authenticated against this
+        // execution view, including the complete proof, before any cache hit.
+        let inline = self.axt_state.as_ref().is_some_and(|state| {
+            state
+                .spends()
+                .iter()
+                .any(|spend| spend.draft.intent.asset_dsid == dsid)
+        });
         let current_slot = Some(policy.current_slot);
         let expected_manifest = Some(policy.manifest_root);
         self.reset_axt_proof_cache_for_slot(current_slot);
@@ -7665,14 +7733,11 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             );
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
-        if !self.try_reserve_output(1, proof.payload.len().saturating_add(128)) {
+        if !inline && !self.try_reserve_output(1, proof.payload.len().saturating_add(128)) {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
         // Keep the recorded proof expiry as provided; skew is only applied to cache/slot checks.
-        let proof_for_state = ProofBlob {
-            payload: proof.payload.clone(),
-            expiry_slot: proof.expiry_slot,
-        };
+        let proof_for_state = (!inline).then(|| proof.clone());
         // Decode and enforce the generic-consumer semantic profile before the
         // proof cache lookup. Otherwise a proof cached by an older or more
         // specialized verification path could turn an opaque carrier into a
@@ -7761,8 +7826,11 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             self.note_axt_proof_cache_event(event);
         }
         if cache_hit_valid {
-            let state = Arc::make_mut(self.axt_state.as_mut().expect("axt_state checked above"));
-            state.record_proof(dsid, Some(proof_for_state.clone()), None)?;
+            if let Some(proof) = proof_for_state {
+                let state =
+                    Arc::make_mut(self.axt_state.as_mut().expect("axt_state checked above"));
+                state.record_proof(dsid, Some(proof), None)?;
+            }
             return Ok(());
         }
         if cache_hit_invalid {
@@ -7777,9 +7845,11 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             );
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
-        self.verify_fastpq_envelope_binding(dsid, &envelope, proof.expiry_slot, policy)?;
-        let state = Arc::make_mut(self.axt_state.as_mut().expect("axt_state checked above"));
-        state.record_proof(dsid, Some(proof_for_state), None)?;
+        if let Some(proof) = proof_for_state {
+            self.verify_fastpq_envelope_binding(dsid, &envelope, proof.expiry_slot, policy)?;
+            let state = Arc::make_mut(self.axt_state.as_mut().expect("axt_state checked above"));
+            state.record_proof(dsid, Some(proof), None)?;
+        }
         self.cache_proof_entry(
             dsid,
             digest,
@@ -9968,6 +10038,37 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         }
         Ok(gas)
     }
+    /// A generic proof pointer cannot establish finality. Require its exact
+    /// signed uses in the current invocation, even on a proof-cache hit.
+    fn check_staged_axt_proof(
+        &self,
+        dsid: DataSpaceId,
+        proof: &ProofBlob,
+    ) -> Result<(), ivm::VMError> {
+        let denied = || ivm::VMError::Trap(VmTrap::PermissionDenied);
+        let state = self.axt_state.as_ref().ok_or_else(denied)?;
+        let leaf = self.axt_spend_authorization.as_deref().ok_or_else(denied)?;
+        if Some(leaf) != self.current_entrypoint_authorization.as_ref() {
+            return Err(denied());
+        }
+        let view = self.query_state.get().ok_or_else(denied)?;
+        crate::block::valid::check_axt_spend_claims(state.spends())?;
+        let mut found = false;
+        for spend in state.spends() {
+            if spend.draft.intent.asset_dsid == dsid
+                && spend.draft.proof.as_ref().is_some_and(|staged| {
+                    staged.expiry_slot == proof.expiry_slot && staged.payload == proof.payload
+                })
+            {
+                view.check_axt_source_proof(spend)?;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(denied());
+        }
+        Ok(())
+    }
     fn handle_axt_verify_ds_proof(
         &mut self,
         vm: &mut dyn ivm::host::SyscallContext,
@@ -10043,19 +10144,26 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             ivm::VMError::Trap(VmTrap::NoritoInvalid)
         })?;
         axt::validate_proof_blob(&proof)?;
-        self.validate_axt_proof(
-            dsid,
-            &proof,
-            policy,
-            AxtProofAdmission::StandaloneUnanchored,
-        )?;
+        if let Err(error) = self.check_staged_axt_proof(dsid, &proof) {
+            if !matches!(error, ivm::VMError::Deferred(_)) {
+                self.note_axt_proof_cache_event(AXT_PROOF_CACHE_REJECT);
+                self.record_axt_reject(
+                    AxtRejectReason::Proof,
+                    Some(dsid),
+                    Some(policy.target_lane),
+                    "proof requires the exact staged spend and its authoritative finalized source-state anchor",
+                );
+            }
+            return Err(error);
+        }
+        self.validate_axt_proof(dsid, &proof, policy)?;
         Ok(gas)
     }
     fn handle_axt_stage_anchored_spend(
         &mut self,
         vm: &dyn ivm::host::SyscallContext,
     ) -> Result<u64, ivm::VMError> {
-        const MAX_SPEND_FRAME_BYTES_V1: usize = 4 * 1024 * 1024;
+        use crate::state::MAX_AXT_SPEND_FRAME_BYTES_V1;
 
         self.clear_axt_reject();
         let Some(state_view) = self.axt_state.as_ref() else {
@@ -10070,7 +10178,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let tlv = Self::expect_tlv(vm, vm.public_register(10)?, PointerType::AxtAnchoredSpendV1)?;
         // The canonical proof is capped at 2 MiB; this larger envelope ceiling
         // leaves room for signed source metadata while bounding decode work.
-        if tlv.payload.len() > MAX_SPEND_FRAME_BYTES_V1 {
+        if tlv.payload.len() > MAX_AXT_SPEND_FRAME_BYTES_V1 {
             return Err(ivm::VMError::Trap(VmTrap::NoritoInvalid));
         }
         let gas = Self::axt_gas(tlv.payload.len());
@@ -13928,7 +14036,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         };
 
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
         let reject = host.take_axt_reject_for_tests().expect("reject context");
@@ -13954,13 +14062,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let live_proof = proof_blob_for(dsid, manifest_root, b"outer-expiry-alias", 20);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(
-            host.validate_axt_proof(
-                dsid,
-                &live_proof,
-                policy,
-                AxtProofAdmission::AuthenticatedHandle,
-            )
-            .is_ok(),
+            host.validate_axt_proof(dsid, &live_proof, policy).is_ok(),
             "an authenticated handle proof must populate the cache"
         );
         assert!(host.axt_proof_cache.contains_key(&dsid));
@@ -13971,12 +14073,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         };
         assert!(
             matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &expired_alias,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
+                host.validate_axt_proof(dsid, &expired_alias, policy),
                 Err(VMError::Trap(VmTrap::PermissionDenied))
             ),
             "an expired outer expiry must not alias a cached live payload"
@@ -13994,12 +14091,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         };
         assert!(
             matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &extended_alias,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
+                host.validate_axt_proof(dsid, &extended_alias, policy),
                 Err(VMError::Trap(VmTrap::PermissionDenied))
             ),
             "a longer outer expiry must not alias a cached proof payload"
@@ -14011,13 +14103,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
             "an unauthenticated longer expiry must not evict the valid cache entry"
         );
         assert!(
-            host.validate_axt_proof(
-                dsid,
-                &live_proof,
-                policy,
-                AxtProofAdmission::AuthenticatedHandle,
-            )
-            .is_ok(),
+            host.validate_axt_proof(dsid, &live_proof, policy).is_ok(),
             "the original live proof must remain reusable after alias rejection"
         );
         assert_eq!(
@@ -14083,7 +14169,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let proof = proof_blob_for(dsid, manifest_root, b"raw-expiry", 11);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Ok(())
         ));
         let recorded = host
@@ -14114,7 +14200,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let proof = proof_blob_for(dsid, manifest_root, b"cache-slot", 30);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Ok(())
         ));
         let entry = host.axt_proof_cache.get(&dsid).expect("cache populated");
@@ -14126,15 +14212,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         }
         let policy = host.policy_entry_for(dsid).expect("updated policy entry");
         assert!(
-            matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &proof,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
-                Ok(())
-            ),
+            matches!(host.validate_axt_proof(dsid, &proof, policy), Ok(())),
             "slot change should re-verify and refresh cache"
         );
         let entry = host
@@ -14149,15 +14227,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let new_proof = proof_blob_for(dsid, new_manifest_root, b"cache-rotated-root", 30);
         let policy = host.policy_entry_for(dsid).expect("rotated policy entry");
         assert!(
-            matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &new_proof,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
-                Ok(())
-            ),
+            matches!(host.validate_axt_proof(dsid, &new_proof, policy), Ok(())),
             "manifest rotation must invalidate prior cache entry"
         );
         let entry = host
@@ -14232,7 +14302,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let proof = proof_blob_for(dsid, manifest_root, b"telemetry-cache", 30);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Ok(())
         ));
         let snapshot = telemetry.axt_proof_cache_status_snapshot();
@@ -14256,12 +14326,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let rotated_proof = proof_blob_for(dsid, rotated_root, b"telemetry-cache-rotated", 40);
         let policy = host.policy_entry_for(dsid).expect("rotated policy entry");
         assert!(matches!(
-            host.validate_axt_proof(
-                dsid,
-                &rotated_proof,
-                policy,
-                AxtProofAdmission::AuthenticatedHandle,
-            ),
+            host.validate_axt_proof(dsid, &rotated_proof, policy),
             Ok(())
         ));
         let refreshed_snapshot = telemetry.axt_proof_cache_status_snapshot();
@@ -14298,12 +14363,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(
             matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &expired_proof,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
+                host.validate_axt_proof(dsid, &expired_proof, policy),
                 Err(VMError::Trap(VmTrap::PermissionDenied))
             ),
             "expired proof must be rejected"
@@ -14311,12 +14371,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         assert!(host.axt_proof_cache.is_empty());
         let live_proof = proof_blob_for(dsid, manifest_root, b"live-proof", 50);
         assert!(matches!(
-            host.validate_axt_proof(
-                dsid,
-                &live_proof,
-                policy,
-                AxtProofAdmission::AuthenticatedHandle,
-            ),
+            host.validate_axt_proof(dsid, &live_proof, policy),
             Ok(())
         ));
         assert!(host.axt_proof_cache.contains_key(&dsid));
@@ -14456,7 +14511,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let proof = proof_blob_for(dsid, manifest_root, b"cache-snapshot", 30);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Ok(())
         ));
         let snapshot = host.axt_proof_cache_snapshot();

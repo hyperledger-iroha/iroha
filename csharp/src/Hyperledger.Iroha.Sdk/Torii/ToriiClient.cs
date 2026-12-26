@@ -6807,7 +6807,10 @@ public sealed partial class ToriiClient : IDisposable
             "identifier resolve response.policy_id",
             static message => new JsonException(message));
 
-        if (!IsNestedIdentifierResolveResponse(response))
+        const string context = "identifier resolve response";
+        if (response.SignaturePayload is not JsonObject envelope
+            || envelope["payload"] is not JsonObject payload
+            || envelope["attestation"] is not JsonObject attestation)
         {
             throw new JsonException("identifier resolve response must use the current payload/attestation envelope.");
         }
@@ -6817,52 +6820,11 @@ public sealed partial class ToriiClient : IDisposable
             ValidateExactHex(response.Signature, "identifier resolve response.attestation.signature");
         }
 
-        ValidateIdentifierReceiptSignaturePayload(
-            response.SignaturePayload,
-            "identifier resolve response");
-    }
-
-    private static bool IsNestedIdentifierResolveResponse(ToriiIdentifierResolveResponse response)
-    {
-        if (!string.IsNullOrEmpty(response.SignaturePayloadHex)
-            || response.SignaturePayload is not JsonObject payloadObject)
-        {
-            return false;
-        }
-
-        return payloadObject.TryGetPropertyValue("payload", out var payload)
-            && payload is JsonObject
-            && payloadObject.TryGetPropertyValue("attestation", out var attestation)
-            && attestation is JsonObject;
-    }
-
-    private static void ValidateIdentifierReceiptSignaturePayload(JsonNode? payload, string context)
-    {
-        if (payload is not JsonObject payloadObject)
-        {
-            return;
-        }
-
-        ValidateOpeningSignature(payloadObject, context);
-        ValidateAttestationSignature(payloadObject, context);
-        ValidateIdentifierReceiptAttestation(payloadObject, context);
-        ValidateIdentifierReceiptPayloadPolicyId(payloadObject, context);
-        ValidateIdentifierReceiptPayloadExactFields(payloadObject, context);
-
-        if (payloadObject.TryGetPropertyValue("payload", out var nestedPayload)
-            && nestedPayload is JsonObject nestedPayloadObject)
-        {
-            ValidateOpeningSignature(nestedPayloadObject, $"{context}.payload");
-            ValidateIdentifierReceiptPayloadPolicyId(nestedPayloadObject, $"{context}.payload");
-            ValidateIdentifierReceiptPayloadExactFields(nestedPayloadObject, $"{context}.payload");
-        }
-
-        if (payloadObject.TryGetPropertyValue("attestation", out var attestation)
-            && attestation is JsonObject attestationObject)
-        {
-            ValidateAttestationSignature(attestationObject, $"{context}.attestation");
-            ValidateIdentifierReceiptAttestation(attestationObject, $"{context}.attestation");
-        }
+        ValidateOpeningSignature(payload, $"{context}.payload");
+        ValidateIdentifierReceiptPayloadPolicyId(payload, $"{context}.payload");
+        ValidateIdentifierReceiptPayloadExactFields(payload, $"{context}.payload");
+        ValidateAttestationSignature(attestation, $"{context}.attestation");
+        ValidateIdentifierReceiptAttestation(attestation, $"{context}.attestation");
     }
 
     private static void ValidateIdentifierReceiptPayloadExactFields(JsonObject payload, string context)

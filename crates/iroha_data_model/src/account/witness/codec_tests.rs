@@ -129,6 +129,62 @@ fn single_key_payload_is_pinned() {
 }
 
 #[test]
+fn repeated_fee_witness_lengths_keep_every_codec_charge_and_refusal() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let first = AuthorityWitness::single(Algorithm::Ed25519, hex::decode(RFC8032_TEST1).unwrap());
+    assert_eq!(
+        first.try_encoded_len().unwrap(),
+        expected_payload(&first).len()
+    );
+    for witness in [
+        AuthorityWitness::single(Algorithm::Ed25519, hex::decode(RFC8032_TEST2).unwrap()),
+        AuthorityWitness::single(Algorithm::Ed25519, vec![0; 32]),
+        AuthorityWitness::single(Algorithm::Ed25519, vec![0; 31]),
+        AuthorityWitness::single(Algorithm::Ed25519, vec![0; 128]),
+        AuthorityWitness::single(Algorithm::Secp256k1, hex::decode(V2_SECP256K1).unwrap()),
+        v5_witness(),
+    ] {
+        let expected = encode_adaptive(&witness).len();
+        assert_eq!(witness.try_encoded_len().unwrap(), expected);
+        let measure = |fee: bool, operations: usize| {
+            let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+            let result = with_cumulative_encode_work(&mut budget, || {
+                with_bounded_encode_work(
+                    EncodeWorkLimits {
+                        max_frame_bytes: usize::MAX,
+                        max_byte_visits: usize::MAX,
+                        max_operations: operations,
+                        max_depth: 256,
+                    },
+                    || {
+                        if fee {
+                            witness.try_encoded_len()
+                        } else {
+                            let _flags = norito::core::DecodeFlagsGuard::enter(
+                                norito::core::default_encode_flags(),
+                            );
+                            norito::core::encoded_payload_len(&witness)
+                        }
+                    },
+                )
+            });
+            (
+                result.ok().and_then(Result::ok),
+                budget.remaining_byte_visits(),
+                budget.remaining_operations(),
+            )
+        };
+        let charged = measure(true, usize::MAX);
+        assert_eq!(charged.0, Some(expected));
+        assert_eq!(charged, measure(false, usize::MAX));
+        assert_eq!(measure(true, 0).0, None);
+        assert_eq!(measure(true, 0), measure(false, 0));
+    }
+}
+
+#[test]
 fn multisig_payload_is_pinned() {
     // V5: tag 1, then the policy record.
     // A member: field(u32 algorithm) 5 bytes, field(key) 41, field(weight) 3.

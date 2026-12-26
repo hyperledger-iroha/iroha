@@ -15,13 +15,15 @@ import check_parliament_ballot_activation as gate
 
 
 NETWORK = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
-SUMMARY = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out"
+SUMMARY = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.01s"
 
 
 def output(name):
-    lines = [f"test {name} ... ", "untrusted-message-must-not-be-retained"]
+    lines = ["running 1 test", f"test {name} ... ", "untrusted-message-must-not-be-retained"]
     if name == gate.PREFIX:
-        lines.append("GOVERNED_ACTIVATION_PREFIX validators=4 drafted=test scheduled=false done")
+        lines.append("GOVERNED_ACTIVATION_PREFIX validators=4 drafted=iroha.governance.parliament.anonymous.v1 "
+                     + "attempt=" + "aa" * 32 + " scheduled=false selection=" + "bb" * 32
+                     + " c10_draft=" + "cc" * 32)
     if name == gate.CANDIDATE:
         lines.append("BALLOT_STAGE stage=signed_genesis testing=true activation=false")
     if name in (gate.PULSE, gate.ACTIVATION):
@@ -48,38 +50,83 @@ def output(name):
         }
         lines.extend(f"BALLOT_STAGE stage={stage}{counters.get(stage, '')}" for stage in stages)
     if name == gate.ACTIVATION:
-        lines.extend([
-            f"BALLOT_REPLAY_PINS chain=local network={NETWORK} height=21 position=7",
-            "GOVERNED_ACTIVATION_COMPLETE validators=4 addition=iroha.governance.parliament.anonymous.v1 "
-            + "change_set=" + "ab" * 32 + " height=20",
-        ])
+        replay = next(i for i, line in enumerate(lines) if "stage=replayed " in line)
+        lines.insert(replay, f"BALLOT_REPLAY_PINS chain=local network={NETWORK} height=21 position=7")
+        lines.append("ANONYMOUS_PARLIAMENT_BALLOT validators=4 accepted=2 aye=1 nay=1 "
+                     "quorum=false closed=true restarted=4")
+        lines.append("GOVERNED_ACTIVATION_COMPLETE validators=4 addition=iroha.governance.parliament.anonymous.v1 "
+                     + "change_set=" + "ab" * 32 + " height=20")
     return lines + ["ok", SUMMARY]
 
 
 class ActivationRunner(unittest.TestCase):
+    def test_exact_libtest_result_surrounds_the_only_selected_case(self):
+        name = gate.GROUP + "helper"
+        entered = f"test {name} ... "
+        inline = ["running 1 test", entered + "ok", SUMMARY]
+        self.assertTrue(gate.case_verdict(name, 0, ["", *inline, ""])["passed"])
+        # With --nocapture a first diagnostic may share the libtest status line.
+        pulse = output(gate.PULSE)
+        pulse[1:4] = [pulse[1] + pulse[3]]
+        self.assertTrue(gate.case_verdict(gate.PULSE, 0, pulse)["passed"])
+        for broken in (
+            inline[1:], ["running 2 tests", *inline[1:]],
+            [inline[0], entered, SUMMARY], [inline[0], entered + "ignored, disabled", SUMMARY],
+            [inline[0], entered + "FAILED", "ok", SUMMARY],
+            [inline[0], entered, "test other::case ... ok", SUMMARY],
+            [*inline[:-1], "ok", SUMMARY], [*inline, "unexpected partial tail"],
+            [*inline[:-1], SUMMARY.partition("3 filtered")[0]],
+            [*inline[:-1], SUMMARY + " damaged"],
+            [*inline[:-1], SUMMARY.replace("1 passed", "0 passed")],
+        ):
+            with self.subTest(broken=broken):
+                self.assertFalse(gate.case_verdict(name, 0, broken)["passed"])
+
+    def test_prefix_requires_the_current_addition_and_complete_unique_nonschedule(self):
+        lines = output(gate.PREFIX)
+        self.assertTrue(gate.case_verdict(gate.PREFIX, 0, lines)["passed"])
+        for bad in (lines[3].partition(" c10_draft=")[0], lines[3].replace("anonymous", "unrelated"),
+                    lines[3] + " scheduled=true", lines[3].replace("attempt=", "attempt=0")):
+            self.assertFalse(gate.case_verdict(gate.PREFIX, 0, [*lines[:3], bad, *lines[4:]])["passed"])
+        self.assertFalse(gate.case_verdict(gate.PREFIX, 0, [*lines[:4], *lines[3:]])["passed"])
+
     def test_every_stage_is_required_and_only_stable_fields_are_retained(self):
         lines = output(gate.ACTIVATION)
         row = gate.case_verdict(gate.ACTIVATION, 0, lines)
         self.assertTrue(row["passed"])
         self.assertNotIn("untrusted-message", json.dumps(row))
         for line in lines:
-            if line.startswith("BALLOT_") or line.startswith("GOVERNED_"):
+            if line.startswith(("BALLOT_", "GOVERNED_", "ANONYMOUS_PARLIAMENT_BALLOT")):
                 broken = lines.copy()
                 broken.remove(line)
                 self.assertFalse(gate.case_verdict(gate.ACTIVATION, 0, broken)["passed"])
         for bad in (["skipping"], ["sandboxed"], [" Compiling dependency"], [SUMMARY]):
-            self.assertFalse(gate.case_verdict(gate.ACTIVATION, 0, lines + bad)["passed"])
+            self.assertFalse(gate.case_verdict(gate.ACTIVATION, 0, [*lines[:-2], *bad, *lines[-2:]])["passed"])
         self.assertFalse(gate.case_verdict(gate.ACTIVATION, 1, lines)["passed"])
         self.assertFalse(gate.case_verdict(gate.PULSE, 0, lines)["passed"])
         self.assertFalse(gate.case_verdict(gate.PREFIX, 0, output(gate.PREFIX)[3:])["passed"])
         self.assertFalse(gate.case_verdict(gate.CANDIDATE, 0, ["running 0 tests"])["passed"])
 
+    def test_replay_pins_and_completion_must_follow_their_network_transitions(self):
+        for marker, offset in (("BALLOT_REPLAY_PINS", -1), ("BALLOT_REPLAY_PINS", 1),
+                               ("ANONYMOUS_PARLIAMENT_BALLOT", -1),
+                               ("GOVERNED_ACTIVATION_COMPLETE", -1)):
+            lines = output(gate.ACTIVATION)
+            index = next(i for i, line in enumerate(lines) if line.startswith(marker))
+            lines.insert(index + offset, lines.pop(index))
+            row = gate.case_verdict(gate.ACTIVATION, 0, lines)
+            self.assertFalse(row["passed"])
+            self.assertNotIn("pins", row)
+
     def test_signed_genesis_consent_window_and_duplicate_counters_cannot_be_substituted(self):
         for marker, bad in (
             ("refused=2", "refused=1"), ("signatures=4", "signatures=0 signatures=4"),
             ("submissions=3", "submissions=2"), ("findings=6", "findings=5"),
+            ("aye=1 nay=1", "aye=2 nay=0"), ("restarted=4", "restarted=3"),
             ("bodies=7 citizens=24", "bodies=7 citizens=25"), ("quorum=false", "quorum=true"),
             ("height=21 position", "height=20 position"), ("open_restart validators=4", "open_restart validators=3"),
+            ("height=21 position", f"height={1 << 64} position"), ("position=7", f"position={1 << 32}"),
+            ("position=7", "position=07"), ("position=7", "position=７"),
             ("activation=true", "activation=false"), ("signatures=4", "signatures=3"),
             ("attested validators=4", "attested validators=3"), ("height=20", "height=7"),
             ("height=20", "height=true"), ("stamp_bits=28", "stamp_bits=1"),
@@ -138,6 +185,50 @@ class ActivationRunner(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "current source"):
                 gate.check_inventory(expected, names, skips)
 
+    def test_failed_activation_and_post_replay_drift_publish_no_unverified_files(self):
+        cases = {gate.PREFIX: False, gate.CANDIDATE: True, gate.PULSE: True, gate.ACTIVATION: True}
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            for tool in [*gate.TOOLS.values(), *gate.EXAMPLES, "core_api"]:
+                (home / tool).write_bytes(b"test-only")
+                (home / tool).chmod(0o700)
+
+            def run(binary, name, ignored, env):
+                if name == gate.ACTIVATION:
+                    folder = Path(env["IROHA_PARLIAMENT_PUBLIC_REPLAY_DIR"])
+                    if failure == "partial":
+                        (folder / "unexpected").write_text("untrusted-message")
+                        return gate.case_verdict(name, 0, output(name)[:-2])
+                    (folder / "proofs").mkdir()
+                    for file in ("proofs/height-00001.nrt", "verified.json", "closed.nrt", "sealed-board.nrt"):
+                        (folder / file).write_bytes(b"test-only")
+                return gate.case_verdict(name, 0, output(name))
+
+            def drift(reader, folder, *args):
+                verified = gate.public_files(folder)
+                (folder / "closed.nrt").write_bytes(b"changed")
+                return verified
+
+            for failure, message in (("partial", "failed governed cases"), ("drift", "public evidence changed")):
+                out = home / failure
+                argv = ["runner", "--core-api", str(home / "core_api"), "--examples", str(home),
+                        "--bin-dir", str(home), "--out", str(out)]
+                with self.subTest(failure=failure), patch.dict(os.environ, {"HOME": str(home)}, clear=True), \
+                        patch.object(sys, "argv", argv), patch.object(gate, "run_case", side_effect=run), \
+                        patch.object(gate, "source_cases", return_value=(cases, {})), \
+                        patch.object(gate, "discover", side_effect=[list(cases), list(cases)[1:]]), \
+                        patch.object(gate, "replay", side_effect=drift), redirect_stdout(io.StringIO()):
+                    old = os.umask(0o077)
+                    try:
+                        with self.assertRaisesRegex(ValueError, message):
+                            gate.main()
+                    finally:
+                        os.umask(old)
+                    self.assertEqual(list(out.iterdir()), [out / "stages.jsonl"])
+                    events = (out / "stages.jsonl").read_text()
+                    self.assertNotIn("untrusted-message", events)
+                    self.assertNotIn("public_sha256", events)
+
     def test_inert_run_discovers_new_tests_and_controls_without_retaining_custody(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp).resolve()
@@ -153,14 +244,18 @@ class ActivationRunner(unittest.TestCase):
             self.assertIn(gate.GROUP + "harness::tests::the_harness_notice_is_a_valid_committed_policy", tests)
             self.assertTrue(any("::committee_status::status_observation_tests::" in name for name in tests))
             seen, runtimes = set(), []
-            damage = b"certified height 21: canonical proof checksum mismatch"
+            damage = {}
+            controls = {1: "genesis", 21: "seal", 22: "opening", 23: "clock", 24: "closure"}
             receipt = json.dumps({
-                "chain": "local", "network_id": NETWORK, "seal": {"height": 21, "position": 7},
+                "chain": "local", "network_id": NETWORK, "seal": {"height": 21, "position": 7, "timestamp_ms": 5},
                 "blocks": 3, "accepted": 2, "rejected_duplicate": 0, "rejected_outside_window": 0,
                 "ballots_verified": 2, "other_scope_ballots": 0, "result_root": "ab" * 64,
-                "closure": {"opening_anchor": {"height": 22}, "casting_clock_height": 23,
+                "closure": {"network_id": NETWORK,
+                            "opening_anchor": {"height": 22, "position": 0, "timestamp_ms": 9},
+                            "casting_clock_height": 23,
                             "casting_clock_timestamp_ms": 10, "casting_window_ms": 1800000,
-                            "closing_ms": 1800010, "closure_anchor": {"height": 24, "timestamp_ms": 1800011},
+                            "closing_ms": 1800010,
+                            "closure_anchor": {"height": 24, "position": 1, "timestamp_ms": 1800011},
                             "seats": 3, "accepted_ballots": 2, "aye": 1, "nay": 1, "abstain": 0},
             }).encode()
 
@@ -168,6 +263,10 @@ class ActivationRunner(unittest.TestCase):
                 self.assertEqual(env["CARGO_BUILD_JOBS"], "1")
                 self.assertEqual(env["IROHA_TEST_SKIP_BUILD"], "1")
                 self.assertNotIn("PRIVATE_TEST_VALUE", env)
+                if args[1] == gate.ACTIVATION:
+                    self.assertEqual(Path(env["IROHA_PARLIAMENT_PUBLIC_REPLAY_DIR"]), archive)
+                else:
+                    self.assertNotIn("IROHA_PARLIAMENT_PUBLIC_REPLAY_DIR", env)
                 if "--list" in args:
                     names = ignored if "--ignored" in args else tests
                     data = "".join(f"{name}: test\n" for name in names).encode()
@@ -193,15 +292,22 @@ class ActivationRunner(unittest.TestCase):
                     elif args[-1] != "7":
                         failure = b"ballot receipt disagrees with its board or anchor"
                     else:
+                        faults = []
                         for height in range(1, 25):
                             path = source / f"height-{height:05}.nrt"
                             if not path.exists():
+                                faults.append(height)
                                 failure = f"block {height} is not available".encode()
-                                break
-                            if path.read_bytes() != bytes([height]):
-                                self.assertEqual(height, 21)
-                                failure = damage
-                                break
+                            elif path.read_bytes() != bytes([height]):
+                                faults.append(height)
+                                self.assertEqual(path.read_bytes(), bytes([height ^ 1]))
+                                failure = damage.get(
+                                    height, f"certified height {height}: canonical proof checksum mismatch".encode()
+                                )
+                        if faults:
+                            self.assertNotEqual(source, proofs)
+                            self.assertEqual(len(faults), 1)
+                            self.assertIn(faults[0], controls)
                     return subprocess.CompletedProcess(args, int(bool(failure)), b"" if failure else receipt, failure)
                 name = args[1]
                 self.assertIn("--exact", args)
@@ -240,8 +346,9 @@ class ActivationRunner(unittest.TestCase):
             self.assertEqual(records[-1]["passed"], len(tests))
             self.assertEqual({row["control"] for row in records if "control" in row}, {
                 "offline", "wrong-network", "wrong-chain", "wrong-candidate", "wrong-daemon",
-                "wrong-open-board", "wrong-seal-position", "missing-21", "missing-22",
-                "missing-23", "missing-24", "copy", "altered-seal", "original-after-controls",
+                "wrong-open-board", "wrong-seal-position", "copy", "original-after-controls",
+                *(f"missing-{height}" for height in controls),
+                *(f"altered-{label}" for label in controls.values()),
             })
             self.assertEqual((proofs / "height-00021.nrt").read_bytes(), bytes([21]))
             replayed, = (row["authenticated_replay"] for row in records if "authenticated_replay" in row)
@@ -250,15 +357,40 @@ class ActivationRunner(unittest.TestCase):
             observed = {"blocks": "3", "committed_duplicates": "0"}
             env = {"CARGO_BUILD_JOBS": "1", "IROHA_TEST_SKIP_BUILD": "1"}
             with patch.object(subprocess, "run", side_effect=inert):
-                damage = b"reading certified height 21: permission denied"
+                damage[21] = b"reading certified height 21: permission denied"
                 with self.assertRaisesRegex(ValueError, "altered-seal"):
                     gate.replay(home, archive, pins, env, lambda _: None, observed)
+                damage.clear()
+                damage[24] = b"certified height 23: canonical proof checksum mismatch"
+                with self.assertRaisesRegex(ValueError, "altered-closure"):
+                    gate.replay(home, archive, pins, env, lambda _: None, observed)
+                damage.clear()
                 (archive / "sealed-board.nrt").write_bytes(b"")
                 with self.assertRaisesRegex(ValueError, "offline"):
                     gate.replay(home, archive, pins, env, lambda _: None, observed)
                 (archive / "sealed-board.nrt").write_bytes(b"test-sealed")
-            for changed, reason in ((receipt.replace(b'"nay": 1', b'"nay": true'), "integer"),
-                                    (receipt.replace(b'"nay": 1', b'"nay": 0, "nay": 1'), "duplicate")):
+                original = receipt
+                receipt = json.dumps({**json.loads(original), "rejected_duplicate": 1,
+                                      "ballots_verified": 3}).encode()
+                (archive / "verified.json").write_bytes(receipt)
+                committed = []
+                gate.replay(home, archive, pins, env, committed.append,
+                            {**observed, "committed_duplicates": "1"})
+                self.assertEqual(committed[-1]["authenticated_replay"]["duplicate"], "committed_rejection")
+                receipt = original
+            for changed, reason in (
+                (receipt.replace(b'"nay": 1', b'"nay": true'), "integer"),
+                (receipt.replace(b'"nay": 1', b'"nay": 0, "nay": 1'), "duplicate"),
+                (receipt.replace(b'"position": 1', b'"position": 4294967296'), "anchor"),
+                (receipt.replace(b'"position": 0', b'"position": false'), "anchor"),
+                (receipt.replace(b'"timestamp_ms": 5', b'"timestamp_ms": 10'), "inconsistent"),
+                (receipt.replace(b'"timestamp_ms": 9', b'"timestamp_ms": 11'), "inconsistent"),
+                (receipt.replace(b'"timestamp_ms": 9', b'"timestamp_ms": true'), "integer"),
+                (receipt.replace(b'"chain":', b'"unexpected": 1, "chain":'), "unexpected"),
+                (receipt.replace(b'"closure": {"network_id": "' + NETWORK.encode(),
+                                 b'"closure": {"network_id": "' + gate.wrong_network(NETWORK).encode()),
+                 "independently observed network"),
+            ):
                 (archive / "verified.json").write_bytes(changed)
                 with self.assertRaisesRegex(ValueError, reason):
                     gate.replay(home, archive, pins, {}, self.fail, observed)

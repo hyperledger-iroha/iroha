@@ -1884,8 +1884,6 @@ def print_phase_timings(record: Mapping[str, Any], window: tuple[float, float], 
         # This harness permits no restarts. Never silently mix boots in the summary.
         logs = [log_root / peer / "boot0.log" for peer in sorted(lanes)]
         summary = phases.scaling_timings(logs, window, global_instance, lane_instances)
-        if not summary.get("global"):
-            raise ValueError("no global observations")
         lines = [f"{prefix} {name} {json.dumps(series, sort_keys=True)}" for name, series in sorted(summary.items())]
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError):
         # Log data and parse exceptions may contain private fixture material.

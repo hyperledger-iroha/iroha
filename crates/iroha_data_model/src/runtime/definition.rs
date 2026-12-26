@@ -1505,6 +1505,9 @@ pub enum SelectionError {
     /// An implementation relies on another services profile than the root's.
     #[error("definition {0} relies on a services profile other than the root's")]
     ForeignServices(DefinitionId),
+    /// The selected source receipt service needs its exact closure and keyed State.
+    #[error("{0}")]
+    InvalidAxtSourceReceipts(&'static str),
     /// Two active interfaces share a wire ID.
     #[error("two active interfaces share wire ID {0}")]
     DuplicateWireId(String),
@@ -1599,7 +1602,12 @@ impl RootSelectionV1 {
         };
         typed(&self.kernel, DefinitionKind::Kernel)?;
         typed(&self.commitment_profile, DefinitionKind::CommitmentProfile)?;
-        typed(&self.services_profile, DefinitionKind::ServicesProfile)?;
+        if let DefinitionDescriptorV1::ServicesProfile(profile) =
+            typed(&self.services_profile, DefinitionKind::ServicesProfile)?
+        {
+            super::axt_source_receipts::selected_in(self, profile)
+                .map_err(SelectionError::InvalidAxtSourceReceipts)?;
+        }
         let mut namespaces = BTreeSet::new();
         for storage in &self.installed_storage {
             if let DefinitionDescriptorV1::Storage(descriptor) =

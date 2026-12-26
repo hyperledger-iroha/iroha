@@ -59,6 +59,25 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
         g3.lower({**source, "prepared": substituted})
 
 
+@pytest.mark.parametrize(("before", "after"), [
+    ("axt_next_handle_counters,", "other_counters: axt_next_handle_counters,"),
+    ("world.axt_handle_counters.touched_entries()", "world.other_counters.touched_entries()"),
+    ("(change.before, change.after)", "(change.after, change.before)"),
+    ("before.authorization_generation() == after.authorization_generation()", "true"),
+    ("after.next() > before.next()", "after.next() >= before.next()"),
+    ("axt_next_handle_counters.get_mut(change.key)", "axt_next_handle_counters.get_mut(other_key)"),
+    ("*next = after.next();", "*next = before.next();"),
+    ("*next = after.next();", "*next = after.next(); world.apply();"),
+])
+def test_prepared_requires_exact_block_counter_projection(monkeypatch, before, after):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+    g3 = importlib.import_module("parliament_g3_refinement")
+    source = g3.source_items(g3.ROOT)
+    assert source["prepared"].count(before) == 1
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, "prepared": source["prepared"].replace(before, after)})
+
+
 @pytest.mark.parametrize(("item", "before", "after"), [
     ("recognized", "TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1",
      "TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1"),
