@@ -55,6 +55,7 @@ pub enum MigrationError {
 type RowCheck = fn(&NetworkId, &[u8], &[u8]) -> Result<(), MigrationError>;
 
 /// One closed pairing of installed and expanded key and value codecs.
+#[derive(Clone, Copy)]
 pub struct Table {
     namespace: &'static str,
     source: fn() -> (MetaMap, MetaMap),
