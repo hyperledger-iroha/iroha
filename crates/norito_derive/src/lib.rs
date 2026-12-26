@@ -442,6 +442,23 @@ fn struct_serialize_calls(
         .collect()
 }
 
+/// The codec view of a record whose complete payload is one framed `[u8; N]`.
+fn byte_record_hook(fields: &[StructField<'_>]) -> Option<TokenStream2> {
+    let mut active = active_struct_fields(fields);
+    let field = active.next().filter(|field| !field.attrs.flatten)?;
+    let len = u8_array_len(&field.field.ty).filter(|_| active.next().is_none())?;
+    let member = &field.member;
+    Some(quote! {
+        #[inline]
+        fn __norito_byte_record() -> ::core::option::Option<norito::core::ByteRecord<Self>> {
+            ::core::option::Option::Some(norito::core::ByteRecord {
+                len: #len,
+                bytes: |record| &record.#member,
+            })
+        }
+    })
+}
+
 /// Generate payload serialization and, when requested, an archived alias.
 ///
 /// Each field is serialized in definition order and the resulting
@@ -458,6 +475,7 @@ fn derive_struct_serialize(
     let serialize_calls = struct_serialize_calls(&parsed_fields, &mut r#gen);
     let len_hint_body = derive_struct_len_body(&parsed_fields, EncodedLenKind::Hint);
     let len_exact_body = derive_struct_len_body(&parsed_fields, EncodedLenKind::Exact);
+    let byte_record = byte_record_hook(&parsed_fields);
 
     let (impl_generics, ty_generics, where_clause) = r#gen.split_for_impl();
     let alias_decl = archived_alias(ident, generics, container_attrs, generate_archived);
@@ -478,6 +496,7 @@ fn derive_struct_serialize(
                 #(#serialize_calls)*
                 Ok(())
             }
+            #byte_record
         }
     })
 }

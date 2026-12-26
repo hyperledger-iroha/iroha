@@ -335,7 +335,7 @@
   "crates/iroha_core/src/runtime/catalog/additions.rs::pub const KAGEMUSHA_SPARTAN: Addition": "2d9f707024c2923c04e71ea2e7e790e06fab27a4a3d12840a0b87a0ab778ab11",
   "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(": "8c2acb171c3e19e7806d9bc601b8a7e1e48f9bc8f761ef72cdb6496b8fc9102c",
   "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(crate) fn spartan_composition(": "140c6346d844f1e06fb4155d5438e834bd472eb3f4978ee8f5f86987cbf60e51",
-  "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(": "07ee63a41d850fdecc8d29e0a92b218d208a1bb55e791e6700096ac466797b16",
+  "crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs::pub(super) fn compile_kagemusha_spartan(": "65d09fa8a23d4b473f7655a6fe112331cd4d05cc57d591c66b9aa695f9da38bc",
   "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(super) fn draft_parliament_anonymous(": "e8cddbdc983929308c69410f34982446a33f475d41823d47e9abdd43fe07d93b",
   "crates/iroha_core/src/runtime/catalog/private_settlement_padding.rs::pub(crate) fn private_settlement_padding_enabled(": "631c63771ec615f2e7623ee5f7c616504aa4e41879c778372f916e178aba611f",
   "crates/iroha_core/src/runtime/catalog/sccp.rs::pub(crate) fn retains_profiles_at(": "eedb0ead602ded92af2e822a474eb01d0f79fc8459a786d6c89be9442ec865e1",

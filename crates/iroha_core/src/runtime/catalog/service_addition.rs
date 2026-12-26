@@ -224,8 +224,7 @@ impl ReleaseCatalog {
                         &mut implementation.writes,
                         &mut implementation.scans,
                     ] {
-                        touched.extend(base.storage.values().copied());
-                        *touched = sorted(core::mem::take(touched));
+                        declare(touched, base.storage.values().copied());
                     }
                 }
                 replacements.insert(

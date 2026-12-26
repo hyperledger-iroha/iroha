@@ -16999,6 +16999,16 @@
       },
       {
         "path": "crates/norito/src/core.rs",
+        "reason": "Norito batches records only when both lengths fit in single-byte varints. Longer records use the ordinary encoder with the same admission rules.",
+        "symbols": [
+          "BYTE_RECORD_MAX_LEN"
+        ],
+        "exprs": {
+          "BYTE_RECORD_MAX_LEN": "126"
+        }
+      },
+      {
+        "path": "crates/norito/src/core.rs",
         "reason": "Codec-internal decode guards (archive length, nesting depth, header padding, varint width). Each chain bound above is measured on the framed encoding and is far below them; they never decide admission.",
         "symbols": [
           "DEFAULT_MAX_ARCHIVE_LEN",

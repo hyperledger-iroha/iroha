@@ -820,7 +820,7 @@ mod addition_tests {
         };
         assert_eq!(
             implementation.entrypoint,
-            EntrypointV1::Instructions(vec![interface])
+            EntrypointV1::Instructions(vec![interface].into())
         );
         for storage in catalog
             .baseline

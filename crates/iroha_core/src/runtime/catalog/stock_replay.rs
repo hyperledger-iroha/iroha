@@ -178,7 +178,7 @@ impl ReleaseCatalog {
                 *id = *replacement;
             }
         }
-        let added = sorted(added);
+        let added: Vec<DefinitionId> = sorted(added);
         transitions.extend(added.iter().copied().map(SelectionTransitionV1::Activate));
         successor.active.extend(new());
         successor.active.sort_unstable();
