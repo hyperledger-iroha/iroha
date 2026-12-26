@@ -605,6 +605,16 @@ def test_fixture_workflow_requires_its_installed_toolchains() -> None:
     assert "skipping ${check_label}" not in fixture_gate
 
 
+def test_fixture_gate_runs_one_gib_with_chunk_dump_enabled() -> None:
+    """The ignored regression needs the Cargo-built chunk dump executable."""
+
+    fixture_gate = read("ci/check_sorafs_fixtures.sh")
+    assert (
+        "cargo test --locked -p sorafs_chunker --features dev-tools "
+        "--test one_gib -- --ignored"
+    ) in fixture_gate.splitlines()
+
+
 def test_reference_sdk_regeneration_is_closed_and_double_run_stable() -> None:
     """Both generators, the signed inventory, and all bytes are checked twice."""
 
