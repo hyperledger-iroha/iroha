@@ -5,6 +5,13 @@ import Iroha.Isi.Governance.SccpVoidCatalog
 namespace Iroha.Isi.Governance.Sccp
 variable {P : Type}
 
+/-- The authenticated selection installed before genesis instruction execution, classified by
+`is_sccp_foundation`. The baseline and every other signed recipe belong to `other`. -/
+inductive FoundingSelection where
+  | other
+  | sccp
+  | sccpCitizen
+
 /-- Genesis facts next to the route state. Policy validation, the epoch bound and the genesis
 generation preparation are checks of other families' committed parameters. -/
 structure GState (P : Type) where
@@ -17,15 +24,29 @@ structure GState (P : Type) where
   generationOk : Params → Bool
   resetNonce : Option Nat
   generation : Option Params
+  /-- A failed catalog lookup cannot initialize a network. -/
+  founding : Option FoundingSelection
+  /-- `escrow_account` for the root's network ID and the given SCCP domain. -/
+  escrow : Nat → AccountId
 
 namespace Initialize
 
-/-- `networks` with their derived escrow accounts (`SCCP_ROUTE_NETWORKS_V1`). -/
+/-- `BASELINE_ROUTES` and `FOUNDATION_ROUTES` in registration order. The domain IDs denote
+Ethereum, BSC, TON mainnet, TON testnet, and the separate TON testnet KUSD route. -/
+def domains : FoundingSelection → List Nat
+  | .other => [1, 2, 4, 6]
+  | .sccp | .sccpCitizen => [1, 2, 4, 6, 7]
+
+/-- The instruction supplies neither the route list nor any of the accounts. -/
+def inventory (s : GState P) : List (Nat × AccountId) :=
+  ((s.founding.map domains).getD []).map fun n => (n, s.escrow n)
+
 def checks (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) (w : World (GState P)) : List (Bool × Err) :=
   let s := w.fam
   [(s.genesis, .policy), (s.base.params.isNone, .alreadyExists), (s.maxValidators.isSome, .notFound),
    (s.maxValidators.all (fun m => decide (4 ≤ m ∧ m ≤ 31)), .policy), (s.paramsOk p, .policy),
    (nonce != 0, .malformed), (s.epochOk, .policy), (s.generationOk p, .policy),
+   (s.founding.isSome, .policy),
    (nets.all (fun n => (s.base.routes.get n.1).isNone && !w.ledger.account n.2), .alreadyExists),
    (decide ((nets.map (·.1)).Nodup ∧ (nets.map (·.2)).Nodup), .malformed)]
 
@@ -42,11 +63,11 @@ def createAll : List AccountId → Prog (GState P) Unit
     ledger (.account a true)
     createAll as
 
-def exec (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) : Prog (GState P) Unit := do
+def exec (p : Params) (nonce : Nat) : Prog (GState P) Unit := do
   let w ← view
-  checkAll (checks nets p nonce w)
-  createAll (nets.map (·.2))
-  modifyFam (after nets p nonce)
+  checkAll (checks (inventory w.fam) p nonce w)
+  createAll ((inventory w.fam).map (·.2))
+  modifyFam (after (inventory w.fam) p nonce)
 
 theorem createAll_ok (as : List AccountId) (w w' : World (GState P)) (u : Unit) :
     (createAll as).run w = .ok (u, w') ↔ w' = { w with ledger := withAccounts w.ledger as } := by
@@ -65,43 +86,66 @@ theorem createAll_within (as : List AccountId) :
   | nil => exact Prog.Within.pure _
   | cons a as ih => exact Prog.Within.bind (Prog.Within.ledger _ rfl) (fun _ => ih)
 
-theorem ok_iff (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) (w w' : World (GState P)) :
-    (exec nets p nonce).run w = .ok ((), w') ↔ (∀ g ∈ checks nets p nonce w, g.1 = true) ∧
-      w' = ⟨withAccounts w.ledger (nets.map (·.2)), w.authz, after nets p nonce w.fam⟩ := by
+theorem ok_iff (p : Params) (nonce : Nat) (w w' : World (GState P)) :
+    (exec p nonce).run w = .ok ((), w') ↔ (∀ g ∈ checks (inventory w.fam) p nonce w, g.1 = true) ∧
+      w' = ⟨withAccounts w.ledger ((inventory w.fam).map (·.2)), w.authz,
+        after (inventory w.fam) p nonce w.fam⟩ := by
   unfold exec
   simp only [bind_ok_iff, view_ok_iff, checkAll_ok, createAll_ok, modifyFam_ok_iff]
   constructor
   · rintro ⟨_, _, ⟨rfl, rfl⟩, _, _, ⟨hc, rfl⟩, _, _, rfl, rfl⟩; exact ⟨hc, rfl⟩
   · rintro ⟨hc, rfl⟩; exact ⟨_, _, ⟨rfl, rfl⟩, (), _, ⟨hc, rfl⟩, (), _, rfl, rfl⟩
 
-theorem within (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) :
-    (exec nets p nonce : Prog (GState P) Unit).Within { fam := true, registers := true } := by
+theorem within (p : Params) (nonce : Nat) :
+    (exec p nonce : Prog (GState P) Unit).Within { fam := true, registers := true } := by
   unfold exec; effects [checkAll_within, createAll_within]
 
 /-- The signed genesis block is the only authority, and SCCP is initialized once. -/
-theorem genesis_once {nets p nonce} {w w' : World (GState P)} (h : (exec nets p nonce).run w = .ok ((), w')) :
+theorem genesis_once {p nonce} {w w' : World (GState P)} (h : (exec p nonce).run w = .ok ((), w')) :
     w.fam.genesis = true ∧ w.fam.base.params = none ∧ w'.fam.base.params = some p ∧
-      ∀ nets' p' nonce' v, (exec nets' p' nonce').run w' ≠ .ok ((), v) := by
+      ∀ p' nonce' v, (exec p' nonce').run w' ≠ .ok ((), v) := by
   obtain ⟨hc, rfl⟩ := (ok_iff ..).1 h
   have h₁ := hc (w.fam.genesis, .policy) (by simp [checks])
   have h₂ := hc (w.fam.base.params.isNone, .alreadyExists) (by simp [checks])
-  refine ⟨h₁, by simpa using h₂, rfl, fun nets' p' nonce' v hv => ?_⟩
-  have := ((ok_iff ..).1 hv).1 ((after nets p nonce w.fam).base.params.isNone, .alreadyExists) (by simp [checks])
+  refine ⟨h₁, by simpa using h₂, rfl, fun p' nonce' v hv => ?_⟩
+  have := ((ok_iff ..).1 hv).1 ((after (inventory w.fam) p nonce w.fam).base.params.isNone, .alreadyExists) (by simp [checks])
   simp [after] at this
 
+/-- Successful initialization uses exactly the authenticated inventory in both the account
+registrations and the empty route table. A copied custom parameter cannot select KUSD. -/
+theorem selected_inventory {p nonce} {w w' : World (GState P)} (h : (exec p nonce).run w = .ok ((), w')) :
+    ∃ f, w.fam.founding = some f ∧
+      w'.ledger = withAccounts w.ledger ((domains f).map w.fam.escrow) ∧
+      w'.fam.base.routes = routes ((domains f).map fun n => (n, w.fam.escrow n)) w.fam.base.routes := by
+  obtain ⟨hc, rfl⟩ := (ok_iff ..).1 h
+  have hs := hc (w.fam.founding.isSome, .policy) (by simp [checks])
+  obtain ⟨f, hf⟩ := Option.isSome_iff_exists.1 hs
+  refine ⟨f, hf, ?_⟩
+  cases f <;> simp [inventory, domains, after, hf]
+
 /-- No value moves: balances and totals are untouched. -/
-theorem no_value {nets p nonce} {w w' : World (GState P)} (h : (exec nets p nonce).run w = .ok ((), w')) :
+theorem no_value {p nonce} {w w' : World (GState P)} (h : (exec p nonce).run w = .ok ((), w')) :
     w'.ledger.bal = w.ledger.bal ∧ w'.ledger.supply = w.ledger.supply :=
-  (within nets p nonce).ledger_eq rfl rfl rfl rfl h
+  (within p nonce).ledger_eq rfl rfl rfl rfl h
 
 isi "iroha.instruction.v1::sccp::InitializeSccpV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    InitializeSccpV1 => init::execute_initialize,", "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn execute_initialize(", "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn check_parameters(", "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn create_route_escrows("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    InitializeSccpV1 => init::execute_initialize,",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn execute_initialize(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn check_parameters(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn is_sccp_foundation(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) const BASELINE_ROUTES:",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) const FOUNDATION_ROUTES:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_NETWORKS_V1:",
+    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn domain_id(self) -> u32 {",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn create_route_escrows(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn create_escrows_for(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn escrow_account("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [genesis_once]
   conservation := [no_value]
-  invariant := [genesis_once]
+  invariant := [genesis_once, selected_inventory]
 
 end Initialize
 

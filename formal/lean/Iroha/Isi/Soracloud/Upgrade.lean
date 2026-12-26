@@ -298,6 +298,7 @@ isi "soracloud::UpgradeSoracloudService" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_rollout_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",

@@ -79,6 +79,9 @@ structure Env where
   height : Nat
   /-- The governed service permission is selected and unrestricted on this root. -/
   servicePermissionActive : Bool
+  /-- `inrou_watermarks_enabled` on the authenticated advert binding. The original owner
+  returns `some false`, the adopted owner `some true`, and an invalid binding `none`. -/
+  inrouWatermarks : Option Bool
   /-- `block_unix_timestamp_ms`. -/
   rawMs : Nat
   /-- `current_tx_hash`. -/
