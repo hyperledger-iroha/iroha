@@ -109,11 +109,12 @@ def test_isolated_tests_detect_missing_feature_hidden_by_sibling(
         '[workspace]\nresolver = "3"\nmembers = ["base", "consumer", "sibling"]\n'
         'default-members = ["sibling"]\n'
     )
+    # Both consumers use base only in their test targets.
     for name, config, source in [
         ("base", "[features]\nextra = []", '#[cfg(feature = "extra")] pub fn extra() {}'),
-        ("consumer", '[dependencies]\nbase = { path = "../base" }',
+        ("consumer", '[dev-dependencies]\nbase = { path = "../base" }',
          "#[test] fn uses_extra() { base::extra(); }"),
-        ("sibling", '[dependencies]\nbase = { path = "../base", features = ["extra"] }',
+        ("sibling", '[dev-dependencies]\nbase = { path = "../base", features = ["extra"] }',
          '#[test] fn never_run() { base::extra(); panic!("compile only"); }'),
     ]:
         crate = tmp_path / name
@@ -121,7 +122,9 @@ def test_isolated_tests_detect_missing_feature_hidden_by_sibling(
         (crate / "Cargo.toml").write_text(
             f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n{config}\n'
         )
-        (crate / "src/lib.rs").write_text(f"//! Synthetic {name} package for the Cargo feature isolation test.\n{source}\n")
+        (crate / "src/lib.rs").write_text(
+            f"//! Synthetic {name} package for the Cargo feature isolation test.\n{source}\n"
+        )
     subprocess.run(
         ["cargo", "test", "--offline", "--no-run", "-p", "consumer", "-p", "sibling"],
         cwd=tmp_path, check=True,
