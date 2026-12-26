@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
 """Export benchmark JSON artefacts to CSV for automation dashboards."""
 
+# Run with Python 3.11+ from the repository root. No environment settings are needed.
+# The CLI reads local benchmark JSON and replaces only the corresponding CSV files
+# for captures with at least one row.
 from __future__ import annotations
 
 import argparse
 import csv
 import json
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Iterable, List, Sequence
 
 
 POSEIDON_PREFIX = "poseidon_microbench"
-POSEIDON_COLUMNS: Sequence[str] = (
+_METADATA_FIELDS = (
     "bundle",
     "capture_timestamp",
     "execution_mode",
     "gpu_backend",
     "host",
-    "labels",
+)
+_LANE_FIELDS = (
     "mode",
     "mean_ms",
     "min_ms",
@@ -27,139 +31,76 @@ POSEIDON_COLUMNS: Sequence[str] = (
     "iterations",
     "trace_log2",
     "warmups",
-    "speedup_vs_scalar",
 )
+POSEIDON_COLUMNS = (*_METADATA_FIELDS, "labels", *_LANE_FIELDS, "speedup_vs_scalar")
 
-MERKLE_COLUMNS: Sequence[str] = (
-    "profile",
-    "metal_available",
-    "leaves",
-    "cpu_ms",
-    "metal_ms",
-    "speedup",
-)
+MERKLE_COLUMNS = ("profile", "metal_available", "leaves", "cpu_ms", "metal_ms", "speedup")
 
 
-def export_poseidon_csv(directory: Path) -> List[Path]:
-    """Convert Poseidon microbench JSON exports into CSV summaries."""
+def _poseidon_rows(data: dict, _profile: str) -> list[dict]:
+    microbench = data.get("poseidon_microbench")
+    if not isinstance(microbench, dict):
+        return []
 
-    csv_paths: List[Path] = []
-    if not directory.exists():
-        return csv_paths
-
-    for json_path in sorted(directory.glob(f"{POSEIDON_PREFIX}*.json")):
-        if json_path.name == "manifest.json":
-            continue
-
-        data = _read_json(json_path)
-        microbench = data.get("poseidon_microbench")
-        if not isinstance(microbench, dict):
-            continue
-
-        rows = _build_poseidon_rows(data, microbench)
-        if not rows:
-            continue
-
-        csv_path = json_path.with_suffix(".csv")
-        _write_csv(csv_path, POSEIDON_COLUMNS, rows)
-        csv_paths.append(csv_path)
-
-    return csv_paths
-
-
-def export_merkle_csv(directory: Path) -> List[Path]:
-    """Convert Merkle threshold JSON exports into CSV summaries."""
-
-    csv_paths: List[Path] = []
-    if not directory.exists():
-        return csv_paths
-
-    for json_path in sorted(directory.glob("*.json")):
-        data = _read_json(json_path)
-        rows = data.get("rows")
-        if not isinstance(rows, list):
-            continue
-
-        metal_available = bool(data.get("metal_available"))
-        profile = json_path.stem
-        formatted_rows = [
-            {
-                "profile": profile,
-                "metal_available": str(metal_available).lower(),
-                "leaves": entry.get("leaves"),
-                "cpu_ms": entry.get("cpu_ms"),
-                "metal_ms": entry.get("metal_ms"),
-                "speedup": entry.get("speedup"),
-            }
-            for entry in rows
-            if isinstance(entry, dict)
-        ]
-        if not formatted_rows:
-            continue
-
-        csv_path = json_path.with_suffix(".csv")
-        _write_csv(csv_path, MERKLE_COLUMNS, formatted_rows)
-        csv_paths.append(csv_path)
-
-    return csv_paths
-
-
-def _read_json(path: Path) -> dict:
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def _write_csv(path: Path, columns: Sequence[str], rows: Iterable[dict]) -> None:
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(columns))
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({column: _format_value(row.get(column)) for column in columns})
-
-
-def _build_poseidon_rows(data: dict, microbench: dict) -> List[dict]:
-    metadata = {
-        "bundle": data.get("bundle"),
-        "capture_timestamp": data.get("capture_timestamp"),
-        "execution_mode": data.get("execution_mode"),
-        "gpu_backend": data.get("gpu_backend"),
-        "host": data.get("host"),
-        "labels": json.dumps(data.get("labels"), sort_keys=True) if data.get("labels") else "",
-    }
-    result: List[dict] = []
+    metadata = {name: data.get(name) for name in _METADATA_FIELDS}
+    labels = data.get("labels")
+    metadata["labels"] = json.dumps(labels, sort_keys=True) if labels else ""
+    rows = []
     for key in ("default", "scalar_lane"):
         lane = microbench.get(key)
-        if not isinstance(lane, dict):
-            continue
+        if isinstance(lane, dict):
+            row = metadata | {name: lane.get(name) for name in _LANE_FIELDS}
+            if key == "default":
+                row["speedup_vs_scalar"] = microbench.get("speedup_vs_scalar")
+            rows.append(row)
+    return rows
 
-        row = {**metadata}
-        row.update(
-            {
-                "mode": lane.get("mode"),
-                "mean_ms": lane.get("mean_ms"),
-                "min_ms": lane.get("min_ms"),
-                "max_ms": lane.get("max_ms"),
-                "columns": lane.get("columns"),
-                "states": lane.get("states"),
-                "iterations": lane.get("iterations"),
-                "trace_log2": lane.get("trace_log2"),
-                "warmups": lane.get("warmups"),
-                "speedup_vs_scalar": microbench.get("speedup_vs_scalar")
-                if key == "default"
-                else None,
-            }
-        )
-        result.append(row)
 
-    return result
+def _merkle_rows(data: dict, profile: str) -> list[dict]:
+    rows = data.get("rows")
+    if not isinstance(rows, list):
+        return []
+    metadata = {"profile": profile, "metal_available": bool(data.get("metal_available"))}
+    return [entry | metadata for entry in rows if isinstance(entry, dict)]
 
 
 def _format_value(value: object) -> object:
     if value is None:
         return ""
-    if isinstance(value, bool):
-        return str(value).lower()
-    return value
+    return str(value).lower() if isinstance(value, bool) else value
+
+
+def _export_csv(
+    directory: Path,
+    pattern: str,
+    columns: Sequence[str],
+    build_rows: Callable[[dict, str], list[dict]],
+) -> list[Path]:
+    csv_paths = []
+    for source in sorted(directory.glob(pattern)):
+        with source.open(encoding="utf-8") as handle:
+            rows = build_rows(json.load(handle), source.stem)
+        if not rows:
+            continue
+
+        output = source.with_suffix(".csv")
+        with output.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(columns)
+            for row in rows:
+                writer.writerow(_format_value(row.get(column)) for column in columns)
+        csv_paths.append(output)
+    return csv_paths
+
+
+def export_poseidon_csv(directory: Path) -> list[Path]:
+    """Convert Poseidon microbench JSON exports into CSV summaries."""
+    return _export_csv(directory, f"{POSEIDON_PREFIX}*.json", POSEIDON_COLUMNS, _poseidon_rows)
+
+
+def export_merkle_csv(directory: Path) -> list[Path]:
+    """Convert Merkle threshold JSON exports into CSV summaries."""
+    return _export_csv(directory, "*.json", MERKLE_COLUMNS, _merkle_rows)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -178,10 +119,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    poseidon_paths = export_poseidon_csv(args.poseidon_dir)
-    merkle_paths = export_merkle_csv(args.merkle_dir)
-
-    generated = poseidon_paths + merkle_paths
+    generated = export_poseidon_csv(args.poseidon_dir) + export_merkle_csv(args.merkle_dir)
     if generated:
         for path in generated:
             print(f"wrote {path}")

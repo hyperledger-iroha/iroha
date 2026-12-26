@@ -25,7 +25,10 @@ class TransferPhaseTests(unittest.TestCase):
         worker = dict(instance=primary, height=2, block="bb" * 32, phase="execute", outcome="ok",
                       certified=False)
         rows = [
-            event(1, "payload row admitted", **source),
+            event(1, "payload row admitted", **{**source, "acquisition": 9}),
+            event(3, "payload row admitted", **{**source, "acquisition": 9}),
+            event(4, "payload custody verified", **{**source, "acquisition": 9},
+                  origin="network_rows", proposer=0, payload_bytes=10),
             event(3, "payload row admitted", **{**source, "acquisition": 6}),
             event(4, "payload row admitted", **{**source, "process_id": 8}),
             event(5, "payload row admitted", **{**source, "availability_digest": "aa" * 32}),
@@ -51,7 +54,7 @@ class TransferPhaseTests(unittest.TestCase):
             self.assertEqual(data["global"]["execute_ok_us"], {"n": 2, "sum": 65, "p50": 10, "p95": 55})
             with self.assertRaisesRegex(ValueError, "unknown instance"):
                 scaling_timings([log], (2, 12), primary, set())
-            log.write_text(rows[7])
+            log.write_text("\n".join([rows[-6], rows[-3]]))
             self.assertNotIn("first_row_to_custody_ms", scaling_timings([log], (2, 12), primary, {lane})["lane"])
             with log.open("ab") as f:
                 f.truncate(64 * 1024 * 1024 + 1)

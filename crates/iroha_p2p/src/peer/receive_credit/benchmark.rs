@@ -92,7 +92,8 @@ impl RecordFixture {
             &self.plaintext,
             crate::network::message::Topic::Consensus,
             record::GossipPath::Unknown,
-            Vec::new(),
+            (Vec::new(), Vec::new()),
+            false,
         )
         .expect("encode benchmark frame")
         .seal(&self.crypto)
@@ -105,6 +106,7 @@ impl RecordFixture {
         RecordWrite {
             writing: Writing {
                 record: self.seal(),
+                spare_raw: Vec::new(),
                 offset: 0,
                 class: None,
                 tail: None,

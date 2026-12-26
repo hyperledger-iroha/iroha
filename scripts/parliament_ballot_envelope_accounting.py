@@ -49,8 +49,10 @@ SOURCES = (
     "crates/norito_derive_syntax/src/enum_index.rs",
     "crates/norito_derive_syntax/src/lib.rs",
     "crates/norito_derive_syntax/src/rename.rs",
+    # The frozen policy delegates the integral u128 bond check here.
+    "crates/iroha_data_model/src/parameter/parliament_lifecycle.rs",
 )
-SOURCE_SHA256 = "542914ef8b66fdd1471f20ab8194d4cb42a0ae9ef29866747668376d458d5631"
+SOURCE_SHA256 = "4561813968cc50ba3c9a9eb817ec4b76cfa33d4a20a70206420912731de8b682"
 HEADER = 40
 PROOF = 233_012
 ENVELOPE_CAP = 262_144

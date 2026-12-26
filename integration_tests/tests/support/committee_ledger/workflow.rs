@@ -339,6 +339,8 @@ async fn found(network: &Network, root: &Path) -> Result<Foundation> {
 
 /// Start the original stores again with each seat's own retained credential.
 async fn reopen(network: &Network, root: &Path) -> Result<Foundation> {
+    // This session may start the peers here, for replay and for the final evidence record.
+    network.ensure_durable_restart(3)?;
     let bytes = Zeroizing::new(fs::read(root.join(FOUNDATION))?);
     let foundation: Foundation = norito::json::from_slice(&bytes)?;
     ensure!(
@@ -350,21 +352,45 @@ async fn reopen(network: &Network, root: &Path) -> Result<Foundation> {
     Ok(foundation)
 }
 
+/// Never create a second network over an earlier ledger's remaining files.
+fn founding_session(root: &Path) -> Result<bool> {
+    match fs::symlink_metadata(root.join(NETWORK)) {
+        Ok(network) => {
+            ensure!(
+                network.is_dir()
+                    && fs::symlink_metadata(root.join(FOUNDATION)).is_ok_and(|info| info.is_file()),
+                "the founding session never finished; found another ledger in a new workspace"
+            );
+            return Ok(false);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    for name in [FOUNDATION, STATUS, POOL, WRAPPER] {
+        match fs::symlink_metadata(root.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(eyre!(
+                    "cannot found a ledger while {name} remains without its network"
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Run one session. The ledger is stopped cleanly whatever its outcome.
 pub async fn run() -> Result<()> {
     init_instruction_registry();
     let root = workspace()?;
     let directory = root.join(NETWORK);
-    let founding = !directory.exists();
+    let founding = founding_session(&root)?;
     let builder = if founding {
         genesis()?
             .with_base_seed(&format!("staking-ledger-{}", unix_ms()?))
             .with_durable_directory(DurableNetworkDirectory::create(&directory)?)
     } else {
-        ensure!(
-            root.join(FOUNDATION).is_file(),
-            "the founding session never finished; found another ledger in a new workspace"
-        );
         NetworkBuilder::from_durable_directory(DurableNetworkDirectory::open(&directory)?)?
     };
     let network = sandbox::build_network_or_skip(builder, "staking-ledger")
@@ -448,6 +474,44 @@ mod tests {
             facts.next(closes - 1)? == Step::AwaitMonthClose(closes),
             "claims recorded before the month closed cannot complete the ledger"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn founding_refuses_to_replace_a_missing_or_unfinished_network() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path();
+        ensure!(founding_session(root)?);
+        for name in [FOUNDATION, STATUS, POOL, WRAPPER] {
+            let path = root.join(name);
+            fs::write(&path, b"retained")?;
+            ensure!(founding_session(root).is_err());
+            ensure!(fs::read(&path)? == b"retained");
+            fs::remove_file(path)?;
+        }
+        fs::create_dir(root.join(NETWORK))?;
+        ensure!(founding_session(root).is_err());
+        fs::write(root.join(FOUNDATION), b"retained")?;
+        ensure!(!founding_session(root)?);
+        Ok(())
+    }
+
+    #[test]
+    fn founding_rejects_linked_network_foundation_and_orphan_wrapper() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path();
+        symlink("missing", root.join(WRAPPER))?;
+        ensure!(founding_session(root).is_err());
+        fs::remove_file(root.join(WRAPPER))?;
+        fs::write(root.join(FOUNDATION), b"retained")?;
+        symlink(root, root.join(NETWORK))?;
+        ensure!(founding_session(root).is_err());
+        fs::remove_file(root.join(NETWORK))?;
+        fs::create_dir(root.join(NETWORK))?;
+        fs::rename(root.join(FOUNDATION), root.join("other"))?;
+        symlink("other", root.join(FOUNDATION))?;
+        ensure!(founding_session(root).is_err());
         Ok(())
     }
 

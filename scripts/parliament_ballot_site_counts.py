@@ -33,12 +33,14 @@ if __package__:
                    check_parliament_ballot_resource_accounting as model,
                    parliament_ballot_field_products as field_products,
                    parliament_ballot_worker_image as worker_image,
+                   parliament_ballot_worker_refusals as refusals,
                    parliament_ballot_worker_shapes as worker_shapes)
 else:
     import check_parliament_ballot_canonical_resources as probe
     import check_parliament_ballot_resource_accounting as model
     import parliament_ballot_field_products as field_products
     import parliament_ballot_worker_image as worker_image
+    import parliament_ballot_worker_refusals as refusals
     import parliament_ballot_worker_shapes as worker_shapes
 
 MAGIC, SLOTS = 0x31455449534C5250, 6
@@ -176,8 +178,11 @@ def fixture(directory: Path) -> tuple[str, dict, list[probe.Case]]:
     manifest = probe.strict_json((directory / "manifest.json").read_text())
     envelope, context = ((directory / name).read_bytes() for name in ("envelope.norito", "context.norito"))
     probe.validate_fixture(manifest, envelope, context)
-    return (f"s{manifest['seats']}-{manifest['variant']}", manifest,
-            probe.cases(envelope, context, manifest["variant"], manifest["alternate_network_id"]))
+    cases = probe.cases(envelope, context, manifest["variant"], manifest["alternate_network_id"])
+    if manifest["variant"] == "valid":
+        original, = (case for case in cases if case.name == "original")
+        cases.extend(refusals.semantic_cases(original))
+    return f"s{manifest['seats']}-{manifest['variant']}", manifest, cases
 
 
 def run(worker: Path, library: Path, manifest: dict, case: probe.Case, addresses: list[int],
@@ -309,29 +314,36 @@ def hidden_leaves(challenge: bytes, tau: int, grind: int) -> list[int]:
 
 
 def expected(envelope: bytes) -> dict[str, int]:
-    """Exact cipher work of one verification that reaches the final comparison.
+    """Cipher work for a canonical vote, whose proof follows the fixed V1 prefix."""
+    return proof_cipher_work(envelope[PROOF_START:], "vote")
+
+
+def proof_cipher_work(proof: bytes, role: str) -> dict[str, int]:
+    """Exact cipher work of one candidate verification reaching the final comparison.
 
     Only the public hidden indices of the challenge matter. A tree node with a
     hidden leaf below it has no key, and every other internal node is expanded
     once. Each revealed leaf is keyed once for its commitment and once to fold.
     """
+    require(role in ("registration", "vote"), "unknown proof role")
     tau, grind, _, _ = model.ROWS["candidate"]
-    layout = model.proof_layout("candidate", "vote")
-    position = PROOF_START
+    layout = model.proof_layout("candidate", role)
+    position = 0
     for name, size in layout.items():
         if name == "challenge":
             break
         position += size
-    challenge = envelope[position:position + layout["challenge"]]
+    challenge = proof[position:position + layout["challenge"]]
     hidden = hidden_leaves(challenge, tau, grind)
-    leaves = model.work_components("candidate", "vote")["leaf_slots"]
+    parts = model.work_components("candidate", role)
+    leaves = parts["leaf_slots"]
     parents = set()
     for node in hidden:
         while node:
             node = (node - 1) // 2
             parents.add(node)
     nodes, revealed = leaves - 1 - len(parents), leaves - tau
-    width = model.work_components("candidate", "vote")["column_bytes"]
+    width = parts["column_bytes"]
     calls = [(nodes, 64), (revealed, 144), (revealed, width)]
     calls = [(count, -(-size // 16)) for count, size in calls]
     blocks = sum(count * size for count, size in calls)

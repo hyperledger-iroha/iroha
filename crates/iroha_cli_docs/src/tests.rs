@@ -428,3 +428,40 @@ fn writer_matches_rendered_document_and_propagates_io_failure() {
         io::ErrorKind::BrokenPipe
     );
 }
+
+#[test]
+fn aliases_and_defaults_keep_their_labels_when_choices_are_hidden() {
+    let rendered = render_markdown(
+        Command::new("tool")
+            .arg(
+                Arg::new("mode")
+                    .long("mode")
+                    .visible_aliases(["first", "second"])
+                    .value_parser([PossibleValue::new("quiet").hide(true).help("Hidden text")]),
+            )
+            .arg(
+                Arg::new("pair")
+                    .short('p')
+                    .num_args(2)
+                    .value_names(["A", "B"])
+                    .default_values(["x", "y"]),
+            ),
+    );
+    assert!(rendered.contains("`--mode <MODE>` [aliases: `first`, `second`]"));
+    assert!(rendered.contains("`-p <A> <B>`\n\n  Default values: `x`, `y`"));
+    for omitted in ["Possible values:", "Hidden text", "**Command Alias"] {
+        assert!(!rendered.contains(omitted), "{rendered}");
+    }
+}
+
+#[test]
+fn empty_display_name_keeps_path_separators_inside_the_code_span() {
+    let rendered = render_markdown(
+        Command::new("tool")
+            .display_name("")
+            .subcommand(Command::new("child")),
+    );
+    assert!(rendered.contains("* [` child`↴](#-child)"));
+    assert!(rendered.contains("## ` child`\n"));
+    assert!(rendered.contains("**Usage:** `child`"));
+}

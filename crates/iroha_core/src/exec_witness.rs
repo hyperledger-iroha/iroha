@@ -857,6 +857,34 @@ pub(crate) fn record_write_amx_record(
     });
     Ok(())
 }
+/// Write a successful Network source once, after its actual overlay committed.
+/// A stale recorder, missing owner or key collision invalidates this attempt.
+pub(crate) fn record_write_axt_source_receipt(
+    capture: &ExecWitnessCaptureIdentity,
+    call: Hash,
+    index: u32,
+    after: [u8; 32],
+    effects: Hash,
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
+    use crate::execution_attempt::norito_decode_attempt_error;
+    let (key, value) = iroha_data_model::nexus::axt_source_receipt_write_v1(
+        call.into(),
+        index,
+        after,
+        effects.into(),
+    )
+    .map_err(|error| norito_decode_attempt_error(error, |cause| cause.to_string()))?;
+    capture.require_current()?;
+    if EXEC_WITNESS_OVERLAYS.with(|overlays| !overlays.borrow().is_empty()) {
+        return Err("AXT source receipt precedes transaction witness application".into());
+    }
+    let mut witness = lock_slot();
+    let std::collections::btree_map::Entry::Vacant(slot) = witness.writes.entry(key) else {
+        return Err("duplicate AXT source receipt position".into());
+    };
+    slot.insert(value);
+    Ok(())
+}
 /// Record already encoded native transfer evidence after all fallible preflight succeeds.
 /// The caller supplies the selected protocol's reserved key and canonical original value.
 pub(crate) fn record_write_native_game(key: Vec<u8>, value: Vec<u8>) {
@@ -1366,6 +1394,30 @@ mod tests {
             },
             digest,
         )
+    }
+    #[test]
+    fn receipt_writes_refuse_pending_overlays_duplicate_positions_and_stale_owners() {
+        let _guard = begin_exec_witness_capture().unwrap();
+        let owner = current_exec_witness_capture_identity().unwrap();
+        let record = |index| {
+            record_write_axt_source_receipt(
+                &owner,
+                Hash::new(b"call"),
+                index,
+                [1; 32],
+                Hash::new(b"effects"),
+            )
+        };
+        {
+            let _overlay = begin_exec_witness_overlay();
+            assert!(record(0).is_err());
+        }
+        record(0).unwrap();
+        assert!(record(0).is_err());
+        assert_eq!(drain_exec_witness().writes.len(), 1);
+        start_block();
+        assert!(record(1).is_err());
+        assert!(drain_exec_witness().writes.is_empty());
     }
     #[test]
     fn speculative_witness_suppression_is_thread_local_and_nestable() {

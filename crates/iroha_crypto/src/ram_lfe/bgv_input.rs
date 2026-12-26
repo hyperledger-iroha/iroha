@@ -39,6 +39,25 @@ pub enum RamLfeBgvInputErrorV1 {
     Bootstrap(#[from] BootstrapError),
 }
 
+// Both the bootstrap-key owner and affine public-key encryption use this
+// packing. Callers check the effective F257 geometry before reading input.
+pub(super) fn pack_reference_input(
+    profile: &BgvProfile,
+    encoding: &SlotEncoding,
+    input: &RamLfeReferenceInputV1,
+) -> Result<Plaintext, RamLfeBgvInputErrorV1> {
+    let mut slots =
+        ClearingArray::<u64, SLOTS>::try_zeroed().map_err(|_| RamLfeBgvInputErrorV1::Allocation)?;
+    for (to, &from) in slots.iter_mut().zip(input.slots()) {
+        *to = u64::from(from);
+    }
+    #[cfg(test)]
+    tests::checkpoint()?;
+    let plaintext = encoding.encode(profile, &*slots)?;
+    drop(slots);
+    Ok(plaintext)
+}
+
 /// An honestly constructed local ciphertext with canonical RAM-LFE packing.
 ///
 /// Slots 0..64 contain one admitted reference input and slots 64..128 are zero.
@@ -92,15 +111,7 @@ impl<'key> RamLfeBgvPackedInputV1<'key> {
         }
         let expected =
             profile.plan_switch_to_level(&profile.plan_fresh(precision)?, source_level)?;
-        let mut slots = ClearingArray::<u64, SLOTS>::try_zeroed()
-            .map_err(|_| RamLfeBgvInputErrorV1::Allocation)?;
-        for (to, &from) in slots.iter_mut().zip(input.slots()) {
-            *to = u64::from(from);
-        }
-        #[cfg(test)]
-        tests::checkpoint()?;
-        let plaintext = encoding.encode(profile, &*slots)?;
-        drop(slots);
+        let plaintext = pack_reference_input(profile, &encoding, input)?;
         #[cfg(test)]
         tests::checkpoint()?;
         let source = key.encrypt_scalar(profile, &encoding, &plaintext)?;

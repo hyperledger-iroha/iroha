@@ -1187,9 +1187,6 @@
      "reduce_into_limbs"
     ]
    },
-   "notes": [
-    "ZK-AMS `incremental_source_rns_native_basis_extension_v2` is a test-only publication contract over native limbs, not a second basis-extension kernel."
-   ],
    "implementations": [
     {
      "path": "crates/iroha_fhe/src/rns.rs",
@@ -3906,8 +3903,8 @@
    "scheme": "ram_lfe",
    "component": "Encrypted evaluation of affine normal forms through one padded shared packed-routing schedule",
    "tasks": ["R.3", "R.7", "C.3"],
-   "executes": ["evaluation"],
-   "note": "The affine evaluator routes the 64 encrypted inputs into 64 padded outputs through one shared BSGS/Horner map. Per-request constant and lane contributions use all 32 initialized lanes in one packed plaintext addition. The public profile fixes the level and routing support. The implementation covers arithmetic and exact noise admission. Committed normalization, key and input proofs, circuit privacy and production qualification remain open.",
+   "executes": ["encryption", "evaluation"],
+   "note": "The client checks the public key and policy before packing the admitted input and encrypting with fresh entropy. Local receipt construction binds the prepared function, native BGV parameters, public and evaluation keys and both ciphertext frames to the policy and request. The affine evaluator routes the 64 encrypted inputs into 64 padded outputs through one shared BSGS/Horner map. Per-request constant and lane contributions use all 32 initialized lanes in one packed plaintext addition. The public profile fixes the level and routing support. The implementation covers arithmetic and exact noise admission. Committed normalization, key and input proofs, circuit privacy and production qualification remain open.",
    "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
    "symbols": []
   },
@@ -6241,10 +6238,15 @@
    "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
    "production": {
     "ram_lfe.bgv_affine_evaluation": [
+     "RamLfeBgvAffineEvaluatorV1::evaluate",
+     "RamLfeBgvAffineFunctionV1::bind_policy",
      "RamLfeBgvAffineFunctionV1::evaluate",
      "RamLfeBgvAffineFunctionV1::prepare",
+     "RamLfeBgvAffineInputV1::ciphertext",
      "RamLfeBgvAffinePlanV1::at_level",
+     "RamLfeBgvAffinePlanV1::bind_encryption_key",
      "RamLfeBgvAffinePlanV1::check_inputs",
+     "RamLfeBgvAffinePlanV1::encrypt",
      "RamLfeBgvAffinePlanV1::galois_applications",
      "RamLfeBgvAffinePlanV1::galois_elements",
      "RamLfeBgvAffinePlanV1::new",
@@ -6269,7 +6271,8 @@
      "RamLfeBgvPackedInputV1::encrypt",
      "RamLfeBgvPackedInputV1::fmt",
      "RamLfeBgvPackedInputV1::preflight",
-     "RamLfeBgvPackedInputV1::shape"
+     "RamLfeBgvPackedInputV1::shape",
+     "pack_reference_input"
     ]
    },
    "test_gated": {"ram_lfe.inline_unit_tests": ["mod tests"]}
@@ -8787,118 +8790,22 @@
    }
   },
   {
-   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication_assembler_v2.rs",
-   "production": {},
-   "test_gated": {
-    "mkhe.incremental_source_reference": [
-     "RnsNativeCanonicalPositionV2::append_to_v2",
-     "RnsNativeCanonicalPositionV2::canonical_ordinal_v2",
-     "RnsNativeCanonicalPositionV2::from_canonical_ordinal_v2",
-     "RnsNativeCanonicalPositionV2::provider_route_v2",
-     "RnsNativeCanonicalReceiptLocatorV2::receipt_at_v2",
-     "RnsNativeCompositeProviderIdentityV2::append_to_v2",
-     "RnsNativeCompositeReadProviderV2::composite_provider_identity_v2",
-     "RnsNativeCompositeReadProviderV2::read_exact_at_v2",
-     "RnsNativeContractDigestV2::append_to_v2",
-     "RnsNativeContractDigestV2::fmt",
-     "RnsNativeContractDigestV2::is_zero_v2",
-     "RnsNativeExistingPublicReaderAdapterV2::try_build_existing_reader_v2",
-     "RnsNativeFinalizedStreamingAuthorityIdentityV2::append_to_v2",
-     "RnsNativeFinalizedStreamingAuthorityIdentityV2::validate_v2",
-     "RnsNativeIntegratedPublicReaderCapabilityV2::canonical_manifest_digest_v2",
-     "RnsNativeIntegratedPublicReaderCapabilityV2::reader_mut_v2",
-     "RnsNativeProviderSnapshotReadbackV2::append_to_v2",
-     "RnsNativeProviderSnapshotReadbackV2::validate_v2",
-     "RnsNativePublicPolynomialDescriptorContractV2::append_to_v2",
-     "RnsNativePublicPolynomialDescriptorContractV2::from_receipt_v2",
-     "RnsNativePublicPolynomialPublicationAssemblerV2::assemble_v2",
-     "RnsNativePublicPolynomialPublicationAssemblerV2::from_contract_evidence_v2",
-     "RnsNativePublicPolynomialPublishedSetV2::canonical_manifest_digest_v2",
-     "RnsNativePublicPolynomialPublishedSetV2::descriptors_v2",
-     "RnsNativePublicPolynomialPublishedSetV2::into_reader_handoff_v2",
-     "RnsNativePublicPolynomialPublishedSetV2::reader_handoff_digest_v2",
-     "RnsNativePublicPolynomialPublishedSetV2::receipt_at_v2",
-     "RnsNativePublicPolynomialReaderHandoffV2::try_into_existing_reader_v2",
-     "RnsNativePublicationDigestEngineV2::digest_v2",
-     "RnsNativeReaderHandoffFailureV2::error_v2",
-     "RnsNativeTestOwnerDropProbeV2::drop",
-     "append_u64_v2",
-     "canonical_manifest_digest_v2",
-     "composite_provider_identity_v2",
-     "ensure_count_v2",
-     "ensure_nonzero_v2",
-     "reader_handoff_digest_v2",
-     "receipt_and_origin_at_v2",
-     "validate_owner_shapes_v2",
-     "validate_receipt_v2"
-    ]
-   }
-  },
-  {
-   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs",
+   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication.rs",
    "production": {},
    "test_gated": {
     "mkhe.incremental_source_reference": [
      "RnsNativeCompletedQpcsSourceReadV2::evaluations_v2",
      "RnsNativeCompletedQpcsSourceReadV2::read_receipt_v2",
      "RnsNativeCompletedQpcsSourceReadV2::schedule_v2",
-     "RnsNativeCompletedTailPublicationV2::into_existing_reader_bridge_v2",
-     "RnsNativePreparedTailRecordPublicationV2::new_before_entropy_v2",
-     "RnsNativePublicationUniquenessV2::finish_v2",
-     "RnsNativePublicationUniquenessV2::new_v2",
-     "RnsNativePublicationUniquenessV2::observe_v2",
-     "RnsNativePublishedTailObjectV2::descriptor_v2",
-     "RnsNativePublishedTailObjectV2::encoded_integrity_digest_v2",
-     "RnsNativePublishedTailObjectV2::pointer_v2",
-     "RnsNativePublishedTailObjectV2::position_v2",
-     "RnsNativePublishedTailObjectV2::publication_receipt_v2",
-     "RnsNativePublishedTailObjectV2::validate_v2",
      "RnsNativeSingleQpcsScheduleBatchV2::begin_v2",
      "RnsNativeSingleQpcsScheduleBatchV2::finish_v2",
      "RnsNativeSingleQpcsScheduleBatchV2::take_next_evaluation_v2",
-     "RnsNativeTailCasVisitorV2::finish_v2",
-     "RnsNativeTailCasVisitorV2::new_v2",
-     "RnsNativeTailCasVisitorV2::visit_tail_coefficients_v2",
-     "RnsNativeTailCompositeProviderV2::allowlisted_v2",
-     "RnsNativeTailCompositeProviderV2::ensure_axes_v2",
-     "RnsNativeTailCompositeProviderV2::new_bounded_test_v2",
-     "RnsNativeTailCompositeProviderV2::new_v2",
-     "RnsNativeTailCompositeProviderV2::new_with_expected_inventory_v2",
-     "RnsNativeTailCompositeProviderV2::object_len",
-     "RnsNativeTailCompositeProviderV2::provider_identity",
-     "RnsNativeTailCompositeProviderV2::read_at",
-     "RnsNativeTailCompositeProviderV2::snapshot_identity",
-     "RnsNativeTailPublicationLifecycleV2::begin_v2",
-     "RnsNativeTailPublicationLifecycleV2::finish_v2",
-     "RnsNativeTailPublicationReceiptOwnerV2::lifecycle_digest_v2",
-     "RnsNativeTailPublicationReceiptOwnerV2::validate_v2",
-     "RnsNativeV1TailPublicationCoordinatorV2::begin_v2",
-     "RnsNativeV1TailPublicationCoordinatorV2::encrypt_next_with_confidential_sink_v2",
-     "RnsNativeV1TailPublicationCoordinatorV2::finish_v2",
-     "RnsNativeWholePublicationOwnersV2::prefix_pointer_v2",
-     "RnsNativeWholePublicationOwnersV2::tail_object_for_position_v2",
-     "RnsNativeWholePublicationOwnersV2::validate_v2",
-     "RnsNativeWholeV1PublicationOwnersV2::validate_v1_owner_v2",
-     "_reader_error_is_closed_v2",
-     "build_existing_manifest_v2",
-     "composite_axes_digest_v2",
-     "descriptor_v2",
-     "expected_full_manifest_kind_v2",
-     "pair_whole_publication_owners_v2",
-     "physical_tail_position_v2",
-     "publish_next_record_from_v1_callback_parts_v2",
-     "publish_tail_object_v2",
-     "reader_role_v2",
-     "tail_lifecycle_digest_from_objects_v2",
-     "tail_lifecycle_digest_v2",
-     "tail_position_v2",
-     "validate_physical_tail_object_iter_v2",
-     "validate_physical_tail_objects_v2"
+     "publish_and_prepare_native_statement_v1"
     ]
    }
   },
   {
-   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/numeric_opening_handoff_v2.rs",
+   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs",
    "production": {},
    "test_gated": {
     "mkhe.incremental_source_reference": [
@@ -8946,7 +8853,7 @@
    }
   },
   {
-   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2.rs",
+   "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2.rs",
    "production": {},
    "test_gated": {
     "mkhe.incremental_source_reference": [
@@ -12329,6 +12236,12 @@
     },
     {
      "path": "crates/connect_norito_bridge/src/lib.rs",
+     "kind": "test",
+     "symbols": [{"symbol": "tests::validate_identifier_claim_binds_network_account_and_original_opening", "cfg": ["test"], "test_only": true}],
+     "literals": ["HkdfSha3_512PrfV1"]
+    },
+    {
+     "path": "crates/connect_norito_bridge/src/lib.rs",
      "kind": "wire_tag",
      "symbols": [{"symbol": "parse_identifier_receipt_backend"}],
      "literals": ["hkdf-sha3-512-prf-v1"]
@@ -13746,7 +13659,7 @@
     },
     {"path": "crates/iroha_crypto/src/ram_lfe/bgv_nonlinear_tests.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_crypto/src/ram_lfe/bgv_output.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
-    {"path": "crates/iroha_crypto/src/ram_lfe/canonical.rs", "patterns": ["fhe", "ram_lfe"]},
+    {"path": "crates/iroha_crypto/src/ram_lfe/canonical.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
     {"path": "crates/iroha_crypto/src/ram_lfe/canonical_tests.rs", "patterns": ["bfv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {
      "path": "crates/iroha_crypto/src/ram_lfe/canonical_transcript_tests.rs",
@@ -14019,7 +13932,11 @@
      "cfg": ["feature = \"full\"", "test"],
      "test_only": true
     },
-    {"path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective.rs", "patterns": ["bgv", "mkhe", "rns"], "cfg": ["feature = \"full\""]},
+    {
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective.rs",
+     "patterns": ["bgv", "mkhe", "negacyclic", "rns"],
+     "cfg": ["feature = \"full\""]
+    },
     {
      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/borrowed_product.rs",
      "patterns": ["bgv", "mkhe", "negacyclic", "ntt", "rns"],
@@ -14088,7 +14005,7 @@
     },
     {
      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source.rs",
-     "patterns": ["basis_conversion", "bgv", "mkhe", "negacyclic", "ntt", "rns"],
+     "patterns": ["bgv", "mkhe", "negacyclic", "ntt", "rns"],
      "cfg": ["feature = \"full\""]
     },
     {
@@ -14482,70 +14399,41 @@
      "test_only": true
     },
     {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_basis_extension_v2.rs",
-     "patterns": ["basis_conversion", "mkhe", "negacyclic", "rns"],
-     "cfg": ["feature = \"full\"", "test"],
-     "test_only": true
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_basis_extension_v2_tests.rs",
-     "patterns": ["basis_conversion", "mkhe", "negacyclic", "rns"],
-     "cfg": ["feature = \"full\"", "test"],
-     "test_only": true
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication_assembler_v2.rs",
-     "patterns": ["basis_conversion", "mkhe", "rns"],
-     "cfg": ["feature = \"full\""]
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication_assembler_v2_tests.rs",
-     "patterns": ["basis_conversion", "mkhe", "rns"],
-     "cfg": ["feature = \"full\"", "test"],
-     "test_only": true
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs",
-     "patterns": ["basis_conversion", "mkhe", "rns"],
-     "cfg": ["feature = \"full\""]
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/numeric_opening_handoff_v2.rs",
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication.rs",
      "patterns": ["mkhe", "rns"],
      "cfg": ["feature = \"full\""]
     },
     {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/numeric_opening_handoff_v2_tests.rs",
-     "patterns": ["mkhe", "rns"],
-     "cfg": ["feature = \"full\"", "test"],
-     "test_only": true
-    },
-    {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2.rs",
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2.rs",
      "patterns": ["mkhe", "rns"],
      "cfg": ["feature = \"full\""]
     },
     {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2.rs",
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/numeric_opening_handoff_v2_tests.rs",
      "patterns": ["mkhe", "rns"],
      "cfg": ["feature = \"full\"", "test"],
      "test_only": true
     },
     {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2_tests.rs",
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2.rs",
+     "patterns": ["mkhe", "rns"],
+     "cfg": ["feature = \"full\""]
+    },
+    {
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2.rs",
      "patterns": ["mkhe", "rns"],
      "cfg": ["feature = \"full\"", "test"],
      "test_only": true
     },
     {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2/pretranscript_public_statement_v2_tests.rs",
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2/claimed_qpcs_source_carrier_v2_tests.rs",
      "patterns": ["mkhe", "rns"],
      "cfg": ["feature = \"full\"", "test"],
      "test_only": true
     },
     {
-     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2_tests.rs",
-     "patterns": ["basis_conversion", "mkhe", "rns"],
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_publication/pretranscript_public_statement_v2_tests.rs",
+     "patterns": ["mkhe", "rns"],
      "cfg": ["feature = \"full\"", "test"],
      "test_only": true
     },
@@ -15091,6 +14979,18 @@
     {
      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_reader_tests.rs",
      "patterns": ["mkhe", "ntt", "rns"],
+     "cfg": ["feature = \"full\"", "test"],
+     "test_only": true
+    },
+    {
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_source.rs",
+     "patterns": ["bgv", "mkhe", "negacyclic", "rns"],
+     "cfg": ["feature = \"full\"", "test"],
+     "test_only": true
+    },
+    {
+     "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_source_tests.rs",
+     "patterns": ["bgv", "mkhe", "rns"],
      "cfg": ["feature = \"full\"", "test"],
      "test_only": true
     },
@@ -15679,10 +15579,10 @@
     {"path": "crates/iroha_data_model/src/json_key_codec.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_data_model/src/lib.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_data_model/src/phone_control.rs", "patterns": ["ram_lfe"]},
-    {"path": "crates/iroha_data_model/src/ram_lfe.rs", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
+    {"path": "crates/iroha_data_model/src/ram_lfe.rs", "patterns": ["bfv", "bgv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
     {"path": "crates/iroha_data_model/src/ram_lfe/captured_ram_lfe_schema_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_data_model/tests/phone_control_v1.rs", "patterns": ["fhe", "ram_lfe"], "test_only": true},
-    {"path": "crates/iroha_data_model/tests/ram_lfe_canonical_v1.rs", "patterns": ["fhe", "ram_lfe"], "test_only": true}
+    {"path": "crates/iroha_data_model/tests/ram_lfe_canonical_v1.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "test_only": true}
    ]
   },
   {
@@ -15692,6 +15592,8 @@
    "tasks": ["C.6", "C.7", "C.9"],
    "summary": "SoraCloud FHE parameter sets, policies, jobs, proofs and host protocol types with their tests and fixtures.",
    "files": [
+    {"path": "crates/iroha_data_model/src/isi/installed_soracloud.rs", "patterns": ["fhe"]},
+    {"path": "crates/iroha_data_model/src/isi/installed_soracloud/tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_data_model/src/isi/soracloud.rs", "patterns": ["bfv", "fhe"]},
     {"path": "crates/iroha_data_model/src/isi/soracloud/captured_soracloud_schema_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_data_model/src/soracloud.rs", "patterns": ["bfv", "fhe", "ram_lfe", "rns"]},
@@ -15777,6 +15679,8 @@
     },
     {"path": "crates/iroha_core/src/smartcontracts/isi/mod.rs", "patterns": ["fhe", "ram_lfe"]},
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight/tests.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core/src/state.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core/src/state/authority_registry/complete/table_capture.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core/src/state/authority_registry/complete/table_capture/native_world.rs", "patterns": ["fhe"]},
@@ -15834,6 +15738,7 @@
    "summary": "Core SoraCloud FHE execution and admission, including Taira policy governance, ciphertext envelopes and mandatory proof checks.",
    "files": [
     {"path": "crates/iroha_core/src/block/soracloud_validation_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core/src/runtime/layout_upgrade/evidence/tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "patterns": ["basis_conversion", "bfv", "fhe", "ram_lfe", "rns"]},
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_full_bootstrap_preflight_tests.rs",
@@ -16262,10 +16167,12 @@
    "component": "python",
    "role": "sdk",
    "tasks": ["R.6", "S.5"],
-   "summary": "Python identifier policy and receipt clients, native RAM-LFE instruction builders and their wire profile tests.",
+   "summary": "Python identifier policy and receipt clients, native RAM-LFE instruction builders, canonical V1 statement binding checks and their wire profile tests.",
    "files": [
     {"path": "python/iroha_python/iroha_python_rs/src/identifier.rs", "patterns": ["ram_lfe"]},
     {"path": "python/iroha_python/iroha_python_rs/src/lib.rs", "patterns": ["ram_lfe"]},
+    {"path": "python/iroha_python/iroha_python_rs/src/ram_lfe_statements.rs", "patterns": ["fhe", "ram_lfe"]},
+    {"path": "python/iroha_python/src/iroha_python/__init__.py", "patterns": ["ram_lfe"]},
     {"path": "python/iroha_python/src/iroha_python/crypto.py", "patterns": ["ram_lfe"]},
     {"path": "python/iroha_python/src/iroha_python/torii_client_identifiers.py", "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"]},
     {"path": "python/iroha_python/src/iroha_python/tx.py", "patterns": ["ram_lfe"]},
@@ -16338,7 +16245,7 @@
     },
     {"path": "scripts/tests/check_zk_primitive_workloads_test.py", "patterns": ["hkdf", "mkhe", "ram_lfe", "rns"], "test_only": true},
     {"path": "scripts/tests/check_zk_resource_contract_test.py", "patterns": ["bgv", "fhe", "ram_lfe"], "test_only": true},
-    {"path": "scripts/tests/check_zk_runtime_validity_test.py", "patterns": ["fhe", "ram_lfe"], "test_only": true},
+    {"path": "scripts/tests/check_zk_runtime_validity_test.py", "patterns": ["fhe", "ram_lfe", "rns"], "test_only": true},
     {"path": "scripts/tests/large_static_contract_asset_compaction_test.py", "patterns": ["fhe"], "test_only": true},
     {"path": "scripts/tests/openapi_contract_call_test.py", "patterns": ["bfv", "ram_lfe"], "test_only": true},
     {"path": "scripts/tests/release_feature_graph_test.py", "patterns": ["bfv"], "test_only": true},
@@ -16386,7 +16293,7 @@
     {"path": "specs/zk_operation_inventory.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
     {
      "path": "specs/zk_primitive_workloads.json",
-     "patterns": ["basis_conversion", "bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]
+     "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]
     },
     {"path": "specs/zk_resource_contract.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "ram_lfe", "rns"]},
     {"path": "specs/zk_runtime_validity_census.json", "patterns": ["bfv", "bgv", "fhe", "mkhe", "ntt", "ram_lfe", "rns"]}

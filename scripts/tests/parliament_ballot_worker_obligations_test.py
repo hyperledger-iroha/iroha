@@ -287,6 +287,38 @@ def test_counted_policy_and_stamp_use_real_widths(seats, bodies, bond, limbs, po
         ledger.fixture_permutations(child, seats, {"complete": 1})
 
 
+@pytest.mark.parametrize("seats,expected", [(3, 638), (500, 1522), (1000, 2411)])
+def test_list_mismatch_counts_only_the_verified_prefix(seats, expected, monkeypatch):
+    from dataclasses import replace
+    from parliament_ballot_worker_refusals_test import original
+    from parliament_ballot_worker_shapes_test import structure
+
+    upper = ledger.schedule.canonical_vote_permutations(ledger.ROOT, seats)
+    for bodies, width, limbs in ((2, 1, 1), (10, 17, 2)):
+        source = replace(original()[0], context=shapes.synthesize(structure(), (seats, bodies, width, limbs)).write())
+        controls = ledger.refusals.semantic_cases(source)
+        for child in controls:
+            schedule = ledger.fixture_permutations(child, seats, upper, original=source)
+            work = ledger.counts.required(child, schedule)
+            assert work["proof_verifications"] == work["aes256_blocks"] == work["field_word_products"] == 0
+            if child.name == "bad_list_digest":
+                # Nine maximum-policy and five scope permutations never execute.
+                assert work["keccak_f1600"] == expected == upper["context_check"] - 14
+            else:
+                assert work["keccak_f1600"] == upper[child.stage] - (3 if bodies == 2 else 0)
+    mismatch = controls[2]
+    for wrong in (replace(mismatch, context=source.context), replace(mismatch, name="other_check")):
+        with pytest.raises(ValueError, match="unrecognized list"):
+            ledger.fixture_permutations(wrong, seats, upper, original=source)
+    with pytest.raises(ValueError, match="roster size"):
+        ledger.fixture_permutations(mismatch, seats + 1, upper, original=source)
+    with pytest.raises(ValueError, match="inconsistent list"):
+        ledger.fixture_permutations(mismatch, seats, {"context_check": 14}, original=source)
+    monkeypatch.setattr(ledger.schedule, "_canonical", lambda *args: ([], [], {}))
+    with pytest.raises(ValueError, match="hash order"):
+        ledger.fixture_permutations(mismatch, seats, upper, original=source)
+
+
 def test_no_count_is_inferred_from_a_partial_or_unknown_refusal():
     assert ledger.fixture_permutations(case("empty_arena"), 3, {}) == {}
     assert ledger.fixture_permutations(case("empty_context"), 3, {"context_decode": 0}) == {"context_decode": 0}

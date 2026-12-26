@@ -2559,6 +2559,10 @@ EVENT_PRODUCTION = "    pub(crate) fn apply_without_execution_with_sumeragi_comm
 
 @pytest.mark.parametrize("declaration,original,replacement", (
     (EVENT_PRODUCTION, "authorization.map(|()| events)", "Ok(events)"),
+    (EVENT_PRODUCTION, "committee, Some(output)", "committee, None"),
+    (EVENT_PRODUCTION, "block, certificate, |state, output|", "block, other, |state, output|"),
+    (EVENT_CARRIER, "block.as_ref(), topology, output", "block.as_ref(), topology, None"),
+    (EVENT_CARRIER, "return (Vec::new(), Err(error));", "return (Vec::new(), Ok(()));"),
     (EVENT_CARRIER, "Err(error) => return (Vec::new(), Err(error)),",
      "Err(error) => Vec::new(),"),
 ))

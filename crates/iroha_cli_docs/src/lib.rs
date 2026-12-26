@@ -179,17 +179,13 @@ fn sections<'a>(
         path_code(out, &[&prefix, local]);
     }
     out.push_str("\n\n");
-    let mut aliases = command.get_visible_aliases();
-    if let Some(first) = aliases.next() {
-        let mut rest = aliases.peekable();
-        out.push_str(if rest.peek().is_some() {
-            "**Command Aliases:** "
-        } else {
-            "**Command Alias:** "
-        });
-        code_list(out, std::iter::once(first).chain(rest));
-        out.push_str("\n\n");
-    }
+    labeled_list(
+        out,
+        command.get_visible_aliases(),
+        "**Command Alias:** ",
+        "**Command Aliases:** ",
+        "\n\n",
+    );
     paragraph(
         out,
         command
@@ -239,10 +235,10 @@ fn sections<'a>(
 }
 
 fn visible_usage(command: &mut Command) -> String {
-    let hidden: Vec<Id> = command
+    let hidden: Vec<_> = command
         .get_arguments()
         .filter(|arg| arg.is_hide_set())
-        .map(|arg| arg.get_id().clone())
+        .map(Arg::get_id)
         .collect();
     let groups: Vec<_> = command
         .get_groups()
@@ -301,32 +297,20 @@ fn argument(out: &mut String, arg: &Arg, has_declared_default: bool) {
         write!(spelling, "--{long}").unwrap();
     }
     if arg.is_positional() || arg.get_action().takes_values() {
-        if !spelling.is_empty() {
-            spelling.push(' ');
-        }
-        if let Some(names) = arg.get_value_names().filter(|names| !names.is_empty()) {
-            for (index, name) in names.iter().enumerate() {
-                if index != 0 {
-                    spelling.push(' ');
-                }
-                write!(spelling, "<{name}>").unwrap();
+        let mut value_name = |name: &str| {
+            if !spelling.is_empty() {
+                spelling.push(' ');
             }
-        } else {
-            write!(spelling, "<{}>", arg.get_id().as_str().to_ascii_uppercase()).unwrap();
+            write!(spelling, "<{name}>").unwrap();
+        };
+        match arg.get_value_names() {
+            None | Some([]) => value_name(&arg.get_id().as_str().to_ascii_uppercase()),
+            Some(names) => names.iter().for_each(|name| value_name(name)),
         }
     }
     code(out, &spelling);
-    if let Some(aliases) = arg
-        .get_visible_aliases()
-        .filter(|aliases| !aliases.is_empty())
-    {
-        out.push_str(if aliases.len() == 1 {
-            " [alias: "
-        } else {
-            " [aliases: "
-        });
-        code_list(out, aliases.into_iter());
-        out.push(']');
+    if let Some(aliases) = arg.get_visible_aliases() {
+        labeled_list(out, aliases.into_iter(), " [alias: ", " [aliases: ", "]");
     }
     if let Some(help) = arg.get_long_help() {
         indented_help(out, &help.to_string());
@@ -335,29 +319,27 @@ fn argument(out: &mut String, arg: &Arg, has_declared_default: bool) {
     } else {
         out.push('\n');
     }
-    let defaults = arg.get_default_values();
-    if has_declared_default && !arg.is_hide_default_value_set() && !defaults.is_empty() {
-        out.push_str(if defaults.len() == 1 {
-            "\n  Default value: "
-        } else {
-            "\n  Default values: "
-        });
-        code_list(out, defaults.iter().map(|value| value.to_string_lossy()));
-        out.push('\n');
+    if has_declared_default && !arg.is_hide_default_value_set() {
+        labeled_list(
+            out,
+            arg.get_default_values()
+                .iter()
+                .map(|value| value.to_string_lossy()),
+            "\n  Default value: ",
+            "\n  Default values: ",
+            "\n",
+        );
     }
     if arg.is_hide_possible_values_set()
         || matches!(arg.get_action(), ArgAction::SetTrue | ArgAction::SetFalse)
     {
         return;
     }
-    let values = arg.get_possible_values();
-    let visible = || values.iter().filter(|value| !value.is_hide_set());
-    if visible().next().is_none() {
-        return;
-    }
-    if visible().any(|value| value.get_help().is_some()) {
+    let mut values = arg.get_possible_values();
+    values.retain(|value| !value.is_hide_set());
+    if values.iter().any(|value| value.get_help().is_some()) {
         out.push_str("\n  Possible values:\n");
-        for value in visible() {
+        for value in &values {
             out.push_str("  - ");
             code(out, value.get_name());
             if let Some(help) = value.get_help() {
@@ -367,9 +349,14 @@ fn argument(out: &mut String, arg: &Arg, has_declared_default: bool) {
         }
         out.push('\n');
     } else {
-        out.push_str("\n  Possible values: ");
-        code_list(out, visible().map(|value| value.get_name()));
-        out.push_str("\n\n");
+        const LABEL: &str = "\n  Possible values: ";
+        labeled_list(
+            out,
+            values.iter().map(|value| value.get_name()),
+            LABEL,
+            LABEL,
+            "\n\n",
+        );
     }
 }
 
@@ -388,13 +375,22 @@ fn indented_help(out: &mut String, help: &str) {
     }
 }
 
-fn code_list(out: &mut String, values: impl Iterator<Item = impl AsRef<str>>) {
-    for (index, value) in values.enumerate() {
-        if index != 0 {
-            out.push_str(", ");
-        }
+fn labeled_list(
+    out: &mut String,
+    mut items: impl Iterator<Item = impl AsRef<str>>,
+    singular: &str,
+    plural: &str,
+    suffix: &str,
+) {
+    let Some(first) = items.next() else { return };
+    let second = items.next();
+    out.push_str(if second.is_some() { plural } else { singular });
+    code(out, first.as_ref());
+    for value in second.into_iter().chain(items) {
+        out.push_str(", ");
         code(out, value.as_ref());
     }
+    out.push_str(suffix);
 }
 
 fn code(out: &mut String, text: &str) {

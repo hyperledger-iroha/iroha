@@ -491,3 +491,47 @@
 
  /-- The preflighted Rust loop supplies the degree field in the walk. -/
  theorem check_eq (xs : List K) : run xs = DeepTerminal.check xs := by
+--- a/Fastpq/Security/TraceAcceptance.lean
++++ b/Fastpq/Security/TraceAcceptance.lean
+@@ -64,7 +64,7 @@
+     have same : receipt x log = q := by
+       rw [receipt,prefix_eq x log accepted]
+       rfl
+-    exact ⟨sched,by simpa only [runWith,same,decide_eq_true eq.symm] using accepted⟩
++    exact ⟨sched,by simpa only [runWith,same,decide_eq_true eq.symm] using! accepted⟩
+   · rintro ⟨sched,accepted⟩
+     obtain ⟨ok,eq⟩ := accepted_eq v pub x sched typed accepted
+     rw [ok] at accepted
+@@ -110,7 +110,7 @@
+ private theorem embed_word (x : Base) : ((word x).toNat : Extension) = v.m.apply x := by
+   have nat (n : Nat) : (n : Extension) = v.m.apply (n : Base) := by
+     induction n with
+-    | zero => rw [Semiring.natCast_zero,Semiring.natCast_zero,v.m.zero]
++    | zero => rw [Semiring.natCast_zero,Semiring.natCast_zero,v.m.zero] <;> rfl
+     | succ n ih =>
+       rw [Semiring.natCast_succ,Semiring.natCast_succ,v.m.add,v.m.one,ih]
+   rw [fit,nat,of_repr]
+--- a/Fastpq/Security/NoritoProofCodec.lean
++++ b/Fastpq/Security/NoritoProofCodec.lean
+@@ -148,7 +148,7 @@
+   | nil => rfl
+   | cons x xs ih =>
+     rw [List.all_cons,Bool.and_eq_true] at ok
+-    simp only [List.flatMap_cons,List.append_assoc,many,
++    simp only [List.flatMap_cons,List.append_assoc,List.length_cons,many,
+       c.inverse x ok.1,Option.bind_some,ih ok.2,Option.map_some]
+
+ /-- The element codec is applied once per count. Ordinary vectors
+--- a/Fastpq/Security/ObserverCircuit.lean
++++ b/Fastpq/Security/ObserverCircuit.lean
+@@ -165,8 +165,8 @@
+     let z := machineRun p w m
+     z.report u (advance z.reads (readStart z) q u) = honest p u w := by
+   have result := (storage p w m q).terminal u
+-  rw [← EntropyProgram.source] at result
+-  exact result
++  exact result.trans (congrFun (EntropyProgram.source
++    (successEvent p (fun _ => false)) w u.1.1).symm u.1.2)
+
+ end
+ end Fastpq.Security.Observer

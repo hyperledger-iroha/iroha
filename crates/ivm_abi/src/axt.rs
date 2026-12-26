@@ -1109,12 +1109,13 @@ impl HostAxtState {
             }
         }
         for dsid in &self.expected_dsids {
-            if !self.proofs.contains_key(dsid)
-                && !self
-                    .spends
-                    .iter()
-                    .any(|spend| spend.draft.intent.asset_dsid == *dsid)
-            {
+            // A signed spend carries its proof inline. A second proof for
+            // the same data space would make the selected evidence ambiguous.
+            let inline = self
+                .spends
+                .iter()
+                .any(|spend| spend.draft.intent.asset_dsid == *dsid);
+            if self.proofs.contains_key(dsid) == inline {
                 return Err(VMError::Trap(VmTrap::PermissionDenied));
             }
         }
@@ -2491,6 +2492,14 @@ mod tests {
         }
         assert_eq!(state.spends(), spends);
         assert!(matches!(state.validate_commit(), Ok(())));
+        let dsid = spends[0].draft.intent.asset_dsid;
+        state
+            .record_proof(dsid, Some(proof_with_amount(dsid, Some(5), None)), None)
+            .unwrap();
+        assert!(matches!(
+            state.validate_commit(),
+            Err(VMError::Trap(VmTrap::PermissionDenied))
+        ));
     }
     #[test]
     fn signed_spend_commit_rejects_reused_nonce_or_source_transfer_coordinate() {

@@ -19,6 +19,32 @@ fn schemes() -> [MerkleHashScheme; 2] {
 }
 
 #[test]
+fn borrowed_merkle_checked_wire_payload_reuses_validation_across_passes() {
+    for scheme in schemes() {
+        for count in COUNTS {
+            let source = tree(scheme, count);
+            let original = source.serialized_parts().unwrap();
+            let checked = without_allocations(|| source.checked_wire_payload().unwrap());
+            for flags in [0, COMPACT_LEN] {
+                let _flags = DecodeFlagsGuard::enter(flags);
+                let mut expected = Vec::new();
+                norito::core::serialize_to_buffer(&original, &mut expected).unwrap();
+                assert_eq!(checked.encoded_len_hint(), Some(expected.len()));
+                assert_eq!(checked.encoded_len_exact(), Some(expected.len()));
+                let mut actual = Vec::with_capacity(expected.len());
+                for _ in 0..2 {
+                    actual.clear();
+                    without_allocations(|| {
+                        norito::core::serialize_to_buffer(&checked, &mut actual).unwrap()
+                    });
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn borrowed_merkle_wire_matches_original_materialized_tuple_and_complete_declared_frames() {
     for scheme in schemes() {
         for count in COUNTS {
@@ -133,6 +159,7 @@ fn assert_original_refusal(source: &MerkleTree<()>) {
         .serialized_parts()
         .expect_err("original malformed-cache refusal");
     assert_eq!(source.serialized_view().err(), Some(original.clone()));
+    assert_eq!(source.checked_wire_payload().err(), Some(original.clone()));
     assert_eq!(source.encoded_len_hint(), None);
     assert_eq!(source.encoded_len_exact(), None);
     let mut destination = Vec::new();

@@ -134,24 +134,14 @@ export class ToriiHttpError extends ToriiError {
         ? expected.slice().sort((a, b) => a - b).join(", ")
         : "none";
     const statusLabel = statusText ? `${status} ${statusText}` : String(status);
-    const detailParts = [];
-    if (rejectCode && rejectCode !== code) {
-      detailParts.push(`reject=${rejectCode}`);
-    }
-    if (code) {
-      detailParts.push(code);
-    }
-    if (errorMessage && (!code || errorMessage !== code)) {
-      detailParts.push(errorMessage);
-    }
-    if (detailParts.length === 0 && bodyText) {
-      detailParts.push(trimErrorText(bodyText) ?? "");
-    }
+    const detailParts = [
+      rejectCode && rejectCode !== code && `reject=${rejectCode}`,
+      code,
+      errorMessage !== code && errorMessage,
+    ].filter(Boolean);
+    if (!detailParts.length && bodyText) detailParts.push(trimErrorText(bodyText) ?? "");
     const suffix = detailParts.length > 0 ? `: ${detailParts.join(" — ")}` : "";
-    super(`Torii responded with HTTP ${statusLabel} (expected ${expectedLabel})${suffix}`, {
-      code: code ?? null,
-      details: details ?? null,
-    });
+    super(`Torii responded with HTTP ${statusLabel} (expected ${expectedLabel})${suffix}`, { code, details });
     this.name = "ToriiHttpError";
     this.status = status;
     this.statusText = statusText ?? null;
@@ -195,20 +185,15 @@ export function isIdempotentSubmissionRejection(error, hashHex) {
   );
 }
 
-function trimErrorText(text, maxLength = ERROR_TEXT_MAX_LENGTH) {
-  if (typeof text !== "string") return null;
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  return trimmed.length <= maxLength ? trimmed : `${trimmed.slice(0, maxLength)}...`;
+function nonBlankText(value) {
+  return typeof value === "string" ? value.trim() || null : null;
 }
 
-function rejectCodeFromDetails(details) {
-  if (!details || typeof details !== "object") return null;
-  const direct = details.reject_code;
-  if (typeof direct === "string" && direct.trim()) return direct.trim();
-  const axtCode = details.axt?.code;
-  if (typeof axtCode === "string" && axtCode.trim()) return axtCode.trim();
-  return null;
+function trimErrorText(text) {
+  const trimmed = nonBlankText(text);
+  return trimmed && trimmed.length > ERROR_TEXT_MAX_LENGTH
+    ? `${trimmed.slice(0, ERROR_TEXT_MAX_LENGTH)}...`
+    : trimmed;
 }
 
 const MESSAGE_KEYS = Object.freeze([
@@ -222,25 +207,24 @@ const MESSAGE_KEYS = Object.freeze([
   "description",
 ]);
 
+// In priority order, use the first case-insensitive match for each key,
+// even when its value is empty.
+function messageCandidates(record) {
+  if (Array.isArray(record)) return record;
+  const fields = new Map();
+  for (const [key, value] of Object.entries(record)) {
+    const name = key.toLowerCase();
+    if (MESSAGE_KEYS.includes(name) && !fields.has(name)) fields.set(name, value);
+  }
+  return MESSAGE_KEYS.map((name) => fields.get(name));
+}
+
 function messageFromValue(value) {
   if (typeof value === "string") return trimErrorText(value);
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const nested = messageFromValue(item);
-      if (nested) return nested;
-    }
-    return null;
-  }
   if (!value || typeof value !== "object") return null;
-  const byKey = new Map();
-  for (const [key, entry] of Object.entries(value)) {
-    const normalized = key.toLowerCase();
-    if (!byKey.has(normalized)) byKey.set(normalized, entry);
-  }
-  for (const key of MESSAGE_KEYS) {
-    if (!byKey.has(key)) continue;
-    const nested = messageFromValue(byKey.get(key));
-    if (nested) return nested;
+  for (const candidate of messageCandidates(value)) {
+    const message = messageFromValue(candidate);
+    if (message) return message;
   }
   return null;
 }
@@ -276,10 +260,9 @@ export function extractToriiErrorFields({
   const details = payload?.details && typeof payload.details === "object" && !Array.isArray(payload.details)
     ? payload.details
     : null;
-  const headerRejectCode = typeof rejectCodeHeader === "string" && rejectCodeHeader.trim()
-    ? rejectCodeHeader.trim()
-    : null;
-  const rejectCode = headerRejectCode ?? rejectCodeFromDetails(details);
+  const rejectCode = nonBlankText(rejectCodeHeader)
+    ?? nonBlankText(details?.reject_code)
+    ?? nonBlankText(details?.axt?.code);
   const envelopeCode = typeof payload?.code === "string" && payload.code ? payload.code : null;
   let bodyCode = envelopeCode;
   if (payload && bodyCode === null) {
@@ -292,7 +275,7 @@ export function extractToriiErrorFields({
   const textCode = typeof bodyText === "string" ? bodyText.match(/ERR_[A-Z0-9_]+/u)?.[0] ?? null : null;
   const code = rejectCode ?? bodyCode ?? textCode ?? null;
   const errorMessage =
-    messageFromValue(payload ?? bodyJson) ?? compactJson(bodyJson) ?? trimErrorText(bodyText);
+    messageFromValue(bodyJson) ?? compactJson(bodyJson) ?? trimErrorText(bodyText);
   return { code, envelopeCode: untypedConflict ? null : envelopeCode, rejectCode, errorMessage, details };
 }
 
@@ -364,7 +347,7 @@ export function toriiHttpErrorFromResponseText({
     statusText,
     expected,
     ...fields,
-    bodyText: text === null ? null : text,
+    bodyText: text,
     bodyJson,
   });
 }

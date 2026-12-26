@@ -74,7 +74,7 @@ mod prepared_public_a;
 #[cfg(test)]
 pub(in crate::vega::zk_ams::mkhe) use incremental_source::{
     MaterializedPlaneContextV1, RnsNativeClaimedDirectNumericOriginV2,
-    RnsNativeQpcsCompositeAuthorityV2,
+    RnsNativeQpcsCompositeAuthorityV2, negacyclic_multiply_signed_rhs_two_limb_v1,
 };
 #[cfg(test)]
 #[expect(

@@ -77,7 +77,9 @@ structure Checks where
   framed : Consent → Bool
   /-- Signature at the specified key over the candidate domain and exact plan. -/
   verifies : Nat → Plan → Nat → Bool
-  /-- The release's anonymous Parliament draft at the effective height and evidence digest. -/
+  /-- The release's anonymous Parliament draft at the effective height and evidence digest.
+  The candidate requires the complete addition and timed-OVN admission closures. A service-only
+  projection such as AXT source receipts cannot supply this draft. -/
   draft : State → Nat → Nat → Option ChangeSet
   /-- Ordinary publication and successor checks against the fresh selection. -/
   projects : State → ChangeSet → Bool
@@ -267,6 +269,7 @@ isi "iroha.runtime.parliament_candidate_activation.schedule.v1" where
     "crates/iroha_core/src/runtime.rs::fn draft_addition_for_selection(",
     "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(super) fn draft_parliament_anonymous(",
     "crates/iroha_core/src/runtime/catalog/service_addition.rs::pub(super) fn draft_service_addition(",
+    "crates/iroha_core/src/runtime/catalog/service_addition.rs::pub(super) fn draft_service_change(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn needs_disable_notice(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn notice_for(",
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(",

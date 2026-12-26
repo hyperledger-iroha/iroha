@@ -25,6 +25,7 @@ def test_nonzero_limits_and_semantic_changes_preserve_framing():
     source, _, stats = original()
     peak = stats["arena_peak_block_bytes"]
     values = controls.cases(source, peak)
+    assert controls.semantic_cases(source) == values[4:9]
     first, second = [controls.block_bytes(n, 1) for n in source.lengths]
     assert [int(c.options[1]) for c in values[:4]] == [first - 1, first + second - 1, peak - 1, peak]
     assert [c.code for c in values] == [73, 73, 73, 0, 1, 1, 4, 1, 1, 3, 3, 3, 3]

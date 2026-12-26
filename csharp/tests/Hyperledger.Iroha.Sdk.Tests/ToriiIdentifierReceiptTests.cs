@@ -53,6 +53,11 @@ public sealed class ToriiIdentifierReceiptTests
         var receipt = ValidIdentifierResolveResponse();
         SetNestedString(receipt, "payload.execution.backend", backend);
         SetNestedString(receipt, "payload.execution.verification_mode", mode);
+        if (mode == "proof")
+        {
+            receipt["attestation"] = JsonNode.Parse("""{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""");
+        }
+
         var decoded = JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(receipt.ToJsonString())!;
         Assert.Equal(backend, decoded.Backend);
         var roundTrip = JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(JsonSerializer.Serialize(decoded))!;
@@ -299,17 +304,24 @@ public sealed class ToriiIdentifierReceiptTests
         Assert.Contains("must match", error.Message);
     }
 
-    [Fact]
-    public void IdentifierResolveResponseWriteRejectsSignaturePayloadHex()
+    [Theory]
+    [InlineData("proof", """{"kind":"signed","signature":"ABCD"}""", "verification_mode")]
+    [InlineData("signed", """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""", "verification_mode")]
+    [InlineData("signed", """{"kind":"signed","signature":"ABCD","algorithm":"other"}""", "unexpected fields")]
+    [InlineData("proof", """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID","extra":null}""", "unexpected fields")]
+    public void IdentifierReceiptRejectsConflictingOrExtraAttestationFields(
+        string mode, string attestation, string reason)
     {
         var valid = JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(
             ValidIdentifierResolveResponse().ToJsonString())!;
-        var response = valid with { SignaturePayloadHex = "ABCD" };
+        var json = NestedIdentifierResolveResponse(attestation, NestedIdentifierPayloadJson(verificationMode: mode));
+        var readError = Assert.Throws<JsonException>(() =>
+            JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(json));
+        Assert.Contains(reason, readError.Message);
 
-        var error = Assert.Throws<JsonException>(() => JsonSerializer.Serialize(response));
-
-        Assert.Contains("signature_payload_hex", error.Message);
-        Assert.Contains("must be empty", error.Message);
+        var writeError = Assert.Throws<JsonException>(() =>
+            JsonSerializer.Serialize(valid with { SignaturePayload = JsonNode.Parse(json) }));
+        Assert.Contains(reason, writeError.Message);
     }
 
     [Fact]
@@ -322,6 +334,7 @@ public sealed class ToriiIdentifierReceiptTests
         var receipt = JsonNode.Parse(serialized)!.AsObject();
 
         Assert.False(receipt.ContainsKey("policy_id"));
+        Assert.False(receipt.ContainsKey("signature_payload_hex"));
         Assert.Equal("phone#retail", receipt["payload"]!["policy_id"]!.GetValue<string>());
         Assert.Equal("ABCD", receipt["attestation"]!["signature"]!.GetValue<string>());
     }
@@ -341,7 +354,6 @@ public sealed class ToriiIdentifierReceiptTests
         Assert.Equal(1710003600000L, receipt.ExpiresAtMilliseconds);
         Assert.Equal("bfv-programmed-v1", receipt.Backend);
         Assert.Equal("ABCD", receipt.Signature);
-        Assert.Equal(string.Empty, receipt.SignaturePayloadHex);
         Assert.Equal("signed", receipt.SignaturePayload!["attestation"]!["kind"]!.GetValue<string>());
     }
 
@@ -349,12 +361,13 @@ public sealed class ToriiIdentifierReceiptTests
     public void IdentifierResolveResponseDeserializesNestedProofReceiptEnvelope()
     {
         var receipt = JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(
-            NestedIdentifierResolveResponse("""{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}"""));
+            NestedIdentifierResolveResponse(
+                """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""",
+                NestedIdentifierPayloadJson(verificationMode: "proof")));
 
         Assert.NotNull(receipt);
         Assert.Equal("phone#retail", receipt.PolicyId);
         Assert.Equal(string.Empty, receipt.Signature);
-        Assert.Equal(string.Empty, receipt.SignaturePayloadHex);
         Assert.Equal("proof", receipt.SignaturePayload!["attestation"]!["kind"]!.GetValue<string>());
     }
 
@@ -738,7 +751,8 @@ public sealed class ToriiIdentifierReceiptTests
         string executionExecutedAtJson = "1710000000000",
         string executionExpiresAtJson = "1710003600000",
         string openingOpenedAtJson = "1710000000000",
-        string openingExpiresAtJson = "1710003600000")
+        string openingExpiresAtJson = "1710003600000",
+        string verificationMode = "signed")
     {
         return $$"""
             {
@@ -751,7 +765,7 @@ public sealed class ToriiIdentifierReceiptTests
                   "program_id": "identifier_lookup_retail",
                   "program_digest": "program-digest",
                   "backend": "bfv-programmed-v1",
-                  "verification_mode": "signed",
+                  "verification_mode": {{JsonSerializer.Serialize(verificationMode)}},
                   "input_ciphertext_hash": "input-hash",
                   "output_ciphertext_hash": "output-hash",
                   "parameter_digest": "parameter-digest",

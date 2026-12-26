@@ -9,7 +9,7 @@ use super::*;
 use iroha::data_model::{
     account::rekey::{AccountAlias, AccountAliasDomain},
     fee_evidence::FeeEvidencePayloadV1,
-    isi::staking::BondPublicLaneStake,
+    isi::{TransferBox, staking::BondPublicLaneStake},
     nexus::{
         FeeRejectionCode, PublicLaneMonetaryPlanV1, PublicLanePreparationBalanceV1,
         PublicLanePreparationOperationV1, PublicLanePreparationRequestV1, PublicLanePreparationV1,
@@ -47,7 +47,8 @@ const UNRELATED_PAYMENT: u64 = 7;
 /// Whole XOR deposited straight into the reward pool.
 pub const UNRELATED_XOR: u64 = 5;
 
-const STALE: &str = "fee assessment is stale or differs from executed payments";
+const STALE: &str =
+    "fee assessment is stale or differs from executed payments; review a fresh quote";
 const UNASSESSED: &str = "requires a signed current validation_fee_assessment";
 const UNFUNDED_FEE: &str = "insufficient available funds for principal and assessed fee";
 const OVERDRAWN: &str = "NotEnoughQuantity";
@@ -911,48 +912,134 @@ impl<'a> Desk<'a> {
     }
 }
 
-/// Month of the newest payment, once the ledger holds every kind of charge.
+/// Recognize the wallet's one-leg overage replay from certified history.
+/// A changed destination or amount produces the same refusal as a consumed quote.
+pub(super) fn record_replay(
+    history: &mut History,
+    height: u64,
+    transaction: &SignedTransaction,
+    signed: &str,
+    reason: &TransactionRejectionReason,
+) -> Result<()> {
+    if !matches!(reason, TransactionRejectionReason::Validation(
+        ValidationFail::NotPermitted(message)) if message == STALE)
+    {
+        return Ok(());
+    }
+    let quote: RetailFeeAssessmentV1 = norito::json::from_str(signed)?;
+    if !quote.retail_enrolled
+        || quote.payments_used_before <= INCLUDED
+        || quote.qualifying_payments != 1
+        || quote.fee_minor != RATE_MINOR
+        || &quote.account_id != transaction.authority()
+        || quote.account_id != account(WALLET)?
+    {
+        return Ok(());
+    }
+    let Executable::Instructions(instructions) = transaction.instructions() else {
+        return Ok(());
+    };
+    // The new deposit has its own plan and is outside the quoted payment intent.
+    let leg = match instructions.as_ref() {
+        [leg] => leg,
+        [bond, leg] if bond.as_any().is::<BondPublicLaneStake>() => leg,
+        _ => return Ok(()),
+    };
+    let transfer = match leg.as_any().downcast_ref::<TransferBox>() {
+        Some(TransferBox::Asset(payment)) => payment,
+        _ => {
+            let Some(payment) = leg
+                .as_any()
+                .downcast_ref::<Transfer<Asset, Quantity, Account>>()
+            else {
+                return Ok(());
+            };
+            payment
+        }
+    };
+    if transfer.source.account() != transaction.authority() {
+        return Ok(());
+    }
+    let request = RetailFeeQuoteRequestV1 {
+        account_id: quote.account_id.clone(),
+        asset_definition_id: transfer.source.definition().clone(),
+        transfers: vec![RetailFeePaymentLegV1 {
+            destination_account_id: transfer.destination.clone(),
+            amount_minor_units: minor_units(&transfer.object)?,
+        }],
+    };
+    let replay_hash = *transaction.hash().as_ref();
+    if request.intent_hash().map_err(|error| eyre!(error))? == quote.intent_hash
+        && let Some((_, paid)) = history.assessed.iter_mut().find(|(hash, paid)| {
+            **hash != replay_hash
+                && paid.height < height
+                && &paid.payer == transaction.authority()
+                && paid.assessment == quote
+        })
+    {
+        paid.replay_refused = true;
+    }
+    Ok(())
+}
+
+/// Month of the newest payment, once that month holds every kind of charge.
 ///
 /// That is a single and a double institutional payment, a wallet's included, crossing and
 /// overage payments, and a refused wallet payment that signed a consumed quote.
 pub fn charged_month(history: &History) -> Result<Option<u64>> {
     let wallet = account(WALLET)?;
-    let paid = |matches: &dyn Fn(&RetailFeeAssessmentV1) -> bool| {
-        history
-            .assessed
-            .values()
-            .any(|payment| matches(&payment.assessment))
+    let institution = account(INSTITUTION)?;
+    let Some((month, revision)) = history
+        .assessed
+        .values()
+        .map(|payment| {
+            (
+                payment.assessment.billing_month_start_ms,
+                payment.assessment.policy_revision,
+            )
+        })
+        .max()
+    else {
+        return Ok(None);
+    };
+    let paid = |owner: &AccountId, matches: &dyn Fn(&RetailFeeAssessmentV1) -> bool| {
+        history.assessed.values().any(|payment| {
+            &payment.payer == owner
+                && &payment.assessment.account_id == owner
+                && payment.assessment.billing_month_start_ms == month
+                && payment.assessment.policy_revision == revision
+                && matches(&payment.assessment)
+        })
     };
     let institutional = |count| {
-        paid(&|quote| {
+        paid(&institution, &|quote| {
             !quote.retail_enrolled
                 && quote.qualifying_payments == count
                 && quote.fee_minor == count * RATE_MINOR
         })
     };
-    let enrolled = |included: bool, exceeded: bool| {
-        paid(&|quote| {
-            let after = quote.payments_used_before + quote.qualifying_payments;
+    let enrolled = |crosses: bool| {
+        paid(&wallet, &|quote| {
             quote.retail_enrolled
-                && (quote.payments_used_before < INCLUDED) == included
-                && (after > INCLUDED) == exceeded
+                && quote.qualifying_payments > 0
+                && quote.payments_used_before < INCLUDED
+                && quote
+                    .payments_used_before
+                    .checked_add(quote.qualifying_payments)
+                    .is_some_and(|after| (after > INCLUDED) == crosses)
         })
     };
     let complete = institutional(1)
         && institutional(2)
-        && enrolled(true, false)
-        && enrolled(true, true)
-        && enrolled(false, true)
-        && history.refused.contains(&wallet);
-    Ok(complete
-        .then(|| {
-            history
-                .assessed
-                .values()
-                .map(|payment| payment.assessment.billing_month_start_ms)
-                .max()
-        })
-        .flatten())
+        && enrolled(false)
+        && enrolled(true)
+        && history.assessed.values().any(|payment| {
+            payment.replay_refused
+                && payment.payer == wallet
+                && payment.assessment.billing_month_start_ms == month
+                && payment.assessment.policy_revision == revision
+        });
+    Ok(complete.then_some(month))
 }
 
 /// The issuer-only instruction that gives the wallet its monthly allowance.
@@ -1292,6 +1379,183 @@ mod tests {
     }
 
     #[test]
+    fn resumed_charging_requires_the_same_paid_quote_and_transfer_in_one_month() -> Result<()> {
+        use iroha::data_model::transaction::{FeeChargeKind, FeeChargeLimit, TransactionBuilder};
+        init_instruction_registry();
+        let (month, next_month) =
+            honiara_month_bounds(1_802_000_000_000).map_err(|error| eyre!(error))?;
+        let wallet = account(WALLET)?;
+        let merchant = account(MERCHANT)?;
+        let asset = payout::payment_asset()?;
+        let request = RetailFeeQuoteRequestV1 {
+            account_id: wallet.clone(),
+            asset_definition_id: asset.clone(),
+            transfers: vec![RetailFeePaymentLegV1 {
+                destination_account_id: merchant.clone(),
+                amount_minor_units: LEG_MINOR,
+            }],
+        };
+        let quote = RetailFeeAssessmentV1 {
+            account_id: wallet.clone(),
+            retail_enrolled: true,
+            billing_month_start_ms: month,
+            policy_revision: 1,
+            payments_used_before: INCLUDED + 1,
+            qualifying_payments: 1,
+            fee_minor: RATE_MINOR,
+            state_commitment: [1; 32],
+            intent_hash: request.intent_hash().map_err(|error| eyre!(error))?,
+            expires_at_ms: month + 50_000,
+        };
+        let mut history = History::default();
+        ensure!(charged_month(&history)?.is_none());
+        for (id, role, used, count, fee) in [
+            (1, INSTITUTION, 0, 1, RATE_MINOR),
+            (2, INSTITUTION, 0, 2, 2 * RATE_MINOR),
+            (3, WALLET, 0, 1, 0),
+            (4, WALLET, INCLUDED - 1, 2, RATE_MINOR),
+        ] {
+            let payer = account(role)?;
+            history.assessed.insert(
+                [id; 32],
+                AssessedPayment {
+                    height: u64::from(id),
+                    assessment: RetailFeeAssessmentV1 {
+                        account_id: payer.clone(),
+                        retail_enrolled: role == WALLET,
+                        payments_used_before: used,
+                        qualifying_payments: count,
+                        fee_minor: fee,
+                        ..quote.clone()
+                    },
+                    payer,
+                    replay_refused: false,
+                },
+            );
+        }
+        let key = payout::named_key(WALLET)?;
+        let sign = |nonce: u32,
+                    signed: &RetailFeeAssessmentV1,
+                    amount: u64,
+                    deposit: bool|
+         -> Result<SignedTransaction> {
+            let mut metadata = Metadata::default();
+            metadata.insert(
+                RETAIL_FEE_ASSESSMENT_METADATA_KEY.parse()?,
+                Json::new(signed.clone()),
+            );
+            let limit = FeeChargeLimit::new(FeeChargeKind::Nexus, TAIRA_XOR.parse()?, 2_u64.into());
+            let mut builder = TransactionBuilder::new(
+                payout::test_network_id(),
+                wallet.clone(),
+                FeePaymentIntent::authority(vec![limit], None),
+            );
+            builder.set_nonce(nonce.try_into()?);
+            let mut instructions = Vec::<InstructionBox>::new();
+            if deposit {
+                let xor: AssetDefinitionId = TAIRA_XOR.parse()?;
+                let validator = account("validator")?;
+                instructions.push(
+                    BondPublicLaneStake {
+                        lane_id: LaneId::SINGLE,
+                        validator,
+                        staker: wallet.clone(),
+                        amount: Quantity::one(),
+                        metadata: validator_terms()?,
+                        monetary_plan: PublicLaneMonetaryPlanV1 {
+                            network_scope: PublicLaneMonetaryScopeV1::Network(
+                                payout::test_network_id(),
+                            ),
+                            valid_until_height: 100,
+                            source_asset: AssetId::new(xor.clone(), wallet.clone()),
+                            destination_asset: AssetId::new(xor, account("escrow")?),
+                            amount: Quantity::one(),
+                            precondition: PublicLaneMonetaryPreconditionV1::Bond(
+                                PublicLaneMonetaryBondV1 {
+                                    peer_id: PeerId::new(
+                                        payout::named_key("peer")?.public_key().clone(),
+                                    ),
+                                    activation_height: 80,
+                                },
+                            ),
+                        },
+                    }
+                    .into(),
+                );
+            }
+            instructions.push(
+                Transfer::asset_quantity(
+                    AssetId::new(asset.clone(), wallet.clone()),
+                    minor(amount)?,
+                    merchant.clone(),
+                )
+                .into(),
+            );
+            Ok(builder
+                .with_metadata(metadata)
+                .with_instructions(instructions)
+                .try_sign(key.private_key())?)
+        };
+        let denied = |message: &str| {
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message.to_owned()))
+        };
+        let stale = denied(STALE);
+        let original = sign(1, &quote, LEG_MINOR, false)?;
+        let replay = sign(2, &quote, LEG_MINOR, true)?;
+        history.record_transaction(9, &replay, Some(&stale))?;
+        history.record_transaction(10, &original, None)?;
+        history.record_transaction(10, &replay, Some(&stale))?;
+        history.record_transaction(11, &original, Some(&stale))?;
+        history.record_transaction(
+            12,
+            &replay,
+            Some(&denied(
+                "retail fee assessment expired or has invalid lifetime",
+            )),
+        )?;
+        history.record_transaction(13, &sign(3, &quote, LEG_MINOR + 1, true)?, Some(&stale))?;
+        let mut changed = quote.clone();
+        changed.state_commitment[0] ^= 1;
+        history.record_transaction(14, &sign(4, &changed, LEG_MINOR, true)?, Some(&stale))?;
+        ensure!(charged_month(&history)?.is_none());
+        history.record_transaction(15, &sign(5, &quote, LEG_MINOR, true)?, Some(&stale))?;
+        ensure!(charged_month(&history)? == Some(month));
+        // A transfer to oneself consumes no allowance and proves no included payment.
+        let mut included = history.assessed.remove(&[3; 32]).expect("included payment");
+        included.assessment.qualifying_payments = 0;
+        history.assessed.insert([3; 32], included);
+        ensure!(charged_month(&history)?.is_none());
+        history
+            .assessed
+            .get_mut(&[3; 32])
+            .expect("included payment")
+            .assessment
+            .qualifying_payments = 1;
+        ensure!(charged_month(&history)? == Some(month));
+        let single = history
+            .assessed
+            .get_mut(&[1; 32])
+            .expect("institution payment");
+        single.payer = wallet;
+        ensure!(charged_month(&history)?.is_none());
+        let single = history
+            .assessed
+            .get_mut(&[1; 32])
+            .expect("institution payment");
+        single.payer = account(INSTITUTION)?;
+        single.assessment.policy_revision += 1;
+        ensure!(charged_month(&history)?.is_none());
+        let single = history
+            .assessed
+            .get_mut(&[1; 32])
+            .expect("institution payment");
+        single.assessment.policy_revision = quote.policy_revision;
+        single.assessment.billing_month_start_ms = next_month;
+        ensure!(charged_month(&history)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn receipts_must_cover_exactly_the_assessed_payments() -> Result<()> {
         let owner = account(INSTITUTION)?;
         let (month, next_month) =
@@ -1317,6 +1581,7 @@ mod tests {
                 receipt.source_transaction_hash.expect("payment"),
                 AssessedPayment {
                     height: receipt.recorded_at_height,
+                    replay_refused: false,
                     payer: owner.clone(),
                     assessment: assessment.clone(),
                 },

@@ -443,7 +443,13 @@ refusals after envelope decoding. These five controls use the original
 fixture's allocation shape. The list digest mutation changes a fixed-width
 field and must stop before encoding the policy. These prefixes cover only
 their named controls.
-For the site counts the policy hash uses the actual policy frame.
+The separate site counter replays all 57 primary cases and the five
+reframed refusals for each of the three valid fixtures, for 72 cases
+per mode. It reconstructs each mutation from the accepted bytes. A
+list digest mismatch stops before the policy and scope hashes, so its
+count excludes those 14 permutations from the maximum context check.
+That subtraction applies only to this exact mutation. For calls that
+reach the policy hash the site counts use the actual policy frame.
 Only calls that reach the stamp also use the actual context width in the
 stamp payload. With nine bodies and a two-byte bond the policy hash
 absorbs 545 bytes and takes eight permutations. The maximum policy

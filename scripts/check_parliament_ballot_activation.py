@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import binascii
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -62,11 +63,20 @@ COUNTERS = {
 }
 PINS = re.compile(
     r"BALLOT_REPLAY_PINS chain=([a-zA-Z0-9._-]{1,128}) "
-    r"network=(hash:[0-9A-F]{64}#[0-9A-F]{4}) height=([1-9]\d*) position=(\d+)$"
+    rf"network=(hash:[0-9A-F]{{64}}#[0-9A-F]{{4}}) height=({HEIGHT}) position=(0|[1-9][0-9]{{0,9}})$"
 )
 COMPLETION = re.compile(
     r"GOVERNED_ACTIVATION_COMPLETE validators=4 addition=iroha\.governance\.parliament\.anonymous\.v1 "
-    r"change_set=([0-9a-f]{64}) height=([1-9]\d*)$"
+    rf"change_set=([0-9a-f]{{64}}) height=({HEIGHT})$"
+)
+PREFIX_RESULT = re.compile(
+    r"GOVERNED_ACTIVATION_PREFIX validators=4 drafted=iroha\.governance\.parliament\.anonymous\.v1 "
+    r"attempt=[0-9a-f]{64} scheduled=false selection=[0-9a-f]{64} c10_draft=[0-9a-f]{64}$"
+)
+TALLY = "ANONYMOUS_PARLIAMENT_BALLOT validators=4 accepted=2 aye=1 nay=1 quorum=false closed=true restarted=4"
+SUMMARY = re.compile(
+    r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+    r"[0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s"
 )
 TOOLS = {
     "TEST_NETWORK_BIN_IROHAD": "iroha3d",
@@ -160,11 +170,29 @@ def check_inventory(expected: dict[str, bool], tests: list[str], ignored: set[st
             "governed activation discovery incomplete")
 
 
+def libtest_passed(name: str, lines: list[str]) -> bool:
+    """Require exactly one named success and a complete matching libtest summary."""
+    nonempty = [line for line in lines if line.strip()]
+    start = f"test {name} ... "
+    if (len(nonempty) < 3 or nonempty[0] != "running 1 test"
+            or not nonempty[1].startswith(start) or not SUMMARY.fullmatch(nonempty[-1])):
+        return False
+    # With --nocapture the first diagnostic can share the test name's line.
+    # Silent helpers put the terminal status directly after the ellipsis.
+    output = nonempty[1:-1]
+    output[0] = output[0][len(start):]
+    return output[-1] == "ok" and not any(
+        re.fullmatch(r"ok|FAILED|ignored(?:, .*)?|test result:.*|test \S+ .*?\.\.\..*|running [0-9]+ tests?", line)
+        for line in output[:-1]
+    )
+
+
 def case_verdict(name: str, exit_code: int, lines: list[str]) -> dict:
     # Never echo arbitrary process output. Only retain protocol stage counters,
     # exact libtest status and public pins obtained independently of the archive.
     parsed = []
-    for line in lines:
+    stage_lines = {}
+    for index, line in enumerate(lines):
         if "BALLOT_STAGE" not in line:
             continue
         marker = line.partition("BALLOT_STAGE ")[2]
@@ -173,19 +201,17 @@ def case_verdict(name: str, exit_code: int, lines: list[str]) -> dict:
         if (line.count("BALLOT_STAGE") != 1 or tag != "stage=" + stage or stage not in COUNTERS
                 or not re.fullmatch(COUNTERS[stage], fields)):
             return {"name": name, "exit": exit_code, "stages": parsed, "passed": False}
+        stage_lines[stage] = index
         parsed.append({"stage": stage, **dict(item.split("=") for item in fields.split())})
-    entered = [line for line in lines if line.startswith("test " + name + " ... ")]
-    summaries = [line for line in lines if line.startswith("test result: ")]
     passed = (
-        exit_code == 0 and len(entered) == 1 and len(summaries) == 1
-        and summaries[0].startswith("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;")
+        exit_code == 0 and libtest_passed(name, lines)
         and not any(re.search(r"\b(?:skipping|sandboxed)\b|^\s*(?:Compiling|Building) ", line, re.I)
                     for line in lines)
     )
     record = {"name": name, "exit": exit_code, "stages": parsed}
     if name == PREFIX:
-        passed &= any("GOVERNED_ACTIVATION_PREFIX validators=4 " in line
-                      and " scheduled=false " in line for line in lines)
+        passed &= (sum(line.count("GOVERNED_ACTIVATION_PREFIX") for line in lines) == 1
+                   and any(PREFIX_RESULT.search(line) for line in lines))
     if name in (PULSE, ACTIVATION):
         passed &= (tuple(row["stage"] for row in parsed[:3]) == STAGES[:3]
                    and 1 < int(parsed[1]["height"]) < int(parsed[2]["height"]))
@@ -194,12 +220,20 @@ def case_verdict(name: str, exit_code: int, lines: list[str]) -> dict:
     if name == CANDIDATE:
         passed &= parsed == [{"stage": "signed_genesis", "testing": "true", "activation": "false"}]
     if name == ACTIVATION:
-        pins = [match.groups() for line in lines if (match := PINS.search(line))]
+        # The corridor pins the seal after closing and before replay. Completion
+        # follows the second replay and the shutdown of the retained network.
+        pins = [(i, m.groups()) for i, line in enumerate(lines) if (m := PINS.search(line))]
+        tally = [i for i, line in enumerate(lines) if line.endswith(TALLY)]
+        completed = [(i, m.groups()) for i, line in enumerate(lines) if (m := COMPLETION.search(line))]
         passed &= (len(pins) == sum(line.count("BALLOT_REPLAY_PINS") for line in lines) == 1
-                   and tuple(row["stage"] for row in parsed) == STAGES)
-        completed = [match.groups() for line in lines if (match := COMPLETION.search(line))]
-        passed &= len(completed) == sum(line.count("GOVERNED_ACTIVATION_COMPLETE") for line in lines) == 1
+                   and len(tally) == sum(line.count("ANONYMOUS_PARLIAMENT_BALLOT") for line in lines) == 1
+                   and len(completed) == sum(line.count("GOVERNED_ACTIVATION_COMPLETE") for line in lines) == 1
+                   and tuple(row["stage"] for row in parsed) == STAGES
+                   and stage_lines["closed"] < pins[0][0] < stage_lines["replayed"]
+                   and stage_lines["replayed_after_restart"] < tally[0] < completed[0][0])
         if passed:
+            _, seal_pins = pins[0]
+            _, (change, effective) = completed[0]
             stages_by_name = {row["stage"]: row for row in parsed}
             scheduled = stages_by_name["candidate_scheduled"].get("height", "")
             activated = stages_by_name["candidate_activated"].get("height", "")
@@ -209,14 +243,15 @@ def case_verdict(name: str, exit_code: int, lines: list[str]) -> dict:
                 genesis.get("testing") == genesis.get("activation") == "true"
                 and stages_by_name["activation_consent"].get("signatures") == "4"
                 and stages_by_name["candidate_attested"].get("validators") == "4"
-                and int(parsed[2]["height"]) < int(scheduled) < int(activated) < int(pins[0][2])
+                and int(parsed[2]["height"]) < int(scheduled) < int(activated) < int(seal_pins[2]) < 1 << 64
+                and int(seal_pins[3]) < 1 << 32
                 and stages_by_name["citizens"]["count"] == stages_by_name["sortition"]["citizens"]
-                and completed[0][1] == activated
+                and effective == activated
                 and opening.get("stamp_bits") == "28" and opening.get("window_ms") == "1800000"
                 and stages_by_name["replayed"].get("committed_duplicates") in ("0", "1")
             )
-        if passed:
-            record["pins"] = (*pins[0], completed[0][0])
+            if passed:
+                record["pins"] = (*seal_pins, change)
     record["passed"] = passed
     return record
 
@@ -262,7 +297,7 @@ def public_files(folder: Path) -> dict[str, str]:
 
 
 def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str], emit,
-           observed: dict[str, str]) -> None:
+           observed: dict[str, str]) -> dict[str, str]:
     chain, network, seal, position, change, daemon = pins
     files = public_files(folder)
     receipt = (folder / "verified.json").read_bytes()
@@ -272,17 +307,24 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
         return result
 
     data = json.loads(receipt, object_pairs_hook=unique)
+    require(isinstance(data, dict) and data.keys() == {
+        "chain", "network_id", "seal", "closure", "result_root", "blocks", "ballots_verified",
+        "other_scope_ballots", "accepted", "rejected_duplicate", "rejected_outside_window",
+    }, "unexpected replay receipt fields")
+    closed = data["closure"]
+    anchors = (data["seal"], closed["opening_anchor"], closed["closure_anchor"])
+    require(all(isinstance(anchor, dict) and anchor.keys() == {"height", "position", "timestamp_ms"}
+                and type(anchor["position"]) is int and 0 <= anchor["position"] < 1 << 32
+                for anchor in anchors), "invalid replay anchor")
     require(
-        data["chain"] == chain and data["network_id"] == network
+        data["chain"] == chain and data["network_id"] == closed["network_id"] == network
         and data["seal"]["height"] == int(seal) and data["seal"]["position"] == int(position),
         "replay disagrees with the independently observed network or seal",
     )
-    closed = data["closure"]
     clock = closed["casting_clock_height"]
     end = closed["closure_anchor"]["height"]
     opening = closed["opening_anchor"]["height"]
-    numbers = [data["seal"]["height"], data["seal"]["position"], clock, end, opening,
-               closed["closure_anchor"]["timestamp_ms"],
+    numbers = [clock, *(anchor[key] for anchor in anchors for key in ("height", "timestamp_ms")),
                *(closed[key] for key in ("casting_window_ms", "closing_ms", "casting_clock_timestamp_ms",
                                          "seats", "accepted_ballots", "aye", "nay", "abstain")),
                *(data[key] for key in ("blocks", "accepted", "rejected_duplicate", "ballots_verified",
@@ -291,6 +333,8 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
             "invalid public integer counter")
     require(
         1 < int(seal) < opening and clock == opening + 1 and end > clock
+        and data["seal"]["timestamp_ms"] <= closed["opening_anchor"]["timestamp_ms"]
+        <= closed["casting_clock_timestamp_ms"]
         and end == len(files) - 3 and str(data["blocks"]) == observed["blocks"]
         and str(data["rejected_duplicate"]) == observed["committed_duplicates"]
         and data["blocks"] == end - opening + 1 and closed["casting_window_ms"] == 1_800_000
@@ -328,28 +372,36 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
     # Copy bounded, ordinary proof files only. Never rewrite original evidence or
     # substitute a symlink/hard link that would fail file custody first.
     with tempfile.TemporaryDirectory(dir=folder.parent) as scratch:
-        root = Path(scratch)
+        root = Path(scratch) / "proofs"
+        root.mkdir(mode=0o700)
         for height in range(1, end + 1):
             name = f"height-{height:05}.nrt"
             path = proofs / name
             require(path.is_file() and not path.is_symlink(), "missing or linked original proof")
-            if height in {int(seal), opening, clock, end}:
-                check(f"missing-{height}", root=root, reason=f"block {height} is not available".encode())
             shutil.copyfile(path, root / name)
         check("copy", root=root)
-        changed = root / f"height-{int(seal):05}.nrt"
-        with changed.open("r+b") as proof:
-            proof.seek(-1, os.SEEK_END)
-            last = proof.read(1)
-            proof.seek(-1, os.SEEK_END)
-            proof.write(bytes([last[0] ^ 1]))
-        check("altered-seal", root=root,
-              reason=f"certified height {seal}: canonical proof checksum mismatch".encode())
+        # Isolate each fault in a complete copy. A truncated prefix would also
+        # hide the closure and every intervening certified height.
+        for label, height in (("genesis", 1), ("seal", int(seal)), ("opening", opening),
+                              ("clock", clock), ("closure", end)):
+            changed = root / f"height-{height:05}.nrt"
+            saved = changed.rename(Path(scratch) / changed.name)
+            check(f"missing-{height}", root=root, reason=f"block {height} is not available".encode())
+            shutil.copyfile(saved, changed)
+            with changed.open("r+b") as proof:
+                proof.seek(-1, os.SEEK_END)
+                last = proof.read(1)
+                proof.seek(-1, os.SEEK_END)
+                proof.write(bytes([last[0] ^ 1]))
+            check(f"altered-{label}", root=root,
+                  reason=f"certified height {height}: canonical proof checksum mismatch".encode())
+            saved.replace(changed)
     check("original-after-controls")
     require(public_files(folder) == files, "public evidence changed during replay")
     emit({"authenticated_replay": {"blocks": data["blocks"], "accepted": data["accepted"],
           "result_root": data["result_root"], "duplicate": (
               "committed_rejection" if data["rejected_duplicate"] else "no_committed_duplicate")}})
+    return files
 
 
 def main() -> None:
@@ -369,15 +421,13 @@ def main() -> None:
     require(not out.is_relative_to(ROOT), "evidence must be outside the checkout")
     out.mkdir(mode=0o700)
     archive = out / "public-replay"
-    archive.mkdir(mode=0o700)
     env = {key: os.environ[key] for key in ("PATH", "LANG", "HOME", "TMPDIR") if key in os.environ}
     env.update(bins, CARGO_BUILD_JOBS="1", CARGO_NET_OFFLINE="true", IROHA_TEST_SKIP_BUILD="1",
                IROHA_TEST_REQUIRE_NETWORK="1", IROHA_FAIL_ON_SANDBOX_SKIP="1",
                IROHA_TEST_NETWORK_START_ATTEMPTS="1", IROHA_TEST_PEER_START_TIMEOUT_SECS="1200",
-               IROHA_TEST_CLIENT_REQUEST_TIMEOUT_MS="120000ms", IROHA_PARLIAMENT_EXAMPLE_DIR=str(examples),
-               IROHA_PARLIAMENT_PUBLIC_REPLAY_DIR=str(archive))
+               IROHA_TEST_CLIENT_REQUEST_TIMEOUT_MS="120000ms", IROHA_PARLIAMENT_EXAMPLE_DIR=str(examples))
     hashes = {str(path): fingerprint(path) for path in files}
-    with (out / "stages.jsonl").open("x", encoding="utf-8") as log:
+    with (out / "stages.jsonl").open("x", encoding="utf-8") as log, ExitStack() as unverified:
         def emit(row):
             print(json.dumps(row, sort_keys=True), file=log, flush=True)
 
@@ -389,11 +439,19 @@ def main() -> None:
         expected, sources = source_cases(directory)
         tests = discover(binary, env, False)
         ignored = set(discover(binary, env, True))
-        emit({"tests": tests, "ignored": sorted(ignored), "source_sha256": sources})
         check_inventory(expected, tests, ignored)
+        emit({"tests": tests, "ignored": sorted(ignored), "source_sha256": sources})
         failed = []
+        verified = None
         for name in sorted(tests, key=lambda test: (test == ACTIVATION, test in ignored, test)):
-            row = run_case(binary, name, name in ignored, env)
+            case_env = env
+            if name == ACTIVATION:
+                # Only this case writes an archive. If the test or reader fails,
+                # retain sanitized diagnostics and discard unverified output.
+                archive.mkdir(mode=0o700)
+                unverified.callback(shutil.rmtree, archive)
+                case_env = {**env, "IROHA_PARLIAMENT_PUBLIC_REPLAY_DIR": str(archive)}
+            row = run_case(binary, name, name in ignored, case_env)
             emit(row)
             print(name, "ok" if row["passed"] else "FAILED", flush=True)
             if not row["passed"]:
@@ -401,12 +459,14 @@ def main() -> None:
             elif name == ACTIVATION:
                 pins = (*row["pins"], hashes[bins["TEST_NETWORK_BIN_IROHAD"]])
                 observed, = (stage for stage in row["stages"] if stage["stage"] == "replayed")
-                replay(examples / "parliament_ballot_verify", archive, pins, env, emit, observed)
+                verified = replay(examples / "parliament_ballot_verify", archive, pins, env, emit, observed)
         require(all(fingerprint(Path(path)) == value for path, value in hashes.items()),
                 "candidate executable changed during the run")
         require(source_cases(directory) == (expected, sources), "governed test source changed during the run")
         require(not failed, f"failed governed cases: {failed}")
-        emit({"passed": len(tests), "public_sha256": public_files(archive)})
+        require(verified is not None and public_files(archive) == verified, "public evidence changed after replay")
+        emit({"passed": len(tests), "public_sha256": verified})
+        unverified.pop_all()
 
 
 if __name__ == "__main__":

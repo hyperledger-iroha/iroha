@@ -921,8 +921,13 @@ measurement per amount width, from zero through nine bytes. Reuse
 requires the same instruction form, registered wire ID
 length, scope, nonce and lifetime presence, and signed widths of both
 quantities. Registry replacement during measurement prevents caching.
-Every witness is still measured. Direct account burns with equal
-integer base and fee and three integer zero rates can also reuse
+A single Ed25519 witness with a 32-byte key can reuse a successful bare
+length measurement at an unmetered compact codec root. Every key still
+undergoes the ordinary structural, binding and signature checks. Other
+witness shapes retain independent measurements.
+
+Direct account burns with equal integer base and fee and three integer
+zero rates can also reuse
 measured receipt and output lengths by signed width. Payer, height,
 source, asset, fee cap and metered bytes remain checked. Nested or
 metered encodings perform the ordinary work.
@@ -1199,6 +1204,11 @@ or contains just that key. The callback still has to satisfy the original
 permits and post-state checks. Within that immutable post-state, a verified
 live definition and incarnation can serve another effect on the same asset.
 Arithmetic, retirement and per-key balance checks still run independently.
+Mint and burn capture borrow the live definition's total supply from the
+transaction overlay. Whole quantities that fit in a `u64` can add or subtract
+directly, with carries continuing through full decimal arithmetic. At a
+shared scale, exact sum checks compare the mantissas one limb at a time
+including any final carry. Differing scales retain full-width alignment.
 
 The recorder retains one speculative transfer inline per overlay and appends
 later transfers in call order. Commit moves those appends to the parent.
@@ -1207,8 +1217,14 @@ including any preceding materialized bundles. Before a checked drain the
 owner groups any remaining appends by call under the recorder lock, preserving
 each occurrence, digest and witness path. Validation precedes any digest
 repair. The ordinary bundles then move unchanged into the witness.
-Later checks on the same immutable witness and inventory can reuse that result. A different
-inventory, reconstructed wire or active codec budget causes a fresh check.
+With at least 256 bundles, pipeline workers can encode consecutive groups
+of eight for the witness hash. Each group includes every private path and
+element length. The hash consumes groups in vector order. Scratch costs
+6 KiB per group within a 16 MiB process-wide limit. Incomplete staging or
+active codec accounting uses the ordinary witness encoder.
+Later checks on the same immutable witness and inventory can reuse that
+result. A different inventory, reconstructed wire or active codec budget
+causes a fresh check.
 Current State, allocation ownership, write order and the D7 manifest remain
 independently checked.
 
@@ -1588,6 +1604,8 @@ present, Merkle workers can retain the exact output bytes they hash
 and encode one transcript entry each. The result writer consumes outputs
 in execution order and transcripts in sorted key order. It requires every
 slot to be complete and bound to the original immutable collections.
+The writer checks every cached Merkle parent before sharing the borrowed
+leaf sequence across the length, checksum and hash passes.
 Scratch including slot metadata uses up to 1 KiB per output within the
 remaining wire limit and a separate 32 MiB process-wide budget. A partial
 set releases its storage before serial encoding. Metered calls keep the

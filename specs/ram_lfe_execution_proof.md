@@ -190,8 +190,8 @@ when an SDK row no longer matches its file.
 | `ToriiRamLfeExecuteRequest`, `executeRamLfeProgram` | `IrohaSwift/Sources/IrohaSwift/ToriiClient.swift` | Swift carries owner-input requests and the HTTP adapters for the routes. It has no input-encryption helper. |
 | `RamLfeExecuteRequest::ownerInput` | `kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteRequest.kt` | Kotlin carries owner-input requests, and its HTTP client has the adapters for the routes. It has no input-encryption helper. |
 | `RamLfeEncryptionUnavailableError`, `encryptIdentifierInputForPolicy` | `javascript/iroha_js/src/toriiClient.js` | The JavaScript input-encryption helper throws before it reads its arguments. |
-| `encode_identifier_resolution_receipt_payload`, `verify_identifier_resolution_receipt` | `python/iroha_torii_client/identifier_receipts.py` | Python carries receipt encoding and signature verification only. It has no input-encryption helper. |
-| `ToriiRamLfeOutputOpening`, `ToriiIdentifierResolveRequest` | `csharp/src/Hyperledger.Iroha.Sdk/Torii/IdentifierResolveRequest.cs` | C# carries request and opening models only. It has no input-encryption helper. |
+| `encode_identifier_resolution_receipt_payload`, `verify_identifier_resolution_receipt` | `python/iroha_torii_client/identifier_receipts.py` | Python checks signed receipt encoding and signatures. Its native statement helper checks V1 request bindings and returns commitments only. It has no input-encryption helper. |
+| `ToriiRamLfeOutputOpening`, `ToriiIdentifierResolveRequest` | `csharp/src/Hyperledger.Iroha.Sdk/Torii/IdentifierResolveRequest.cs` | The C# request model sends an encrypted envelope that the owner route rejects. It has no input-encryption helper. |
 
 Production qualification still requires secure encryption and a complete
 execution relation. The public Taira tests cannot establish either property.
@@ -842,6 +842,22 @@ from the function identity and associated data, and returns the ciphertext
 and the execution-context-bound commitment to those lanes. The locally
 computed commitment still requires an execution proof for a remote verifier.
 
+The local client uses `RamLfeBgvAffinePlanV1::encrypt` to check the policy,
+profile and public key before packing the admitted input into 64 slots and
+zeroing the other 64 slots. It encrypts with fresh OS entropy and switches
+to the plan's source level. Only that constructor can supply the input to
+the policy-bound evaluator. An input under another policy is rejected.
+
+For local receipt construction, `RamLfeBgvAffineFunctionV1::bind_policy`
+compares the prepared function with the registered function, checks the plan
+against the profile, and binds the profile's `BgvParameters::canonical_bytes`
+and both public key encodings (`PublicKey::to_bytes` and
+`EvaluationKeys::to_bytes`) to the policy. The resulting evaluator borrows
+the profile and evaluation keys across requests. Each evaluation commits
+the input and returned output using `Ciphertext::to_bytes`. These checks
+require trusted local inputs. They establish neither key well-formedness
+nor circuit privacy, and do not enable remote proof admission.
+
 Public affine and nonlinear plan constructors compare the complete parameters
 with `BgvCandidate::review_parameters` for the requested class before planning.
 The local review rings use F257 with N32768/q6 for affine, N65536/q22 for
@@ -1298,10 +1314,23 @@ apart by the program compared there.
 `RamLfeReceiptV1::execution_context` returns the execution fields the memory
 blinding binds.
 
+`RamLfeRequestV1::from_ciphertext` binds the original associated data and
+ciphertext together with the beneficiary, execution context and exclusive
+expiry. `RamLfeReceiptV1::from_affine_evaluation` checks the context used for
+memory initialization and carries the resulting commitments into the receipt.
+`verify_request` compares every submitted field and rejects the receipt at or
+after expiry. The [Core preflight](../crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight.rs)
+also checks the network, registered function, replay scope and query counts
+through a read-only view. Its pending inputs grant no authorization and
+consume no nonce, credential or quota.
+
 **Opening.** `RamLfeOpeningV1` is the public statement of one opening.
 `RamLfeOpeningV1::new` takes both keys from the policy and rejects a receipt of
 another policy. Only the receipt's beneficiary may request it
-([query limit](#query-limit)).
+([query limit](#query-limit)). `RamLfeOpeningV1::verify_request` checks
+the authenticated requester, the exact receipt and both registered keys.
+Recipients can use `verify_opened_output` to compare the full padded vector
+and its blinding with the commitment.
 
 **Opened output.** Every V1 opening commits the 64 decrypted output slots: the
 ordered output of the execution followed by zeros

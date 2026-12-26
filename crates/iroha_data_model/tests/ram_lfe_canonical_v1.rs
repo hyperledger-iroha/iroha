@@ -4,9 +4,10 @@
 
 use iroha_crypto::{
     Algorithm, Hash, HashOf, HiddenRamFheInstruction as Op, HiddenRamFheProgram, KeyPair,
-    RamLfeAssociatedDataHashV1, RamLfeClassV1, RamLfeEncryptionKeyCommitmentV1, RamLfeError,
-    RamLfeEvaluationKeyCommitmentV1, RamLfeExecutionContextIdV1, RamLfeFunctionIdentityV1,
-    RamLfeInitialMemoryV1, RamLfeInitializedMemoryCommitmentV1, RamLfeInputCiphertextCommitmentV1,
+    RamLfeAssociatedDataHashV1, RamLfeBgvAffineEvaluationV1, RamLfeClassV1,
+    RamLfeEncryptionKeyCommitmentV1, RamLfeError, RamLfeEvaluationKeyCommitmentV1,
+    RamLfeExecutionContextIdV1, RamLfeFunctionIdentityV1, RamLfeInitialMemoryV1,
+    RamLfeInitializedMemoryCommitmentV1, RamLfeInputCiphertextCommitmentV1,
     RamLfeOpeningKeyCommitmentV1, RamLfeOrderedOutputV1, RamLfeOutputBlindingV1,
     RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1, RamLfePolicyV1,
     RamLfePrfKeyCommitmentV1, RamLfeProfileIdV1, RamLfeProgramKeyV1, RamLfeQueryLimitV1,
@@ -18,7 +19,7 @@ use iroha_data_model::{
     block::BlockHeader,
     ram_lfe::{
         RAM_LFE_V1_MODEL_DOMAINS, RamLfeExecutionContextV1, RamLfeOpeningV1, RamLfeProgramId,
-        RamLfeReceiptV1, RamLfeReplayDomainV1, RamLfeReplayV1,
+        RamLfeReceiptV1, RamLfeReplayDomainV1, RamLfeReplayV1, RamLfeRequestV1,
     },
 };
 use iroha_schema::IntoSchema;
@@ -145,6 +146,190 @@ fn output(scalars: &[u16], blinding: u8) -> RamLfeOutputCommitmentV1 {
 
 fn opening() -> RamLfeOpeningV1 {
     RamLfeOpeningV1::new(&policy(), &receipt(), output(&[1, 2, 256], 3)).unwrap()
+}
+
+#[test]
+fn request_hashes_the_exact_submission_and_requires_an_expiry() {
+    let request = |ad: &[u8], ciphertext: &[u8], expiry| {
+        RamLfeRequestV1::from_ciphertext(context(), account(1), ad, ciphertext, expiry)
+    };
+    assert!(request(b"request", b"input", 0).is_err());
+    assert!(request(&[0; 513], b"input", 1).is_err());
+    assert!(request(b"request", &[], 1).is_err());
+    let original = request(b"request", b"input", 1).unwrap();
+    assert_eq!(original.input_ciphertext, receipt().input_ciphertext);
+    assert_eq!(original.associated_data, receipt().associated_data);
+    assert_ne!(original, request(b"request\0", b"input", 1).unwrap());
+    assert_ne!(original, request(b"request", b"input\0", 1).unwrap());
+    assert!(request(&[0; 512], b"input", 1).is_ok());
+}
+
+#[test]
+fn affine_receipt_checks_the_evaluated_request_before_assembly() {
+    let original = receipt();
+    let policy = policy();
+    let request = RamLfeRequestV1::from_ciphertext(
+        context(),
+        account(1),
+        b"request",
+        b"input",
+        original.expires_at_ms,
+    )
+    .unwrap();
+    let evaluation = RamLfeBgvAffineEvaluationV1 {
+        policy: original.policy,
+        context: request.context.id().unwrap(),
+        associated_data: original.associated_data,
+        input_ciphertext: original.input_ciphertext,
+        initialized_memory: original.initialized_memory,
+        output_ciphertext: original.output_ciphertext,
+    };
+    let assemble = |evaluation, now| {
+        RamLfeReceiptV1::from_affine_evaluation(&policy, &request, &evaluation, now)
+    };
+    assert_eq!(assemble(evaluation, 1).unwrap(), original);
+    assert!(assemble(evaluation, original.expires_at_ms).is_err());
+    let mut other = policy;
+    other.function = function(RamLfeClassV1::Bounded, 7, 5);
+    let changed = RamLfeBgvAffineEvaluationV1 {
+        policy: other.commitment().unwrap(),
+        ..evaluation
+    };
+    assert!(RamLfeReceiptV1::from_affine_evaluation(&other, &request, &changed, 1).is_err());
+    for mismatch in [
+        changed,
+        RamLfeBgvAffineEvaluationV1 {
+            context: RamLfeExecutionContextIdV1::commit(b"wrong").unwrap(),
+            ..evaluation
+        },
+        RamLfeBgvAffineEvaluationV1 {
+            associated_data: RamLfeAssociatedDataHashV1::commit(b"wrong").unwrap(),
+            ..evaluation
+        },
+        RamLfeBgvAffineEvaluationV1 {
+            input_ciphertext: RamLfeInputCiphertextCommitmentV1::commit(b"wrong").unwrap(),
+            ..evaluation
+        },
+    ] {
+        assert!(assemble(mismatch, 1).is_err());
+    }
+}
+
+#[test]
+fn recipient_checks_all_padded_slots_in_order_and_the_exact_blinding() {
+    let blind = RamLfeOutputBlindingV1::from_bytes([3; 32]).unwrap();
+    let short = RamLfeOrderedOutputV1::from_scalars(&[1, 2, 256]).unwrap();
+    let padded = short.padded_for_opening();
+    let mut statement = opening();
+    assert!(statement.verify_opened_output(&short, &blind).is_err());
+    statement.output = RamLfeOutputCommitmentV1::commit(&padded, &blind).unwrap();
+    statement.verify_opened_output(&padded, &blind).unwrap();
+    let wrong_blind = RamLfeOutputBlindingV1::from_bytes([4; 32]).unwrap();
+    assert!(
+        statement
+            .verify_opened_output(&padded, &wrong_blind)
+            .is_err()
+    );
+    let mut changed = padded.scalars().to_vec();
+    changed.swap(1, 2);
+    assert!(
+        statement
+            .verify_opened_output(
+                &RamLfeOrderedOutputV1::from_scalars(&changed).unwrap(),
+                &blind,
+            )
+            .is_err()
+    );
+    changed.swap(1, 2);
+    changed[63] = 1;
+    assert!(
+        statement
+            .verify_opened_output(
+                &RamLfeOrderedOutputV1::from_scalars(&changed).unwrap(),
+                &blind,
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn request_verification_binds_original_fields_and_exclusive_expiry() {
+    let expiry = 1_777_777_877_000;
+    let expected =
+        RamLfeRequestV1::from_ciphertext(context(), account(1), b"request", b"input", expiry)
+            .unwrap();
+    let policy = policy();
+    let receipt = receipt();
+    receipt
+        .verify_request(&policy, &expected, expiry - 1)
+        .unwrap();
+    for now in [expiry, expiry + 1, u64::MAX] {
+        assert!(receipt.verify_request(&policy, &expected, now).is_err());
+    }
+    let mut changed_policy = policy.clone();
+    changed_policy.prf_key = RamLfePrfKeyCommitmentV1::commit(b"other").unwrap();
+    assert!(
+        receipt
+            .verify_request(&changed_policy, &expected, 1)
+            .is_err()
+    );
+    for mutation in 0..9 {
+        let mut other = expected.clone();
+        match mutation {
+            0 => other.context.network = network(b"another genesis"),
+            1 => other.context.program_id = program_id("other"),
+            2 => other.context.replay.domain = RamLfeReplayDomainV1::IdentifierClaim,
+            3 => other.context.replay.nonce[31] ^= 1,
+            4 => other.beneficiary = account(2),
+            5 => other.associated_data = RamLfeAssociatedDataHashV1::commit(b"").unwrap(),
+            6 => {
+                other.input_ciphertext =
+                    RamLfeInputCiphertextCommitmentV1::commit(b"other").unwrap()
+            }
+            7 => other.expires_at_ms -= 1,
+            8 => other.expires_at_ms = u64::MAX,
+            _ => unreachable!(),
+        }
+        assert!(
+            receipt.verify_request(&policy, &other, 1).is_err(),
+            "mutation {mutation}"
+        );
+    }
+}
+
+#[test]
+fn opening_request_checks_authority_and_the_exact_evaluation() {
+    let policy = policy();
+    let receipt = receipt();
+    let opening = opening();
+    opening
+        .verify_request(&policy, &receipt, &account(1))
+        .unwrap();
+    assert!(matches!(
+        opening.verify_request(&policy, &receipt, &account(2)),
+        Err(RamLfeError::UnauthorizedOpeningRequester)
+    ));
+    let mut other = receipt.clone();
+    other.output_ciphertext = RamLfeOutputCiphertextCommitmentV1::commit(b"other").unwrap();
+    assert!(
+        opening
+            .verify_request(&policy, &other, &account(1))
+            .is_err()
+    );
+    let mut swapped = opening.clone();
+    swapped.opening_key = RamLfeOpeningKeyCommitmentV1::commit(b"other").unwrap();
+    assert!(
+        swapped
+            .verify_request(&policy, &receipt, &account(1))
+            .is_err()
+    );
+    let mut swapped = opening;
+    swapped.prf_key = RamLfePrfKeyCommitmentV1::commit(b"other").unwrap();
+    assert!(
+        swapped
+            .verify_request(&policy, &receipt, &account(1))
+            .is_err()
+    );
 }
 
 fn roundtrip<T>(value: &T)

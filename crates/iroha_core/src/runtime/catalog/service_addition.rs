@@ -9,6 +9,23 @@ pub(super) struct Composition {
     addition: AdditionDefinitions,
 }
 
+/// Common service-only projection. The bundle identifies the predecessor's native dependencies.
+#[derive(Clone, Debug)]
+pub(super) struct Projection {
+    pub(super) services: DefinitionId,
+    pub(super) replacements: BTreeMap<DefinitionId, DefinitionId>,
+    bundle: DefinitionId,
+}
+
+/// Service changes may additionally own new instructions, interfaces or storage.
+pub(super) struct ServiceChange<'a> {
+    pub(super) module: &'static str,
+    pub(super) services: DefinitionId,
+    pub(super) replacements: &'a BTreeMap<DefinitionId, DefinitionId>,
+    pub(super) active: &'a [DefinitionId],
+    pub(super) addition: Option<&'a AdditionDefinitions>,
+}
+
 impl Composition {
     /// Whether the selection includes this service's exact auxiliary interfaces.
     pub(super) fn selects_auxiliary_definitions(&self, selection: &RootSelectionV1) -> bool {
@@ -83,7 +100,22 @@ impl ReleaseCatalog {
         if self.unsupported_stock(selection).is_some() {
             return false;
         }
-        let profile = selection.services_profile;
+        // Source receipt ownership changes only the services dependency of
+        // each auxiliary implementation. Match the same immutable interfaces.
+        let (profile, receipts) = match self.axt_source_receipts_enabled(selection) {
+            Ok(false) => (selection.services_profile, None),
+            Ok(true) => {
+                let Some((prior, projection)) = self
+                    .axt_receipt_compositions
+                    .iter()
+                    .find(|(_, projection)| projection.services == selection.services_profile)
+                else {
+                    return false;
+                };
+                (*prior, Some(projection))
+            }
+            Err(_) => return false,
+        };
         let matches = |family: additions::Addition,
                        compiled: Option<&AdditionDefinitions>,
                        required: bool| {
@@ -94,15 +126,21 @@ impl ReleaseCatalog {
                     let Some(expected) = compiled else {
                         return false;
                     };
-                    let owner = if crate::runtime::stock_replay::selected(selection) {
-                        self.stock
+                    let mut owner = expected.implementation;
+                    if let Some(projection) = receipts {
+                        let Some(&projected) = projection.replacements.get(&owner) else {
+                            return false;
+                        };
+                        owner = projected;
+                    }
+                    if crate::runtime::stock_replay::selected(selection) {
+                        owner = self
+                            .stock
                             .replacements
-                            .get(&expected.implementation)
+                            .get(&owner)
                             .copied()
-                            .unwrap_or(expected.implementation)
-                    } else {
-                        expected.implementation
-                    };
+                            .unwrap_or(owner);
+                    }
                     if binding.implementation != owner
                         || expected.interfaces.get(wire) != Some(&binding.interface)
                     {
@@ -150,6 +188,115 @@ impl ReleaseCatalog {
             )
     }
 
+    /// Rebind a single frozen inventory of native owners to one additional service.
+    /// The snapshot holds identities only. A projected profile is never its own input.
+    pub(super) fn compose_service_profiles(
+        &mut self,
+        module: &str,
+        service: ServiceEntryV1,
+        widen: Option<&AdditionDefinitions>,
+    ) -> Result<BTreeMap<DefinitionId, Projection>, CatalogError> {
+        let failure = |reason: &str| CatalogError::Addition {
+            module: module.into(),
+            reason: reason.into(),
+        };
+        let mut native = BTreeMap::<_, Vec<_>>::new();
+        for (id, descriptor) in &self.definitions {
+            if let DefinitionDescriptorV1::Implementation(implementation) = descriptor
+                && matches!(implementation.code, ImplementationCodeV1::Native { .. })
+            {
+                native
+                    .entry(implementation.services_profile)
+                    .or_default()
+                    .push(*id);
+            }
+        }
+        let mut projections = BTreeMap::new();
+        for (profile, owners) in native {
+            let Some(DefinitionDescriptorV1::ServicesProfile(services)) =
+                self.definitions.get(&profile)
+            else {
+                continue;
+            };
+            if services
+                .services
+                .iter()
+                .any(|entry| entry.name == service.name)
+            {
+                continue;
+            }
+            let Some(bundle) = owners.iter().copied().find(|id| {
+                matches!(
+                    self.native_module(id),
+                    Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
+                )
+            }) else {
+                continue;
+            };
+            let mut services = services.clone();
+            services.services.push(service.clone());
+            services.services.sort_by(|a, b| a.name.cmp(&b.name));
+            let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
+            let mut replacements = BTreeMap::new();
+            for id in owners {
+                let Some(DefinitionDescriptorV1::Implementation(mut implementation)) =
+                    self.definitions.get(&id).cloned()
+                else {
+                    return Err(failure("missing native service implementation"));
+                };
+                implementation.services_profile = services;
+                if let Some(base) = widen {
+                    for touched in [
+                        &mut implementation.reads,
+                        &mut implementation.writes,
+                        &mut implementation.scans,
+                    ] {
+                        declare(touched, base.storage.values().copied());
+                    }
+                }
+                replacements.insert(
+                    id,
+                    self.publish(DefinitionDescriptorV1::Implementation(implementation))?,
+                );
+            }
+            // Index the same lifecycle owner a root would select if it installed the
+            // lifecycle tables first. This publishes no extra descriptor and installs
+            // neither the registry nor its independently governed contract bridge.
+            if (module == additions::IVM_C10.module
+                || module == additions::NATIVE_AMX_CAPTURE.module
+                || module == iroha_data_model::runtime::axt_source_receipts::MODULE
+                || module == additions::RUNTIME_RETIREMENT.module
+                || module == additions::PARLIAMENT_ANONYMOUS.module)
+                && let Some(mut lifecycle) =
+                    self.runtime_lifecycle_compositions.get(&profile).cloned()
+            {
+                lifecycle.implementation = *replacements
+                    .get(&lifecycle.implementation)
+                    .ok_or_else(|| failure("missing kernel lifecycle replacement"))?;
+                self.runtime_lifecycle_compositions
+                    .insert(services, lifecycle);
+                if let Some(mut bridge) =
+                    self.contract_lifecycle_compositions.get(&profile).cloned()
+                {
+                    bridge.addition.implementation = *replacements
+                        .get(&bridge.addition.implementation)
+                        .ok_or_else(|| failure("missing contract lifecycle replacement"))?;
+                    self.contract_lifecycle_compositions
+                        .insert(services, bridge);
+                }
+            }
+            projections.insert(
+                profile,
+                Projection {
+                    services,
+                    replacements,
+                    bundle,
+                },
+            );
+        }
+        Ok(projections)
+    }
+
     /// Compile every currently supported native service family before publishing migrations.
     ///
     /// With `widen_replacements`, every replaced native implementation also declares the
@@ -170,72 +317,31 @@ impl ReleaseCatalog {
         else {
             return Ok(BTreeMap::new());
         };
-        let original = self.definitions.clone();
-        // Preserve catalog order within each source profile without repeatedly copying
-        // the unrelated (and often large) native implementation descriptors.
-        let mut native = BTreeMap::<_, Vec<_>>::new();
-        for (id, descriptor) in &original {
-            if let DefinitionDescriptorV1::Implementation(implementation) = descriptor
-                && matches!(implementation.code, ImplementationCodeV1::Native { .. })
-            {
-                native
-                    .entry(implementation.services_profile)
-                    .or_default()
-                    .push((*id, implementation));
-            }
-        }
+        let profiles =
+            self.compose_service_profiles(module, service, widen_replacements.then_some(&base))?;
         let mut compositions = BTreeMap::new();
         let failure = |reason: &str| CatalogError::Addition {
             module: module.into(),
             reason: reason.into(),
         };
-        for (profile, descriptor) in &original {
-            let DefinitionDescriptorV1::ServicesProfile(services) = descriptor else {
-                continue;
+        for (
+            profile,
+            Projection {
+                services,
+                replacements,
+                bundle,
+            },
+        ) in profiles
+        {
+            let Some(DefinitionDescriptorV1::Implementation(bundle)) =
+                self.definitions.get(&bundle).cloned()
+            else {
+                return Err(failure("service family has no native bundle"));
             };
-            if services
-                .services
-                .iter()
-                .any(|entry| entry.name == service.name)
-            {
-                continue;
-            }
-            let Some(implementations) = native.get(profile) else {
-                continue;
-            };
-            let Some(bundle) = implementations.iter().find_map(|&(_, implementation)| {
-                matches!(&implementation.code, ImplementationCodeV1::Native { module, .. }
-                    if matches!(module.as_str(), BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1"))
-                .then(|| implementation.clone())
-            }) else {
-                continue;
-            };
-            let mut services = services.clone();
-            services.services.push(service.clone());
-            services.services.sort_by(|a, b| a.name.cmp(&b.name));
-            let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
-            let mut replacements = BTreeMap::new();
-            for &(id, predecessor) in implementations {
-                let mut implementation = predecessor.clone();
-                implementation.services_profile = services;
-                if widen_replacements {
-                    for touched in [
-                        &mut implementation.reads,
-                        &mut implementation.writes,
-                        &mut implementation.scans,
-                    ] {
-                        declare(touched, base.storage.values().copied());
-                    }
-                }
-                replacements.insert(
-                    id,
-                    self.publish(DefinitionDescriptorV1::Implementation(implementation))?,
-                );
-            }
             let mut interfaces = BTreeMap::new();
             for (wire, id) in &base.interfaces {
                 let Some(DefinitionDescriptorV1::Interface(mut interface)) =
-                    original.get(id).cloned()
+                    self.definitions.get(id).cloned()
                 else {
                     return Err(failure("service addition interface is not compiled"));
                 };
@@ -246,13 +352,13 @@ impl ReleaseCatalog {
                 );
             }
             let rebinds: BTreeMap<_, _> = base.rebinds.keys().map(|wire| {
-                let interface = bundle.invokes.iter().find(|id| matches!(original.get(id),
+                let interface = bundle.invokes.iter().find(|id| matches!(self.definitions.get(id),
                     Some(DefinitionDescriptorV1::Interface(interface)) if interface.wire_id == *wire))
                     .copied().ok_or_else(|| failure("service family lacks its opening interface"))?;
                 Ok((*wire, interface))
             }).collect::<Result<_, CatalogError>>()?;
             let Some(DefinitionDescriptorV1::Implementation(mut implementation)) =
-                original.get(&base.implementation).cloned()
+                self.definitions.get(&base.implementation).cloned()
             else {
                 return Err(failure("service addition implementation is not compiled"));
             };
@@ -301,32 +407,8 @@ impl ReleaseCatalog {
             );
             let implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
-            // Index the same lifecycle owner a root would select if it installed the
-            // lifecycle tables first. This publishes no extra descriptor and installs
-            // neither the registry nor its independently governed contract bridge.
-            if (module == additions::IVM_C10.module
-                || module == additions::NATIVE_AMX_CAPTURE.module
-                || module == additions::RUNTIME_RETIREMENT.module
-                || module == additions::PARLIAMENT_ANONYMOUS.module)
-                && let Some(mut lifecycle) =
-                    self.runtime_lifecycle_compositions.get(profile).cloned()
-            {
-                lifecycle.implementation = *replacements
-                    .get(&lifecycle.implementation)
-                    .ok_or_else(|| failure("missing kernel lifecycle replacement"))?;
-                self.runtime_lifecycle_compositions
-                    .insert(services, lifecycle);
-                if let Some(mut bridge) = self.contract_lifecycle_compositions.get(profile).cloned()
-                {
-                    bridge.addition.implementation = *replacements
-                        .get(&bridge.addition.implementation)
-                        .ok_or_else(|| failure("missing contract lifecycle replacement"))?;
-                    self.contract_lifecycle_compositions
-                        .insert(services, bridge);
-                }
-            }
             compositions.insert(
-                *profile,
+                profile,
                 Composition {
                     services,
                     replacements,
@@ -361,15 +443,55 @@ impl ReleaseCatalog {
         qualification: [u8; 32],
         close_admission: &[&str],
     ) -> Result<ChangeSetV1, CatalogError> {
+        self.draft_service_change(
+            ServiceChange {
+                module: composition.addition.module,
+                services: composition.services,
+                replacements: &composition.replacements,
+                active: &composition.active,
+                addition: Some(&composition.addition),
+            },
+            current,
+            published,
+            network,
+            effective_height,
+            qualification,
+            close_admission,
+        )
+    }
+
+    /// Apply a profile projection to all active native bindings, including Stock and hooks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compiled owner, original selection, publication scope and scheduling inputs"
+    )]
+    pub(super) fn draft_service_change(
+        &self,
+        composition: ServiceChange<'_>,
+        current: &RootSelectionV1,
+        published: &impl DefinitionLookup,
+        network: NetworkId,
+        effective_height: u64,
+        qualification: [u8; 32],
+        close_admission: &[&str],
+    ) -> Result<ChangeSetV1, CatalogError> {
         current.check_closure(&self.definitions)?;
         let failure = |reason: &str| CatalogError::Addition {
-            module: composition.addition.module.into(),
+            module: composition.module.into(),
             reason: reason.into(),
         };
         // Once the Stock migration has retired, a later services change must select the
         // same storage owners as applying those services before the Stock cutover.
         let mut projected;
-        let composition = if crate::runtime::stock_replay::selected(current) {
+        let stock = crate::runtime::stock_replay::selected(current);
+        let owner = |id: &DefinitionId| {
+            if stock {
+                self.stock.replacements.get(id).copied().unwrap_or(*id)
+            } else {
+                *id
+            }
+        };
+        let replacements = if stock {
             let before = self
                 .stock
                 .owners
@@ -385,26 +507,21 @@ impl ReleaseCatalog {
                     "service composition changes the Stock checkpoint interface",
                 ));
             }
-            projected = composition.clone();
-            let owner = |id: &DefinitionId| self.stock.replacements.get(id).copied().unwrap_or(*id);
-            projected.replacements = composition
+            projected = composition
                 .replacements
                 .iter()
                 .map(|(old, new)| (owner(old), owner(new)))
-                .collect();
-            projected
-                .replacements
-                .insert(before.implementation, after.implementation);
-            projected.addition.implementation = owner(&composition.addition.implementation);
+                .collect::<BTreeMap<_, _>>();
+            projected.insert(before.implementation, after.implementation);
             &projected
         } else {
-            composition
+            composition.replacements
         };
-        let addition = &composition.addition;
+        let addition = composition.addition;
         let mut successor = current.clone();
         successor.services_profile = composition.services;
         let mut transitions = Vec::new();
-        for storage in addition.storage.values() {
+        for storage in addition.into_iter().flat_map(|a| a.storage.values()) {
             if current.installed_storage.binary_search(storage).is_ok() {
                 return Err(failure("service addition storage is already installed"));
             }
@@ -426,7 +543,7 @@ impl ReleaseCatalog {
                         "resolve restrictions on replaced implementations before the services transition",
                     ));
                 }
-                let replacement = composition.replacements.get(id).ok_or_else(|| {
+                let replacement = replacements.get(id).ok_or_else(|| {
                     failure("selected implementation has no compiled service successor")
                 })?;
                 transitions.push(SelectionTransitionV1::Restrict {
@@ -438,38 +555,36 @@ impl ReleaseCatalog {
                 *id = *replacement;
             }
         }
-        successor.active.extend(
-            addition
-                .interfaces
-                .values()
-                .chain([&addition.implementation])
-                .chain(&composition.active)
-                .copied(),
-        );
-        successor.active = sorted(successor.active);
         for id in addition
-            .interfaces
-            .values()
-            .chain([&addition.implementation])
-            .chain(&composition.active)
+            .into_iter()
+            .flat_map(|a| {
+                a.interfaces
+                    .values()
+                    .copied()
+                    .chain([owner(&a.implementation)])
+            })
+            .chain(composition.active.iter().copied())
         {
-            transitions.push(SelectionTransitionV1::Activate(*id));
+            successor.active.push(id);
+            transitions.push(SelectionTransitionV1::Activate(id));
         }
+        successor.active = sorted(successor.active);
         for binding in &mut successor.bindings {
-            binding.implementation = *composition
-                .replacements
+            binding.implementation = *replacements
                 .get(&binding.implementation)
                 .ok_or_else(|| failure("selected binding has no compiled service successor"))?;
         }
-        for (wire, interface) in addition.interfaces.iter().chain(&addition.rebinds) {
-            successor
-                .bindings
-                .retain(|binding| binding.wire_id != *wire);
-            successor.bindings.push(BindingV1 {
-                wire_id: (*wire).into(),
-                interface: *interface,
-                implementation: addition.implementation,
-            });
+        if let Some(addition) = addition {
+            for (wire, interface) in addition.interfaces.iter().chain(&addition.rebinds) {
+                successor
+                    .bindings
+                    .retain(|binding| binding.wire_id != *wire);
+                successor.bindings.push(BindingV1 {
+                    wire_id: (*wire).into(),
+                    interface: *interface,
+                    implementation: owner(&addition.implementation),
+                });
+            }
         }
         successor.bindings.sort_by(|a, b| a.wire_id.cmp(&b.wire_id));
         transitions.extend(

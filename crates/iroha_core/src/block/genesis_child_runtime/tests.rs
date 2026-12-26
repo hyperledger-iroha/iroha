@@ -497,7 +497,7 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
 }
 
 /// Every optional universal foundation, by the marker its release tool signs.
-fn markers() -> [CustomParameter; 7] {
+fn markers() -> [CustomParameter; 8] {
     [
         crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
@@ -506,6 +506,7 @@ fn markers() -> [CustomParameter; 7] {
         crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::npos_election_genesis_parameter_v1().unwrap(),
         crate::runtime::commission_only_genesis_parameter().unwrap(),
+        crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),
     ]
 }
 
@@ -741,7 +742,7 @@ fn an_sccp_network_can_also_be_founded_with_citizen_referenda() {
 
 #[test]
 fn npos_election_installation_is_pristine_scoped_and_rollback_safe() {
-    let [.., parameter, _] = markers();
+    let [.., parameter, _, _] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     assert!(!crate::runtime::nomination_weighted_election(&catalog.baseline).unwrap());
@@ -751,13 +752,67 @@ fn npos_election_installation_is_pristine_scoped_and_rollback_safe() {
 
 #[test]
 fn commission_only_installation_is_pristine_scoped_and_rollback_safe() {
-    let [.., parameter] = markers();
+    let [.., parameter, _] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     assert!(!crate::runtime::commission_only_registration(&catalog.baseline).unwrap());
     assert!(crate::runtime::commission_only_registration(&found.selection).unwrap());
     assert!(!crate::runtime::nomination_weighted_election(&found.selection).unwrap());
     global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn signed_axt_foundation_executes_from_empty_keyed_state_and_retains_amx_custody() {
+    use crate::{
+        runtime,
+        state::WorldReadOnly as _,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+    use iroha_data_model::sumeragi_finality::{KeyedStateRoot, keyed_state::KeyedStateTreeV1};
+
+    let [.., parameter] = markers();
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter.clone());
+    let catalog = runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    assert_eq!(catalog.unsupported(&found.selection), None);
+    assert!(
+        catalog
+            .axt_source_receipts_enabled(&found.selection)
+            .unwrap()
+    );
+    assert!(runtime::native_amx_capture::enabled(&found.selection).unwrap());
+    assert!(runtime::migration::lifecycle_installed(&found.selection));
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    config.genesis_parameters.push(Parameter::Custom(parameter));
+    let mut chain = CertifiedTestChain::start(config).unwrap();
+    assert_eq!(
+        chain.state().world_view().runtime_selection(),
+        &found.selection
+    );
+    let schema = runtime::keyed_state::schema_digest(&found.selection).unwrap();
+    let empty = KeyedStateTreeV1::new(schema, &chain.state().ivm_execution_budget());
+    assert_eq!(
+        chain
+            .committed(1)
+            .commitment()
+            .execution
+            .parent_world_state_root,
+        KeyedStateRoot(empty.root())
+    );
+    let published = chain.state().verify_replayed_state_commitment().unwrap();
+    chain.commit_at(2_000, vec![]);
+    assert_eq!(
+        chain
+            .committed(2)
+            .commitment()
+            .execution
+            .parent_world_state_root,
+        published
+    );
+    assert_eq!(
+        chain.state().world_view().runtime_selection(),
+        &found.selection
+    );
 }
 
 fn global_installation_is_pristine_scoped_and_rollback_safe(parameter: CustomParameter) {
@@ -771,8 +826,10 @@ fn global_installation_is_pristine_scoped_and_rollback_safe(parameter: CustomPar
     let found = catalog.global_foundation(parameter.id()).unwrap();
     assert_ne!(found.identity, catalog.baseline_id);
     assert_eq!(
-        found.selection.services_profile,
-        catalog.baseline.services_profile
+        found.selection.services_profile != catalog.baseline.services_profile,
+        catalog
+            .axt_source_receipts_enabled(&found.selection)
+            .unwrap()
     );
     found.selection.check_closure(&found.definitions).unwrap();
     let mut exercised = false;

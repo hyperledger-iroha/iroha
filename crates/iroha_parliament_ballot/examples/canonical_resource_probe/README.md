@@ -222,6 +222,14 @@ stderr and exit record. The optional stages are `build`, `counter`, `fixtures`,
 `capture` and `check` in that order. Each stage writes fresh files. Use a new
 directory after input drift or a failed build.
 
+Keep `fixtures.json`, `mining.json`, all six `mine-*` transcripts and
+the original public fixture directories. The driver and the ledger
+[replay the generator records](../../../../scripts/parliament_ballot_worker_fixtures.py)
+against both builds. They reconstruct the full authorization from the
+envelope, check the context and recompute the stamp payload and exact
+leading-zero count. This check establishes no chain history or voter
+eligibility.
+
 After the primary campaign, `capture` writes a separate `refusals/`
 directory in each mode. The [supplement](../../../../scripts/parliament_ballot_worker_refusals.py)
 replays 13 controls for each accepted fixture. It checks the two
@@ -235,6 +243,8 @@ The ledger checks the exact copy and drop order and rejects any
 intervening reuse of either input address. It replays the
 commands, child output, fatal control pages and journals from these
 39 calls per mode. They never enter the cold samples.
+The independent site counter also runs the five reframed controls for
+each valid fixture, bringing the counter series to 72 cases per mode.
 
 The image reader checks Xcode's import and fixup tables against each
 other and the Mach-O sections. The native ledger reports the main

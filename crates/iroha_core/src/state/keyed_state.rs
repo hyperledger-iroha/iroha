@@ -415,9 +415,10 @@ impl StateBlockFields<'_> {
         )?;
         let parent = if let Some(cut) = &predecessor {
             cut.published.root().into()
-        } else if self._curr_block.is_genesis()
-            && runtime::keyed_state::selected(self.world.runtime_selection.get_before_block())
-        {
+        } else if self._curr_block.is_genesis() {
+            // The authenticated founding selection is installed on the pristine overlay.
+            // Its parent is the empty tree under that schema, even if the unpublished
+            // World began with the default selection.
             KeyedStateTreeV1::new(schema.digest, &self.state_ref.ivm_execution_budget())
                 .root()
                 .into()

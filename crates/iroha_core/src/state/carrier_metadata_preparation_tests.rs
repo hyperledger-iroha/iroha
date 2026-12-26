@@ -66,7 +66,7 @@ fn deterministic_metadata_preparation_matches_existing_apply_without_publication
             let mut prepared = state.block(carrier.header());
             let events_before = prepared.world.external_event_buf.len();
             prepared
-                .prepare_deterministic_carrier_metadata(&carrier, topology())
+                .prepare_deterministic_carrier_metadata(&carrier, topology(), None)
                 .unwrap();
             assert_eq!(prepared.world.external_event_buf.len(), events_before);
             assert_eq!(prepared.block_hashes.last(), Some(&carrier.hash()));
@@ -89,7 +89,7 @@ fn deterministic_metadata_preparation_matches_existing_apply_without_publication
             .commit_unchecked(crate::block::reserve_block_for_tests())
             .unpack(|_| {});
         let mut applied = state.block(carrier.header());
-        let (events, result) = applied.apply_without_execution_inner(&committed, topology());
+        let (events, result) = applied.apply_without_execution_inner(&committed, topology(), None);
         result.unwrap();
         assert!(
             !events.is_empty(),
@@ -110,6 +110,49 @@ fn deterministic_metadata_preparation_matches_existing_apply_without_publication
 }
 
 #[test]
+fn detached_signed_spend_cannot_stage_carrier_metadata() {
+    let (spend, _) = crate::state::axt_spend_issuer::tests::signed_spend_template();
+    let descriptor = iroha_data_model::nexus::AxtDescriptor {
+        dsids: vec![spend.draft.intent.asset_dsid],
+        touches: Vec::new(),
+    };
+    let mut carrier = proposal();
+    let envelope = AxtEnvelopeRecord {
+        lane: spend.draft.handle.target_lane,
+        binding: descriptor.binding().unwrap(),
+        descriptor,
+        touches: Vec::new(),
+        proofs: Vec::new(),
+        spends: vec![spend],
+        commit_height: carrier.header().height().get(),
+    };
+    carrier
+        .set_execution_outputs(
+            Vec::new(),
+            0,
+            BTreeMap::new(),
+            vec![envelope],
+            AxtPolicySnapshot::default(),
+            BTreeSet::new(),
+            &crate::execution_output_test_support::structural_output_limits(),
+        )
+        .unwrap();
+    let state = state();
+    let mut scope = state.block(carrier.header());
+    let before = crate::snapshot::canonical_staged_state_snapshot_bytes(&scope);
+    let error = scope
+        .prepare_deterministic_carrier_metadata(&carrier, topology(), None)
+        .unwrap_err();
+    assert!(error.to_string().contains("exact finalizing output"));
+    assert_eq!(
+        crate::snapshot::canonical_staged_state_snapshot_bytes(&scope),
+        before
+    );
+    assert!(!scope.transactions.has_staged_block());
+    assert!(scope.block_hashes.is_empty());
+}
+
+#[test]
 fn deterministic_metadata_preparation_keeps_npos_rejection_before_writes() {
     let state = state();
     let carrier = carrier();
@@ -120,7 +163,7 @@ fn deterministic_metadata_preparation_keeps_npos_rejection_before_writes() {
     let before = crate::snapshot::canonical_staged_state_snapshot_bytes(&prepared);
     assert!(
         prepared
-            .prepare_deterministic_carrier_metadata(&carrier, topology(),)
+            .prepare_deterministic_carrier_metadata(&carrier, topology(), None)
             .is_err()
     );
     assert_eq!(
@@ -140,7 +183,7 @@ fn deterministic_metadata_preparation_cannot_resolve_output_publication_guard() 
         .reserve_ordinary_execution_outputs(&carrier)
         .unwrap();
     prepared
-        .prepare_deterministic_carrier_metadata(&carrier, topology())
+        .prepare_deterministic_carrier_metadata(&carrier, topology(), None)
         .unwrap();
     assert!(matches!(
         prepared.execution_output_plan.as_ref(),
@@ -169,7 +212,7 @@ fn malformed_or_foreign_metadata_is_rejected_before_any_staged_write() {
         let before = crate::snapshot::canonical_staged_state_snapshot_bytes(&scope);
         assert!(
             scope
-                .prepare_deterministic_carrier_metadata(&source, topology(),)
+                .prepare_deterministic_carrier_metadata(&source, topology(), None)
                 .is_err()
         );
         assert_eq!(
@@ -189,11 +232,11 @@ fn prepared_carrier_cannot_append_its_hash_twice() {
     let source = carrier();
     let mut scope = state.block(source.header());
     scope
-        .prepare_deterministic_carrier_metadata(&source, topology())
+        .prepare_deterministic_carrier_metadata(&source, topology(), None)
         .unwrap();
     let before = crate::snapshot::canonical_staged_state_snapshot_bytes(&scope);
     let error = scope
-        .prepare_deterministic_carrier_metadata(&source, topology())
+        .prepare_deterministic_carrier_metadata(&source, topology(), None)
         .unwrap_err();
     assert!(error.to_string().contains("exact State predecessor"));
     assert_eq!(

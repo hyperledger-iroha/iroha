@@ -66,13 +66,20 @@ impl RamLfeExecuteResponseDto {
     /// Project the signed fields and backend result into the public execution response.
     ///
     /// # Errors
-    /// Returns an error if the canonical program ID cannot be encoded.
+    /// Rejects receipts outside signed mode or an unencodable program ID.
     pub fn from_execution(
         receipt: &RamLfeExecutionReceipt,
         output: &[u8],
         opaque_hash: Hash,
         receipt_hash: Hash,
     ) -> Result<Self, norito::core::Error> {
+        if receipt.payload.verification_mode != RamLfeVerificationMode::Signed
+            || !matches!(&receipt.attestation, RamLfeReceiptAttestation::Signed(_))
+        {
+            return Err(norito::core::Error::InvalidValue {
+                context: "expected a signed RAM-LFE receipt",
+            });
+        }
         let program_id = norito::encode_canonical(&receipt.payload.program_id)?;
         let receipt = RamLfeExecutionReceiptDto::from(receipt);
         let payload = &receipt.payload;
@@ -240,10 +247,12 @@ impl RamLfeExecutionReceiptDto {
     /// Callers verify the signature against the active policy and check the signed commitments.
     ///
     /// # Errors
-    /// Rejects malformed identifiers, signatures, digests, tags and mixed attestations.
+    /// Rejects malformed identifiers, tags and mixed attestations. Digests must be
+    /// unprefixed lowercase hex and the ML-DSA-87 signature must be uppercase hex.
     pub fn into_signed_receipt(self) -> Result<RamLfeExecutionReceipt, &'static str> {
         let attestation = self.attestation;
-        if attestation.kind != "signed"
+        if self.payload.verification_mode != "signed"
+            || attestation.kind != "signed"
             || attestation.proof_backend.is_some()
             || attestation.proof_b64.is_some()
         {
@@ -251,7 +260,12 @@ impl RamLfeExecutionReceiptDto {
         }
         let signature = attestation
             .signature
-            .filter(|value| value.len() == 2 * iroha_crypto::ML_DSA_87_SIGNATURE_BYTES)
+            .filter(|value| {
+                value.len() == 2 * iroha_crypto::ML_DSA_87_SIGNATURE_BYTES
+                    && value
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+            })
             .ok_or("expected an ML-DSA-87 receipt signature")?;
         let signature =
             Signature::try_from_hex(signature).map_err(|_| "invalid RAM-LFE receipt signature")?;
@@ -271,14 +285,14 @@ impl RamLfeExecutionReceiptDto {
         .into_iter()
         .find(|backend| backend.as_str() == p.backend)
         .ok_or("unknown RAM-LFE backend")?;
-        let verification_mode = match p.verification_mode.as_str() {
-            "signed" => RamLfeVerificationMode::Signed,
-            "proof" => RamLfeVerificationMode::Proof,
-            _ => {
-                return Err("unknown RAM-LFE verification mode");
-            }
-        };
         let hash = |value: &str| {
+            if value.len() != 2 * Hash::LENGTH
+                || !value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err("noncanonical RAM-LFE receipt hash");
+            }
             value
                 .parse::<Hash>()
                 .map_err(|_| "invalid RAM-LFE receipt hash")
@@ -287,7 +301,7 @@ impl RamLfeExecutionReceiptDto {
             payload: RamLfeExecutionReceiptPayload {
                 program_id,
                 backend,
-                verification_mode,
+                verification_mode: RamLfeVerificationMode::Signed,
                 program_digest: hash(&p.program_digest)?,
                 parameter_digest: hash(&p.parameter_digest)?,
                 evaluation_key_digest: hash(&p.evaluation_key_digest)?,
@@ -373,6 +387,49 @@ mod tests {
         let body = norito::json::to_json(&response).unwrap();
         let decoded: RamLfeExecuteResponseDto = norito::json::from_str(&body).unwrap();
         assert_eq!(decoded, response);
+        let project = |receipt: &RamLfeExecutionReceipt| {
+            RamLfeExecuteResponseDto::from_execution(
+                receipt,
+                b"output",
+                Hash::new(b"opaque"),
+                Hash::new(b"receipt"),
+            )
+        };
+        let mut mismatched = receipt.clone();
+        mismatched.payload.verification_mode = RamLfeVerificationMode::Proof;
+        assert!(project(&mismatched).is_err());
+        mismatched.attestation = RamLfeReceiptAttestation::Proof(
+            iroha_data_model::proof::ProofBox::new("test".to_owned(), vec![1]),
+        );
+        assert!(project(&mismatched).is_err());
+        mismatched.payload.verification_mode = RamLfeVerificationMode::Signed;
+        assert!(project(&mismatched).is_err());
+        for mode in ["proof", "Signed", ""] {
+            let mut mismatched = decoded.receipt.clone();
+            mismatched.payload.verification_mode = mode.to_owned();
+            assert_eq!(
+                mismatched.into_signed_receipt().unwrap_err(),
+                "expected a signed RAM-LFE receipt"
+            );
+        }
+        let mut mixed = decoded.receipt.clone();
+        mixed.attestation.proof_b64 = Some("AQ==".to_owned());
+        assert!(mixed.into_signed_receipt().is_err());
+        for hash in [
+            "AB".repeat(Hash::LENGTH),
+            format!("0x{}", "ab".repeat(Hash::LENGTH)),
+        ] {
+            let mut aliased = decoded.receipt.clone();
+            aliased.payload.program_digest = hash;
+            assert_eq!(
+                aliased.into_signed_receipt().unwrap_err(),
+                "noncanonical RAM-LFE receipt hash"
+            );
+        }
+        let mut lowercase = decoded.receipt.clone();
+        lowercase.attestation.signature =
+            Some("ab".repeat(iroha_crypto::ML_DSA_87_SIGNATURE_BYTES));
+        assert!(lowercase.into_signed_receipt().is_err());
         let native = decoded.receipt.into_signed_receipt().unwrap();
         assert_eq!(native, receipt);
         native.verify_signature(signer.public_key()).unwrap();

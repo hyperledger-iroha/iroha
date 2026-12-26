@@ -4,7 +4,7 @@ defaultTargets = ["Fastpq"]
 
 [[lean_lib]]
 name = "Sumeragi"
-globs = ["Sumeragi.AvailabilityInterpolation"]
+globs = ["Sumeragi.AvailabilityInterpolation", "Sumeragi.NoritoChecksum"]
 weakLeanArgs = ["-M6144"]
 
 [[lean_lib]]

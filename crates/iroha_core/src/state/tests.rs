@@ -19807,6 +19807,7 @@ fn axt_envelope_with_unverified_spend(
         touches: Vec::new(),
         proofs: Vec::new(),
         spends: vec![AxtAnchoredSpendV1 {
+            source_evidence: Vec::new(),
             draft: AxtAnchoredSpendDraftV1 {
                 handle,
                 intent,
