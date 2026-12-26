@@ -6768,16 +6768,23 @@ A reviewed preparation becomes a signable instruction through
 const instruction = buildBondPublicLaneStakeInstruction(prepared, {
   networkId, networkPrefix, xorAssetDefinitionId, laneId: 0,
   validator, staker, amount: "250",
-  delegation: { commissionBps: 525 },
+  delegation: { commissionBps: 525, limitXorMinor: 1_000_000_000_000n },
 });
 ```
 
-Each term is compared with the prepared request, and any difference throws.
-Direct registration needs a preparation requested with `candidate: false`.
-Omit `delegation` at registration for self-stake only. Set `commissionBps` to
-an integer from 0 to 10,000 basis points (0% to 100% inclusive) to accept
-nominations. Zero means no commission.
-A nomination restates that exact commission. A self-bond omits it.
+The builder checks the request against the preparation. Direct registration
+requires `candidate: false`. Omit `delegation` for self-stake only.
+
+For baseline registration, supply a positive `limitXorMinor` in billionths of
+XOR (up to 2^64 − 1) and `commissionBps` from 0 to 9,999. For a new registration
+under `iroha.staking.commission.v1`, omit the limit and supply a commission
+from 0 to 10,000. Zero opens nominations without charging commission.
+
+A nomination or top-up must repeat the validator’s full registered terms,
+including any limit, even after a policy change. The example signs a 1,000 XOR
+limit and 5.25% commission. The builder checks the nomination amount against
+that limit. Core also counts active and pending nominations. Omit `delegation`
+for a self-bond.
 Review the withdrawal and reward amounts in the preparation before signing.
 
 Staking instructions carry `u64` values as exact JSON integer tokens. Integers

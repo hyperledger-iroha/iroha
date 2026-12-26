@@ -145,14 +145,32 @@ baseTest("governance V1 selectors share the exact bounded unreserved grammar", (
 });
 
 baseTest("all governance instruction builders reject selector aliases", () => {
+  const proof = {
+    backend: "pipa-r/pasta",
+    proof: Buffer.from("proof"),
+    verifyingKeyRef: { backend: "pipa-r/pasta", name: "vk_governance" },
+  };
   const cases = [
     () => buildCastZkBallotInstruction({ electionId: "a/b", proof: "AA==" }),
     () => buildCastPlainBallotInstruction({
       referendumId: ".hidden", owner: ACCOUNT_ID, amount: "1", durationBlocks: 50, direction: "aye",
     }),
-    () => buildCreateElectionInstruction({ electionId: "a%2Fb" }),
-    () => buildSubmitBallotInstruction({ electionId: "a".repeat(129) }),
-    () => buildFinalizeElectionInstruction({ electionId: "..", tally: [0, 0] }),
+    () => buildCreateElectionInstruction({
+      electionId: "a%2Fb",
+      options: 2,
+      eligibleRoot: Buffer.alloc(32, 0x09),
+      startTs: 100,
+      endTs: 200,
+      ballotVerifyingKey: "pipa-r/pasta:vk_ballot",
+      tallyVerifyingKey: "pipa-r/pasta:vk_tally",
+    }),
+    () => buildSubmitBallotInstruction({
+      electionId: "a".repeat(129),
+      ciphertext: Buffer.from("encrypted"),
+      ballotProof: proof,
+      nullifier: Buffer.alloc(32, 0x06),
+    }),
+    () => buildFinalizeElectionInstruction({ electionId: "..", tally: [0, 0], tallyProof: proof }),
   ];
   for (const build of cases) {
     assert.throws(build, /must be 1-128 RFC 3986 unreserved ASCII/);
@@ -4663,7 +4681,7 @@ function proofAttachmentElection(overrides = {}) {
   return buildFinalizeElectionInstruction({
     electionId: "elec-1",
     tally: [1, 0],
-    proof: {
+    tallyProof: {
       backend: "pipa-r/pasta",
       proof: Buffer.from("proof"),
       verifyingKeyRef: { backend: "pipa-r/pasta", name: "vk_tally" },
@@ -4762,7 +4780,7 @@ baseTest("proof attachments support lane privacy merkle witnesses", () => {
   const result = buildFinalizeElectionInstruction({
     electionId: "elec-1",
     tally: [1, 0],
-    proof: {
+    tallyProof: {
       backend: "lane/privacy",
       proof: new Uint8Array([1, 2, 3]),
       verifyingKeyRef: { backend: "lane/privacy", name: "vk_lane_privacy" },
@@ -4795,7 +4813,7 @@ baseTest("lane proof JSON uses exact native tuples and canonical hash literals",
   const build = (commitmentId) => buildFinalizeElectionInstruction({
     electionId: "elec-1",
     tally: [1, 0],
-    proof: {
+    tallyProof: {
       backend: "lane/privacy",
       proof: Buffer.of(1, 2, 3),
       verifyingKeyRef: { backend: "lane/privacy", name: "vk_lane_privacy" },
@@ -4858,7 +4876,7 @@ baseTest("proof attachments reject empty lane privacy merkle paths", () => {
       buildFinalizeElectionInstruction({
         electionId: "elec-1",
         tally: [1, 0],
-        proof: {
+        tallyProof: {
           backend: "lane/privacy",
           proof: new Uint8Array([1, 2, 3]),
           verifyingKeyRef: { backend: "lane/privacy", name: "vk_lane_privacy" },
@@ -4900,7 +4918,7 @@ baseTest("proof attachments reject malformed and impossible lane Merkle witnesse
         buildFinalizeElectionInstruction({
           electionId: "elec-1",
           tally: [1, 0],
-          proof: {
+          tallyProof: {
             backend: "lane/privacy",
             proof: new Uint8Array([1, 2, 3]),
             verifyingKeyRef: {
@@ -4919,7 +4937,7 @@ baseTest("native Norito adapter rejects non-canonical lane HashOf markers", () =
   const instruction = buildFinalizeElectionInstruction({
     electionId: "elec-1",
     tally: [1, 0],
-    proof: {
+    tallyProof: {
       backend: "lane/privacy",
       proof: new Uint8Array([1, 2, 3]),
       verifyingKeyRef: {
@@ -5017,7 +5035,7 @@ baseTest("native ProofAttachment adapter rejects invalid ids and extra tails", (
   const instruction = buildFinalizeElectionInstruction({
     electionId: "elec-1",
     tally: [1, 0],
-    proof: {
+    tallyProof: {
       backend: "lane/privacy",
       proof: proofBytes,
       verifyingKeyRef: {

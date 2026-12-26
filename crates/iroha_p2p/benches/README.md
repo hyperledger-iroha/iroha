@@ -120,6 +120,11 @@ it uses level −3 by default, −7 after two waits of at most 4 ms, and
 when testing this trade-off. See
 [public transaction gossip](../../../specs/p2p.md#public-transaction-gossip).
 
+In the queued phase, already waiting Low requests above 16 KiB can share
+a write when no other rank is ready. The writer groups at most four
+requests. Count authenticated requests separately from transport writes
+when comparing queued and single-batch results.
+
 The default `--workload transactions` fills each message with distinct
 canonical signed asset transfers up to the gossip batch ceiling. Each has a
 deterministic Ed25519 sender, recipient and timestamp. One template is reused

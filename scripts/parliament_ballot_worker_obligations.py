@@ -281,7 +281,7 @@ class Mode:
                 saved, journal = replay_case(folder, case, manifest, self.directory / "canonical_resource_probe")
                 if case.code == 0:
                     require(journal.read_bytes() == original.read_bytes(), "exact peak changed the allocation sequence")
-                rows.append({"fixture": name, "case": case, "report": saved["report"]})
+                rows.append({"fixture": name, "case": case, "report": saved["report"], "journal": journal})
         require({row["fixture"] for row in rows} == {name for name in FIXTURES if name.endswith("-valid")},
                 "supplementary fixture coverage differs")
         return rows
@@ -562,6 +562,43 @@ def checked_counter(root: Path, repo: Path) -> str:
     return library
 
 
+def fixture_permutations(case: probe.Case, seats: int, upper: dict[str, int]) -> dict[str, int]:
+    """Specialize the maximum-policy schedule to the counted call's actual frame lengths."""
+    stage = case.stage
+    if stage is None:
+        require(case.name == "empty_arena", "no exact kernel schedule for a partial allocation failure")
+        return upper
+    if upper[stage] == 0:
+        return upper
+    # The primary campaign has a complete context by this point. In
+    # particular a malformed envelope still follows the whole context check.
+    stamped = stage in ("stamp", "proof", "complete")
+    require(stamped or stage in ("envelope_decode", *allocations.BEFORE_STAMP),
+            f"no exact kernel schedule for {stage}")
+    context = worker_shapes.Context.read(case.context)
+    roster, bodies, bond, _ = context.shape
+    require(roster == seats, "counted context has another roster size")
+    policy = worker_shapes.frame("FrozenBallotPolicyV1", worker_shapes.join(list(context.policy)))
+    require(len(policy) == allocations.policy_bytes(bodies, bond)
+            and len(case.context) == allocations.wire.context_bytes(seats, bodies, bond),
+            "counted context or policy width differs from its shape")
+
+    def variable_work(body_count: int, bond_width: int) -> int:
+        width = allocations.policy_bytes(body_count, bond_width)
+        policy_frame = schedule.front.frame_charge(b"PARL/POLICY/v1", (16, width), "hash")
+        work = model.sponge_permutations(policy_frame["frame_bytes"], 64, 72)
+        if stamped:
+            size = allocations.wire.context_bytes(seats, body_count, bond_width)
+            payload = schedule.front.frame_charge(b"PARL/STAMP-PAYLOAD/v1", (allocations.AUTHORIZATION, size), "hash")
+            work += model.sponge_permutations(payload["frame_bytes"], 64, 72)
+        return work
+
+    widest = variable_work(allocations.BODIES[-1], allocations.BOND[-1])
+    actual = variable_work(bodies, bond)
+    require(0 < actual <= widest <= upper[stage], "inconsistent canonical hash schedule")
+    return {**upper, stage: upper[stage] - widest + actual}
+
+
 def kernel_counts(evidence: Evidence) -> dict:
     """Compiled providers implement the reviewed work for registration and voting in both modes."""
     facts = {}
@@ -591,7 +628,8 @@ def kernel_counts(evidence: Evidence) -> dict:
                     and row["seats"] == expected[key]["seats"], "counted case or outcome differs")
             require(all(address == f"{int(address, 16):#x}" for address in row["counts"]), "noncanonical site address")
             measured = counts.totals(mode.sites, counts.verify_pages(row, mode.sites, case, data))
-            wanted = counts.required(case, evidence.permutations[expected[key]["seats"]])
+            seats = expected[key]["seats"]
+            wanted = counts.required(case, fixture_permutations(case, seats, evidence.permutations[seats]))
             try:
                 seen["/".join(key)] = counts.compare(mode.name, measured, wanted)
             except ValueError as error:
@@ -622,12 +660,31 @@ def kernel_maximum(evidence: Evidence) -> dict:
         require(bounds["aes256_keys"] <= backend["prg"]["aes256_keys_upper_bound"]
                 and bounds["aes256_blocks"] <= backend["prg"]["aes256_input_blocks_upper_bound"]
                 and arithmetic == backend["arithmetic"], f"{role}: schedule differs from the derived maximum")
-        facts[role] = {**bounds, **arithmetic}
-        if role == "vote":
-            require(bounds == counts.maximum(), "counted vote schedule differs")
-    largest = [evidence.permutations[n]["complete"] for n in sorted(set(FIXTURES.values()))]
-    require(largest == sorted(largest), "hash work is not monotone in the list size")
-    facts["vote"]["keccak_f1600"] = largest[-1]
+        canonical, = (path for path in case["paths"] if path["entry"] == "canonical_v1")
+        ceiling = canonical["all_hashes_including_backend"]["keccak_f1600"]
+        facts[role] = {**bounds, **arithmetic, "keccak_f1600": ceiling}
+        if role == "registration":
+            continue
+        require(bounds == counts.maximum(), "counted vote schedule differs")
+        # The candidate backend sponge inputs depend on the proof row and
+        # role. Only front-end framing depends on the roster. Use the widest
+        # policy at each size, including both sides of compact length changes.
+        previous = {}
+        for seats in allocations.SEATS:
+            path = schedule._path("candidate", "vote", seats, "canonical_v1", backend)
+            outcomes = path["diagnostic_worker"]["outcome_bounds"]
+            work = {name: row["keccak_f1600"] for name, row in outcomes.items()}
+            require(work["complete"] == path["all_hashes_including_backend"]["keccak_f1600"]
+                    and max(work.values()) <= work["complete"] <= ceiling,
+                    f"unbounded canonical hash work at {seats} seats")
+            require(not previous or (work.keys() == previous.keys()
+                    and all(value >= previous[key] for key, value in work.items())),
+                    f"hash schedule changed or decreased at {seats} seats")
+            if seats in evidence.permutations:
+                require(evidence.permutations[seats] == work, f"fixture hash schedule differs at {seats} seats")
+            previous = work
+        require(previous["complete"] == ceiling, "maximum roster hash schedule differs")
+        facts[role].update(roster_sizes_checked=len(allocations.SEATS), scheduled_outcomes=len(previous))
     return facts
 
 
@@ -783,13 +840,17 @@ def native_storage(evidence: Evidence) -> dict:
                     and report["native_allowance_bytes"] == allowance and sum(values) <= allowance
                     and report["native_storage_enforced"] is False, "missing or inconsistent native observation")
             charges.append(sum(values))
+        sweep = mode.stamp_sweep
+        require(sweep["stamp_native_observations"] == sweep["shapes"] > 0,
+                f"{mode.name}: missing native observations in stamp sweep")
         # The template is a static per-thread extent. A callback may already
         # include it in a larger allocation. Do not infer independent charges.
         tls = mode.image.thread_storage
         require(0 < tls["template_bytes"] <= rows[0]["native_allowance_bytes"],
                 "one main-image TLS template exceeds the native allowance")
         facts[mode.name] = {"allowance_bytes": rows[0]["native_allowance_bytes"],
-                            "largest_observed_bytes": max(charges), "observations": len(rows),
+                            "largest_observed_bytes": max(max(charges), sweep["largest_stamp_native_bytes"]),
+                            "observations": len(rows) + sweep["stamp_native_observations"],
                             "main_image_tls": tls}
     raise Unproven("Darwin callbacks run after acquisition. TLS, unreported storage and pre-admission remain unbounded.",
                    facts)
@@ -804,10 +865,14 @@ def heap_containment(evidence: Evidence) -> dict:
         rows = [row["report"] for row in (*mode.campaign, *mode.boundaries) if row["case"].code not in (2, 3, 73)]
         require(rows and all(row["arena_max_block_end"] <= row["heap_reserved_bytes"] for row in rows),
                 "observed arena prefix exceeds the reservation")
+        sweep = mode.stamp_sweep
+        prefix = max(sweep["largest_stamp_prefix_bytes"], max(report["arena_max_block_end"] for report in rows))
+        require(prefix <= rows[0]["heap_reserved_bytes"], "stamp prefix exceeds the reservation")
         facts[mode.name] = {"reserved_bytes": rows[0]["heap_reserved_bytes"],
                             "typed_prefix_upper_bytes": bound["prefix_upper_bytes"],
-                            "largest_prefix_bytes": max(report["arena_max_block_end"] for report in rows),
-                            "largest_sum_of_requests_bytes": max(report["arena_total_block_bytes"] for report in rows)}
+                            "largest_prefix_bytes": prefix,
+                            "largest_sum_of_requests_bytes": max(sweep["largest_stamp_total_block_bytes"],
+                                                                 max(r["arena_total_block_bytes"] for r in rows))}
     return facts
 
 
@@ -836,7 +901,8 @@ def stack_containment(evidence: Evidence) -> dict:
         require(largest.frame < GUARD, f"{mode.name}: {largest.name[:60]} needs {largest.frame} bytes in one step")
         rows = [row["report"] for row in (*mode.campaign, *mode.boundaries) if row["case"].code not in (3, 73)]
         require(rows and all(r["guard_bytes"] == 2 * GUARD for r in rows), "wrong guard size")
-        observed = max(r["stack_observed_bytes"] for r in rows)
+        observed = max(mode.stamp_sweep["largest_stamp_stack_sample_bytes"],
+                       max(r["stack_observed_bytes"] for r in rows))
         usable = rows[0]["stack_usable_bytes"]
         graph = stack_graph(mode.image)
         require(0 < observed <= usable and graph["maximum_acyclic_direct_bytes"] <= usable, "stack size exceeded")
@@ -872,19 +938,32 @@ def allocation_sequence(evidence: Evidence) -> dict:
     allocations.report(evidence.repo)  # Refuses unreviewed source.
     facts = {}
     for mode in evidence.modes:
-        complete = {}
-        for row in mode.campaign:
-            stage = row["case"].stage
-            if row["journal"] is None or stage not in allocations.STAGES:
+        complete, prefixes = {}, {}
+        # A deliberately damaged list digest cannot be decoded as a
+        # self-consistent Context. Its fixed-width mutation was reconstructed
+        # by boundaries from the same checked original, so use that shape.
+        originals = {r["fixture"]: worker_shapes.Context.read(r["case"].context).shape
+                     for r in mode.campaign if r["case"].name == "original"}
+        require(originals.keys() == FIXTURES.keys(), "missing original fixture for allocation replay")
+        for row in (*mode.campaign, *mode.boundaries):
+            case = row["case"]
+            stage = "list_digest" if case.name == "bad_list_digest" else case.stage
+            if stage not in allocations.STAGES:
                 continue
-            shape = worker_shapes.Context.read(row["case"].context).shape
+            name = f"{row['fixture']}/{case.name}"
+            require(row["journal"] is not None, f"{mode.name}: {name}: missing typed journal")
+            shape = originals[row["fixture"]]
+            require(shape[0] == FIXTURES[row["fixture"]], f"{mode.name}: {name}: wrong roster size")
+            if stage != "list_digest":
+                require(worker_shapes.Context.read(case.context).shape == shape,
+                        f"{mode.name}: {name}: context shape differs")
             wanted = allocations.requests(*shape, stage)
             found = worker_shapes.difference(row["journal"].read_bytes(), wanted)
-            name = f"{row['fixture']}/{row['case'].name}"
             require(found is None, f"{mode.name}: {name}: {found}")
-            complete[name] = {"shape": shape, "requests": len(wanted)}
-        require({name.partition("/")[0] for name in complete} == set(FIXTURES), f"{mode.name}: a fixture has no journal")
-        facts[mode.name] = {"whole_inputs": complete, **mode.stamp_sweep}
+            target = complete if stage in ("proof", "complete") else prefixes
+            target[name] = {"shape": shape, "stage": stage, "requests": len(wanted)}
+        require(all(f"{name}/original" in complete for name in FIXTURES), f"{mode.name}: a fixture has no journal")
+        facts[mode.name] = {"whole_inputs": complete, "refusal_prefixes": prefixes, **mode.stamp_sweep}
     if any(not row["all_shape_combinations_observed"] for row in facts.values()):
         raise Unproven("The shape sweep ends at stamp refusal. Full proof paths on the other shapes "
                        "and allocations on malformed paths still need correspondence evidence.", facts)

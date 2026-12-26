@@ -5270,10 +5270,20 @@ impl Compiler {
                             push_syscall(&mut code, syscalls::SYSCALL_QUERY_EXECUTE_NORITO);
                             spill_syscall_result(dest, &mut code)?;
                         }
-                        Instr::QueryGet { dest, key, syscall } => {
+                        Instr::QueryGet {
+                            dest,
+                            key,
+                            normalize_bytes,
+                            syscall,
+                        } => {
                             let r = src_reg(key, scratch1, &mut code)?;
                             push_word(&mut code, isa::encode_addi(10, r, 0)?);
                             code.extend_from_slice(&publish_tlv);
+                            // Preserve the payload for Core's strict ContractAddress or
+                            // ContractArtifactId decoder, including runtime byte arguments.
+                            if *normalize_bytes {
+                                push_syscall(&mut code, syscalls::SYSCALL_NORMALIZE_NORITO_BYTES);
+                            }
                             push_syscall(&mut code, *syscall);
                             spill_syscall_result(dest, &mut code)?;
                         }

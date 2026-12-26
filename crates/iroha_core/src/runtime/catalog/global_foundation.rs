@@ -78,14 +78,22 @@ const NPOS_ELECTION: Recipe = Recipe {
     owners: &[additions::NPOS_ELECTION.rebinds[0]],
 };
 
+/// Permit commission-only delegation terms on new validator registrations from genesis.
+const STAKING_COMMISSION: Recipe = Recipe {
+    name: "runtime_commission_only_foundation_v1",
+    modules: &[additions::STAKING_COMMISSION.module],
+    owners: &[additions::STAKING_COMMISSION.rebinds[0]],
+};
+
 /// Every foundation of this release.
-const RECIPES: [Recipe; 6] = [
+const RECIPES: [Recipe; 7] = [
     PRIVATE_SWAP,
     SCCP,
     SORAFS_RELIABILITY,
     CITIZEN_REFERENDA,
     SCCP_CITIZEN_REFERENDA,
     NPOS_ELECTION,
+    STAKING_COMMISSION,
 ];
 
 /// Whether `id` has the form reserved for foundation recipes, global or child, also when this
@@ -290,17 +298,27 @@ pub fn npos_election_genesis_parameter_v1() -> Result<CustomParameter, CatalogEr
     genesis_parameter(&NPOS_ELECTION)
 }
 
+/// Sign this parameter into an original global genesis to allow new validators
+/// to accept nominations by specifying a commission alone. This leaves the
+/// election rule unchanged. A running network requires a governed change set.
+///
+/// # Errors
+/// Returns an error if the release cannot compile the closed foundation.
+pub fn commission_only_genesis_parameter() -> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&STAKING_COMMISSION)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The six genesis commitments derived from the pinned foundation catalog.
+    /// The seven genesis commitments derived from the pinned foundation catalog.
     ///
     /// A founded network checks the recomputed selection against its signed parameter
     /// on every start. Each new composition needs its own recipe.
     #[test]
     fn a_published_recipe_keeps_its_signed_bytes() {
-        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 6] = [
+        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 7] = [
             (
                 private_swap_genesis_parameter_v1,
                 "runtime_private_swap_foundation_v1",
@@ -330,6 +348,11 @@ mod tests {
                 npos_election_genesis_parameter_v1,
                 "runtime_npos_election_foundation_v1",
                 "58d0567649d90c9d7c5343cc3f257b739705ac9d1d12babde0cae85241e6170f",
+            ),
+            (
+                commission_only_genesis_parameter,
+                "runtime_commission_only_foundation_v1",
+                "4927902b1e7f997ae9328677c333a4c6531235e8d25e2e96729c14a87968a323",
             ),
         ];
         assert_eq!(recipes.len(), RECIPES.len());

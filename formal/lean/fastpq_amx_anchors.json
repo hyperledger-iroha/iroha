@@ -664,6 +664,12 @@
     "crates/fastpq_prover/src/cyclotomic.rs::fn root_powers(domain:": "a54465e0d34126df73282fd0a5763d042ec2a105ca41ba3bb9c82878172ba951",
     "crates/fastpq_prover/src/cyclotomic.rs::struct Domain": "d3857ba65df6e6ebbd5a19ff6ce15c87b03df3a88572d8f86c1d02d3e9d24b43"
   },
+  "Fastpq.Security.AdaptiveReplies": {
+    "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn build_unobserved<": "bf0ed7bdbbf193ba4a7fb1ce5a249b3bae3f37a7b1caa211432e5ce6b79043f4",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn open_quotient_masks(": "799d001bbab6e3e8780dd19867624bed5a3f134341599daa0b6ff8a6fc190822"
+  },
   "Fastpq.Security.Agreement": {
     "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_ARITIES:": "f767f1ea141d3b46d24c5e38af4f7fb6ffa5b0d23beee75cb4446599a2aeb622",
     "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_DEGREES:": "7dadfa50ef625731e8e1bbc7b9dac1393c97cc94235edb06185f6d3b1951acd1",
@@ -747,11 +753,45 @@
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
     "crates/fastpq_prover/src/backend/deep_geometry.rs::fn check_ood(": "85867c368a3e8fe2c02ff5b87dcbb9cfd8e0507ba5f4d3703e82a798c10c2fbe"
   },
+  "Fastpq.Security.DeepDraws": {
+    "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn commit_ood(": "c550394ff7bc3f6d09b40ba90ad141fa97ba71d854f5c7f6f92c15b4aa2d7f43",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn commit_root(": "fe8c5d17490b1a4584522184a5fcf772e5fe35e5c65fc9c7a9c2a6fed59621f8",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn decode_tape(": "03a199071cfd30f8bbca0f28229acf2dc92fc16efe77e0a9b7e551b6e1b6abcd",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn fields(transcript:": "dd63adbde3758832a776eccf3c68a4764568b50622f0fe34631aa9dc59c35739",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4"
+  },
+  "Fastpq.Security.DeepEndToEnd": {
+    "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn challenge_owned(": "485d07b99d61dd5665b1c298ba5be2c2997e15fb9024458c8fb4a84e6455b4e4",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn check_terminal_degree(": "2b0028c5d5d0210d04505e6464dc4f947fd2fdcab573f820e0031448db63a4c3",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc"
+  },
+  "Fastpq.Security.DeepExecution": {
+    "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn commit_digest(": "1b3123bf20d0c350d67665bdf371331967af350884ed56fd83b84b58e696ed8e",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn check_terminal_degree(": "2b0028c5d5d0210d04505e6464dc4f947fd2fdcab573f820e0031448db63a4c3",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4"
+  },
   "Fastpq.Security.DeepFolds": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn check_terminal_degree(": "2b0028c5d5d0210d04505e6464dc4f947fd2fdcab573f820e0031448db63a4c3",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
     "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_ARITIES:": "f767f1ea141d3b46d24c5e38af4f7fb6ffa5b0d23beee75cb4446599a2aeb622"
+  },
+  "Fastpq.Security.DeepFrames": {
+    "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn check_chains(": "bf17addd7767ddee5e58a3e84f3a4a47311ade7aa52ca3d240269c30f965ed22",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_proof/fri_values.rs::fn expand(&self,": "425e4651b386c6a23b825837f6b06e823b48c7931da07c361f702178f406c58a",
+    "crates/fastpq_prover/src/backend/fri_fold.rs::fn fold_coset(": "81b34493819c936128561c03769f8eafbf893fd94b4b58ce9bb643038d9deefa"
+  },
+  "Fastpq.Security.DeepGame": {
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn challenge_owned(": "485d07b99d61dd5665b1c298ba5be2c2997e15fb9024458c8fb4a84e6455b4e4",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc"
   },
   "Fastpq.Security.DeepGeometry": {
     "crates/fastpq_prover/src/backend.rs::fn coset_generator(self,": "0a76adab0b2947f3bbadfed4e4eb6d7fcb96c0e4c91b347b10d886d6877e4fda",
@@ -763,6 +803,15 @@
     "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_LENGTHS:": "612ea425292c35bda79d41354beb2a0aa7e27e28ae5d157fb3be81a764275b96",
     "crates/fastpq_prover/src/backend/fri_fold.rs::fn fold_coset(": "81b34493819c936128561c03769f8eafbf893fd94b4b58ce9bb643038d9deefa"
   },
+  "Fastpq.Security.DeepGroupLog": {
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_tree(": "3164dbee07765045575856376991b45fd0527dfbd2356b8d20f8a70ad81541ef",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_proof.rs::const GROUP_LEAVES:": "4bd1b35a0a92761a94ec0a0942032a28c705fed39e8663c57c70e1401f3d487e",
+    "crates/fastpq_prover/src/backend/deep_proof/fri_values.rs::fn expand(&self,": "425e4651b386c6a23b825837f6b06e823b48c7931da07c361f702178f406c58a",
+    "crates/fastpq_prover/src/backend/fri_fold.rs::fn fold_coset(": "81b34493819c936128561c03769f8eafbf893fd94b4b58ce9bb643038d9deefa",
+    "crates/fastpq_prover/src/backend/merkle_multiproof.rs::fn reconstruct<": "8705c11bd2492465b5473f2b084a3ea8dfd348167648e28457978127f6fc205a"
+  },
   "Fastpq.Security.DeepIndexed": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
@@ -772,10 +821,31 @@
     "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_ARITIES:": "f767f1ea141d3b46d24c5e38af4f7fb6ffa5b0d23beee75cb4446599a2aeb622",
     "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_LENGTHS:": "612ea425292c35bda79d41354beb2a0aa7e27e28ae5d157fb3be81a764275b96"
   },
+  "Fastpq.Security.DeepInputs": {
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn commit_ood(": "c550394ff7bc3f6d09b40ba90ad141fa97ba71d854f5c7f6f92c15b4aa2d7f43",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_geometry.rs::fn check_ood(": "85867c368a3e8fe2c02ff5b87dcbb9cfd8e0507ba5f4d3703e82a798c10c2fbe"
+  },
+  "Fastpq.Security.DeepLog": {
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn check_terminal_degree(": "2b0028c5d5d0210d04505e6464dc4f947fd2fdcab573f820e0031448db63a4c3",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_tree(": "3164dbee07765045575856376991b45fd0527dfbd2356b8d20f8a70ad81541ef",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_geometry.rs::fn check_ood(": "85867c368a3e8fe2c02ff5b87dcbb9cfd8e0507ba5f4d3703e82a798c10c2fbe"
+  },
   "Fastpq.Security.DeepMessages": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4",
     "crates/fastpq_prover/src/backend/deep_geometry.rs::fn check_ood(": "85867c368a3e8fe2c02ff5b87dcbb9cfd8e0507ba5f4d3703e82a798c10c2fbe"
+  },
+  "Fastpq.Security.DeepOpened": {
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_ARITIES:": "f767f1ea141d3b46d24c5e38af4f7fb6ffa5b0d23beee75cb4446599a2aeb622",
+    "crates/fastpq_prover/src/backend/deep_proof/fri_values.rs::fn expand(&self,": "425e4651b386c6a23b825837f6b06e823b48c7931da07c361f702178f406c58a",
+    "crates/fastpq_prover/src/backend/fri_fold.rs::fn fold_coset(": "81b34493819c936128561c03769f8eafbf893fd94b4b58ce9bb643038d9deefa"
   },
   "Fastpq.Security.DeepPaths": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
@@ -794,6 +864,13 @@
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn hash_parent(": "436ac253c00bb6278a4d9cc3c348ac89fecb456496da65f9378a58f88b089906",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn check_terminal_degree(": "2b0028c5d5d0210d04505e6464dc4f947fd2fdcab573f820e0031448db63a4c3",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_geometry.rs::fn check_ood(": "85867c368a3e8fe2c02ff5b87dcbb9cfd8e0507ba5f4d3703e82a798c10c2fbe"
+  },
+  "Fastpq.Security.DeepReceipt": {
+    "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn check_terminal_degree(": "2b0028c5d5d0210d04505e6464dc4f947fd2fdcab573f820e0031448db63a4c3",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
     "crates/fastpq_prover/src/backend/deep_geometry.rs::fn check_ood(": "85867c368a3e8fe2c02ff5b87dcbb9cfd8e0507ba5f4d3703e82a798c10c2fbe"
   },
@@ -817,6 +894,15 @@
     "crates/fastpq_prover/src/backend/deep_proof.rs::fn omitted_coordinate(": "e42f1c73238c23f325bbed10fd598144237f8c14b716b340c806a0a64d65b8b3",
     "crates/fastpq_prover/src/backend/deep_proof/fri_values.rs::fn expand(&self,": "425e4651b386c6a23b825837f6b06e823b48c7931da07c361f702178f406c58a"
   },
+  "Fastpq.Security.DeepTerminal": {
+    "crates/fastpq_prover/src/backend.rs::fn evaluations_have_degree_below(": "dcd55299210e280543e57a49e8b0c5dfc0de6cac101d4aac480c257ee97d9988",
+    "crates/fastpq_prover/src/backend.rs::fn folded(self, arity:": "ce4531fe2edda984d91dec678f0dff11235346177a915297ebc43eb3b0f3455d",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn check_terminal_degree(": "2b0028c5d5d0210d04505e6464dc4f947fd2fdcab573f820e0031448db63a4c3",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_DEGREES:": "7dadfa50ef625731e8e1bbc7b9dac1393c97cc94235edb06185f6d3b1951acd1",
+    "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_LENGTHS:": "612ea425292c35bda79d41354beb2a0aa7e27e28ae5d157fb3be81a764275b96"
+  },
   "Fastpq.Security.DeepVerifier": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
     "crates/fastpq_prover/src/backend/deep_composition.rs::fn base_value_at(&self, point:": "8327d0150f164fdbd70631cdcebafda8004d7430bf9387b017ca91438ee82684",
@@ -829,6 +915,11 @@
     "crates/fastpq_prover/src/backend/compact_transfer_air.rs::fn combined_slots<": "ecaf7c19ba76885e4c847d488f9f696ecaf4529ff4af3c41b7dad5398a9a406b",
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn prepare_parent(": "78436699eb7c3c1ae67e9eeac110932ee2f1c9329905e854e20126dc5cf89509",
     "crates/fastpq_prover/src/backend/deep_prover.rs::fn commit_ood_composition<": "64ce46b8a4e394ea953dce0f9d3354cb1f4bfd7b45a642f4c05ec92a92070756",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn open_quotient_masks(": "799d001bbab6e3e8780dd19867624bed5a3f134341599daa0b6ff8a6fc190822"
+  },
+  "Fastpq.Security.ExecutionSequence": {
+    "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn build_unobserved<": "bf0ed7bdbbf193ba4a7fb1ce5a249b3bae3f37a7b1caa211432e5ce6b79043f4",
     "crates/fastpq_prover/src/backend/deep_prover.rs::fn open_quotient_masks(": "799d001bbab6e3e8780dd19867624bed5a3f134341599daa0b6ff8a6fc190822"
   },
   "Fastpq.Security.FiatShamir": {
@@ -998,6 +1089,21 @@
     "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_DEGREES:": "7dadfa50ef625731e8e1bbc7b9dac1393c97cc94235edb06185f6d3b1951acd1",
     "crates/fastpq_prover/src/backend/deep_geometry.rs::const FRI_LENGTHS:": "612ea425292c35bda79d41354beb2a0aa7e27e28ae5d157fb3be81a764275b96"
   },
+  "Fastpq.Security.MerkleExecution": {
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn hash_leaf(": "151104c754deb8ca15341d3d5b93a9ffe3e796ec34def8cf065be22bbb1e7fef",
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn hash_parent(": "436ac253c00bb6278a4d9cc3c348ac89fecb456496da65f9378a58f88b089906",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_tree(": "3164dbee07765045575856376991b45fd0527dfbd2356b8d20f8a70ad81541ef",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_geometry.rs::const LDE_ROWS:": "970d424ecfecaac76a98d3ce9282485457e735e89d307b20ad578c17bc046124",
+    "crates/fastpq_prover/src/backend/deep_proof.rs::fn plan(leaves:": "961447786ed59722680d2b2ac43d5bbcd4315229e2c4fc2f3ab4cd2fbd9add0b",
+    "crates/fastpq_prover/src/backend/deep_proof.rs::fn preflight(": "c7954ac7786d839c5357f5d1e0c60e6c5f65898cfa1275f6986345a07b76552c",
+    "crates/fastpq_prover/src/backend/merkle_multiproof.rs::const MAX_PARALLEL_PARENT_JOBS:": "15e39a38231781c7580a991a3c6e94dec7f3921cd6bbd2740181ec11e72a6c49",
+    "crates/fastpq_prover/src/backend/merkle_multiproof.rs::fn reconstruct<": "8705c11bd2492465b5473f2b084a3ea8dfd348167648e28457978127f6fc205a",
+    "crates/fastpq_prover/src/backend/merkle_multiproof.rs::fn verify_parallel_with<": "d5a71f0c1b091cbe329f59336fc2746aed1930f713484535a96f6e7bf785da0b",
+    "crates/fastpq_prover/src/backend/merkle_multiproof.rs::fn verify_with<": "d4fc077c40d7a2af683d1c6d69f00ca59cda8286eb25b3eac0298e7439b61a37",
+    "crates/fastpq_prover/src/backend/merkle_multiproof.rs::pub(super) fn new(": "12913e81d25d56e5847eadb6d7847b0681fa8003375e3f52a21c83beda3edc1a"
+  },
   "Fastpq.Security.Oracle": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn tape_bytes(": "a0a066ff6bf8c2d59475dea2549ced7197935ac86566ebd835a744dd0bfedbc9",
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn chain(": "1f3f1eb4dbd186d368e3d721c0118fa6f1445ba0a98bee0abb9317370f33346f",
@@ -1139,10 +1245,27 @@
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn prepare_parent(": "78436699eb7c3c1ae67e9eeac110932ee2f1c9329905e854e20126dc5cf89509",
     "crates/fastpq_prover/src/backend/deep_prover.rs::fn commit_fri_layers<": "2d7b928e50dc144449e12b5c53dbd07dd4400078c14d10f0ec7c40d63abb10e3"
   },
+  "Fastpq.Security.RawExecution": {
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn build_unobserved<": "bf0ed7bdbbf193ba4a7fb1ce5a249b3bae3f37a7b1caa211432e5ce6b79043f4",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn open_quotient_masks(": "799d001bbab6e3e8780dd19867624bed5a3f134341599daa0b6ff8a6fc190822"
+  },
   "Fastpq.Security.RawExperiment": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
     "crates/fastpq_prover/src/backend/deep_masked_replay.rs::fn sample_base(": "2ed15119e83f133544a729c6292a9d77ca345034121cee83b6648ffc645d2ee7",
     "crates/fastpq_prover/src/backend/deep_prover.rs::fn build_unobserved<": "bf0ed7bdbbf193ba4a7fb1ce5a249b3bae3f37a7b1caa211432e5ce6b79043f4"
+  },
+  "Fastpq.Security.RawPartition": {
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn prepare_parent(": "78436699eb7c3c1ae67e9eeac110932ee2f1c9329905e854e20126dc5cf89509",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_masked_replay.rs::fn sample(plan:": "3e2ef3572ef737d73273c553e34dba863b6094dc04030bec9a79a7007e65d9e0",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn build_unobserved<": "bf0ed7bdbbf193ba4a7fb1ce5a249b3bae3f37a7b1caa211432e5ce6b79043f4"
+  },
+  "Fastpq.Security.RawReadPartition": {
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn prepare_parent(": "78436699eb7c3c1ae67e9eeac110932ee2f1c9329905e854e20126dc5cf89509",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc",
+    "crates/fastpq_prover/src/backend/deep_masked_replay.rs::fn sample(plan:": "3e2ef3572ef737d73273c553e34dba863b6094dc04030bec9a79a7007e65d9e0",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn open_quotient_masks(": "799d001bbab6e3e8780dd19867624bed5a3f134341599daa0b6ff8a6fc190822"
   },
   "Fastpq.Security.RawReply": {
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn prepare_parent(": "78436699eb7c3c1ae67e9eeac110932ee2f1c9329905e854e20126dc5cf89509",
@@ -1172,6 +1295,12 @@
     "crates/fastpq_prover/src/backend/deep_prover.rs::fn commit_fri_layers<": "2d7b928e50dc144449e12b5c53dbd07dd4400078c14d10f0ec7c40d63abb10e3",
     "crates/fastpq_prover/src/backend/deep_prover.rs::fn open_quotient_masks(": "799d001bbab6e3e8780dd19867624bed5a3f134341599daa0b6ff8a6fc190822"
   },
+  "Fastpq.Security.ReceiptGame": {
+    "crates/fastpq_prover/src/backend/deep_binding.rs::fn challenge_owned(": "485d07b99d61dd5665b1c298ba5be2c2997e15fb9024458c8fb4a84e6455b4e4",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4",
+    "crates/fastpq_prover/src/backend/deep_engine.rs::fn walk_chains(": "d4af4a243e90c1a732597a424ffe2d67f80e029d37df35be2c4f6ce31348e1cc"
+  },
   "Fastpq.Security.Records": {
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn prepare_parent(": "78436699eb7c3c1ae67e9eeac110932ee2f1c9329905e854e20126dc5cf89509",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn authenticate(": "86179d75c02e04a668e2508de7f3c6a6aba35a865d802e655b0c6e200fab91c9",
@@ -1182,6 +1311,11 @@
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn challenge_owned(": "485d07b99d61dd5665b1c298ba5be2c2997e15fb9024458c8fb4a84e6455b4e4",
     "crates/fastpq_prover/src/backend/deep_binding.rs::fn commit_digest(": "1b3123bf20d0c350d67665bdf371331967af350884ed56fd83b84b58e696ed8e",
     "crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(": "20805756075ec7e3c41261062557ca27d4ff504866536de0e3a67b1e35ff8ed4"
+  },
+  "Fastpq.Security.RequestIteration": {
+    "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn build_unobserved<": "bf0ed7bdbbf193ba4a7fb1ce5a249b3bae3f37a7b1caa211432e5ce6b79043f4",
+    "crates/fastpq_prover/src/backend/deep_prover.rs::fn open_quotient_masks(": "799d001bbab6e3e8780dd19867624bed5a3f134341599daa0b6ff8a6fc190822"
   },
   "Fastpq.Security.Retention": {
     "crates/fastpq_isi/src/compact_challenge.rs::fn decode(&self)": "35cc6063645d60998fabb78abc023d5667c3df1c52160f643ef6ef1f7654c171",

@@ -44,7 +44,7 @@ has distinct wire contracts for 19 instructions and bounded migration programs
 for 16 keys and 13 values across 27 tables. Live activation still requires
 selection-bound instruction dispatch, typed State owners, snapshots and replay.
 The live registry and storage guards still require qualification. The seven
-[staking and epoch changes](specs/runtime_pq_genesis_storage_layouts.tsv) apply
+[staking, epoch and AMX changes](specs/runtime_pq_genesis_storage_layouts.tsv) apply
 only to fresh genesis. Parliament activation on a disposable network does
 not qualify migration of retained State.
 
@@ -942,7 +942,10 @@ passes.
   [current source review](docs/validation/parliament_ballot_resource_bindings_20261226/README.md)
   covers inline AES schedules, batched field products and the worker's
   allocation journal. The [worker ledger](scripts/parliament_ballot_worker_obligations.py)
-  still lacks a current compiled campaign, compiled registration and scalar
+  checks the hash schedule across 998 roster sizes and 26 outcomes,
+  uses the fixture's actual policy width for counted calls and checks
+  five semantic refusal prefixes. It still lacks a current compiled
+  campaign, compiled registration and scalar
   correspondence, native pre-admission, an all-path stack bound and
   complete refusal coverage. The
   [December 22 campaign](docs/validation/parliament_ballot_resource_bindings_20261222/README.md)

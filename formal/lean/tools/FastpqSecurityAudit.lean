@@ -169,3 +169,67 @@ open Fastpq.Security
 #print RawSequence.Consistent
 #check RawSequence.sequential
 #print axioms RawSequence.sequential
+
+-- From verifier calls and decoded leaves to the accepted event.
+#print DeepEndToEnd.Logged
+#print DeepLog.Inputs
+#print DeepGroupLog.Decoded
+#print DeepEndToEnd.BoundLog
+#print ReceiptGame.Host
+#print RawExecution.Cut
+#print RawExecution.Realizes
+#check MerkleExecution.schedule_ok
+#print axioms MerkleExecution.schedule_ok
+#check MerkleExecution.worker_level
+#print axioms MerkleExecution.worker_level
+#check MerkleExecution.permutation
+#print axioms MerkleExecution.permutation
+#check MerkleExecution.budget
+#print axioms MerkleExecution.budget
+#check DeepDraws.of_accepted
+#print axioms DeepDraws.of_accepted
+#check DeepTerminal.check_iff
+#print axioms DeepTerminal.check_iff
+#check DeepReceipt.replay
+#print axioms DeepReceipt.replay
+#check DeepEndToEnd.replay
+#print axioms DeepEndToEnd.replay
+#check DeepEndToEnd.quantum
+#print axioms DeepEndToEnd.quantum
+#check ReceiptGame.legal
+#print axioms ReceiptGame.legal
+#check ReceiptGame.example_bound
+#print axioms ReceiptGame.example_bound
+#check RawExecution.Partition.batch_average
+#print axioms RawExecution.Partition.batch_average
+#check RawExecution.Realizes.consistent
+#print axioms RawExecution.Realizes.consistent
+#check RawExecution.one_request
+#print axioms RawExecution.one_request
+#check RawExecution.sequential
+#print axioms RawExecution.sequential
+#print DeepEndToEnd.Corresponds
+#print AdaptiveReplies.Public
+#print AdaptiveReplies.Certified
+#check DeepInputs.committed
+#print axioms DeepInputs.committed
+#check DeepFrames.transfer
+#print axioms DeepFrames.transfer
+#check DeepLog.recover
+#print axioms DeepLog.recover
+#check DeepGroupLog.groups
+#print axioms DeepGroupLog.groups
+#check DeepEndToEnd.classical_example
+#print axioms DeepEndToEnd.classical_example
+#check RawExecution.Partition.read_average
+#print axioms RawExecution.Partition.read_average
+#check RawExecution.Partition.rawReadRows
+#print axioms RawExecution.Partition.rawReadRows
+#check RequestIteration.composed_map
+#print axioms RequestIteration.composed_map
+#check AdaptiveReplies.one_request
+#print axioms AdaptiveReplies.one_request
+#check AdaptiveReplies.sequential
+#print axioms AdaptiveReplies.sequential
+#check AdaptiveReplies.example_bound
+#print axioms AdaptiveReplies.example_bound

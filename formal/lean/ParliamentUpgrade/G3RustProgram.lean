@@ -96,7 +96,7 @@ def rustDue (cert : Certificate) (atPass : Anchor) : Option Unit := do
   pure ()
 
 def rustRecognized (c : Context) (authorization plan : Nat) : Bool :=
-  authorization == c.ownerAuthorization && plan != 0
+  (authorization == c.ownerAuthorization || authorization == c.otherOwnerAuthorization) && plan != 0
 
 def rustValidate (c : Context) (candidatePolicyOK : Bool) : Purpose → Bool
   | .candidate => candidatePolicyOK
@@ -228,7 +228,7 @@ def rustPrepare (h : Host) (c : Context) (cert : Certificate) (before : Rows) : 
   guard h.storedAttempt
   rustGate c cert before
   guard ((match cert.purpose with
-    | .bootstrap _ plan => h.authorityReadable && c.activeBootstrap == some plan
+    | .bootstrap owner plan => h.authorityReadable && (owner == c.ownerAuthorization && c.activeBootstrap == some plan)
     | _ => true) : Bool)
   guard h.runtimeKind
   guard h.headReadable

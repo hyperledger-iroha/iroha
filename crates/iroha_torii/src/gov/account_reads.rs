@@ -592,7 +592,7 @@ fn ballot_advice(
         PlainBallotRefusal::PermissionRequired => "BALLOT_PERMISSION_REQUIRED",
         PlainBallotRefusal::Slashed => "BALLOT_SLASHED",
     });
-    let refusal = refusal.or(advice.at_capacity.then_some("BALLOT_CAPACITY_REACHED"));
+    let refusal = refusal.or_else(|| advice.at_capacity.then_some("BALLOT_CAPACITY_REACHED"));
     let action = if advice.update {
         "UPDATE_PLAIN_CONVICTION"
     } else {

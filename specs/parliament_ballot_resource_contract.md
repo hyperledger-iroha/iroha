@@ -218,6 +218,10 @@ Each codec prefix covers the checks reached in `decode_as`. The outcome
 bounds count scheduled hashes through the relevant stage. Every admitted
 vote retains its full debit, including a late proof failure. The maximum
 canonical candidate vote schedule allows 26,021 Keccak-f[1600] permutations.
+The ledger recomputes the frame lengths for all 998 roster sizes at
+maximum policy width, checks every outcome against the complete path
+and compares the three fixture-size schedules independently. The backend
+sponge widths are fixed for each proof row and role.
 Counting every outer schema identity as a cache miss adds 20 SHA-256
 inputs of 1,711 bytes total for voting, and 16 inputs of 1,180 bytes for
 registration. Separate padding gives 40 and 32 compression blocks respectively.
@@ -387,6 +391,10 @@ calls or native frames. The [Darwin observer](../crates/iroha_parliament_ballot/
 runs only during journal collection on Apple silicon macOS. It checks
 both callbacks, then counts malloc, new realloc sizes and mapping bytes
 from before worker creation through join without credit for releases.
+The compiled ledger includes the stamp sweep alongside primary and
+supplemental calls when reporting the maximum occupied prefix, cumulative
+rounded requests, sampled stack depth and combined native bytes per call.
+Each sweep call needs both native counters, even when the sum is zero.
 Exceeding the remaining 64 MiB allowance fails the observation. These
 callbacks run **after acquisition**. They cannot enforce the limit before
 acquisition or account for unreported TLS and runtime storage. The ledger
@@ -429,6 +437,18 @@ Replay checks the supplied paths, including absence and directory type.
 For every charged journal the original nonempty input copies must
 remain live until the final drops in reverse order. Freeing an input
 and reusing its address for an identical layout fails this check.
+The ledger checks the ordered layouts through the trusted-network
+refusal, derived list digest mismatch and network, scope and profile
+refusals after envelope decoding. These five controls use the original
+fixture's allocation shape. The list digest mutation changes a fixed-width
+field and must stop before encoding the policy. These prefixes cover only
+their named controls.
+For the site counts the policy hash uses the actual policy frame.
+Only calls that reach the stamp also use the actual context width in the
+stamp payload. With nine bodies and a two-byte bond the policy hash
+absorbs 545 bytes and takes eight permutations. The maximum policy
+absorbs 577 bytes and takes nine. The all-input schedule retains that
+upper bound.
 The separate shape
 campaign uses 1,320 derived contexts through stamp refusal. These checks
 do not exercise proof execution on every shape. The

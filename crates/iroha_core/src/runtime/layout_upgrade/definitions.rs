@@ -214,21 +214,20 @@ fn cutover(
     }
     rewrite(&mut successor.active, &replacements);
     for binding in &mut successor.bindings {
-        let mut changed = if let Some(&new) = wires.get(binding.wire_id.as_str()) {
+        let wire = wires.get(binding.wire_id.as_str());
+        let owner = replacements.get(&binding.implementation);
+        if wire.is_none() && owner.is_none() {
+            continue;
+        }
+        if let Some(&new) = wire {
             transitions.push(Transition::Unbind(binding.wire_id.clone()));
             binding.wire_id = new.into();
             binding.interface = replacements[&binding.interface];
-            true
-        } else {
-            false
-        };
-        if let Some(owner) = replacements.get(&binding.implementation) {
+        }
+        if let Some(owner) = owner {
             binding.implementation = *owner;
-            changed = true;
         }
-        if changed {
-            transitions.push(Transition::Bind(binding.clone()));
-        }
+        transitions.push(Transition::Bind(binding.clone()));
     }
     successor.bindings.sort_by(|a, b| a.wire_id.cmp(&b.wire_id));
     Ok(())

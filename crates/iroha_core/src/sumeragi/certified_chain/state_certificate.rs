@@ -110,6 +110,54 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         self.read_execution_pair::<false>(height, before_read)
     }
 
+    /// Verify a submitted exact quorum and availability frame against the
+    /// original execution and its parent's authorized schedule. Different
+    /// exact quorums may certify the same result. Never compare the incoming
+    /// voter set with one node's retained certificate, or return the latter
+    /// as though it were the witness we checked.
+    pub(crate) fn witnessed_execution(
+        &self,
+        height: NonZeroUsize,
+        witness: &CommitCertificate,
+        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+    ) -> Result<CommittedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+        let ChainSource::State(view) = &self.source else {
+            return Err(QueryExecutionFail::Conversion(
+                "certificate witness requires original State authority".into(),
+            )
+            .into());
+        };
+        let context = self.verification_context();
+        let (parent, current) =
+            PrefixVerifierContext::execution_receipts::<false>(*view, height, before_read)?;
+        let original = current.block().commit_certificate().ok_or_else(|| {
+            QueryExecutionFail::Conversion("original execution certificate absent".into())
+        })?;
+        if original.consensus_header() != witness.consensus_header()
+            || original.result_preimage() != witness.result_preimage()
+            || current.header().is_none()
+        {
+            return Err(QueryExecutionFail::Conversion(
+                "certificate witness selects a different execution".into(),
+            )
+            .into());
+        }
+        let source = query_projection::WitnessCertificateSource {
+            original: &current,
+            certificate: witness,
+        };
+        context
+            .prepare_successor_source(
+                &parent,
+                &current,
+                &view.execution_budget(),
+                None,
+                CertificateSource::Witness(&source),
+            )
+            .map_err(verification_attempt_failure)?;
+        Ok(current)
+    }
+
     /// Off-chain publication may start at a previously authenticated execution
     /// checkpoint in this journal. Re-read both original receipts and verify the
     /// same native successor. Never use this path to determine on-chain costs.
@@ -382,6 +430,17 @@ impl PrefixVerifierContext {
         height: NonZeroUsize,
         before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
     ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+        let (parent, current) =
+            Self::execution_receipts::<USE_CHECKPOINTS>(view, height, before_read)?;
+        self.verify_executed_successor(&parent, current, &view.execution_budget())
+            .map_err(verification_attempt_failure)
+    }
+
+    fn execution_receipts<const USE_CHECKPOINTS: bool>(
+        view: &(impl StateReadOnly + ?Sized),
+        height: NonZeroUsize,
+        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+    ) -> Result<(CommittedBlock, CommittedBlock), ExecutionAttemptError<QueryExecutionFail>> {
         let invalid = |message: String| {
             ExecutionAttemptError::Rejected(QueryExecutionFail::Conversion(message))
         };
@@ -413,8 +472,7 @@ impl PrefixVerifierContext {
         }
         let parent = parent.ok_or_else(|| invalid("authenticated parent is absent".into()))?;
         let current = current.ok_or_else(|| invalid("authenticated target is absent".into()))?;
-        self.verify_executed_successor(&parent, current, &view.execution_budget())
-            .map_err(verification_attempt_failure)
+        Ok((parent, current))
     }
 
     pub(super) fn verify_executed_successor(
@@ -437,19 +495,36 @@ impl PrefixVerifierContext {
         workers: Option<std::sync::Arc<rayon::ThreadPool>>,
         measured: Option<&MeasuredBlockWire>,
     ) -> Result<CertificateVerdict, VerificationReadError> {
-        check_result_scope(parent, self.root_scope)?;
-        check_result_scope(current, self.root_scope)?;
-        let mut authority = executed_successor_authority(parent, current, budget)?;
-        authority.set_availability_pool(workers);
         let descriptor = measured.map(|measured| ParentCertificateSource {
             original: current,
             measured,
         });
-        let certificate = self.prepare_certificate_source_with_admission(
+        self.prepare_successor_source(
+            parent,
+            current,
+            budget,
+            workers,
             descriptor.as_ref().map_or(
                 CertificateSource::Original(current),
                 CertificateSource::Parent,
             ),
+        )
+    }
+
+    fn prepare_successor_source(
+        &self,
+        parent: &CommittedBlock,
+        current: &CommittedBlock,
+        budget: &iroha_allocation::AllocationBudget,
+        workers: Option<std::sync::Arc<rayon::ThreadPool>>,
+        source: CertificateSource<'_>,
+    ) -> Result<CertificateVerdict, VerificationReadError> {
+        check_result_scope(parent, self.root_scope)?;
+        check_result_scope(current, self.root_scope)?;
+        let mut authority = executed_successor_authority(parent, current, budget)?;
+        authority.set_availability_pool(workers);
+        let certificate = self.prepare_certificate_source_with_admission(
+            source,
             authority.projection(),
             Some(authority.config()),
             None,

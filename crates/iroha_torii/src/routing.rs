@@ -19857,6 +19857,107 @@ fn single_multisig_execute_trigger_intent(
     IrohaJson::try_new(Value::Object(payload)).ok()
 }
 
+/// The only fee-bearing transfer shape projected for review is one payment
+/// followed by its exact canonical assessment. The executor still rechecks
+/// freshness, the fee policy and account state at execution.
+fn multisig_assessed_transfer_intent(
+    account: &AccountId,
+    proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
+) -> Option<IrohaJson> {
+    use iroha_data_model::{
+        prelude as dm,
+        validation_fee::{RetailFeePaymentLegV1, RetailFeeQuoteRequestV1},
+    };
+
+    let [payment, marker] = proposal.instructions.as_slice() else {
+        return None;
+    };
+    let dm::TransferBox::Asset(transfer) = payment.as_any().downcast_ref::<dm::TransferBox>()?
+    else {
+        return None;
+    };
+    let holding = transfer.source();
+    if holding.account() != account || transfer.destination() == account {
+        return None;
+    }
+    let log = marker.as_any().downcast_ref::<dm::Log>()?;
+    let assessment = iroha_core::retail_fee::decode_assessment_marker(log).ok()??;
+    if &assessment.account_id != account || assessment.qualifying_payments != 1 {
+        return None;
+    }
+    let minor =
+        iroha_data_model::fastpq::normalized_numeric_to_u64(transfer.object().as_numeric(), 2)?;
+    if minor == 0 {
+        return None;
+    }
+    let request = RetailFeeQuoteRequestV1 {
+        account_id: account.clone(),
+        asset_definition_id: holding.definition().clone(),
+        transfers: vec![RetailFeePaymentLegV1 {
+            destination_account_id: transfer.destination().clone(),
+            amount_minor_units: minor,
+        }],
+    };
+    if request.intent_hash().ok()? != assessment.intent_hash {
+        return None;
+    }
+    IrohaJson::try_new(norito::json!({
+        "kind": "TRANSFER",
+        "asset_id": (holding.definition().to_string()),
+        "asset_holding_id": (holding.canonical_literal()),
+        "amount": (transfer.object().to_string()),
+        "from_account_id": (account.to_string()),
+        "to_account_id": (transfer.destination().to_string()),
+        "validation_fee_assessment": {
+            "account_id": (account.to_string()),
+            "retail_enrolled": (assessment.retail_enrolled),
+            "billing_month_start_ms": (assessment.billing_month_start_ms),
+            "policy_revision": (assessment.policy_revision),
+            "payments_used_before": (assessment.payments_used_before),
+            "qualifying_payments": (assessment.qualifying_payments),
+            "fee_minor": (assessment.fee_minor),
+            "state_commitment": (hex::encode_upper(assessment.state_commitment)),
+            "intent_hash": (hex::encode_upper(assessment.intent_hash)),
+            "expires_at_ms": (assessment.expires_at_ms),
+        },
+    }))
+    .ok()
+}
+
+/// Project the complete burn and its trace together. Keep the trace opaque to
+/// Torii and preserve the balance scope. The native instructions remain the
+/// authority for approval, including every byte of the trace.
+fn multisig_traced_burn_intent(
+    account: &AccountId,
+    proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
+) -> Option<IrohaJson> {
+    use iroha_data_model::prelude as dm;
+
+    let [burn, trace] = proposal.instructions.as_slice() else {
+        return None;
+    };
+    let dm::BurnBox::Asset(burn) = burn.as_any().downcast_ref::<dm::BurnBox>()? else {
+        return None;
+    };
+    let holding = burn.destination();
+    if holding.account() != account {
+        return None;
+    }
+    let log = trace.as_any().downcast_ref::<dm::Log>()?;
+    if log.level != dm::Level::TRACE {
+        return None;
+    }
+    IrohaJson::try_new(norito::json!({
+        "kind": "BURN",
+        "asset_id": (holding.definition().to_string()),
+        "asset_holding_id": (holding.canonical_literal()),
+        "amount": (burn.object().to_string()),
+        "from_account_id": (account.to_string()),
+        "trace_message": (log.msg.as_str()),
+    }))
+    .ok()
+}
+
 fn multisig_proposal_operation_type<W: iroha_core::state::WorldReadOnly>(
     world: &W,
     multisig_account_id: &iroha_data_model::account::AccountId,
@@ -19867,6 +19968,9 @@ fn multisig_proposal_operation_type<W: iroha_core::state::WorldReadOnly>(
         strict_multisig_contract_call_intent_with_world(world, multisig_account_id, proposal)
     {
         return intent.operation_type;
+    }
+    if multisig_traced_burn_intent(multisig_account_id, proposal).is_some() {
+        return "BURN";
     }
     let Some(first_instruction) = proposal.instructions.first() else {
         return "ONCHAIN_MULTISIG";
@@ -19922,6 +20026,8 @@ fn multisig_proposal_intent<W: iroha_core::state::WorldReadOnly>(
     if let Some(intent) = multisig_cancellation_intent(world, multisig_account_id, proposal) { return Some(intent); }
     strict_multisig_contract_call_intent_with_world(world, multisig_account_id, proposal)
         .map(|intent| intent.intent)
+        .or_else(|| multisig_assessed_transfer_intent(multisig_account_id, proposal))
+        .or_else(|| multisig_traced_burn_intent(multisig_account_id, proposal))
         .or_else(|| single_multisig_execute_trigger_intent(proposal))
         .or_else(|| {
             proposal.instructions.first().and_then(|instruction| {
@@ -22803,6 +22909,151 @@ None,
         assert!(multisig_proposal_intent(&world_view, &destination, &proposal).is_none());
         proposal.instructions.clear();
         assert!(multisig_proposal_intent(&world_view, &destination, &proposal).is_none());
+    }
+    #[test]
+    fn assessed_transfer_intent_binds_the_entire_payment_and_marker() {
+        use iroha_data_model::validation_fee::{
+            RetailFeeAssessmentV1, RetailFeePaymentLegV1, RetailFeeQuoteRequestV1,
+        };
+
+        let source = checked_multisig_selector_account_id(0x77, "transfer authority");
+        let destination = checked_multisig_selector_account_id(0x78, "payment recipient");
+        let definition = test_asset_definition_id();
+        let holding = dm::AssetId::new(definition.clone(), source.clone());
+        let request = RetailFeeQuoteRequestV1 {
+            account_id: source.clone(),
+            asset_definition_id: definition.clone(),
+            transfers: vec![RetailFeePaymentLegV1 {
+                destination_account_id: destination.clone(),
+                amount_minor_units: 2500,
+            }],
+        };
+        let assessment = RetailFeeAssessmentV1 {
+            account_id: source.clone(),
+            retail_enrolled: false,
+            billing_month_start_ms: 100,
+            policy_revision: u64::MAX,
+            payments_used_before: 3,
+            qualifying_payments: 1,
+            fee_minor: 27,
+            state_commitment: [0xAB; 32],
+            intent_hash: request.intent_hash().unwrap(),
+            expires_at_ms: 2000,
+        };
+        let pay = |amount: u32| -> dm::InstructionBox {
+            dm::Transfer::asset_quantity(holding.clone(), amount, destination.clone()).into()
+        };
+        let marker = |a: &RetailFeeAssessmentV1, level| -> dm::InstructionBox {
+            let bytes = norito::encode_canonical(a).unwrap();
+            let prefix = iroha_core::retail_fee::ASSESSMENT_MARKER_PREFIX;
+            dm::Log::new(level, format!("{prefix}{}", hex::encode(bytes))).into()
+        };
+        let log = marker(&assessment, dm::Level::TRACE);
+        let mut proposal =
+            occurrence_fixture_value(vec![pay(25), log.clone()], 100, 200, BTreeSet::new());
+        let world = World::default();
+        let view = world.view();
+        let intent = multisig_proposal_intent(&view, &source, &proposal)
+            .unwrap()
+            .try_into_any_norito::<norito::json::Value>()
+            .unwrap();
+        assert_eq!(
+            intent,
+            norito::json!({
+                "kind": "TRANSFER",
+                "asset_id": (definition.to_string()),
+                "asset_holding_id": (holding.canonical_literal()),
+                "amount": "25",
+                "from_account_id": (source.to_string()),
+                "to_account_id": (destination.to_string()),
+                "validation_fee_assessment": {
+                    "account_id": (source.to_string()),
+                    "retail_enrolled": false,
+                    "billing_month_start_ms": 100,
+                    "policy_revision": (u64::MAX),
+                    "payments_used_before": 3,
+                    "qualifying_payments": 1,
+                    "fee_minor": 27,
+                    "state_commitment": ("AB".repeat(32)),
+                    "intent_hash": (hex::encode_upper(assessment.intent_hash)),
+                    "expires_at_ms": 2000,
+                },
+            })
+        );
+        assert!(multisig_proposal_intent(&view, &destination, &proposal).is_none());
+        let mut foreign = assessment.clone();
+        foreign.account_id = destination.clone();
+        let mut wrong_count = assessment.clone();
+        wrong_count.qualifying_payments = 2;
+        for instructions in [
+            vec![pay(24), log.clone()],
+            vec![pay(25), marker(&foreign, dm::Level::TRACE)],
+            vec![pay(25), marker(&wrong_count, dm::Level::TRACE)],
+            vec![pay(25), marker(&assessment, dm::Level::INFO)],
+            vec![
+                pay(25),
+                dm::Log::new(dm::Level::TRACE, "unrelated".to_owned()).into(),
+            ],
+            vec![pay(25), log.clone(), log.clone()],
+            vec![log, pay(25)],
+        ] {
+            proposal.instructions = instructions;
+            assert!(multisig_proposal_intent(&view, &source, &proposal).is_none());
+        }
+    }
+
+    #[test]
+    fn traced_burn_intent_requires_exact_self_burn_and_trace() {
+        use iroha_data_model::asset::AssetBalanceScope;
+        use iroha_model_base::topology::DataSpaceId;
+
+        let account = checked_multisig_selector_account_id(0x79, "burn authority");
+        let other = checked_multisig_selector_account_id(0x78, "other authority");
+        let definition = test_asset_definition_id();
+        let holding = dm::AssetId::with_scope(
+            definition.clone(),
+            account.clone(),
+            AssetBalanceScope::Dataspace(DataSpaceId::new(7)),
+        );
+        let burn: dm::InstructionBox = dm::Burn::asset_quantity(25_u32, holding).into();
+        let text = "incoming:v1:abc  ";
+        let trace: dm::InstructionBox = dm::Log::new(dm::Level::TRACE, text.to_owned()).into();
+        let info: dm::InstructionBox = dm::Log::new(dm::Level::INFO, text.to_owned()).into();
+        let mut proposal = occurrence_fixture_value(
+            vec![burn.clone(), trace.clone()],
+            100,
+            200,
+            BTreeSet::new(),
+        );
+        let world = World::default();
+        let view = world.view();
+        assert_eq!(multisig_proposal_operation_type(&view, &account, &proposal), "BURN");
+        let intent = multisig_proposal_intent(&view, &account, &proposal)
+            .expect("complete burn and trace")
+            .try_into_any_norito::<norito::json::Value>()
+            .expect("JSON intent");
+        assert_eq!(intent, norito::json!({
+            "kind": "BURN",
+            "asset_id": (definition.to_string()),
+            "asset_holding_id": (format!("{definition}#{account}#dataspace:7")),
+            "amount": "25",
+            "from_account_id": (account.to_string()),
+            "trace_message": (text),
+        }));
+        assert!(multisig_proposal_intent(&view, &other, &proposal).is_none());
+        for instructions in [
+            vec![burn.clone()],
+            vec![burn.clone(), info],
+            vec![trace.clone(), burn.clone()],
+            vec![burn, trace.clone(), trace],
+        ] {
+            proposal.instructions = instructions;
+            assert_eq!(
+                multisig_proposal_operation_type(&view, &account, &proposal),
+                "ONCHAIN_MULTISIG"
+            );
+            assert!(multisig_proposal_intent(&view, &account, &proposal).is_none());
+        }
     }
     #[test]
     fn terminal_execution_candidate_is_bounded_exact_and_never_ambiguous() {

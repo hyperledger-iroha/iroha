@@ -58,3 +58,60 @@ def test_walk_changes_refused(walk, path, before, after):
     files[path] = files[path].replace(before, after)
     with pytest.raises(ValueError):
         walk.translate(files)
+
+
+def test_terminal_projection(walk, monkeypatch, capsys):
+    """The same profile generates the proof's domain folds and degree check."""
+    monkeypatch.setattr(sys, "argv", ["fastpq_walk_refinement.py", "--print-terminal"])
+    walk.main()
+    generated = capsys.readouterr().out
+    proof = walk.TERMINAL.read_text(encoding="utf-8")
+    assert generated == proof.split(walk.BEGIN_TERMINAL)[1].split(walk.END_TERMINAL)[0]
+    assert "[16,16,8,8,4].foldl" in generated
+    assert "let bound := 2" in generated
+
+
+@pytest.mark.parametrize(("original", "changed", "fragment"), [
+    ("0x35c4_528b_4aa6_2eb8", "0x35c4_528b_4aa6_2eb7", "0x35c4528b4aa62eb7"),
+    ("512, 64, 8, 2]", "512, 64, 8, 1]", "let bound := 1"),
+])
+def test_degree_specialization(walk, original, changed, fragment):
+    """Changes to the degree or root must move the projected implementation."""
+    files = walk.sources()
+    assert original in files[walk.GEOMETRY]
+    files[walk.GEOMETRY] = files[walk.GEOMETRY].replace(original, changed)
+    _, terminal = walk.projections(files)
+    assert fragment in terminal
+    with pytest.raises(ValueError, match="degree scan differs"):
+        walk.check(files, walk.LEAN.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(("path", "before", "after"), [
+    ("deep_geometry.rs", "from_lde_parameters(LDE_ROOT, 23", "from_lde_parameters(LDE_ROOT, 22"),
+    ("deep_geometry.rs", "LDE_ROWS: usize = 8_388_608;", "LDE_ROWS: usize = 4_194_304;"),
+    ("deep_geometry.rs", "0x35c4_528b_4aa6_2eb8", "0x135c4_528b_4aa6_2eb8"),
+    ("../backend.rs", "lde_log_size - domain_log", "lde_log_size + domain_log"),
+    ("../backend.rs", "field_pow(self.generator, exponent)", "field_pow(self.offset, exponent)"),
+    ("../backend.rs", "degree_bound..values.len()", "degree_bound + 1..values.len()"),
+    ("../backend.rs", "let mut twiddle = FIELD_ONE;", "let mut twiddle = 0;"),
+    ("../backend.rs", "value.mul_base(twiddle)", "value.mul_base(inverse_len)"),
+    ("../backend.rs", "twiddle, inverse_frequency", "twiddle, inverse_generator"),
+    ("../backend.rs", "coefficient.mul_base(inverse_len)", "coefficient.mul_base(inverse_generator)"),
+    ("../backend.rs", "mul_mod(inverse_frequency, inverse_generator)",
+     "mul_mod(inverse_frequency, self.generator)"),
+])
+def test_terminal_rust_changes_refused(walk, path, before, after):
+    """Check every stage from the initial generator through the two loops."""
+    files = walk.sources()
+    assert before in files[path]
+    files[path] = files[path].replace(before, after)
+    with pytest.raises(ValueError):
+        walk.translate(files)
+
+
+def test_terminal_region_unique(walk):
+    """The degree projection cannot be skipped by dropping its delimiter."""
+    lean = walk.LEAN.read_text(encoding="utf-8")
+    terminal = walk.TERMINAL.read_text(encoding="utf-8").replace(walk.END_TERMINAL, "")
+    with pytest.raises(ValueError, match="missing or duplicated terminal"):
+        walk.check(walk.sources(), lean, terminal)

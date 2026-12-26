@@ -403,9 +403,9 @@ pub enum Builtin {
     QueryPageNfts,
     /// Query a named ledger parameter.
     QueryGetParameter,
-    /// Query an encoded seiyaku manifest.
+    /// Query a seiyaku manifest by the canonical Norito encoding of its ContractArtifactId.
     QueryGetContractManifest,
-    /// Query a named seiyaku instance.
+    /// Query a seiyaku instance by Name alias or a canonical Norito ContractAddress.
     QueryGetContractInstance,
     /// Internal execution of an encoded smart-contract query.
     ExecuteQuery,

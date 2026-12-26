@@ -49,18 +49,15 @@ def profiles (extended : Bool) : List (Nat × String × String) :=
 def registrations (c : EscrowContext) (extended : Bool) : List (Nat × AccountId) :=
   (profiles extended).map fun r => (r.1, c.deriveAccount c.network r.2.1 r.2.2)
 
-/-- `nets` records the ordered registrations observed in the loop. The model projects the
-aggregate account and empty-route effects of a successful transaction. -/
-def inventoryOk (c : EscrowContext) (nets : List (Nat × AccountId)) : Bool :=
-  (founded c).any fun extended => decide (nets = registrations c extended)
-
-def checks (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) (w : World (GState P)) : List (Bool × Err) :=
+def checks (p : Params) (nonce : Nat) (w : World (GState P)) : List (Bool × Err) :=
   let s := w.fam
   [(s.genesis, .policy), (s.base.params.isNone, .alreadyExists), (s.maxValidators.isSome, .notFound),
    (s.maxValidators.all (fun m => decide (4 ≤ m ∧ m ≤ 31)), .policy), (s.paramsOk p, .policy),
-   (nonce != 0, .malformed), (s.epochOk, .policy), (s.generationOk p, .policy),
-   (inventoryOk s.escrows nets, .policy),
-   (nets.all (fun n => (s.base.routes.get n.1).isNone && !w.ledger.account n.2), .alreadyExists),
+   (nonce != 0, .malformed), (s.epochOk, .policy), (s.generationOk p, .policy)]
+
+/-- Each route and account must be new both in the initial state and within the loop. -/
+def registrationChecks (nets : List (Nat × AccountId)) (w : World (GState P)) : List (Bool × Err) :=
+  [(nets.all (fun n => (w.fam.base.routes.get n.1).isNone && !w.ledger.account n.2), .alreadyExists),
    (decide ((nets.map (·.1)).Nodup ∧ (nets.map (·.2)).Nodup), .malformed)]
 
 def routes (nets : List (Nat × AccountId)) (t : Table Nat Route) : Table Nat Route :=
@@ -76,9 +73,13 @@ def createAll : List AccountId → Prog (GState P) Unit
     ledger (.account a true)
     createAll as
 
-def exec (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) : Prog (GState P) Unit := do
+/-- The instruction supplies neither the route list nor any of the accounts. -/
+def exec (p : Params) (nonce : Nat) : Prog (GState P) Unit := do
   let w ← view
-  checkAll (checks nets p nonce w)
+  checkAll (checks p nonce w)
+  let extended ← expect (founded w.fam.escrows) .policy
+  let nets := registrations w.fam.escrows extended
+  checkAll (registrationChecks nets w)
   createAll (nets.map (·.2))
   modifyFam (after nets p nonce)
 
@@ -99,36 +100,43 @@ theorem createAll_within (as : List AccountId) :
   | nil => exact Prog.Within.pure _
   | cons a as ih => exact Prog.Within.bind (Prog.Within.ledger _ rfl) (fun _ => ih)
 
-theorem ok_iff (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) (w w' : World (GState P)) :
-    (exec nets p nonce).run w = .ok ((), w') ↔ (∀ g ∈ checks nets p nonce w, g.1 = true) ∧
-      w' = ⟨withAccounts w.ledger (nets.map (·.2)), w.authz, after nets p nonce w.fam⟩ := by
+theorem ok_iff (p : Params) (nonce : Nat) (w w' : World (GState P)) :
+    (exec p nonce).run w = .ok ((), w') ↔ (∀ g ∈ checks p nonce w, g.1 = true) ∧
+      ∃ extended, founded w.fam.escrows = some extended ∧
+        let nets := registrations w.fam.escrows extended
+        (∀ g ∈ registrationChecks nets w, g.1 = true) ∧
+        w' = ⟨withAccounts w.ledger (nets.map (·.2)), w.authz, after nets p nonce w.fam⟩ := by
   unfold exec
-  simp only [bind_ok_iff, view_ok_iff, checkAll_ok, createAll_ok, modifyFam_ok_iff]
+  simp only [bind_ok_iff, view_ok_iff, checkAll_ok, expect_ok_iff, createAll_ok, modifyFam_ok_iff]
   constructor
-  · rintro ⟨_, _, ⟨rfl, rfl⟩, _, _, ⟨hc, rfl⟩, _, _, rfl, rfl⟩; exact ⟨hc, rfl⟩
-  · rintro ⟨hc, rfl⟩; exact ⟨_, _, ⟨rfl, rfl⟩, (), _, ⟨hc, rfl⟩, (), _, rfl, rfl⟩
+  · rintro ⟨_, _, ⟨rfl, rfl⟩, _, _, ⟨hc, rfl⟩, e, _, ⟨he, rfl⟩, _, _, ⟨hr, rfl⟩, _, _, rfl, rfl⟩
+    exact ⟨hc, e, he, hr, rfl⟩
+  · rintro ⟨hc, e, he, hr, rfl⟩
+    exact ⟨_, _, ⟨rfl, rfl⟩, (), _, ⟨hc, rfl⟩, e, _, ⟨he, rfl⟩, (), _, ⟨hr, rfl⟩, (), _, rfl, rfl⟩
 
-theorem within (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) :
-    (exec nets p nonce : Prog (GState P) Unit).Within { fam := true, registers := true } := by
+theorem within (p : Params) (nonce : Nat) :
+    (exec p nonce : Prog (GState P) Unit).Within { fam := true, registers := true } := by
   unfold exec; effects [checkAll_within, createAll_within]
 
-/-- A successful initialization has a resolved recipe comparison and the exact ordered
-registrations derived on this root. A failed lookup cannot select a default inventory. -/
-theorem selected_inventory {nets p nonce} {w w' : World (GState P)}
-    (h : (exec nets p nonce).run w = .ok ((), w')) :
+/-- A successful initialization uses the exact ordered inventory for both the account
+registrations and the empty routes. A failed lookup cannot select a default inventory. -/
+theorem selected_inventory {p nonce} {w w' : World (GState P)}
+    (h : (exec p nonce).run w = .ok ((), w')) :
     ∃ extended, founded w.fam.escrows = some extended ∧
-      nets = registrations w.fam.escrows extended := by
-  have hc := ((ok_iff ..).1 h).1
-  have hi : inventoryOk w.fam.escrows nets = true :=
-    hc (inventoryOk w.fam.escrows nets, .policy) (by simp [checks])
-  simpa only [inventoryOk, Option.any_eq_true, decide_eq_true_eq] using hi
+      let nets := registrations w.fam.escrows extended
+      w'.ledger = withAccounts w.ledger (nets.map (·.2)) ∧
+      w'.fam.base.routes = routes nets w.fam.base.routes := by
+  obtain ⟨_, e, he, _, rfl⟩ := (ok_iff ..).1 h
+  exact ⟨e, he, rfl, rfl⟩
 
 /-- With both recipes compiled, only the SCCP and combined founding selections add KUSD. -/
-theorem exact_profiles {nets p nonce s t} {w w' : World (GState P)}
-    (h : (exec nets p nonce).run w = .ok ((), w'))
+theorem exact_profiles {p nonce s t} {w w' : World (GState P)}
+    (h : (exec p nonce).run w = .ok ((), w'))
     (hs : w.fam.escrows.sccp = some s) (ht : w.fam.escrows.combined = some t) :
-    nets = registrations w.fam.escrows
-      (decide (w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t)) := by
+    let nets := registrations w.fam.escrows
+      (decide (w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t))
+    w'.ledger = withAccounts w.ledger (nets.map (·.2)) ∧
+    w'.fam.base.routes = routes nets w.fam.base.routes := by
   obtain ⟨extended, he, hn⟩ := selected_inventory h
   have hsel : founded w.fam.escrows =
       some (decide (w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t)) := by
@@ -140,20 +148,22 @@ theorem exact_profiles {nets p nonce s t} {w w' : World (GState P)}
   exact hn
 
 /-- The signed genesis block is the only authority, and SCCP is initialized once. -/
-theorem genesis_once {nets p nonce} {w w' : World (GState P)} (h : (exec nets p nonce).run w = .ok ((), w')) :
+theorem genesis_once {p nonce} {w w' : World (GState P)} (h : (exec p nonce).run w = .ok ((), w')) :
     w.fam.genesis = true ∧ w.fam.base.params = none ∧ w'.fam.base.params = some p ∧
-      ∀ nets' p' nonce' v, (exec nets' p' nonce').run w' ≠ .ok ((), v) := by
-  obtain ⟨hc, rfl⟩ := (ok_iff ..).1 h
+      ∀ p' nonce' v, (exec p' nonce').run w' ≠ .ok ((), v) := by
+  obtain ⟨hc, e, _, _, rfl⟩ := (ok_iff ..).1 h
   have h₁ := hc (w.fam.genesis, .policy) (by simp [checks])
   have h₂ := hc (w.fam.base.params.isNone, .alreadyExists) (by simp [checks])
-  refine ⟨h₁, by simpa using h₂, rfl, fun nets' p' nonce' v hv => ?_⟩
-  have := ((ok_iff ..).1 hv).1 ((after nets p nonce w.fam).base.params.isNone, .alreadyExists) (by simp [checks])
+  refine ⟨h₁, by simpa using h₂, rfl, fun p' nonce' v hv => ?_⟩
+  have := ((ok_iff ..).1 hv).1
+    ((after (registrations w.fam.escrows e) p nonce w.fam).base.params.isNone, .alreadyExists)
+    (by simp [checks])
   simp [after] at this
 
 /-- No value moves: balances and totals are untouched. -/
-theorem no_value {nets p nonce} {w w' : World (GState P)} (h : (exec nets p nonce).run w = .ok ((), w')) :
+theorem no_value {p nonce} {w w' : World (GState P)} (h : (exec p nonce).run w = .ok ((), w')) :
     w'.ledger.bal = w.ledger.bal ∧ w'.ledger.supply = w.ledger.supply :=
-  (within nets p nonce).ledger_eq rfl rfl rfl rfl h
+  (within p nonce).ledger_eq rfl rfl rfl rfl h
 
 isi "iroha.instruction.v1::sccp::InitializeSccpV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    InitializeSccpV1 => init::execute_initialize,",
@@ -168,7 +178,7 @@ isi "iroha.instruction.v1::sccp::InitializeSccpV1" where
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn sccp_foundation(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::fn compiled_recipe(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn global_foundation(",
-    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn domain_id(",
+    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn domain_id(self) -> u32 {",
     "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_NETWORKS_V1:",
     "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1:",
     "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1:",

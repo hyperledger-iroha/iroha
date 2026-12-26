@@ -79,15 +79,25 @@ def allRoutes : List (Nat × AccountId) := xorRoutes ++ [(7, ⟨107⟩)]
 
 /-- The baseline signed genesis installs exactly the four original XOR registrations. -/
 theorem initialize_succeeds :
-    (Initialize.exec xorRoutes ⟨true, 1, 100, 0⟩ 5).succeeds (genesisWorld origin) = true := by
+    (Initialize.exec ⟨true, 1, 100, 0⟩ 5).succeeds (genesisWorld origin) = true := by
   decide +kernel
 witness "iroha.instruction.v1::sccp::InitializeSccpV1" := initialize_succeeds
 
-def initializes (c : EscrowContext) (nets : List (Nat × AccountId)) : Bool :=
-  (Initialize.exec nets ⟨true, 1, 100, 0⟩ 5).succeeds (genesisWorld c)
+private def initializeProg : Prog (GState Unit) Unit := Initialize.exec ⟨true, 1, 100, 0⟩ 5
 
-/-- For these six original selections, exactly the recipes containing the SCCP risk
-implementation (symbol 2) select the extended inventory. -/
+/-- Compare the actual account event sequence and route table with the expected inventory. -/
+def initializes (c : EscrowContext) (nets : List (Nat × AccountId)) : Bool :=
+  let w := genesisWorld c
+  match initializeProg.run w with
+  | .error _ => false
+  | .ok (_, w') =>
+    decide (initializeProg.trace w = nets.map fun n => LedgerEvent.account n.2 true) &&
+    w'.fam.base.routes.length == nets.length &&
+    nets.all fun n => (w'.fam.base.routes.get n.1).any fun r =>
+      r.escrow == n.2 && r.stranded == 0 && r.revs.isEmpty
+
+/-- Exactly the release recipes containing the SCCP risk implementation (symbol 2)
+select the extended inventory. -/
 theorem release_inventory :
     ∀ r ∈ Iroha.Isi.Runtime.Foundation.recipes,
       Initialize.founded { origin with selection := r.identity } = some (r.impls.contains 2) := by
@@ -102,13 +112,15 @@ theorem sccp_foundations_initialize :
 
 /-- A missing required lookup cannot silently supply the baseline. -/
 theorem unresolved_catalog_refused :
-    initializes { origin with sccp := none } xorRoutes = false ∧
-    initializes { origin with selection := 5, sccp := none } allRoutes = false ∧
-    initializes { origin with combined := none } xorRoutes = false := by decide +kernel
+    initializeProg.succeeds (genesisWorld { origin with sccp := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with selection := 5, sccp := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with combined := none }) = false := by decide +kernel
 
-/-- The NPoS election recipe has no SCCP addition. Partial, reordered and foreign-root
-registrations cannot be substituted for the selected inventory. -/
-theorem wrong_inventory_refused :
+/-- Both staking recipes use the baseline. Partial, reordered and foreign-root registrations
+differ from the inventory actually installed by the instruction. -/
+theorem exact_inventory :
+    initializes origin xorRoutes = true ∧
+    initializes { origin with selection := 7 } xorRoutes = true ∧
     initializes { origin with selection := 6 } xorRoutes = true ∧
     initializes { origin with selection := 6 } allRoutes = false ∧
     initializes origin allRoutes = false ∧
@@ -121,10 +133,18 @@ theorem wrong_inventory_refused :
 /-- Even the selected inventory cannot overwrite a registered route or account. -/
 theorem occupied_registration_refused :
     let w := genesisWorld origin
-    let init : Prog (GState Unit) Unit := Initialize.exec xorRoutes ⟨true, 1, 100, 0⟩ 5
-    init.succeeds { w with ledger.account := fun a => decide (a = ⟨106⟩) } = false ∧
-    init.succeeds { w with fam.base.routes := [(6, ⟨⟨106⟩, 0, []⟩)] } = false := by
+    initializeProg.succeeds { w with ledger.account := fun a => decide (a = ⟨106⟩) } = false ∧
+    initializeProg.succeeds { w with fam.base.routes := [(6, ⟨⟨106⟩, 0, []⟩)] } = false := by
   decide +kernel
+
+/-- An occupied KUSD escrow conflicts with both SCCP foundations but leaves the four
+original registrations alone. -/
+theorem signed_inventory :
+    let occupied := fun selection => { genesisWorld { origin with selection } with
+      ledger := { emptyLedger with account := fun a => a == ⟨107⟩ } }
+    initializeProg.succeeds (occupied 0) = true ∧
+    initializeProg.succeeds (occupied 2) = false ∧
+    initializeProg.succeeds (occupied 5) = false := by decide +kernel
 
 /-- Revision 0 is quarantined. Local time has passed the earliest closure at 2000,
 but the rate is still open and proof 6 is exactly at the finalized source cut. -/

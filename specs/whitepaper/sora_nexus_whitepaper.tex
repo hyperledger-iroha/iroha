@@ -5404,23 +5404,31 @@ lists. The $39/k$ bound averages over $\lambda$ and allows the
 observer to change its guess with $\lambda$~\cite{q77fixed}.
 
 \textbf{Theorem 4.}
-\texttt{RawSequence.sequential} adds the costs of 136 table swaps,
-the observer's later reads and sampling failure for each reply.
-The sampler starts each coordinate at the first unread word. The
-last tape must yield 87 canonical candidates even if 77 distinct
-positions appear earlier~\cite{q77entropy,q77tapes}.
+\texttt{AdaptiveReplies.sequential} lets the next request depend on
+the history $h$. For a test $f$ taking values in $[0,1]$, write
+$Rf(h)$ and $Sf(h)$ for its expected value after one real or
+simulated reply. If $|Rf(h)-Sf(h)|\le b$ for every such test and
+history, the real and simulated continuations $f,g$ satisfy
+\[
+ |Rf(h)-Sg(h)|\le
+ \mathrm{E}_{h'\sim R(h)}|f(h')-g(h')|+b .
+\]
+Starting with the same final test gives $\min(1,mb)$ for $m$
+requests. Here $b$ covers 136 batches, later reads and sampling
+failure~\cite{q77entropy,q77tapes}. Each retry counts as a request.
 
 \textbf{From Rust to the model.}
 Lean proves the translated decoder correct for every byte string.
 On the reference transcript Rust and Lean agree on all 3,720
 field limbs and 77 positions~\cite{fastpqengine,q77tapes}. The source
-checks also cover the verifier schedule and the five folding rounds.
+checks also cover the verifier schedule, Merkle traversal and five
+folding rounds.
 
-Applying the oracle bounds to the executable still requires matching
-its call log and decoded openings to the replay. Simulation requires
-the stated conditional samples and equal output probabilities where
-successive experiments meet. The source archive lists these conditions
-alongside the theorem statements.
+Lean derives a successful replay from the logged calls and decoded
+payloads. Applying these bounds to the executable requires matching
+its encodings and arithmetic to that model. Simulation also requires
+the conditional sampling laws and circuit operations of
+Section~\ref{sec:fastpq-zk} for each request and continuation.
 
 \clearpage
 \setstretch{1.08}

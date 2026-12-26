@@ -146,7 +146,7 @@ fn fixture() -> Fixture {
         axt_binding: binding,
         manifest_view_root: manifest_root,
         expiry_slot: 100,
-        max_clock_skew_ms: Some(25),
+        max_clock_skew_ms: Some(5),
     }
     .sign_by_issuer_v1(context, issuer.private_key())
     .expect("sign handle");
@@ -295,6 +295,7 @@ pub(in crate::state) fn sign_public_spend(
     let proof = draft.proof.as_mut().unwrap();
     let mut envelope = norito::decode_canonical::<AxtProofEnvelope>(&proof.payload).unwrap();
     envelope.committed_amount = amount.as_numeric().try_mantissa_u128();
+    envelope.da_commitment = Some(anchor.da_manifest_digest.into());
     let binding = envelope.fastpq_binding.as_mut().unwrap();
     binding.source_tx_commitment = hex::encode(draft.source_occurrence.source_tx_commitment);
     binding.remote_spend_intent_commitments = vec![claim];
@@ -693,6 +694,72 @@ fn current_issuer_expiry_uses_consensus_slot_and_capped_signed_skew() {
         verify(&block.transaction(), &fixture),
         Err(AxtCurrentIssuerErrorV1::Expired)
     );
+}
+
+#[test]
+fn current_issuer_checks_signed_clock_skew_before_rounding_to_slots() {
+    let fixture = fixture();
+    // The slot length is 10 ms. Both 5 ms and 6 ms would round to one slot.
+    for (limit, requested, slot, expected) in [
+        (5, None, 101, Ok(())),
+        (5, Some(1), 101, Ok(())),
+        (5, Some(5), 101, Ok(())),
+        (
+            5,
+            Some(6),
+            99,
+            Err(AxtCurrentIssuerErrorV1::ExcessiveClockSkew),
+        ),
+        (
+            5,
+            Some(u32::MAX),
+            100,
+            Err(AxtCurrentIssuerErrorV1::ExcessiveClockSkew),
+        ),
+        (
+            0,
+            Some(1),
+            100,
+            Err(AxtCurrentIssuerErrorV1::ExcessiveClockSkew),
+        ),
+        (0, None, 100, Ok(())),
+        (0, None, 101, Err(AxtCurrentIssuerErrorV1::Expired)),
+    ] {
+        fixture.state.nexus.write().axt.max_clock_skew_ms = limit;
+        let mut draft = fixture.spend.draft.clone();
+        let mut handle = draft.handle.draft();
+        handle.max_clock_skew_ms = requested;
+        draft.handle = handle
+            .sign_by_issuer_v1(draft.handle.issuer_context, fixture.issuer.private_key())
+            .unwrap();
+        let spend = sign_public_spend(
+            draft,
+            fixture.spend.authorization.anchor,
+            fixture.spend.authorization.nonce,
+            &fixture.issuer,
+        );
+        let mut block = fixture.state.block(header(slot));
+        let mut projected = AxtSpendProjectionV1::default();
+        let result = block
+            .transaction()
+            .verify_current_axt_spend_issuer_claims_v1(
+                &spend,
+                fixture.invocation.code_hash(),
+                fixture.invocation.profile_id(),
+                spend.draft.handle.axt_binding,
+                &mut projected,
+            );
+        assert_eq!(
+            result, expected,
+            "limit={limit} requested={requested:?} slot={slot}"
+        );
+        if result.is_err() {
+            assert!(projected.counters.is_empty());
+            assert!(projected.budgets.is_empty());
+            assert!(projected.nonces.is_empty());
+            assert!(projected.transfers.is_empty());
+        }
+    }
 }
 
 #[test]

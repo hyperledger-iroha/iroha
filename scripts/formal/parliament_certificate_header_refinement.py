@@ -154,7 +154,7 @@ RULES = {
         Ok(())
     }"""),
     "bootstrap": (BASE + "purpose.rs", 'ParliamentNetworkBootstrapV1', "pub fn is_recognized(", """pub fn is_recognized(&self) -> bool {
-        self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+        (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1 || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1)
             && self.plan $plan:tt [0; 32]
     }"""),
     "profile": (BASE + "bytes.rs", 'ProofProfileIdV1', "pub fn is_v1(", """pub fn is_v1(&self) -> bool {
@@ -542,6 +542,9 @@ def generate(source=None):
     sym = {k: {"<": "<", ">": ">", "<=": "≤", ">=": "≥", "!=": "≠", "==": "="}[v] for k,v in ops.items()}
     const = constants()
     authorization = byte_constant(BASE+"purpose.rs", "pub const TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1: [u8; 32] = [", 32)
+    decision_2536 = byte_constant(BASE+"purpose.rs", "pub const TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1: [u8; 32] = [", 32)
+    if decision_2536 == authorization:
+        raise ValueError("Parliament bootstrap decisions must be distinct")
     profile = byte_constant(BASE+"bytes.rs", "pub const V1: Self = Self([", 64, True)
     if rust_item(BASE+"qualification.rs::pub const PARLIAMENT_BALLOT_QUALIFICATION_V1:")[2].strip() != (
             "pub const PARLIAMENT_BALLOT_QUALIFICATION_V1: Option<Digest512> = None;"):
@@ -566,11 +569,12 @@ inductive Purpose
 
 def profileV1 : Nat := {profile}
 def bootstrapAuthority : Nat := {authorization}
+def bootstrap2536Authority : Nat := {decision_2536}
 
 def purposeValid : Purpose → Bool
   | .candidate version profile => decide (version = 1 ∧ profile = profileV1)
   | .qualified _ => false
-  | .bootstrap auth plan => decide (auth = bootstrapAuthority ∧ plan {ops["plan"]} 0)
+  | .bootstrap auth plan => decide ((auth = bootstrapAuthority ∨ auth = bootstrap2536Authority) ∧ plan {ops["plan"]} 0)
 
 inductive ExpectedHead
   | absent (subject : Nat)

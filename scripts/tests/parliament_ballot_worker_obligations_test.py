@@ -230,8 +230,10 @@ def test_finite_native_stack_and_refusal_evidence_retains_open_rows():
                   native_malloc_bytes=17, native_mapping_bytes=23, native_storage_enforced=False)
     image = Image({"recur": ["bl {recur}", "ret"]}, imports=ledger.HOOKS)
     image.thread_storage = {"template_bytes": 24}
+    sweep = {"shapes": 1, "largest_stamp_stack_sample_bytes": 110, "stamp_native_observations": 1,
+             "largest_stamp_native_bytes": 27}
     mode = SimpleNamespace(name="accel", image=image, campaign=[{"case": case(), "report": report}],
-                           stamp_sweep={"shapes": 1}, boundaries=[])
+                           stamp_sweep=sweep, boundaries=[])
     evidence = SimpleNamespace(modes=[mode], permutations={3: {"verification_panic": 1},
                                                            1000: {"complete": 10, "stamp": 3}})
     for check, key, value in ((ledger.stack_containment, "recursive_components", 1),
@@ -242,12 +244,56 @@ def test_finite_native_stack_and_refusal_evidence_retains_open_rows():
         assert exc.value.facts["accel"][key] == value
         if check is ledger.native_storage:
             assert exc.value.facts["accel"]["main_image_tls"] == image.thread_storage
+            assert exc.value.facts["accel"]["observations"] == 2
+        if check is ledger.stack_containment:
+            assert exc.value.facts["accel"]["allocator_sample_bytes"] == 110
+    sweep["largest_stamp_native_bytes"] = 41
+    with pytest.raises(ledger.Unproven) as exc:
+        ledger.native_storage(evidence)
+    assert exc.value.facts["accel"]["largest_observed_bytes"] == 41
+    sweep["stamp_native_observations"] = 0
+    with pytest.raises(ValueError, match="missing native observations in stamp sweep"):
+        ledger.native_storage(evidence)
+    sweep["stamp_native_observations"] = 1
     image.thread_storage = {"template_bytes": (22 << 20) + 1}
     with pytest.raises(ValueError, match="TLS template"):
         ledger.native_storage(evidence)
     report["native_storage_enforced"] = True
     with pytest.raises(ValueError, match="native observation"):
         ledger.native_storage(evidence)
+
+
+@pytest.mark.parametrize("seats,bodies,bond,limbs,policy_delta,stamp_delta", [
+    (3, 9, 2, 1, 1, 0), (500, 9, 2, 1, 1, 0), (1000, 10, 17, 2, 0, 0),
+    (3, 2, 1, 1, 3, 2), (1000, 2, 1, 1, 3, 2),
+])
+def test_counted_policy_and_stamp_use_real_widths(seats, bodies, bond, limbs, policy_delta, stamp_delta):
+    from parliament_ballot_worker_shapes_test import structure
+
+    context = shapes.synthesize(structure(), (seats, bodies, bond, limbs)).write()
+    stages = ("envelope_decode", "envelope_scope", "stamp", "proof", "complete")
+    upper = dict.fromkeys(stages, 30_000)
+    for stage in stages:
+        accepted = stage == "complete"
+        child = probe.Case("original", b"e", context, (), int(not accepted),
+                           "accepted" if accepted else "rejected", stage)
+        result = ledger.fixture_permutations(child, seats, upper)
+        delta = policy_delta + (0 if stage.startswith("envelope_") else stamp_delta)
+        assert result == {**upper, stage: 30_000 - delta}
+        assert upper == dict.fromkeys(stages, 30_000)
+    with pytest.raises(ValueError, match="roster size"):
+        ledger.fixture_permutations(child, seats + 1, upper)
+    with pytest.raises(ValueError, match="inconsistent canonical hash schedule"):
+        ledger.fixture_permutations(child, seats, {"complete": 1})
+
+
+def test_no_count_is_inferred_from_a_partial_or_unknown_refusal():
+    assert ledger.fixture_permutations(case("empty_arena"), 3, {}) == {}
+    assert ledger.fixture_permutations(case("empty_context"), 3, {"context_decode": 0}) == {"context_decode": 0}
+    for child in (probe.Case("short_peak", b"e", b"c", (), 73, "resource_exhausted", None),
+                  probe.Case("panic", b"e", b"c", (), 4, "worker_error", "verification_panic")):
+        with pytest.raises(ValueError, match="no exact kernel schedule"):
+            ledger.fixture_permutations(child, 3, {"verification_panic": 123})
 
 
 def test_both_candidate_roles_have_independent_source_bounds():
@@ -257,6 +303,18 @@ def test_both_candidate_roles_have_independent_source_bounds():
     assert result["registration"]["scalar_clmul64_calls_upper_bound"] == 8_250_072
     assert result["vote"]["vector_clmul64_calls_upper_bound"] == 13_909_439
     assert result["vote"]["keccak_f1600"] == evidence.permutations[1000]["complete"]
+    assert result["registration"]["keccak_f1600"] > 0
+    assert result["vote"]["roster_sizes_checked"] == 998
+    assert result["vote"]["scheduled_outcomes"] == 26
+    from parliament_ballot_worker_shapes_test import structure
+
+    context = shapes.synthesize(structure(), (3, 9, 2, 1)).write()
+    ordinary = probe.Case("original", b"e", context, (), 0, "accepted", "complete")
+    assert ledger.fixture_permutations(ordinary, 3, evidence.permutations[3])["complete"] == 16_190
+    assert evidence.permutations[3]["complete"] == 16_191
+    evidence.permutations[500]["proof"] += 1
+    with pytest.raises(ValueError, match="fixture hash schedule differs at 500"):
+        ledger.kernel_maximum(evidence)
 
 
 def test_largest_shape_requires_success_and_partial_sweep_cannot_certify_all_inputs(tmp_path, monkeypatch):
@@ -272,7 +330,8 @@ def test_largest_shape_requires_success_and_partial_sweep_cannot_certify_all_inp
     whole = probe.Case("original", bytes(ledger.allocations.ENVELOPE), context, (), 0, "accepted", "complete")
     row = {"fixture": "s1000-valid", "case": whole, "report": report, "journal": journal}
     mode = SimpleNamespace(name="portable", campaign=[row], boundaries=[], stamp_sweep={
-        "shapes": len(shapes.shapes()), "all_shape_combinations_observed": False})
+        "shapes": len(shapes.shapes()), "all_shape_combinations_observed": False,
+        "largest_stamp_prefix_bytes": 1024, "largest_stamp_total_block_bytes": 2048})
     evidence = SimpleNamespace(repo=ledger.ROOT, modes=[mode])
     monkeypatch.setattr(ledger, "FIXTURES", {"s1000-valid": 1000})
     bound = ledger.allocations.maximum()
@@ -280,6 +339,12 @@ def test_largest_shape_requires_success_and_partial_sweep_cannot_certify_all_inp
     assert ledger.largest_ballot(evidence)["portable"] == {
         "completed": 1, "headroom_bytes": (32 << 20) - bound["prefix_upper_bytes"]}
     assert ledger.heap_containment(evidence)["portable"]["largest_prefix_bytes"] == report["arena_max_block_end"]
+    mode.stamp_sweep.update(largest_stamp_prefix_bytes=32 << 20, largest_stamp_total_block_bytes=33 << 20)
+    heap = ledger.heap_containment(evidence)["portable"]
+    assert heap["largest_prefix_bytes"] == 32 << 20 and heap["largest_sum_of_requests_bytes"] == 33 << 20
+    mode.stamp_sweep["largest_stamp_prefix_bytes"] += 64
+    with pytest.raises(ValueError, match="stamp prefix"):
+        ledger.heap_containment(evidence)
     with pytest.raises(ledger.Unproven, match="stamp refusal") as error:
         ledger.allocation_sequence(evidence)
     assert error.value.facts["portable"]["whole_inputs"]["s1000-valid/original"]["requests"] == len(layouts)
@@ -292,6 +357,52 @@ def test_largest_shape_requires_success_and_partial_sweep_cannot_certify_all_inp
     row["case"] = probe.Case("original", whole.envelope, context, (), 1, "rejected", "proof")
     with pytest.raises(ValueError, match="no fixture"):
         ledger.largest_ballot(evidence)
+
+
+def test_refusal_replay_stops_at_the_exact_checked_prefix(tmp_path, monkeypatch):
+    from parliament_ballot_worker_shapes_test import structure, trace
+
+    shape = (3, 9, 2, 1)
+    context = shapes.synthesize(structure(), shape).write()
+    envelope = bytes(ledger.allocations.ENVELOPE)
+    fixture = "s3-valid"
+    monkeypatch.setattr(ledger, "FIXTURES", {fixture: 3})
+    monkeypatch.setattr(ledger.allocations, "report", lambda _: {})
+    original = probe.Case("original", envelope, context, (), 0, "accepted", "complete")
+    healthy = tmp_path / "accepted"
+    healthy.write_bytes(trace(ledger.allocations.requests(*shape)))
+    original_row = {"case": original, "fixture": fixture, "journal": healthy}
+    mode = SimpleNamespace(name="accel", campaign=[original_row], boundaries=[],
+                           stamp_sweep={"all_shape_combinations_observed": False})
+    evidence = SimpleNamespace(repo=ledger.ROOT, modes=[mode])
+    for name, stage, code in (("wrong_trusted_network", "context_network", 4),
+                              ("wrong_trusted_body", "envelope_scope", 1),
+                              ("other_network", "envelope_network", 1),
+                              ("other_profile", "envelope_profile", 1),
+                              ("bad_list_digest", "context_check", 4)):
+        path = tmp_path / name
+        frames = shapes.split(context[shapes.HEADER:])
+        if name == "bad_list_digest":
+            frames[3] = bytes(64)
+        data = shapes.frame("AuthenticatedBallotContextV1", shapes.join(frames))
+        child = probe.Case(name, envelope, data, (), code, "worker_error" if code == 4 else "rejected", stage)
+        group = mode.campaign if name.startswith("wrong_trusted_") else mode.boundaries
+        group.append({"case": child, "fixture": fixture, "journal": path})
+        layouts = ledger.allocations.requests(*shape, "list_digest" if name == "bad_list_digest" else stage)
+        path.write_bytes(trace(layouts + [("unexpected", 1, 1)]))
+        with pytest.raises(ValueError, match=f"{name}: 1 requests follow"):
+            ledger.allocation_sequence(evidence)
+        path.write_bytes(trace(layouts))
+    with pytest.raises(ledger.Unproven) as exc:
+        ledger.allocation_sequence(evidence)
+    facts = exc.value.facts["accel"]["refusal_prefixes"]
+    assert len(facts) == 5 and facts[f"{fixture}/bad_list_digest"]["stage"] == "list_digest"
+    mode.boundaries[-1]["journal"] = None
+    with pytest.raises(ValueError, match="missing typed journal"):
+        ledger.allocation_sequence(evidence)
+    monkeypatch.setattr(ledger, "FIXTURES", {fixture: 500})
+    with pytest.raises(ValueError, match="wrong roster size"):
+        ledger.allocation_sequence(evidence)
 
 
 def test_stamp_sweep_must_replay_the_verified_original(tmp_path, monkeypatch):

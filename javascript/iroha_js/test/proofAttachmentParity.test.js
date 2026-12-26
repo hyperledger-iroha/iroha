@@ -37,7 +37,7 @@ for (const [surface, moduleUrl] of [
     const instruction = module.buildFinalizeElectionInstruction({
       electionId: "privacy-parity",
       tally: [1, 0],
-      proof: input,
+      tallyProof: input,
     });
     const proof = instruction.zk.FinalizeElection.tally_proof;
     assert.equal(proof.vk_ref.name, "lane/privacy::membership_v1");
@@ -56,7 +56,7 @@ for (const [surface, moduleUrl] of [
         module.buildFinalizeElectionInstruction({
           electionId: "privacy-parity",
           tally: [1, 0],
-          proof: {
+          tallyProof: {
             ...attachmentInput(),
             verifyingKeyRef: "lane/privacy:legacy",
           },
@@ -68,7 +68,7 @@ for (const [surface, moduleUrl] of [
         module.buildFinalizeElectionInstruction({
           electionId: "privacy-parity",
           tally: [1, 0],
-          proof: {
+          tallyProof: {
             ...attachmentInput(),
             lanePrivacy: {
               commitmentId: 0,

@@ -2,7 +2,7 @@
 //! the selected interface, custody records or access declarations.
 
 use super::*;
-use additions::{INROU_WATERMARKS, NPOS_ELECTION};
+use additions::{INROU_WATERMARKS, NPOS_ELECTION, STAKING_COMMISSION};
 
 fn failure(module: &str, reason: &'static str) -> CatalogError {
     CatalogError::Addition {
@@ -135,6 +135,14 @@ fn selected(selection: &RootSelectionV1, rule: Addition) -> Result<bool, Catalog
     }
 }
 
+/// Whether a new validator can opt into delegation with a commission alone.
+/// Both direct registrations and candidates share the validator registration owner.
+pub(crate) fn commission_only_registration(
+    selection: &RootSelectionV1,
+) -> Result<bool, CatalogError> {
+    selected(selection, STAKING_COMMISSION)
+}
+
 /// Whether the selected host advert owner retains timestamps after expiry.
 pub(crate) fn inrou_watermarks_enabled(selection: &RootSelectionV1) -> Result<bool, CatalogError> {
     selected(selection, INROU_WATERMARKS)
@@ -152,6 +160,75 @@ pub(crate) fn nomination_weighted_election(
 mod tests {
     use super::*;
     const CANDIDATE: &str = NPOS_ELECTION.rebinds[0];
+
+    #[test]
+    fn commission_only_registration_requires_the_selected_validator_owner() {
+        let catalog = release_catalog().unwrap();
+        let before = &catalog.baseline;
+        let marker = crate::runtime::commission_only_genesis_parameter().unwrap();
+        let founded = catalog.global_foundation(marker.id()).unwrap();
+        let (after, published) = catalog
+            .build_foundation(&[STAKING_COMMISSION.module])
+            .unwrap();
+        assert_eq!(after, founded.selection);
+        assert_eq!(published, founded.definitions);
+        assert_eq!(catalog.unsupported(&after), None);
+        assert!(commission_only_registration(&after).unwrap());
+        assert!(!nomination_weighted_election(&after).unwrap());
+        assert!(
+            catalog
+                .single_rebind_for(&after, STAKING_COMMISSION)
+                .is_err()
+        );
+        for other in catalog.global_foundations() {
+            assert_eq!(
+                commission_only_registration(&other.selection).unwrap(),
+                other.parameter.id() == marker.id(),
+            );
+        }
+
+        let at = before
+            .bindings
+            .iter()
+            .position(|b| b.wire_id == STAKING_COMMISSION.rebinds[0])
+            .unwrap();
+        let mut unbound = before.clone();
+        let owner = after.bindings[at].implementation;
+        unbound.active.push(owner);
+        unbound.active.sort_unstable();
+        unbound.check_closure(&published).unwrap();
+        assert!(!commission_only_registration(&unbound).unwrap());
+        unbound.bindings[at].implementation = owner;
+        assert_eq!(unbound, after);
+
+        let mut inactive = before.clone();
+        inactive.bindings[at].implementation = owner;
+        assert!(commission_only_registration(&inactive).is_err());
+        let mut mismatched = after;
+        mismatched.bindings[at].interface = catalog
+            .checked_binding(before, NPOS_ELECTION)
+            .unwrap()
+            .interface;
+        assert!(commission_only_registration(&mismatched).is_err());
+    }
+
+    #[test]
+    fn commission_and_election_rules_compose_independently_across_services() {
+        let catalog = release_catalog().unwrap();
+        let commission = STAKING_COMMISSION.module;
+        let election = NPOS_ELECTION.module;
+        let service = additions::DEFERRED_CONSENT.module;
+        let (first, _) = catalog
+            .build_foundation(&[commission, service, election])
+            .unwrap();
+        let (last, _) = catalog
+            .build_foundation(&[election, service, commission])
+            .unwrap();
+        assert_eq!(first, last);
+        assert!(commission_only_registration(&first).unwrap());
+        assert!(nomination_weighted_election(&first).unwrap());
+        assert!(!inrou_watermarks_enabled(&first).unwrap());
+    }
 
     #[test]
     fn inrou_watermarks_require_the_selected_advert_owner() {
@@ -304,6 +381,24 @@ mod tests {
         );
         selection.bindings.remove(at);
         assert!(nomination_weighted_election(&selection).is_err());
+    }
+
+    #[test]
+    fn parliament_bootstrap_leaves_npos_to_a_second_decision() {
+        let catalog = release_catalog().unwrap();
+        let parliament = additions::PARLIAMENT_ANONYMOUS.module;
+        let (first, _) = catalog.build_foundation(&[parliament]).unwrap();
+        assert!(parliament_runtime_enactment::selected_in(catalog, &first).unwrap());
+        assert!(!nomination_weighted_election(&first).unwrap());
+        let (second, _) = catalog
+            .build_foundation(&[parliament, NPOS_ELECTION.module])
+            .unwrap();
+        assert!(parliament_runtime_enactment::selected_in(catalog, &second).unwrap());
+        assert!(nomination_weighted_election(&second).unwrap());
+        assert_eq!(first.installed_storage, second.installed_storage);
+        assert_eq!(first.kernel, second.kernel);
+        assert_eq!(first.services_profile, second.services_profile);
+        assert_eq!(catalog.unsupported(&second), None);
     }
 
     #[test]

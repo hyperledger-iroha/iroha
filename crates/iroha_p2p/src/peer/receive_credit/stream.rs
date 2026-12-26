@@ -106,7 +106,7 @@ struct Queued<T> {
     body: Body<T>,
     ownership: OutboundPostOwnership,
 }
-/// One complete record being written: `u32 header length || header || sealed body`.
+/// One Data record or a bounded write of independently sealed controls.
 struct Writing {
     record: Vec<u8>,
     offset: usize,
@@ -129,6 +129,36 @@ impl Writing {
             ownership: None,
             _bytes: None,
         })
+    }
+    /// Use the remainder of the fixed control cell for ready Low requests.
+    /// Each request still has its own prefix, header, nonce and tag. The
+    /// caller only uses this when no other scheduling rank is ready.
+    fn append_requests<'a, E: Enc, T: 'a>(
+        &mut self,
+        crypto: &cryptographer::Cryptographer<E>,
+        waiting: impl Iterator<Item = &'a mut Queued<T>>,
+    ) -> Result<(), Error> {
+        let width = self.record.len();
+        let slots = (ENVELOPE_BYTES / width).min(4);
+        for post in waiting.take(slots - 1) {
+            if post.header.plaintext <= u64::from(record::GOSSIP_ADVANCE_MAX)
+                || post.header.kind()? != Kind::Request
+            {
+                break;
+            }
+            if self.record.len() == width {
+                self.record
+                    .try_reserve_exact((slots - 1) * width)
+                    .map_err(|_| Error::FrameTooLarge)?;
+            }
+            let next = record::seal_record(crypto, &post.header, &[])?;
+            if next.len() != width {
+                return Err(Error::Format);
+            }
+            self.record.extend_from_slice(&next);
+            post.phase = Phase::Requested;
+        }
+        Ok(())
     }
     /// Seal the granted Data record in place, retaining its original charge.
     fn data<E: Enc, T>(
@@ -641,17 +671,27 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 match rank % 3 {
                     0 => {
                         let backlog = self.queued[i].len() > 1;
-                        let post = self.queued[i]
-                            .iter_mut()
+                        let mut waiting = self.queued[i].iter_mut();
+                        let post = waiting
                             .find(|p| p.phase == Phase::Waiting)
                             .expect("ready request");
                         if backlog && post.header.kind()? == Kind::RequestRun {
                             post.header = post.header.with_kind(Kind::Request);
                         }
-                        let record = Writing::control(&self.crypto, post.header)?;
+                        let mut record = Writing::control(&self.crypto, post.header)?;
                         post.phase = Phase::Requested;
                         if i == Class::Low.index() {
                             self.path_delay.sent(post.header.sequence);
+                            // All following requests overlap the first delay
+                            // sample. Keep small-message runs and competing
+                            // ranks on the ordinary one-record path.
+                            if backlog
+                                && !check_grants
+                                && ready == REQUEST_RANKS[i]
+                                && post.header.plaintext > u64::from(record::GOSSIP_ADVANCE_MAX)
+                            {
+                                record.append_requests(&self.crypto, waiting)?;
+                            }
                         }
                         record
                     }

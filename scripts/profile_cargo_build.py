@@ -20,7 +20,7 @@ import stat
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
@@ -2596,11 +2596,24 @@ def artifact_unit(message: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def parse_cargo_messages(lines: Iterable[str]) -> tuple[list[dict[str, Any]], int, int]:
-    """Extract stable unit identities and fresh/compiled counts from Cargo JSON."""
-    units: list[dict[str, Any]] = []
-    fresh = 0
-    compiled = 0
+@dataclass
+class CargoMessages:
+    """Local profile units and the original messages needed to validate the sample."""
+
+    units: list[dict[str, Any]] = field(default_factory=list)
+    fresh: int = 0
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
+    build_scripts: list[dict[str, Any]] = field(default_factory=list)
+    finishes: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def compiled(self) -> int:
+        return len(self.units) - self.fresh
+
+
+def parse_cargo_messages(lines: Iterable[str]) -> CargoMessages:
+    """Decode a local Cargo log once, retaining source order except for sorted units."""
+    result = CargoMessages()
     for line in lines:
         try:
             message = json.loads(line)
@@ -2608,16 +2621,20 @@ def parse_cargo_messages(lines: Iterable[str]) -> tuple[list[dict[str, Any]], in
             continue
         if not isinstance(message, dict):
             continue
-        unit = artifact_unit(message)
-        if unit is None:
-            continue
-        units.append(unit)
-        if bool(message.get("fresh", False)):
-            fresh += 1
-        else:
-            compiled += 1
-    units.sort(key=canonical_json_bytes)
-    return units, fresh, compiled
+        reason = message.get("reason")
+        if reason == "build-finished":
+            result.finishes.append(message)
+        elif reason == "build-script-executed":
+            result.build_scripts.append(message)
+        elif reason == "compiler-artifact":
+            # Keep incomplete artifacts too, so a missing unit remains detectable.
+            result.artifacts.append(message)
+            unit = artifact_unit(message)
+            if unit is not None:
+                result.units.append(unit)
+                result.fresh += bool(message.get("fresh", False))
+    result.units.sort(key=canonical_json_bytes)
+    return result
 
 
 def timing_html(target_dir: Path) -> dict[str, Any] | None:

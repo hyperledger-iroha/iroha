@@ -1,8 +1,11 @@
 import Iroha.Isi.Runtime.TairaActivation
 
-/-! The one Taira SORA Parliament bootstrap certificate. The signed boundary authenticates
+/-! The one-use SORA Parliament bootstrap certificate for each authorized Taira deployment. The signed boundary authenticates
 the deployment, four plan signatures, ordered roster, registered proposer and exact release
-addition. The handler consumes the matching kind/plan marker and stores the complete frame. -/
+addition. The deployment projection includes both Taira chain/ledger pairs for this instruction.
+For ledger 2536, `Crypto.certified` requires the release-pinned chain, authorization digest,
+predecessor, notice and proposer digest. It does not authorize other activation kinds on 2536.
+The handler consumes the matching kind/plan marker and stores the complete frame. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets
 
@@ -106,6 +109,9 @@ isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn plan_record_matches(",
     "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn verify(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn is_deployment(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn is_taira_2536_parliament_deployment(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::fn matches_2536_decision(",
     "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
     "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",

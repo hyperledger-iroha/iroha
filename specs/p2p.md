@@ -253,6 +253,13 @@ up to the post burst limit. When those FIFOs are empty, the peer can take
 a ready I/O step immediately. If I/O stalls it polls the eligible FIFOs
 before parking so a concurrent post can wake it.
 
+When an ordinary Low Request is the only ready rank, the writer can send
+up to four consecutive waiting Low Requests in one write and flush. Each
+must name a canonical frame above 16 KiB. The group fits one fixed control
+cell and never waits for more posts. Each Request keeps its own framing,
+sequence, nonce, tag and grant. A partial write resumes at the byte offset
+within the group. Only a subsequent Data flush acknowledges a post.
+
 The reader sends admitted messages directly to the network actor while the
 class queue has space. On the first full queue it starts a FIFO worker for
 that class and directs its later messages through the same worker for the rest

@@ -130,13 +130,15 @@ the prior source header and lane incarnation, and both issuer signatures in the
 transaction view. A single ordered projection checks counters, replay keys and
 family budgets across completed envelopes without writing State.
 
-`State::verify_finalized_axt_transfer_claim_v1` is a read-only diagnostic.
-It checks the original certified execution, complete block roots, ordered
-Network inputs, successful output, exact transfer and proof against the
-claimed receipt. A valid signature cannot supply an absent transaction State
-root or effect commitment. Block admission, State application and replay
-therefore still refuse remote spends. The native network scenarios do not
-qualify this IVM path.
+`State::verify_finalized_axt_transfer_claim_v1` accepts a separate
+`CommitCertificate` for read-only verification. It authenticates the original
+execution, verifies the submitted quorum and signed availability under the
+parent's schedule, and checks complete block roots, ordered Network inputs,
+successful output, exact transfer and proof against the claimed receipt.
+The spend wire still carries only certificate digests. A valid signature
+cannot supply an absent transaction State root or effect commitment. Block
+admission, State application and replay therefore still refuse remote spends.
+The native network scenarios do not qualify this IVM path.
 
 ## Operator Expectations
 
@@ -236,6 +238,13 @@ The node must independently verify the exact QC and DA evidence against that
 block. The particular subset of voters in a node's local certificate must
 never determine consensus acceptance.
 
+The QC and DA digests are `Hash::new` of the canonical `commit_qc()` and
+`availability()` bytes, respectively. The committee digest is the incumbent
+`ValidatorEpochContextV1::context_id()`, including the ordered credentials
+and their lineage. The witness must carry the original consensus header and
+result preimage. Its QC and signed RS16 frame undergo the same verification
+as native certificates against that execution and the original payload.
+
 The ordered transaction-set digest is computed by the shared
 `axt_ordered_transaction_set_digest_v1` over each complete
 `TransactionEntrypoint::encode_wire_v1()` in Network input order. Internal execution outputs have separate identities.
@@ -269,8 +278,8 @@ The signed AXT V1 wire carries the claimed receipt and exact occurrence.
 Only `AxtAnchoredSpendV1` values can appear in the spend list. The native
 execution commitment exposes the parent and final World roots for the block.
 It does not expose an intermediate root and complete ordered effects for each
-transaction. TODO: authenticate those facts and the selected QC, committee and
-signed DA manifest, prove the complete-root transition and apply the fresh
+transaction. TODO: authenticate those facts, carry the certificate witness
+through consensus, prove the complete-root transition and apply the fresh
 nonce, source coordinate, counter, budget and effects atomically during
 execution and replay.
 Core maps local FASTPQ allocation failure to operational deferral in the block,

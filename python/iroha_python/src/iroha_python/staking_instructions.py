@@ -40,8 +40,8 @@ from .validator_staking import (
 if TYPE_CHECKING:
     from .crypto import Instruction
 
-# Reserved registration and bond metadata; see `DelegationTerms` in iroha_data_model.
-_RETIRED_DELEGATION_LIMIT = "delegation_limit_xor_minor"
+# Reserved registration and bond metadata follow Rust DelegationContract.
+_DELEGATION_LIMIT = "delegation_limit_xor_minor"
 _OPERATOR_COMMISSION = "operator_commission_bps"
 # Field order of each Rust instruction in crates/iroha_data_model/src/isi/staking.rs.
 _LAYOUTS: dict[str, tuple[Any, ...]] = {
@@ -69,13 +69,28 @@ _LAYOUTS: dict[str, tuple[Any, ...]] = {
 
 @dataclass(frozen=True)
 class StakingDelegationTermsV1:
-    """Commission in basis points. Zero opens nominations without charging commission."""
+    """Signed terms for one tenure. The baseline requires capacity in billionths of XOR.
+
+    A commission-only registration omits the limit. Nominations restate the
+    validator's retained terms even if the registration policy has changed.
+    """
 
     commission_bps: int
+    limit_xor_minor: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.commission_bps) is not int or not 0 <= self.commission_bps <= 10_000:
             raise ValueError("operator commission must be an integer from 0 to 10000 basis points")
+        if self.limit_xor_minor is not None:
+            if type(self.limit_xor_minor) is not int or not 0 < self.limit_xor_minor < 1 << 64:
+                raise ValueError("delegation limit must be a positive u64 count of XOR minor units")
+            if self.commission_bps == 10_000:
+                raise ValueError("operator commission must be below 10000 bps with a limit")
+
+    def covers(self, amount: KotodamaQuantity) -> bool:
+        """Check one nomination. The ledger also counts existing and pending nominations."""
+        limit = self.limit_xor_minor
+        return limit is None or amount.mantissa * 1_000_000_000 <= limit * 10**amount.scale
 
 
 @dataclass(frozen=True)
@@ -155,9 +170,11 @@ def _signed_metadata(
     if metadata is not None and not isinstance(metadata, Mapping):
         raise TypeError("metadata must be a mapping")
     values = dict(metadata or {})
-    if _RETIRED_DELEGATION_LIMIT in values or _OPERATOR_COMMISSION in values:
+    if _DELEGATION_LIMIT in values or _OPERATOR_COMMISSION in values:
         raise ValueError("metadata cannot contain reserved delegation fields")
     if delegation is not None:
+        if delegation.limit_xor_minor is not None:
+            values[_DELEGATION_LIMIT] = delegation.limit_xor_minor
         values[_OPERATOR_COMMISSION] = delegation.commission_bps
     return values
 
@@ -174,7 +191,7 @@ def build_register_public_lane_validator_instruction(
     delegation: StakingDelegationTermsV1 | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> StakingInstructionV1:
-    """Build a direct registration; omitting ``delegation`` closes it to nominations."""
+    """Register with the selected terms or omit ``delegation`` for self-stake only."""
     signed = _signed_metadata(metadata, delegation)
     # A candidate preparation schedules a fresh peer key for RegisterPublicLaneCandidate.
     _bind(
@@ -212,7 +229,7 @@ def build_bond_public_lane_stake_instruction(
     delegation: StakingDelegationTermsV1 | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> StakingInstructionV1:
-    """Build a self-bond or a nomination that restates the registered commission."""
+    """Build a self-bond or a nomination that restates the full registered agreement."""
     signed = _signed_metadata(metadata, delegation)
     if staker == validator and delegation is not None:
         raise ValueError("a self-bond cannot change the registered delegation terms")
@@ -228,6 +245,8 @@ def build_bond_public_lane_stake_instruction(
         staker=staker,
         amount=amount,
     )
+    if delegation is not None and not delegation.covers(amount):
+        raise ValueError("the nomination exceeds the signed delegation limit")
     return _instruction(
         "BondPublicLaneStake", lane_id, validator, staker, amount, signed, prepared.plan
     )

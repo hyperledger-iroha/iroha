@@ -94,6 +94,7 @@ on:
       - "scripts/formal/fastpq_public_replay.py"
       - "scripts/formal/fastpq_degree_replay.py"
       - "scripts/formal/fastpq_challenge_replay.py"
+      - "scripts/formal/fastpq_*_refinement.py"
       - "scripts/zk_semantic_profile_reference.py"
       - "specs/zk_primitive_workloads.json"
       - "fixtures/fastpq/q77-transcript-profile.json"
@@ -102,6 +103,7 @@ on:
       - "scripts/formal/amx_decision_replay.py"
       - "scripts/formal/amx_relay_replay.py"
       - "pytests/scripts/fastpq_amx_contract_test.py"
+      - "pytests/scripts/fastpq_*_refinement_test.py"
       - "crates/fastpq_isi/src/**"
       - "crates/fastpq_prover/src/**"
       - "crates/iroha_payment/src/workflow/engine.rs"
@@ -257,6 +259,12 @@ jobs:
           lake env lean --run tools/FastpqAmxVectors.lean --check
       - name: Check the FASTPQ and AMX models against their reviewed Rust sources
         run: python3 -B scripts/formal/fastpq_amx_contract.py --check
+      - name: Check the FASTPQ decoder, schedule, Merkle traversal and FRI walk
+        run: |
+          python3 -B scripts/formal/fastpq_decoder_refinement.py --check
+          python3 -B scripts/formal/fastpq_schedule_refinement.py --check
+          python3 -B scripts/formal/fastpq_merkle_refinement.py --check
+          python3 -B scripts/formal/fastpq_walk_refinement.py --check
       - name: Check the Sumeragi models against their reviewed Rust sources
         run: python3 -B scripts/formal/sumeragi_contract.py --check
       - name: Check the catalog and its Rust anchors
@@ -291,6 +299,7 @@ jobs:
           python3 -B -m pytest -q pytests/scripts/sumeragi_kernel_refinement_test.py pytests/scripts/sumeragi_kernel_lookup_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_field_refinement_test.py pytests/scripts/sumeragi_field_arithmetic_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_replay_test.py pytests/scripts/sumeragi_contract_test.py pytests/scripts/fastpq_amx_contract_test.py
+          python3 -B -m pytest -q pytests/scripts/fastpq_*_refinement_test.py
   conformance:
     runs-on: ubuntu-24.04
     timeout-minutes: 120

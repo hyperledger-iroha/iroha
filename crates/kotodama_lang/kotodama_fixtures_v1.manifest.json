@@ -4474,6 +4474,7 @@
         "source_string_pointer_encoding_keeps_hex_prefix_literal",
         "state_codegen_rejects_legacy_name_literal_carrier",
         "entry_spills_use_stack_frame",
+        "specialist_query_keys_normalize_only_byte_arguments",
         "json_string_and_bool_getters_emit_their_registry_syscalls",
         "ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls",
         "every_builtin_codegen_matches_its_registry_operation_syscalls",
@@ -4524,7 +4525,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "5c271d0205b21b66c2058d65a65fa453825a0f7a6c17b43349ae5761112a23cf"
+      "test_names_sha256": "55a84121444d0321ec43812f8ab26623f56a9ea7b39f9575a25328dea3095326"
     },
     {
       "external_fixtures": [],
@@ -4729,6 +4730,7 @@
         "raw_namespaced_host_bridges_are_not_builtins",
         "noncanonical_crypto_aliases_are_rejected",
         "truncated_scalar_crypto_and_ephemeral_nullifier_calls_are_rejected_from_source",
+        "parameter_queries_require_a_name_while_instance_queries_also_accept_addresses",
         "branded_feature_diagnostics_never_leak_compiler_internal_english_names",
         "language_feature_diagnostics_use_only_branded_terms",
         "public_valcom_operands_are_rejected_in_favour_of_typed_secrets",
@@ -4813,7 +4815,7 @@
         "user_lowering_names_do_not_bypass_effect_analysis",
         "lazy_error_helpers_do_not_definitely_initialize_state"
       ],
-      "test_names_sha256": "621b834330c60fa9a26aa8bf2ca8eb90fbd4072c77de705b1ba1d7668999a0ef"
+      "test_names_sha256": "6509298829a0b4bf1e5ada0252ad963c6bd381570679c1e8f02c5f38bf26d4d1"
     },
     {
       "external_fixtures": [],
@@ -4942,5 +4944,5 @@
       "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "d48d61cee5d1f73e21560decaccc8fbce98109c0f78bbf9516457ef4c7642bbe"
+  "test_inventory_sha256": "2afa7eee30e856bd7220b27f182052082225c81c732e1661058d55d01b76617c"
 }

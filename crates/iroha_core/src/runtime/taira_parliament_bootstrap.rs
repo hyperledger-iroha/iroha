@@ -156,13 +156,20 @@ fn change_id(change: &ChangeSetV1) -> Result<Option<ChangeSetId>, ExecutionDefer
     }
 }
 
+/// Only Parliament has a second decision. The other original Taira schedules
+/// and the repair certificate stay limited to their original genesis.
+pub(super) fn is_deployment(chain_id: &ChainId, network: NetworkId) -> bool {
+    super::taira_activation::is_taira(chain_id, network)
+        || iroha_data_model::runtime::taira_parliament_bootstrap::is_taira_2536_parliament_deployment(chain_id, network)
+}
+
 /// Read the verified certificate from the authenticated universal root of its named Taira deployment.
 fn scoped_plan(
     world: &impl WorldReadOnly,
     chain_id: &ChainId,
     network: NetworkId,
 ) -> Result<Option<TairaParliamentBootstrapPlanV1>, ExecutionDeferred> {
-    if !super::taira_activation::is_taira(chain_id, network) {
+    if !is_deployment(chain_id, network) {
         return Ok(None);
     }
     let Some(certificate) = verified(retained(world))?.flatten() else {
@@ -244,7 +251,10 @@ pub(crate) fn purpose_authority(
     let Some(plan) = activated(world, chain_id, network, height)? else {
         return Ok(None);
     };
-    Ok(verified(plan.id())?.map(ParliamentNetworkBootstrapV1::taira_v1))
+    Ok(verified(plan.id())?.map(|id| ParliamentNetworkBootstrapV1 {
+        authorization_digest: plan.authorization_digest,
+        plan: id,
+    }))
 }
 
 /// Whether the activated plan names this runtime proposer, including after subsequent activations.

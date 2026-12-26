@@ -168,6 +168,12 @@ structure Readiness where
   threshold : List Nat
   pq : List Nat
 
+/-- A signed contract keeps its limit, in billionths of XOR, throughout the tenure. -/
+structure DelegationContract where
+  limit : Option Nat
+  commission : Nat
+  deriving DecidableEq, Inhabited
+
 structure State where
   height : Nat
   nowMs : Nat
@@ -182,9 +188,12 @@ structure State where
   /-- Original committed parameters before any same-block change. -/
   parentNpos : Except Err (Option Npos)
   cadenceMs : Nat
-  /-- Canonical metadata projection. Malformed or obsolete fields fail decoding.
-  Missing commission closes nominations, while an explicit zero opens them. -/
-  commissionBps : Nat → Except Err (Option Nat)
+  /-- Canonical metadata projection. Missing both fields closes nominations.
+  A limit without commission or a malformed unsigned field fails decoding. -/
+  terms : Nat → Except Err (Option DelegationContract)
+  /-- Checked registration owner for direct and candidate admissions. An invalid
+  binding yields none. A retained tenure continues to use its signed contract. -/
+  commissionOnly : Option Bool
   validators : List (VKey × Validator)
   shares : List (ShareKey × Share)
   custody : VKey → Option (AssetKey × Nat)
@@ -276,10 +285,17 @@ def admissionPolicy (s : State) : Except Err Npos := do
   check p.valid .malformed
   return p
 
-def delegationTerms (s : State) (metadata : Nat) : Except Err (Option Nat) := do
-  let commission ← s.commissionBps metadata
-  check (commission.all fun rate => rate <= 10000)
-  return commission
+def delegationTerms (s : State) (metadata : Nat) : Except Err (Option DelegationContract) := do
+  let terms ← s.terms metadata
+  check (terms.all fun t =>
+    match t.limit with
+    | none => t.commission <= 10000
+    | some n => n > 0 && n <= u64max && t.commission < 10000)
+  return terms
+
+def registrationTerms (s : State) (metadata : Nat) : Except Err Unit := do
+  let some terms ← delegationTerms s metadata | return ()
+  check (terms.limit.isNone == (← get s.commissionOnly))
 
 def laneAllowed (s : State) (l : Lane) : Bool :=
   (s.catalogs.row l).any fun r => s.catalogs.active s.height r && s.catalogs.elected r

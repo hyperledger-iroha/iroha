@@ -18,7 +18,7 @@ variable {R I J Ω X : Type} [CommRing R]
 
 private theorem mapped (xs : List I) (f : I → J) (w : J → R) :
     total (xs.map f) w = total xs (fun i => w (f i)) := by
-  induction xs <;> simp only [List.map_nil,List.map_cons,total,*]
+  induction xs <;> simp only [List.map_nil,List.map_cons,total, *]
 
 private theorem consecutive (xs : List I) (f g : I → List J)
     (p : ∀ i, (f i).Perm (g i)) : (xs.flatMap f).Perm (xs.flatMap g) := by
@@ -65,6 +65,7 @@ def reindex (p : Partition d c) {other : Law R X} (f : Ω → X)
     exact h
   weight y i := by rw [mapped]; simp only [mass]; exact p.weight y i
 
+omit [LE R] in
 private theorem constant (xs : List I) (a : R) :
     total xs (fun _ => a) = (xs.length:R) * a := by
   induction xs with
@@ -128,6 +129,46 @@ def uniformRows (e : HybridExample.Embedding R) (c : Comparison R)
     change total (row y i) (fun _ => c.branches.w y * w) = _
     rw [constant,← balance _ w xs unit (flat y) _ (same y) (cover y) i]
     grind only
+
+
+variable {B K : Type} [Field B] [Field K] {t : Nat}
+  (e : HybridExample.Embedding R) (a : MaskLawEndpoint.Request B K R I)
+
+/-- Use the actual population of histories, raw draws and auxiliary coins.
+The fresh operand comes from the auxiliary coordinate. Its alphabet and
+the number of remaining choices may depend on all earlier draws. -/
+def batch (branch : I × Raw → Branch R a.m t) : Batch R a.m t :=
+  ⟨I × Raw,product a.prior (draws e),branch⟩
+
+variable (branch : I × Raw → Branch R a.m t) (xs : List J) (pos : 0 < xs.length)
+  (width : I × Raw → Nat)
+  (pack : ∀ y, (branch y).Coin → Fin (width y) → J)
+  (cover : ∀ y, ((branch y).xs.flatMap fun i => List.ofFn (pack y i)).Perm xs)
+
+/-- A permutation of the auxiliary tape for each history supplies all
+partition obligations, including branch and local masses. No restriction
+is placed on the distribution of histories. -/
+def batchRows :
+    Partition (population e a (uniform e xs pos))
+      ((batch e a branch).comparison e a.sizes a.distinct) :=
+  uniformRows e ((batch e a branch).comparison e a.sizes a.distinct) xs pos
+    (fun y i => List.ofFn (pack y i)) cover
+    (fun _ _ _ => List.length_ofFn.trans List.length_ofFn.symm) (fun _ _ _ => rfl)
+
+include cover in
+/-- A pointwise simulation on packed outcomes is enough to compute the
+global expectation. The common repetition count cancels by normalization. -/
+theorem batch_average (localScore : ∀ y, (branch y).Coin → R)
+    (f : Sample I J → R) (same : ∀ y i j, f (y,pack y i j) = localScore y i) :
+    (population e a (uniform e xs pos)).avg f =
+      (product a.prior (draws e)).avg (fun y =>
+        (uniform e (branch y).xs (branch y).pos).avg (localScore y)) := by
+  apply RawExecution.average (batchRows e a branch xs pos width pack cover) localScore
+  intro y i w hw
+  change w ∈ (List.ofFn (pack y i)).map (y,·) at hw
+  obtain ⟨j,hj,rfl⟩ := List.mem_map.mp hw
+  obtain ⟨k,rfl⟩ := List.mem_ofFn.mp hj
+  exact same y i k
 
 end
 end Fastpq.Security.RawExecution.Partition

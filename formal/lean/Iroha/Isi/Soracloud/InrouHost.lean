@@ -360,6 +360,7 @@ isi "soracloud::WithdrawSoracloudInrouHost" where
 isi "soracloud::ReconcileSoracloudInrouPlacements" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::ReconcileSoracloudInrouPlacements {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_service_placement(",
+    "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const INROU_WATERMARKS:",
     "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
     "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn selected(",

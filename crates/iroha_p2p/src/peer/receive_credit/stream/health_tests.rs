@@ -1169,6 +1169,69 @@ fn large(n: u8) -> LargeGossip {
     LargeGossip(vec![n; 4096])
 }
 
+#[tokio::test(start_paused = true)]
+async fn large_low_requests_share_one_bounded_write_but_keep_independent_grants() {
+    let mut link = GossipLink::with_maximum(16, 20 * 1024);
+    let mut acks: Vec<_> = (0..5)
+        .map(|n| link.enqueue(LargeGossip(vec![n; 17 * 1024])))
+        .collect();
+    let low = Class::Low.index();
+    link.sender.schedule(false).unwrap();
+    let write = link.sender.writing.as_ref().unwrap();
+    let width = 4
+        + Header::layout().unwrap().frame_len()
+        + record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let count = (ENVELOPE_BYTES / width).min(4);
+    assert!(count >= 2);
+    assert_eq!(write.record.len(), count * width);
+    assert!(write.record.capacity() <= ENVELOPE_BYTES);
+    assert!(write.ownership.is_none());
+    assert!(link.sender.queued[low][count].phase == Phase::Waiting);
+    assert_eq!(step(&mut link.sender).await, None);
+    assert!(link.sender.writing.is_none());
+
+    // Each control is separately framed and authenticated by the ordinary
+    // reader. No Data is eligible before its own grant arrives.
+    while link.receiver.authenticated_records() < count as u64 {
+        assert_eq!(step(&mut link.receiver).await, None);
+    }
+    let pending = &link.receiver.ledger.requests[low];
+    assert_eq!(pending.len(), count);
+    for (i, request) in pending.iter().enumerate() {
+        assert_eq!(request.header.sequence, i as u64 + 1);
+        assert_eq!(request.header.kind().unwrap(), Kind::Request);
+        assert!(link.sender.queued[low][i].phase == Phase::Requested);
+    }
+    for ack in &mut acks {
+        assert_eq!(ack.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn competing_controls_and_small_successors_stop_request_grouping() {
+    for (grant, ping, small) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut link = GossipLink::with_maximum(16, 20 * 1024);
+        let _first = link.enqueue(LargeGossip(vec![1; 17 * 1024]));
+        let _second = link.enqueue(if small {
+            large(2)
+        } else {
+            LargeGossip(vec![2; 17 * 1024])
+        });
+        let low = Class::Low.index();
+        if ping {
+            link.sender.request_ping().unwrap();
+        }
+        link.sender.cursor = REQUEST_RANKS[low].trailing_zeros() as usize;
+        link.sender.schedule(grant).unwrap();
+        assert!(link.sender.queued[low][0].phase == Phase::Requested);
+        assert!(link.sender.queued[low][1].phase == Phase::Waiting);
+    }
+}
+
 impl GossipLink<LargeGossip> {
     async fn warm(slots: usize) -> Self {
         let mut link = Self::with_maximum(slots, 8192);

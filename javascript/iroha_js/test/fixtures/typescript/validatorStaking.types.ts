@@ -154,8 +154,15 @@ buildFinalizePublicLaneUnbondInstruction(prepared, { ...pins, validator: "accoun
 buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: { commissionBps: 0n } });
 // @ts-expect-error nominations require an explicit commission
 buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: {} });
-// @ts-expect-error the retired cap cannot accompany the commission
-buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: { limitXorMinor: 1n, commissionBps: 0 } });
+const bounded = { limitXorMinor: 1_000_000_000n, commissionBps: 525 };
+buildRegisterPublicLaneValidatorInstruction(prepared, {
+  ...pins, validator: "a", peerId: "peer", initialStake: "1000", delegation: bounded,
+});
+buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: bounded });
+// @ts-expect-error a capacity requires explicit commission
+buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: { limitXorMinor: 1n } });
+// @ts-expect-error a signed capacity must be an integer
+buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: { limitXorMinor: "1", commissionBps: 0 } });
 
 void [pqAuthorization, pqCredential, signable, stakeAccount];
 

@@ -15006,7 +15006,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             Self::record_trust_gossip_skip(peer_id, TrustDirection::Outbound, reason);
             return false;
         }
-        let (conn_id, p2p_addr) = (ref_peer.conn_id, ref_peer.p2p_addr.clone());
+        let conn_id = ref_peer.conn_id;
         let mut frame = frame;
         self.sign_frame_for_hop(&mut frame, peer_id, ref_peer.relay_role);
         let (retry_frame, outcome) = match ref_peer.handle.post_recover(frame) {
@@ -15021,7 +15021,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 return true;
             }
             Err(RecoverPostError::Closed(frame)) => {
-                let peer = Peer::new(p2p_addr.clone(), peer_id.clone());
+                let peer = Peer::new(ref_peer.p2p_addr.clone(), peer_id.clone());
                 iroha_logger::error!(peer=%peer, "Peer channel closed; dropping peer");
                 (frame, Some(peer))
             }
@@ -15029,7 +15029,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 POST_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
                 inc_post_overflow_for_prio(topic, is_high);
                 if self.disconnect_on_post_overflow {
-                    let peer = Peer::new(p2p_addr.clone(), peer_id.clone());
+                    let peer = Peer::new(ref_peer.p2p_addr.clone(), peer_id.clone());
                     iroha_logger::warn!(
                         peer=%peer,
                         consensus=is_consensus,

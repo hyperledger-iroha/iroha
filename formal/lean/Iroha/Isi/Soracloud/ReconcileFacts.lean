@@ -263,8 +263,9 @@ theorem reconcile_baseline {s s' : State} (h : s.reconcile = some s')
   obtain ⟨hmem, hk⟩ := List.mem_filter.1 hy
   by_cases hw : y.withdrawn = true
   · have he : y.heartbeatExpires = y.advertisedAt := by simpa [Host.withdrawn] using hw
-    have hw' : y.withdraw = y := by unfold Host.withdraw; rw [← he]
-    have eq : y = x := by simpa [hw'] using hxy
+    have hw' : y.withdraw = y :=
+      congrArg (fun t => { y with heartbeatExpires := t }) he.symm
+    simp only [hw', ite_self] at hxy
     subst x
     exact ⟨hmem, Or.inl hw⟩
   · have live : y.canHost s.env.nowMs = true ∧ s.env.peerBound y.validator y.peer = true := by

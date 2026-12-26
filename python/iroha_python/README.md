@@ -3421,11 +3421,20 @@ Pass a reviewed preparation to `build_register_public_lane_validator_instruction
 terms again, refuses a preparation that answers another request, and returns the
 canonical instruction for signing.
 
-Omit `delegation` at registration for self-stake only. Pass
-`delegation=StakingDelegationTermsV1(commission_bps=0)` to accept nominations
-without commission. The rate must be an integer from 0 to 10,000 basis points
-(0% to 100% inclusive).
-Nominators restate the exact registered rate. Self-bonds omit it.
+Omit `delegation` at registration for self-stake only. To accept nominations,
+use the terms selected by the network for new registrations.
+
+* The baseline requires a positive unsigned 64-bit capacity in billionths of XOR
+  and a commission of 0 to 9,999 basis points. For a one-XOR capacity and no
+  commission, pass `StakingDelegationTermsV1(commission_bps=0, limit_xor_minor=1_000_000_000)`.
+* When `iroha.staking.commission.v1` is selected, omit the capacity. The
+  commission may range from 0 to 10,000 basis points inclusive.
+  `StakingDelegationTermsV1(commission_bps=10_000)` gives the operator full commission.
+
+Use plain integers. Each nomination or top-up must restate the validator's
+original signed terms, including any capacity, even after a policy change.
+The builder checks the individual amount against that capacity. The ledger
+also counts active and pending nominations. Omit `delegation` for self-bonds.
 
 Python preparation uses one original absolute deadline, including request
 preparation, worker startup, headers, body and validation. On POSIX and Windows,

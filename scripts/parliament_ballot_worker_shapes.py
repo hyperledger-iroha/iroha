@@ -288,7 +288,7 @@ def check(data: dict, worker_sha256: str, original: bytes, envelope: bytes) -> d
     if (rows.keys() != set(shapes()) or len(rows) != len(data["rows"])
             or any(type(n) is not int for shape in rows for n in shape)):
         raise ValueError("the sweep does not cover every scheduled shape once")
-    max_prefix = 0
+    max_prefix = max_total = max_stack = max_native = native_samples = 0
     for shape, row in rows.items():
         context = synthesize(base, shape).write()
         if row["context_sha256"] != probe.digest(context):
@@ -304,7 +304,17 @@ def check(data: dict, worker_sha256: str, original: bytes, envelope: bytes) -> d
         if found is not None or row["difference"] is not None:
             raise ValueError(f"shape {shape}: {found or 'inconsistent difference'}")
         max_prefix = max(max_prefix, report["arena_max_block_end"])
+        max_total = max(max_total, report["arena_total_block_bytes"])
+        max_stack = max(max_stack, report["stack_observed_bytes"])
+        # validate_journal accepts a pair of absent counters on platforms
+        # without the observer. Keep that distinct from an observed zero.
+        if report.get("native_malloc_bytes") is not None:
+            native_samples += 1
+            max_native = max(max_native, report["native_malloc_bytes"] + report["native_mapping_bytes"])
     return {"shapes": len(rows), "largest_stamp_prefix_bytes": max_prefix,
+            "largest_stamp_total_block_bytes": max_total, "largest_stamp_stack_sample_bytes": max_stack,
+            "stamp_native_observations": native_samples,
+            "largest_stamp_native_bytes": max_native if native_samples else None,
             "all_shape_combinations_observed": False}
 
 

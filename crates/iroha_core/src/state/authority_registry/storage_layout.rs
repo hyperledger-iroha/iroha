@@ -58,6 +58,13 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         >,
     },
     ChangedSincePin {
+        // Native escrow legs retain the debit owner's reviewed retail fee assessment.
+        name: "iroha_data_model::sumeragi_amx::AmxTransferLegV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::sumeragi_amx::AmxTransferLegV1,
+        >,
+    },
+    ChangedSincePin {
         // The transition additionally stores the target seats' PQ readiness proofs.
         name: "iroha_data_model::nexus::ValidatorCommitteeTransitionV1",
         reached_by: iroha_schema::MetaMap::contains_key::<

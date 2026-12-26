@@ -751,6 +751,73 @@ seiyaku DedicatedQueryContract {
         Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
     assert_eq!(vm.register(10), retired_untyped_alias_ptr);
+
+    // Compile the same lookups against the strict Core decoders. Exercise a runtime
+    // bytes parameter as well as a literal and keep aliases on the Name path.
+    let literal = |bytes: &[u8]| {
+        use std::fmt::Write as _;
+        let mut escaped = String::new();
+        for byte in bytes {
+            write!(&mut escaped, "\\x{byte:02x}").unwrap();
+        }
+        escaped
+    };
+    let artifact =
+        ContractArtifactId::for_address(&contract_address, code_hash).expect("artifact identity");
+    let program = kotodama_lang::compiler::Compiler::new()
+        .compile_source(&format!(
+            r#"seiyaku QueryKeys {{
+                fn lookup(bytes key) -> bytes {{
+                    return ledger::query::seiyaku_instance(key);
+                }}
+                view fn by_address() authorize(anyone) -> bytes {{
+                    return lookup(key: b"{address}");
+                }}
+                view fn by_alias() authorize(anyone) -> bytes {{
+                    return ledger::query::seiyaku_instance(Name::parse("router::universal"));
+                }}
+                view fn by_artifact() authorize(anyone) -> bytes {{
+                    return ledger::query::seiyaku_manifest(b"{artifact}");
+                }}
+                view fn by_name() authorize(anyone) -> bytes {{
+                    return ledger::query::parameter(Name::parse("block.max_transactions"));
+                }}
+                view fn invalid_address() authorize(anyone) -> bytes {{
+                    return lookup(key: b"{encoded_alias}");
+                }}
+            }}"#,
+            address = literal(&norito::encode_canonical(&contract_address).unwrap()),
+            artifact = literal(&norito::encode_canonical(&artifact).unwrap()),
+            encoded_alias = literal(&norito::encode_canonical(&alias_name).unwrap()),
+        ))
+        .expect("compile specialist query keys");
+    let run = |selector: &str| -> Result<Vec<u8>, ivm::VMError> {
+        let mut host = CoreHostImpl::new(authority.clone());
+        host.set_query_state(&view);
+        let mut vm = IVM::new(100_000_000);
+        vm.load_program(&program)?;
+        vm.select_entrypoint(selector)?;
+        vm.run_with_host(&mut host)?;
+        let result = vm.validate_tlv(vm.public_call_result_word(0)?)?;
+        Ok(result.payload.to_vec())
+    };
+    for selector in ["by_address", "by_alias"] {
+        assert_eq!(
+            run(selector).unwrap(),
+            norito::encode_canonical(&instance_out).unwrap()
+        );
+    }
+    assert_eq!(
+        run("by_name").unwrap(),
+        norito::encode_canonical(&parameter_out).unwrap()
+    );
+    let manifest: iroha_data_model::smart_contract::manifest::ContractManifest =
+        decode_canonical_norito(&run("by_artifact").unwrap()).expect("manifest by artifact ID");
+    assert_eq!(manifest.code_hash, Some(code_hash));
+    assert!(matches!(
+        run("invalid_address").unwrap_err().as_unmetered(),
+        VmErrorRef::Trap(VmTrap::NoritoInvalid)
+    ));
 }
 #[test]
 fn core_query_get_respects_user_executor_denial_for_every_entity() {

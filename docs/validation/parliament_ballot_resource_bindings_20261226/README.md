@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 35 changed files and three additions
+[The delta](source-delta.json) binds 37 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -44,6 +44,14 @@ The separate context and diagnostic inventories include Norito's
 `prepaid_validation_error`. The ordinary formatting closure was renamed.
 Prepaid validation still returns a fixed `InvalidValue` without calling
 that closure. The diagnostic allocation bounds are unchanged.
+
+The ballot module also re-exports a deployment-specific bootstrap
+authorization constant. It changes neither the compact envelope nor
+the signed registration fields. Bootstrap authority still requires
+the matching deployment and activated plan. Equal-scale quantities now
+compare borrowed mantissas directly. The other scales use the existing
+inline product comparison. Neither branch adds a diagnostic owner.
+The three accounting reports changed only in source digests.
 
 The [worker ledger](../../../scripts/parliament_ballot_worker_obligations.py)
 reconstructs commands and raw observations. The canonical shape sweep ends

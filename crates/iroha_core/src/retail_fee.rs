@@ -1163,7 +1163,14 @@ pub(crate) fn admit_deferred(
     Ok(())
 }
 
-fn decode_assessment_marker(
+/// Decode the bounded canonical fee marker for execution or proposal review.
+/// Unrelated logs have no assessment. Successful decoding neither authorizes
+/// the transfer nor verifies the current policy, balance or counters.
+///
+/// # Errors
+/// Returns the original execution attempt error for an invalid marker or
+/// a local refusal while decoding its canonical frame.
+pub fn decode_assessment_marker(
     log: &Log,
 ) -> Result<Option<RetailFeeAssessmentV1>, ExecutionAttemptError<TransactionRejectionReason>> {
     let Some(encoded) = log.msg.strip_prefix(ASSESSMENT_MARKER_PREFIX) else {

@@ -141,8 +141,9 @@ structure State where
   /-- `validate_child_foundation` of the committed foundation parameter. -/
   foundation : Bool
   admin : Option Admin
-  /-- The universal root of the exact Taira deployment, its chain identifier and the frozen ordered
-  validator roster. -/
+  /-- Universal root of an owner-authorized Taira deployment. The exact deployment check is
+  activation-specific (`Crypto.certified`). Neither public genesis grants candidate testing
+  authority. The chain and frozen ordered roster are checked separately. -/
   taira : Bool
   chain : Nat
   roster : List Nat
@@ -159,8 +160,8 @@ structure Crypto where
   verify : Attestation → Bool
   /-- `successor_from_ordered_records` accepts: selection, due records, change set. -/
   projects : Nat → List (Nat × Record) → ChangeSet → Bool
-  /-- Taira certificates: all signatures verify, the owner authorization digest, the sole authorized
-  change set for a selection, and a canonical frame. -/
+  /-- Taira certificates require the exact chain and network authorized for this activation
+  kind, a decision matching all owner pins, and all signatures over a canonical plan. -/
   certified : Activation → Certificate → Bool
   ownerDigest : Nat
   /-- Exact release draft checked against this World and its published definitions. -/

@@ -1208,17 +1208,20 @@ def test_parse_cargo_messages_has_stable_unit_inventory() -> None:
     }
     lines = [
         "not json\n",
+        "[]\n",
         MODULE.canonical_json_bytes(artifact_b).decode() + "\n",
         MODULE.canonical_json_bytes(artifact_a).decode() + "\n",
     ]
-    units, fresh, compiled = MODULE.parse_cargo_messages(lines)
+    messages = MODULE.parse_cargo_messages(iter(lines))
+    units = messages.units
+    assert messages.artifacts == [artifact_b, artifact_a]
     assert [unit["name"] for unit in units] == ["a", "b"]
     assert units[0]["package_id"] == "workspace#a@0.1.0"
     assert units[0]["features"] == ["a", "z"]
     assert units[0]["source_path"] == "src/lib.rs"
     assert units[0]["profile"] == artifact_a["profile"]
-    assert fresh == 1
-    assert compiled == 1
+    assert messages.fresh == 1
+    assert messages.compiled == 1
     assert all("filenames" not in unit for unit in units)
 
 

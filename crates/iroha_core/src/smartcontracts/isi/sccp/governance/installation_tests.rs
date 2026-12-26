@@ -596,6 +596,10 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
             Some(catalog::npos_election_genesis_parameter_v1().unwrap()),
             false,
         ),
+        (
+            Some(catalog::commission_only_genesis_parameter().unwrap()),
+            false,
+        ),
         (Some(catalog::sccp_genesis_parameter_v1().unwrap()), true),
         (
             Some(catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()),

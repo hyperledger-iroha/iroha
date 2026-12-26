@@ -19,7 +19,7 @@ against the separate evidence file. A changed key must belong to a recorded
 | `public_lane_stake_shares` | Bonded and pending unbonding principal carry lots keyed by the first liable height. |
 | `public_lane_validators` | The status admits `AwaitingReadiness` with the cancelled target epoch. |
 | `sumeragi_amx` | A foreign committee tracker stores current and prior epoch contexts. |
-| `sumeragi_amx_participant` | The global tracker and retained decision contexts reach the beacon binding. |
+| `sumeragi_amx_participant` | The global tracker and retained decision contexts reach the beacon binding. Each escrow leg records the debit owner's reviewed retail fee assessment for the governed payment asset, including a zero fee, or an explicit absence for other assets. |
 | `validator_committee_transitions` | The outcome reaches the beacon binding. The transition also stores `pq_readiness`, the signed target seat proofs. |
 | `sccp_*` (16 keys, 6 values) | `SccpNetworkV1` admits `TonTestnetKusd`, the Taira KUSD route on TON testnet. The other variants keep their tags. |
 | `triggers.data`, `contract_manifests`, `governance_proposals` | Trigger filters, contract manifests and proposals reach `SccpNetworkV1`. |

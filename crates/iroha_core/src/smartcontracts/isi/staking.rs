@@ -1727,8 +1727,24 @@ fn register_public_lane_validator(
         )?;
     }
     ensure_positive_amount(&registration.initial_stake, "initial stake")?;
-    iroha_data_model::nexus::DelegationTerms::read(&registration.metadata)
-        .map_err(|message| Error::InvariantViolation(message.into()))?;
+    if let Some(contract) =
+        iroha_data_model::nexus::DelegationContract::read(&registration.metadata)
+            .map_err(|message| Error::InvariantViolation(message.into()))?
+    {
+        // Both registration paths take their policy from the same selected
+        // registration owner. Bonds continue to use the signed tenure.
+        let commission_only = crate::runtime::commission_only_registration(
+            state_transaction.world.runtime_selection(),
+        )
+        .map_err(|err| Error::InvariantViolation(err.to_string().into_boxed_str()))?;
+        if commission_only != contract.limit_xor_minor.is_none() {
+            return Err(Error::InvariantViolation(if commission_only {
+                "delegation limits are unsupported".into()
+            } else {
+                "delegation requires both capacity and operator commission".into()
+            }));
+        }
+    }
     // Establish the currency before comparing a deposit to either floor.
     // Genesis with no XOR pin must fail at the shared currency guard.
     let stake_ctx = stake_context(
@@ -2410,7 +2426,13 @@ impl Execute for BondPublicLaneStake {
         let bonded = quantity_add(&share.bonded, &amount)?;
         if self.staker != self.validator {
             delegation::check_floor(state_transaction, &bonded)?;
-            delegation::admit(&validator_record, &self.metadata)?;
+            delegation::admit(
+                &state_transaction.world,
+                &validator_record,
+                &amount,
+                &self.metadata,
+            )
+            .map_err(|error| retain_staking_attempt(state_transaction, error))?;
         }
         delegation::deposit(state_transaction, &validator_record, &mut share, &amount)?;
         share.metadata = self.metadata.clone();

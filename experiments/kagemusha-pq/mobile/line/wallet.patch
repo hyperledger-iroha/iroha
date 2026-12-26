@@ -1,0 +1,57 @@
+--- a/src/recursive/packed/endpoint.rs
++++ b/src/recursive/packed/endpoint.rs
+@@ -127,6 +127,7 @@
+ /// with one weighted answer. Both instances use the same seven axes.
+ pub(super) struct Terminal<T> {
+     pub coeff: Vec<T>,
++    pub axes: [T; 8],
+     pub u: T,
+     pub v: T,
+     pub answer: T,
+@@ -146,10 +147,17 @@
+     c.inverse(nz)?;
+     let delta = c.sub(d, s);
+     let mut answer = c.mac(tau, delta, s);
++    let mut axes = [tau; 8];
+     let mut coeff = vec![one];
+-    for m in y[SENT + 1..SENT + WORDS].as_chunks::<2>().0 {
++    for (axis, m) in y[SENT + 1..SENT + WORDS]
++        .as_chunks::<2>()
++        .0
++        .iter()
++        .enumerate()
++    {
+         let [a, q] = *m;
+         let r = challenge(c, m);
++        axes[axis] = r;
+         let twice = c.add(a, a);
+         let tmp = c.sub(answer, twice);
+         let b = c.sub(tmp, q);
+@@ -174,6 +182,7 @@
+     c.inverse(nz)?;
+     Ok(Terminal {
+         coeff,
++        axes,
+         u,
+         v,
+         answer,
+--- a/src/recursive/packed/mod.rs
++++ b/src/recursive/packed/mod.rs
+@@ -31,6 +31,7 @@
+ mod circuit;
+ mod endpoint;
+ mod fri;
++mod line;
+ mod linear;
+ #[cfg(test)]
+ mod mask_test;
+--- a/src/recursive/packed/opening.rs
++++ b/src/recursive/packed/opening.rs
+@@ -230,6 +230,7 @@
+     let f = f.private(c, &y);
+     endpoint::prove(c, k, &f, &mut y, &polys)?;
+     let t = endpoint::bind(c, &f, &y)?;
++    line::audit(c, k, &t, &polys)?;
+     let source = transpose(&t.coeff, E::ZERO);
+     let (residue, q) = quotient(&polys[12..], [k.z, k.next], &source);
+     y.extend_from_slice(&residue[..3]);

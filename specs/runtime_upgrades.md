@@ -321,8 +321,8 @@ structural digest. The exception is the settlement receipt value. Its governed
 record distinguishes an installed signed frame from a newly issued receipt.
 The [layout test](../crates/iroha_core/src/state/authority_registry/storage_layout.rs)
 checks this distinction against both inventories.
-The seven staking and epoch changes are outside this migration. Before declaring live
-support, bind the typed codecs to both the dispatch and State owners, including
+The seven staking, epoch and AMX positions are outside this migration. Before
+declaring live support, bind the typed codecs to both the dispatch and State owners, including
 snapshot restoration and historical replay, and qualify the entire composition.
 
 ## Independently governed child roots

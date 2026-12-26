@@ -3,9 +3,10 @@
 
 The projection starts at decoded and preflighted group data. It uses the
 implementation's arities, domain lengths and terminal size. The folded
-values, prepared composition, hash decisions and terminal degree are owned
-by the callbacks of the Lean model. The translator compares complete Rust
-token trees, including omissions, all incoming checks and the terminal loop.
+values, prepared composition and hash decisions are owned by callbacks.
+The terminal projection checks the initial generator, every domain fold
+and the nested coefficient scan using the model's field operations.
+The translator compares complete owner token trees with rustc.
 """
 
 import argparse
@@ -18,6 +19,10 @@ from sumeragi_rust_source import _declaration, _source_code, match_rust_tokens, 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "crates/fastpq_prover/src/backend"
 LEAN = ROOT / "formal/lean/Fastpq/Security/WalkRefinement.lean"
+BACKEND = "../backend.rs"
+TERMINAL = LEAN.with_name("TerminalSource.lean")
+BEGIN_TERMINAL = "-- Begin translated terminal.\n"
+END_TERMINAL = "-- End translated terminal."
 ENGINE = "deep_engine.rs"
 PROOF = "deep_proof.rs"
 FIBER = "deep_proof/fri_values.rs"
@@ -25,6 +30,113 @@ GEOMETRY = "deep_geometry.rs"
 BEGIN = "-- Begin translated walk.\n"
 END = "-- End translated walk."
 FUNCTIONS = {
+    "initial": (GEOMETRY, "pub(super) fn new()", "DeepGeometry", """pub(super) fn new() -> Result<Self> {
+        let params = Self::polynomial_parameters();
+        let trace_generator = FixedTraceDomain::new(&params, TRACE_ROWS)?.generator;
+        if params.lde_log_size != 23
+            || trace_generator != FASTPQ_FINAL_V1.trace_root
+            || field_pow(LDE_ROOT, 16) != FASTPQ_FINAL_V1.lde_root
+            || FRI_LENGTHS[0] != LDE_ROWS
+            || FRI_DEGREES[0] != 2 * TRACE_ROWS
+        {
+            return Err(shape(
+                "DEEP geometry does not extend the exact execution subgroup",
+            ));
+        }
+        for round in 0..FRI_ARITIES.len() {
+            if FRI_LENGTHS[round] / FRI_ARITIES[round] != FRI_LENGTHS[round + 1]
+                || FRI_DEGREES[round] / FRI_ARITIES[round] != FRI_DEGREES[round + 1]
+                || !FRI_LENGTHS[round].is_multiple_of(FRI_ARITIES[round])
+                || !FRI_DEGREES[round].is_multiple_of(FRI_ARITIES[round])
+            {
+                return Err(shape("DEEP folding domains and degrees are inconsistent"));
+            }
+        }
+        let domain = FriDomain::from_lde_parameters(LDE_ROOT, 23, LDE_ROWS, COSET_OFFSET)?;
+        Ok(Self {
+            domain,
+            trace_generator,
+            public_columns: PublicColumnReconstruction::new(&params)?,
+        })
+    }"""),
+    "domain": (GEOMETRY, "pub(super) const fn domain(", "DeepGeometry", """pub(super) const fn domain(&self) -> FriDomain {
+        self.domain
+    }"""),
+    "lde": (BACKEND, "pub fn from_lde_parameters(", "FriDomain", """pub fn from_lde_parameters(
+        lde_root: u64,
+        lde_log_size: u32,
+        domain_size: usize,
+        offset: u64,
+    ) -> Result<Self> {
+        if domain_size == 0 || !domain_size.is_power_of_two() {
+            return Err(Error::FriDomainSize {
+                length: domain_size,
+                arity: 1,
+            });
+        }
+        let domain_log = domain_size.ilog2();
+        if domain_log > lde_log_size {
+            return Err(Error::FriDomainSize {
+                length: domain_size,
+                arity: 1usize << lde_log_size,
+            });
+        }
+        let root_stride = 1u64 << (lde_log_size - domain_log);
+        Ok(Self {
+            generator: field_pow(lde_root, root_stride),
+            offset,
+        })
+    }"""),
+    "folded": (BACKEND, "pub fn folded(", "FriDomain", """pub fn folded(self, arity: usize) -> Self {
+        let exponent = u64::try_from(arity).expect("FRI arity fits u64");
+        Self {
+            generator: field_pow(self.generator, exponent),
+            offset: field_pow(self.offset, exponent),
+        }
+    }"""),
+    "coefficients": (BACKEND, "pub(crate) fn evaluations_have_degree_below(", "FriDomain", """pub(crate) fn evaluations_have_degree_below(
+        self,
+        values: &[GoldilocksFp4V1],
+        degree_bound: usize,
+    ) -> Result<bool> {
+        if values.is_empty() || !values.len().is_power_of_two() {
+            return Err(Error::FriDomainSize {
+                length: values.len(),
+                arity: 1,
+            });
+        }
+        if degree_bound == 0 || degree_bound > values.len() {
+            return Err(Error::FriTerminalDegreeBound {
+                degree_bound,
+                domain_len: values.len(),
+            });
+        }
+        let inverse_len =
+            field_inverse(
+                u64::try_from(values.len()).map_err(|_| Error::FriDomainSize {
+                    length: values.len(),
+                    arity: values.len(),
+                })?,
+            );
+        let inverse_generator = field_inverse(self.generator);
+        let mut inverse_frequency = field_pow(
+            inverse_generator,
+            u64::try_from(degree_bound).expect("terminal FRI degree bound fits u64"),
+        );
+        for _degree in degree_bound..values.len() {
+            let mut coefficient = GoldilocksFp4V1::ZERO;
+            let mut twiddle = FIELD_ONE;
+            for &value in values {
+                coefficient = coefficient.add(value.mul_base(twiddle));
+                twiddle = mul_mod(twiddle, inverse_frequency);
+            }
+            if !coefficient.mul_base(inverse_len).is_zero() {
+                return Ok(false);
+            }
+            inverse_frequency = mul_mod(inverse_frequency, inverse_generator);
+        }
+        Ok(true)
+    }"""),
     "walk": (ENGINE, "#[allow(clippy::too_many_arguments, reason = )] fn walk_chains(", None, """#[allow(
     clippy::too_many_arguments,
     reason = "fixed reconstruction dependencies and internal authentication callback"
@@ -286,14 +398,35 @@ def check (c : Chain F) (qs : List Nat) :=
 """)
 
 
+TERMINAL_RULES = Template("""def generator (K : Type) [Field K] : K :=
+  $arities.foldl (fun g (arity : Nat) => g^arity)
+    ((($root : Nat) : K) ^ (2^(23-Nat.log2 $rows) : Nat))
+
+def loop (xs : List K) (scale step : K) : Nat → K → Bool
+  | 0, _ => true
+  | count+1, freq =>
+    let pair := xs.foldl (fun p v => (p.1 + v*p.2,p.2*freq)) ((0,1) : K × K)
+    if pair.1 * scale ≠ 0 then false else loop xs scale step count (freq*step)
+
+def run (xs : List K) : Bool :=
+  if xs.length = $terminal then
+    let n := xs.length
+    let bound := $bound
+    if n = 0 ∨ 2^n.log2 ≠ n ∨ bound = 0 ∨ bound > n then false else
+      let step := (generator K)⁻¹
+      loop xs (n:K)⁻¹ step (n-bound) (step^bound)
+  else false
+""")
+
+
 def sources() -> dict[str, str]:
     """Load each Rust owner used by the chain projection."""
     return {path: (SRC / path).read_text(encoding="utf-8")
-            for path in (ENGINE, PROOF, FIBER, GEOMETRY)}
+            for path in (ENGINE, PROOF, FIBER, GEOMETRY, BACKEND)}
 
 
-def translate(files: dict[str, str]) -> str:
-    """Translate preflight geometry and the fixed verifier loops into Lean."""
+def projections(files: dict[str, str]) -> tuple[str, str]:
+    """Specialize the walk and terminal scan to the same Rust geometry."""
     code = {path: _source_code(s) for path, s in files.items()}
     actual, expected = {}, {}
     for key, (path, tag, owner, pattern) in FUNCTIONS.items():
@@ -320,6 +453,15 @@ def translate(files: dict[str, str]) -> str:
 
     arities = numbers("FRI_ARITIES", 5)
     lengths = numbers("FRI_LENGTHS", 6)
+    degrees = numbers("FRI_DEGREES", 6)
+    rows = constant(GEOMETRY, "LDE_ROWS", "usize")
+    root = constant(GEOMETRY, "LDE_ROOT", "u64")
+    if not re.fullmatch(r"[1-9][0-9_]{0,12}", rows) or int(rows) != lengths[0] or int(rows) != 2**23:
+        raise ValueError("unsupported q77 initial domain")
+    if not re.fullmatch(r"0x[0-9A-Fa-f_]{1,24}", root) or not 0 < int(root, 16) < 2**64:
+        raise ValueError("unsupported q77 root literal")
+    expected["LDE_ROWS"] = f"pub(super) const LDE_ROWS: usize = {rows};"
+    expected["LDE_ROOT"] = f"pub(super) const LDE_ROOT: u64 = {root};"
     constant(PROOF, "GROUP_LEAVES", "[usize; 5]")
     expected["GROUP_LEAVES"] = """pub(super) const GROUP_LEAVES: [usize; 5] =
         [FRI_LENGTHS[1], FRI_LENGTHS[2], FRI_LENGTHS[3], FRI_LENGTHS[4], FRI_LENGTHS[5],];"""
@@ -329,15 +471,31 @@ def translate(files: dict[str, str]) -> str:
     if any(a not in (4, 8, 16) or a * lengths[i+1] != lengths[i] for i, a in enumerate(arities)):
         raise ValueError("inconsistent FRI lengths and arities")
     pairs = ",".join(f"({w},{a})" for w, a in zip(lengths[1:], arities, strict=True))
-    return RULES.substitute(shape=f"[{pairs}]", terminal=lengths[-1])
+    walk = RULES.substitute(shape=f"[{pairs}]", terminal=lengths[-1])
+    terminal = TERMINAL_RULES.substitute(
+        arities="[" + ",".join(map(str, arities)) + "]",
+        root=hex(int(root, 16)), rows=int(rows), terminal=lengths[-1], bound=degrees[-1])
+    return walk, terminal
 
 
-def check(files: dict[str, str], lean: str) -> None:
-    """Compare the translated program with the definition in WalkRefinement."""
+def translate(files: dict[str, str]) -> str:
+    """Return the walk projection for the source inspection command."""
+    return projections(files)[0]
+
+
+def check(files: dict[str, str], lean: str, terminal: str | None = None) -> None:
+    """Compare both translated programs with the kernel-checked definitions."""
+    if terminal is None:
+        terminal = TERMINAL.read_text(encoding="utf-8")
+    walk, scan = projections(files)
     if lean.count(BEGIN) != 1 or lean.count(END) != 1:
         raise ValueError("missing or duplicated walk projection")
-    if lean.split(BEGIN)[1].split(END)[0] != translate(files):
+    if lean.split(BEGIN)[1].split(END)[0] != walk:
         raise ValueError("Rust walk differs from WalkRefinement.lean")
+    if terminal.count(BEGIN_TERMINAL) != 1 or terminal.count(END_TERMINAL) != 1:
+        raise ValueError("missing or duplicated terminal projection")
+    if terminal.split(BEGIN_TERMINAL)[1].split(END_TERMINAL)[0] != scan:
+        raise ValueError("Rust degree scan differs from TerminalSource.lean")
 
 
 def main() -> None:
@@ -346,13 +504,16 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--print", action="store_true")
+    mode.add_argument("--print-terminal", action="store_true")
     args = parser.parse_args()
     try:
         if args.print:
             print(translate(sources()), end="")
+        elif args.print_terminal:
+            print(projections(sources())[1], end="")
         else:
             check(sources(), LEAN.read_text(encoding="utf-8"))
-            print("Matched walk_chains, group expansion, plan and terminal checks over five layers.")
+            print("Matched walk_chains, group expansion, five domain folds and the nested terminal degree scan.")
     except ValueError as exc:
         parser.error(str(exc))
 

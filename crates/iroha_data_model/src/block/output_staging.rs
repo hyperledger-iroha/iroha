@@ -3,7 +3,7 @@
 
 use super::*;
 use norito::core::{self as ncore, SerializePayload};
-use std::{io::Write as _, sync::OnceLock};
+use std::sync::OnceLock;
 
 type Transcripts = BTreeMap<Hash, Vec<TransferTranscript>>;
 
