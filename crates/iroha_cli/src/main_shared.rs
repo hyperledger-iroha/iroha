@@ -2660,6 +2660,12 @@ mod blocks {
     pub struct Args {
         /// Block height from which to start streaming blocks
         height: NonZeroU64,
+        /// Wrap each block with signed transaction hashes in network input order.
+        ///
+        /// Sealed reveals use the inner signed transaction hash. Inputs without
+        /// a signed transaction have a null entry.
+        #[arg(long)]
+        transaction_hashes: bool,
         /// Stop streaming once this much time has passed since the subscription started.
         ///
         /// This is a deadline for the whole subscription, not an idle timeout: a busy stream still
@@ -2670,15 +2676,50 @@ mod blocks {
     }
     impl Run for Args {
         fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-            let Args { height, timeout } = self;
+            let Args {
+                height,
+                transaction_hashes,
+                timeout,
+            } = self;
             let timeout: Option<Duration> = timeout.map(Into::into);
-            listen(height, context, timeout)
+            listen(height, context, timeout, transaction_hashes)
         }
     }
+
+    fn print_block(
+        context: &mut impl RunContext,
+        block: &SignedBlock,
+        include_hashes: bool,
+    ) -> Result<()> {
+        if !include_hashes {
+            return context.print_data(block);
+        }
+        #[derive(norito::derive::JsonSerialize)]
+        struct BlockWithHashes<'a> {
+            block: &'a SignedBlock,
+            transaction_hashes: Vec<Option<String>>,
+        }
+        let mut transaction_hashes = Vec::new();
+        transaction_hashes.try_reserve_exact(block.network_entrypoint_count())?;
+        for index in 0..block.network_entrypoint_count() {
+            let hash = block
+                .external_signed_transaction_ref_at(index)
+                .map(SignedTransaction::try_hash_as_entrypoint)
+                .transpose()
+                .wrap_err("Failed to hash a streamed transaction")?;
+            transaction_hashes.push(hash.map(|value| value.to_string()));
+        }
+        context.print_data(&BlockWithHashes {
+            block,
+            transaction_hashes,
+        })
+    }
+
     fn listen(
         height: NonZeroU64,
         context: &mut impl RunContext,
         timeout: Option<Duration>,
+        transaction_hashes: bool,
     ) -> Result<()> {
         let account = context.client_from_config()?.account_client()?;
         let client = iroha::blocking::AccountClient::from_client(account)?;
@@ -2692,19 +2733,129 @@ mod blocks {
             let timeout_message = i18n.t("warning.timeout_expired");
             drive_stream_until_deadline(
                 |timeout| stream.recv(Some(timeout)),
-                |block| context.print_data(&block),
+                |block| print_block(context, &block, transaction_hashes),
                 timeout,
                 timeout_message.as_str(),
             )
         } else {
             (|| {
                 while let Some(block) = stream.recv(None)? {
-                    context.print_data(&block)?;
+                    print_block(context, &block, transaction_hashes)?;
                 }
                 Ok(())
             })()
         };
         finish_stream(result, stream.close())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use clap::Parser as _;
+        use iroha::data_model::{Level, isi::Log};
+
+        #[test]
+        fn transaction_hashes_are_opt_in_with_or_without_timeout() {
+            for (flags, enabled) in [
+                (vec![], false),
+                (vec!["--transaction-hashes"], true),
+                (vec!["--timeout", "30s", "--transaction-hashes"], true),
+            ] {
+                let args = crate::Args::try_parse_from(
+                    ["iroha", "ledger", "blocks", "1"].into_iter().chain(flags),
+                )
+                .expect("parse block listener");
+                let Command::Ledger(ledger::Command::Blocks(options)) = args.command else {
+                    panic!("expected block listener");
+                };
+                assert_eq!(options.transaction_hashes, enabled);
+            }
+        }
+
+        #[test]
+        fn block_output_preserves_default_and_lists_signed_hashes_in_order() {
+            let config = fallback_config();
+            let key = config.key_pair.private_key();
+            let transactions = ["first", "second"].map(|message| {
+                TransactionBuilder::new_genesis(
+                    config.account.clone(),
+                    FeePaymentIntent::authority(Vec::new(), None),
+                )
+                .with_instructions([Log::new(Level::INFO, message.to_owned())])
+                .sign(key)
+            });
+            let expected = transactions.each_ref().map(|tx| tx.hash().to_string());
+            assert_ne!(expected[0], expected[1]);
+            let block = SignedBlock::genesis(transactions.into(), key, None, None);
+            for json_lines in [false, true] {
+                let mut context = crate::tests::test_context(CliOutputFormat::Json);
+                context.json_lines = json_lines;
+                print_block(&mut context, &block, false).unwrap();
+                assert_eq!(
+                    context.write,
+                    render_json_output(&block, json_lines).unwrap().as_bytes()
+                );
+                context.write.clear();
+                print_block(&mut context, &block, true).unwrap();
+                if json_lines {
+                    assert_eq!(
+                        std::str::from_utf8(&context.write).unwrap().lines().count(),
+                        1
+                    );
+                }
+                let rendered: json::Value = json::from_slice(&context.write).unwrap();
+                assert_eq!(
+                    rendered.get("block"),
+                    Some(&json::to_value(&block).unwrap())
+                );
+                assert_eq!(
+                    rendered.get("transaction_hashes"),
+                    Some(&json::to_value(expected.as_slice()).unwrap())
+                );
+            }
+        }
+
+        #[test]
+        fn block_hash_slots_preserve_commitments_and_identify_revealed_transactions() {
+            use iroha::data_model::transaction::signed::{
+                SealedTransactionCommitmentPayload, SealedTransactionReveal,
+                SignedSealedTransactionCommitment,
+            };
+
+            let config = fallback_config();
+            let key = config.key_pair.private_key();
+            let transaction = TransactionBuilder::new(
+                config.network_id,
+                config.account.clone(),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "revealed".to_owned())])
+            .sign(key);
+            let hash = transaction.hash().to_string();
+            let commitment = Hash::new(b"sealed input");
+            let payload = SealedTransactionCommitmentPayload::new(
+                config.network_id,
+                config.account,
+                commitment,
+                4,
+                10,
+                None,
+            );
+            let sealed = SignedSealedTransactionCommitment::sign(payload, key);
+            let mut block = SignedBlock::genesis(vec![transaction.clone()], key, None, None);
+            let reveal = SealedTransactionReveal::new(commitment, transaction, [9; 32]);
+            block.set_external_entrypoints(vec![
+                TransactionEntrypoint::SealedCommitment(sealed),
+                TransactionEntrypoint::SealedReveal(reveal),
+            ]);
+            let mut context = crate::tests::test_context(CliOutputFormat::Json);
+            print_block(&mut context, &block, true).unwrap();
+            let rendered: json::Value = json::from_slice(&context.write).unwrap();
+            assert_eq!(
+                rendered.get("transaction_hashes"),
+                Some(&json::to_value(&vec![None, Some(hash)]).unwrap())
+            );
+        }
     }
 }
 mod domain {
