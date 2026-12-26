@@ -1,6 +1,12 @@
 //! Peer utils.
 
-pub type PeerInfo = (PeerName, P2pApiPorts, ExposedKeyPair, PeerPop);
+pub type PeerInfo = (
+    PeerName,
+    P2pApiPorts,
+    ExposedKeyPair,
+    PeerPop,
+    ExposedKeyPair,
+);
 pub type PeerName = String;
 pub type P2pApiPorts = [u16; 2];
 pub type ExposedKeyPair = (iroha_crypto::PublicKey, iroha_crypto::ExposedPrivateKey);
@@ -35,6 +41,11 @@ pub fn generate_key_pair(base_seed: Option<&[u8]>, extra_seed: &[u8]) -> Exposed
     (public_key, iroha_crypto::ExposedPrivateKey(private_key))
 }
 
+/// Streaming requires a distinct Ed25519 identity even on a BLS consensus network.
+pub fn streaming_key_pair(seed: Option<&[u8]>, nth: u16) -> ExposedKeyPair {
+    generate_key_pair(seed, format!("iroha-streaming-{nth}").as_bytes())
+}
+
 pub fn generate_bls_key_pair(
     base_seed: Option<&[u8]>,
     extra_seed: &[u8],
@@ -60,7 +71,16 @@ pub fn network(count: u16, key_seed: Option<&[u8]>) -> std::collections::BTreeMa
             let name = format!("{SERVICE_NAME}{nth}");
             let ports = [super::BASE_PORT_P2P + nth, super::BASE_PORT_API + nth];
             let (key_pair, pop) = generate_bls_key_pair(key_seed, &nth.to_be_bytes());
-            (nth, (name, ports, key_pair, pop))
+            (
+                nth,
+                (
+                    name,
+                    ports,
+                    key_pair,
+                    pop,
+                    streaming_key_pair(key_seed, nth),
+                ),
+            )
         })
         .collect()
 }
@@ -89,8 +109,23 @@ pub fn topology<'a>(
     peers: impl Iterator<Item = &'a PeerInfo>,
 ) -> std::collections::BTreeSet<iroha_data_model::peer::Peer> {
     peers
-        .map(|(service_name, [port_p2p, _], (public_key, _), _)| {
+        .map(|(service_name, [port_p2p, _], (public_key, _), _, _)| {
             peer(service_name, *port_p2p, public_key.clone())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_identity_is_reproducible_and_separate_per_peer() {
+        let seed = Some(b"fixture".as_slice());
+        let (key, _) = streaming_key_pair(seed, 0);
+        assert_eq!(key.algorithm(), iroha_crypto::Algorithm::Ed25519);
+        assert_eq!(key, streaming_key_pair(seed, 0).0);
+        assert_ne!(key, streaming_key_pair(seed, 1).0);
+        assert_ne!(key, generate_key_pair(seed, super::super::GENESIS_SEED).0);
+    }
 }

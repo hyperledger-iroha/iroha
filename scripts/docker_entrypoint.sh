@@ -81,7 +81,57 @@ run_default_taira_command() {
     exec irohad --sora --config "$runtime_config_path" --genesis-manifest-json "$genesis_path"
 }
 
+run_compose_peer() {
+    local manifest="${CONFIG_DIR:-/config}/genesis.json"
+    local config="${KURA_STORE_DIR:-/storage}/compose.toml"
+    local generated
+    require_file "Compose genesis" "$manifest"
+
+    # Each peer needs a writable configuration to persist its derived disk
+    # budget. Never overwrite that budget on a container restart.
+    if [[ ! -e "$config" ]]; then
+        generated="$(mktemp "${config}.XXXXXX")"
+        if ! jq -er --arg override "${GENESIS_CONSENSUS_MODE:-}" '
+            (if $override == "" then .consensus_mode else $override end | ascii_downcase) as $mode |
+            if (.crypto.allowed_signing | type) != "array" or (.crypto.allowed_curve_ids | type) != "array"
+            then error("genesis must declare signing algorithms and curve IDs")
+            else
+                "[sumeragi]",
+                "consensus_mode = " + ($mode | @json),
+                "[confidential]",
+                "enabled = true",
+                "assume_valid = false",
+                "[zk.halo2]",
+                "enabled = true",
+                "[crypto]",
+                "allowed_signing = " + (.crypto.allowed_signing | @json),
+                "[crypto.curves]",
+                "allowed_curve_ids = " + (.crypto.allowed_curve_ids | @json)
+            end
+        ' "$manifest" >"$generated"; then
+            rm -f "$generated"
+            return 1
+        fi
+        mv "$generated" "$config"
+    fi
+    # Manifests generated without health checks can start followers before
+    # the leader has atomically published the signed genesis.
+    if [[ -n "${GENESIS:-}" ]]; then
+        local attempt
+        for ((attempt = 0; attempt < 120; attempt++)); do
+            [[ -f "$GENESIS" ]] && break
+            sleep 1
+        done
+        require_file "signed Compose genesis" "$GENESIS"
+    fi
+    exec irohad --config "$config"
+}
+
 main() {
+    if [[ $# == 1 && $1 == --compose-peer ]]; then
+        run_compose_peer
+        return
+    fi
     if (($# > 0)); then
         exec "$@"
     fi

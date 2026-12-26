@@ -5,57 +5,56 @@ on:
     branches: [main]
     paths:
       - defaults/**
+      - Dockerfile
+      - scripts/docker_entrypoint.sh
+      - crates/iroha_swarm/**
+      - .github/workflows/pr_docker_compose.yml
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  DEFAULTS_DIR: defaults
-
 jobs:
   test:
-    runs-on: [self-hosted, Linux, iroha2]
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Set up Docker buildx
-        id: buildx
-        uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@v4
         with:
-          version: latest
-      - name: Build and tag Docker images
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      # Build the native binaries in the same Debian release as the runtime.
+      - name: Build the local image for all three manifests
         uses: docker/build-push-action@v6
         with:
           context: .
           load: true
+          build-args: |
+            PROFILE=release
+            CARGO_BUILD_JOBS=2
+            IROHA_GIT_COMMIT_HASH=${{ github.sha }}
           tags: |
             hyperledger/iroha:local
             hyperledger/iroha:dev
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Test docker-compose.single.yml
+      - name: Verify single-peer, local and tagged Compose networks
+        shell: bash
         run: |
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml up --wait || {
-            echo "docker-compose failed. Logs:";
-            docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml logs --tail="all";
-            exit 1;
-          }
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml down
-      - name: Test docker-compose.local.yml
-        run: |
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml up --wait || {
-            echo "docker-compose failed. Logs:";
-            docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml logs --tail="all";
-            exit 1;
-          }
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml down
-      - name: Test docker-compose.yml
-        run: |
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml up --wait || {
-            echo "docker-compose failed. Logs:";
-            docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml logs --tail="all";
-            exit 1;
-          }
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml down
+          set -euo pipefail
+          result=0
+          for file in defaults/docker-compose{.single,.local,}.yml; do
+            echo "::group::$file"
+            compose=(docker compose -p iroha-pr -f "$file")
+            "${compose[@]}" config --quiet
+            if ! "${compose[@]}" up --no-build --pull never --wait --wait-timeout 180; then
+              "${compose[@]}" logs --tail=150 || true
+              result=1
+            fi
+            "${compose[@]}" down --volumes
+            echo "::endgroup::"
+          done
+          exit "$result"
